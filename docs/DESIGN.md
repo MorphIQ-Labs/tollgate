@@ -8882,11 +8882,11 @@ on a body it fails to decode. No schema or stored data changes.
 
 **Readiness** counts the withdrawn principal as resolved, as it does any
 negative. Counting it unresolved would let one corrupt row withdraw every
-instance of a fixed-set deployment from service. It also ends a worse case: the
-initial load retries failed principals until all resolve, before refresh,
-discovery or push handling starts, so a single row that errored on every read
-held a starting instance there indefinitely. `unreadable_snapshots` and the
-logs are the signal.
+instance of a fixed-set deployment from service. It also removed one cause of a
+worse case, an initial load held open by a row that errored on every read; [an
+unanswered principal delays no
+other](#an-unanswered-principal-delays-no-other-gh-106-2026-11-27) removed the
+case itself. `unreadable_snapshots` and the logs are the signal.
 
 Compatibility: `SnapshotResolution` gains a variant, which breaks exhaustive
 matches in embedder code and custom sources must decide whether to produce it.
@@ -9040,3 +9040,124 @@ class, credential and snapshot writes still wait without a bound of their own.
 Each serves one caller's request and its failure changes that caller's contract,
 so bounding them is a policy for the whole store rather than for background
 work; until then `lock_timeout` in the connection URL bounds them.
+
+## An unanswered principal delays no other (GH-106, 2026-11-27)
+
+The snapshot manager ran its initial load as a loop of its own: fetch whatever
+was still unresolved, wait `retry_backoff`, repeat until nothing was left. The
+select loop that refreshes, discovers and applies pushes started afterwards. One
+principal with a persistent error therefore left every other principal frozen
+at its first snapshot, expiring and missing suspensions. The same coupling
+existed in a smaller form after startup: a principal that hung held every sweep,
+and every targeted recheck, at `fetch_timeout`, and the loop processed no push
+while it waited.
+
+The loop is gone. The initial load is one pass, and an unanswered read is
+scheduled where negative rechecks already were: on its own, outside the sweep.
+Both now run as a batch the select loop polls rather than awaits.
+
+Alternatives considered:
+
+- **Retry inside the loop.** The smallest change, and enough for a source that
+  fails quickly. A source that hangs would still hold pushes and the refresh
+  tick for `fetch_timeout` on every retry.
+- **Make the sweep asynchronous too.** Nothing would ever wait, but a sweep
+  publishes its batch in one map write, which is what keeps an `ArcSwap` map
+  from being copied once per principal, and would need a second batching rule
+  for completion order. The remaining cost is one delayed sweep when a principal
+  first stops answering, which is bounded and stated in GL-10.
+- **One fetch pool shared by the sweep and the retries.** Hanging retries would
+  occupy the pool the healthy sweep needs. Each gets its own
+  `max_concurrent_fetches`, doubling the worst case in flight.
+
+Running reads beside the loop creates an ordering the manager did not have: a
+push can be applied while an older read is outstanding. Recording any resolution
+invalidates that read, in the one write path every resolution goes through, so
+no caller can forget it.
+
+A push for a principal with nothing resolved is still only a hint (GL-15), so it
+cannot be applied while that principal's read is outstanding. Discarding the
+read and reading again was the first answer, and it starves: pushes arriving
+faster than the source answers discard every read, and the principal is never
+resolved. The push is held instead and applied on top of the answer, which is
+the order the loop produced when it waited for each read, with the two
+publications made one so that the superseded answer is never visible. Rejected:
+
+- **Accepting only an answer at least as new as every push.** Safe, and starves
+  the same way under a publisher that outpaces the source.
+- **Queueing every push.** Unbounded for as long as a read takes, or bounded by
+  discarding the read on overflow, which starves again. The newest versioned
+  push and the last absence determine the outcome of any sequence, so nothing
+  else is kept.
+
+A held snapshot is applied only over an answer that is itself a snapshot. Over
+an absence or a tombstone it would give a push the authority to open what the
+source did not, so the principal is read again. A lagged stream still discards
+the reads in flight: what was dropped cannot be held.
+
+Work due beside the loop is started at the top of the loop. Starting it when the
+wakeup timer fired let a stream of events recreate the timer ahead of its next
+tick indefinitely.
+
+Retries are timed by the task's timer rather than the injected clock. The clock
+decides validity; a retry delay only paces calls, as the old loop's sleep did. A
+principal holding a snapshot is retried at `refresh_interval`, the load it put
+on the source before.
+
+Compatibility: no public API, wire, schema or configuration change. Readiness
+rules are unchanged. `retry_backoff` now also paces any principal with nothing
+resolved after startup, which previously waited for the next sweep, and
+`max_concurrent_fetches` bounds retries separately from the sweep. No
+request-path or threshold change.
+
+## One unreadable credential does not stall the feed (GH-107, 2026-11-27)
+
+A page of the credential feed was all or nothing. One active row that failed to
+decode, or whose digest did not name its principal, failed the page, the page
+failed the drain, and an instance kept its previous table until `max_age`. Every
+revocation and issuance in the catalogue waited on that one row, and then
+authentication stopped for everyone. The reproduction needs no corrupted
+database: both stores accept, through `KeyDirectory::insert_key`, a record whose
+principal is not its digest's.
+
+The contract broke where it did for an unreadable snapshot: the source knew that
+a credential existed and could not say what it was, and had no way to answer
+that. The page now carries the withheld ids. Withholding is fail-closed for the
+one credential, since replacement never merges (GL-27), and it needs no marker:
+a credential absent from the table does not verify.
+
+**Failing the page was deliberate**, so that corrupt identity evidence could not
+masquerade as a smaller complete projection. The report replaces that guarantee:
+the omission is in the same revisioned read, logged at the source, and counted by
+the manager.
+
+**Pages are filled past withheld rows.** A direct store keeps reading until the
+page holds `limit` records or `limit` withheld ids. Counting withheld rows
+against the record limit would have been simpler and would have broken instances
+already running: they accept a continuation only from a page of `limit` records.
+Filled this way, upgrading the control plane alone restores their revocations in
+every case where a page reaches `limit` readable rows before it meets more
+than `limit` damaged ones. The bound on withheld ids
+keeps one call's work and the response body finite when a whole catalogue is
+damaged. `KeyPageBuilder` is public so that both direct stores, and an
+embedder's, share the rule.
+
+**Rows without a usable id** are counted rather than listed, once per drain,
+because they cannot be a cursor. The schema has never constrained the key id's
+length; adding the constraint would refuse the upgrade of the very databases that
+need this.
+
+**The HTTP reader** applies the same rule to a record it cannot decode and can
+name, which is what a newer server's unknown encoding would look like.
+
+Not changed: `CredentialSet` still refuses a set holding a mismatched or
+duplicate identity, so nothing a source withholds, or fails to withhold, can be
+installed. Duplicate principals need the unique constraint removed and still fail
+the drain. Neither store refuses a mismatched record at insertion; doing so is a
+new refusal on the public lifecycle API and is its own change.
+
+Compatibility: `KeysResponse` gains two fields omitted when empty,
+`KeyManagerStats` gains `unreadable_credentials`, and `KeyPage` gains a
+constructor and accessor. The two struct fields break exhaustive construction in
+embedder code. The response body bound grows. No migration and no request-path
+or threshold change. Each PostgreSQL drain adds one count over the active rows.

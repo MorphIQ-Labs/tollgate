@@ -921,6 +921,68 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     `a_failed_initial_load_is_retried_until_the_source_answers`, and
     `readiness_counts_overage_headroom_for_an_elastic_account`.
 
+    **Convergence is per principal.** A principal the source does not answer
+    for delays no other principal's refresh, push, discovery or revocation,
+    during the first load or after it, and never changes what readiness
+    requires. The initial load is one pass over the tracked set; periodic
+    refresh, discovery and push handling start when it ends, whatever it left
+    unanswered. An unanswered read, one that failed, timed out, panicked or
+    could not be published, leaves the refresh sweep and is retried beside the
+    manager's loop: after `retry_backoff` for a principal with nothing, after
+    `refresh_interval` for one holding a snapshot, which keeps it until its
+    `valid_until`. Negative rechecks run the same way. Due work starts between
+    events, so a stream of pushes cannot postpone it. A push for a principal
+    that is waiting brings its retry forward, and lag recovery brings every
+    retry forward.
+
+    **Pushes cannot keep a principal unresolved.** A push applied to a
+    principal that holds a resolution discards a read of it still in flight.
+    A push that cannot yet be applied, for a principal with nothing resolved,
+    is held for the read in flight and applied on top of its answer, with one
+    publication for both: nothing a held push superseded is ever visible, and
+    the read is not discarded however often pushes arrive. At most the newest
+    versioned push and the last absence are held, which has the effect of
+    holding all of them. A held positive advances only an answer that is itself
+    a snapshot (15); over any other answer the principal stays denied and is
+    read again at once. A read that fails with pushes held is retried at once.
+    A lagged stream discards every read in flight, with what it held, because a
+    dropped push may be newer than the answer: such a principal resolves by a
+    read during which the stream did not lag.
+
+    Two delays remain, each bounded. A sweep publishes when its slowest read
+    ends, so the pass in which a principal first stops answering holds the
+    other changes in its batch for up to `fetch_timeout`. Retries and rechecks
+    run in batches of at most `max_concurrent_fetches`, one batch at a time and
+    longest overdue first, so a principal that is itself waiting for a retry
+    can wait `fetch_timeout` for each batch ahead of it. A principal the source
+    answers for never waits behind them. Enforcement: `Resolutions` owns both
+    schedules and removes a principal from the sweep while a retry is owed;
+    recording any resolution invalidates a read in flight beside the loop, and
+    `Overtaking` owns what is held for one.
+    *Tests:* `one_unanswered_principal_does_not_hold_back_the_others`,
+    `pushes_are_applied_while_a_principal_is_unanswered`,
+    `discovery_proceeds_while_a_principal_is_unanswered`,
+    `a_held_principal_that_stops_answering_leaves_the_sweep`,
+    `a_hanging_recheck_does_not_hold_back_the_others`,
+    `retries_are_paced_by_whether_a_snapshot_is_held`,
+    `a_push_brings_an_unanswered_principals_retry_forward`,
+    `lag_recovery_retries_an_unanswered_principal_at_once`,
+    `a_push_overtakes_a_retry_of_a_held_principal`,
+    `a_principal_resolves_while_pushes_keep_arriving`,
+    `pushes_during_an_unresolved_read_apply_on_top_of_its_answer`,
+    `a_newer_push_over_a_negative_answer_is_read_again_not_installed`,
+    `a_push_during_a_failed_read_retries_at_once`,
+    `a_due_retry_starts_while_pushes_leave_no_idle_moment`,
+    `held_pushes_have_the_effect_of_every_push`,
+    `a_dropped_held_push_is_still_reported`,
+    `a_push_is_held_for_a_read_in_flight_and_otherwise_hurries_a_retry`,
+    `an_unanswered_read_is_scheduled_by_what_the_principal_holds`,
+    `a_batch_beside_the_loop_takes_the_longest_overdue_first`,
+    `an_overtaken_read_no_longer_counts`,
+    `lag_recovery_expedites_retries_and_discards_reads_in_flight`,
+    `untracked_and_negative_principals_owe_no_retry`, and
+    `a_delay_beyond_the_timers_range_is_never_immediately_due`.
+
 11. **Checked arithmetic only.** Cost and lease arithmetic never wraps; any
     overflow is an explicit error that denies (fail closed), never a wrap to a
     small charge. Stored ledger values follow the same rule in both
@@ -1638,8 +1700,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     grant and GL-9 already bounds them — so the bound on "requests stop" is one
     `SnapshotManager` refresh interval, not zero, for an instance whose pull
     succeeds. While a pull fails the instance keeps the snapshot it holds until
-    its `valid_until`, and the next successful pull applies the change. The
-    operation reports what it changed: how many snapshots it republished, and
+    its `valid_until`, and the next successful pull applies the change; GL-10
+    bounds when that pull is made and keeps it from delaying any other
+    principal's. The operation reports what it changed: how many snapshots it republished, and
     how many of those could not be decoded, so a partial result is surfaced
     rather than absorbed.
 
@@ -2078,7 +2141,8 @@ exists to detect corrupt state and must not be able to launder it.
     New credential expiry is preserved at nanosecond precision through every
     backend read and projection. PostgreSQL's `StoredInstant` representation
     and schema constraints own the exact pair; a missing component is a storage
-    error, never an indefinite credential. Migration 0018 marks legacy finite
+    error on an operator read and a withheld credential on the feed (34), never
+    an indefinite credential. Migration 0018 marks legacy finite
     rows with the earliest compatible expiry and fences old readers/issuers.
     It cannot extend source authority. Existing cached proofs must be cleared
     during the coordinated upgrade described in `docs/CREDENTIAL_PROJECTION.md`.
@@ -2646,7 +2710,8 @@ exists to detect corrupt state and must not be able to launder it.
 
 34. **A credential projection cannot renew stale identity evidence.** A single
     owned publisher replaces the complete validated active-key table. Duplicate
-    principals or a digest naming a different principal reject the entire set;
+    principals or a digest naming a different principal reject the entire set, so
+    no such record is ever installed;
     failed, incomplete or expired reads preserve the previous table and its
     original deadline. A successful empty set withdraws all entries. Every
     installed credential carries an exclusive evidence deadline equal to the
@@ -2703,8 +2768,51 @@ exists to detect corrupt state and must not be able to launder it.
     `only_instances_receive_active_keys_at_the_server_clock_without_caching`,
     `http_projection_refuses_partial_ambiguous_or_unsuccessful_responses`,
     the mirrored backend
-    `credential_projection_preserves_lifecycle_truth_and_refuses_corrupt_identity`,
+    `credential_projection_preserves_lifecycle_truth_and_withholds_corrupt_identity`,
     and the three full-stack HTTP/TLS/mTLS conservation tests named in 32.
+
+    **One credential that cannot be projected is withheld, not waited for.** An
+    active row that does not decode, or whose digest does not identify its
+    principal, delays no other credential's issuance, revocation or expiry. The
+    source leaves it out of the page's records and names it beside them, or
+    counts it when its key id does not decode either, in the same revisioned
+    read. The table built from that drain does not hold it, so it stops
+    authenticating at that publication, and a proof a session already cached
+    ends at its original deadline like that of a removed key. It returns once
+    its row reads. Both direct stores fill pages through `KeyPageBuilder`, which
+    owns the identity check, the bound of `limit` withheld ids per page and the
+    continuation; `HttpStore` applies the same rule to a served record that
+    states a key id and does not decode. A body or record with no readable key
+    id is a failed read. The source logs each withheld row, the manager logs
+    the ids and counts them in `unreadable_credentials`, and readiness is
+    unaffected: a catalogue withheld whole installs an empty table and reports
+    ready. `KeyDirectory::active_keys` and the account listing remain operator
+    reads that fail on a row they cannot decode. A source that omits the report
+    cannot be told apart from one with nothing to withhold.
+
+    An older control plane fails the whole page, so the previous table serves
+    until its deadline. An older instance ignores the report: it installs the
+    rest whenever every page that continues carries `limit` records, which is
+    every page from a direct store unless more than `limit` rows are withheld
+    before it reaches `limit` readable ones, and no page where only the HTTP
+    reader withholds; otherwise it fails the pass and keeps
+    its previous table until the deadline.
+    *Tests:* `an_unreadable_credential_does_not_hold_back_the_others` (running
+    manager); `unreadable_credentials_are_withheld_from_every_page` (both
+    stores); `a_damaged_credential_row_is_withheld_and_the_feed_advances` and
+    `credential_expiry_constraints_and_readers_refuse_incomplete_evidence`
+    (PostgreSQL);
+    `memory_unreadable_credentials_cross_http_without_stalling_the_projection`
+    and
+    `postgres_unreadable_credentials_cross_http_without_stalling_the_projection`
+    (server, HTTP client and manager);
+    `a_body_without_the_withheld_fields_reads`,
+    `withheld_ids_and_counts_cross_the_wire`,
+    `a_served_record_that_does_not_decode_is_withheld`,
+    `an_unusable_credential_body_stays_a_failed_read`,
+    `page_bounds_and_orders_what_it_withholds` and
+    `every_withheld_credential_is_counted_and_overflow_is_visible`. The Lean
+    projection model assumes verified records and does not model withholding.
 
 35. **Credential activity derives from canonical accepted commitments.** A
     pinned snapshot supplies its optional key ID when commitment constructs
