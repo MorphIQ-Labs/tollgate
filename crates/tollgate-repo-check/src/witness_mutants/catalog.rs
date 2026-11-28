@@ -722,9 +722,9 @@ pub const CATALOG: &[Mutant] = &[
         disables: "draining saturated rollover batches",
         file: SERVER_LIB,
         find: "                if !batch.is_saturated() {
-                    break;",
+                    (refused, refused_truncated) =",
         replace: "                if true {
-                    break;",
+                    (refused, refused_truncated) =",
         witnesses: &[
             server(Target::Test("sweep"), "a_tick_reports_the_accounts_it_had_to_defer"),
         ],

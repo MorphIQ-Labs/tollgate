@@ -249,6 +249,32 @@ async fn a_pass_with_a_deferred_account_does_not_claim_its_cutoff() {
     }
 }
 
+/// An account whose allowance cannot be funded is not current either. Nothing
+/// but the roller and the store runs: the cutoff is claimed once the operator's
+/// schedule change lets the next pass cross the account.
+#[tokio::test(start_paused = true)]
+async fn a_pass_with_a_refused_account_does_not_claim_its_cutoff() {
+    let store = store(1).await;
+    AdminStore::deposit(&*store, AccountId(1), CostUnits(u64::MAX - 7))
+        .await
+        .unwrap();
+    let clock = Arc::new(ManualClock::new(january()));
+    let roller = PeriodRoller::spawn(store.clone(), clock, config()).unwrap();
+    let mut monitor = roller.monitor();
+
+    let refused = observe(&mut monitor, |report| report.stats.passes_completed == 2).await;
+    assert_eq!(refused.health, PeriodRollerHealth::Healthy);
+    assert_eq!(refused.stats.accounts_rolled, 0);
+    assert_eq!(refused.last_successful_cutoff, None);
+
+    AdminStore::set_budget_schedule(&*store, AccountId(1), None)
+        .await
+        .unwrap();
+    let current = observe(&mut monitor, |report| report.stats.passes_completed == 3).await;
+    assert_eq!(current.last_successful_cutoff, Some(january()));
+    roller.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_pass_freezes_its_cutoff_even_when_the_clock_crosses_another_boundary() {
     let store = store(5).await;

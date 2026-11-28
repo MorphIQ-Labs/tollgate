@@ -75,11 +75,17 @@ The response reports both states, so a repeat is visibly a no-op:
 
 An account's lifetime funding (`deposited + overage_recorded`) is bounded: at
 most `u64::MAX`, and on PostgreSQL each of the two counters is also at most
-`i64::MAX`. A schedule whose next allowance would pass that bound is accepted,
-but the rollover pass that reaches it fails, and so does every later one: no
-account selected with it crosses its boundary. The server reports
-`budget rollover failed`; set a smaller allowance on that account, or clear its
-schedule.
+`i64::MAX`. A schedule whose next allowance would pass that bound is accepted
+but never funded: every rollover pass leaves that account on last period's
+allowance, crosses every other account, and warns with its id. The warning
+carries `refused_accounts` (how many it names), `accounts` (their ids, oldest
+boundary first, at most one batch of 256) and `more_refused` (`true` when more
+accounts are refused than it names; they appear as the named ones are fixed).
+It repeats on every pass until you set a smaller allowance on the account or
+clear its schedule; the next pass then crosses it, or stops selecting it. Until
+then the account keeps spending the balance it holds, and its unspent allowance
+does not expire. A direct embedder's `PeriodRoller` warns the same way and holds
+`last_successful_cutoff` back.
 
 `"budget": null` clears the schedule. That is **not** the same as an allowance
 of zero: `null` means the balance does not expire, zero means the account is

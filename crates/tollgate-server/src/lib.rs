@@ -487,6 +487,7 @@ async fn roll_due_periods<S: Backend>(
     let mut accounts: u64 = 0;
     let mut batches: u64 = 0;
     let mut deferrals: u128 = 0;
+    let (refused, refused_truncated);
     loop {
         match store
             .roll_due_periods(now, DEFAULT_ROLLOVER_BATCH_LIMIT)
@@ -513,6 +514,8 @@ async fn roll_due_periods<S: Backend>(
                 // `usize` terms cannot fill a `u128`.
                 deferrals += batch.deferred() as u128;
                 if !batch.is_saturated() {
+                    (refused, refused_truncated) =
+                        (batch.refused().to_vec(), batch.refused_truncated());
                     break;
                 }
                 // MemoryStore can finish a batch without an .await that
@@ -566,6 +569,15 @@ async fn roll_due_periods<S: Backend>(
             operation = "budget-rollover",
             deferred_accounts = %deferrals,
             "accounts held by other work were not rolled; they keep last period's allowance until a later pass reaches them"
+        );
+    }
+    if !refused.is_empty() {
+        tracing::warn!(
+            operation = "budget-rollover",
+            refused_accounts = refused.len(),
+            accounts = ?refused,
+            more_refused = refused_truncated,
+            "allowances that do not fit the ledger were not deposited; those accounts keep last period's allowance until their schedule is lowered or removed"
         );
     }
     std::ops::ControlFlow::Continue(())

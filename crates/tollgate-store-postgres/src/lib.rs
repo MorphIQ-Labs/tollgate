@@ -996,6 +996,21 @@ const RECLAIM_DUE_LEASES_SQL: &str = "SELECT lease_id, account_id, granted, used
      ORDER BY expires_at_floor_us, expires_at_submicro_ns
      LIMIT $3 FOR UPDATE SKIP LOCKED";
 
+/// Whether the lifetime `deposited` column can take another allowance, on a row
+/// whose schedule is set.
+///
+/// Asked in the rollover's own selections, because one statement crosses many
+/// accounts: an arithmetic error from one of them would fail every other
+/// account's crossing, on every pass. A selection that locks re-applies it to
+/// the row version it locks, so a deposit that lands first is seen. The funding
+/// total needs no check of its own: each funding column is a nonnegative
+/// `BIGINT`, so `deposited + overage_recorded` is at most `u64::MAX - 1`.
+macro_rules! allowance_fits {
+    () => {
+        "deposited <= 9223372036854775807 - budget_allowance"
+    };
+}
+
 /// Cross the boundary for the due accounts that `$selection` picks and locks.
 /// `$period` and `$boundary` are how the statement spells its two values:
 /// bound parameters, or format placeholders for a statement that cannot bind.
@@ -1011,6 +1026,9 @@ macro_rules! cross_periods {
             $period,
             " AND period_start_us < ",
             $boundary,
+            "
+           AND ",
+            allowance_fits!(),
             "
          ",
             $selection,
@@ -1079,10 +1097,27 @@ const DUE_PERIODS_SQL: &str = cross_periods!(
 
 /// Accounts still behind their boundary, oldest first: what the page above left
 /// because something held the row.
-const OVERDUE_ACCOUNTS_SQL: &str = "SELECT account_id FROM tollgate_accounts
+const OVERDUE_ACCOUNTS_SQL: &str = concat!(
+    "SELECT account_id FROM tollgate_accounts
      WHERE budget_allowance IS NOT NULL
        AND budget_period = $1 AND period_start_us < $2
-     ORDER BY period_start_us LIMIT $3";
+       AND ",
+    allowance_fits!(),
+    "
+     ORDER BY period_start_us LIMIT $3"
+);
+
+/// Due accounts whose allowance the ledger cannot absorb, in the order the
+/// batch reports them, with the boundary each is still behind.
+const REFUSED_CROSSINGS_SQL: &str = concat!(
+    "SELECT period_start_us, account_id FROM tollgate_accounts
+     WHERE budget_allowance IS NOT NULL
+       AND budget_period = $1 AND period_start_us < $2
+       AND NOT (",
+    allowance_fits!(),
+    ")
+     ORDER BY period_start_us, account_id LIMIT $3"
+);
 
 /// The longest one queued crossing may take, waiting included.
 const ROLLOVER_ROW_WAIT: Duration = Duration::from_secs(2);
@@ -3303,11 +3338,40 @@ impl AdminStore for PostgresStore {
         // planner. Bounded by `limit`, not by how many accounts are due.
         rolled
             .sort_unstable_by_key(|(crossed_from, account)| (*crossed_from, account.account_id.0));
-        Ok(RolloverBatch::try_new(
+        let batch = RolloverBatch::try_new(
             rolled.into_iter().map(|(_, account)| account).collect(),
             limit,
         )?
-        .deferring(deferred))
+        .deferring(deferred);
+        // The batch that ends a drain names the refused, so a drain sees each
+        // once.
+        if batch.is_saturated() {
+            return Ok(batch);
+        }
+        // Read after the crossings, so an account that became unfundable while
+        // this call waited for its row is named by this batch. One past the
+        // limit from each period is enough to tell that the list was cut.
+        let mut refused = Vec::new();
+        for period in Period::ALL {
+            let rows = sqlx::query(REFUSED_CROSSINGS_SQL)
+                .bind(period.as_str())
+                .bind(ts_micros(period.start_of(now)))
+                .bind(limit_i.saturating_add(1))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(storage)?;
+            refused.extend(
+                rows.iter()
+                    .map(|row| (row.get::<i64, _>(0), id_from(&row.get::<Vec<u8>, _>(1)))),
+            );
+        }
+        refused.sort_unstable();
+        Ok(batch.refusing(
+            refused
+                .into_iter()
+                .map(|(_, account)| AccountId(account))
+                .collect(),
+        ))
     }
 
     async fn set_account_status(

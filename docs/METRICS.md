@@ -300,7 +300,7 @@ committed more than they report.
 | Field | Kind | Unit | Meaning |
 |---|---|---|---|
 | `health` | state | — | `Starting`, `Healthy` (the last pass drained to a partial batch), `Degraded`, `Stopped`, or `Failed` (the task exited without being asked). |
-| `last_successful_cutoff` | gauge | timestamp | Cutoff of the last completed pass. Falling behind wall time means periods are crossed late. |
+| `last_successful_cutoff` | gauge | timestamp | Cutoff of the last completed pass that left no account deferred or refused. Falling behind wall time means periods are crossed late, or an account stays uncrossed; the warning names which. |
 | `counter_overflow` | flag | — | A total could not be represented; totals are incomplete, never wrapped. |
 | `stats.passes_started`, `passes_completed`, `passes_incomplete` | counter | passes | Passes begun, drained to completion, and interrupted. |
 | `stats.batches` | counter | batches | Rollover batches committed. |
