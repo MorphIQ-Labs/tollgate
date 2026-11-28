@@ -10421,6 +10421,28 @@ async fn the_room_an_unnameable_account_leaves_needs_no_queue() {
     assert_eq!(batch.deferred(), 0);
 }
 
+/// With its queue budget spent, a call defers a held account at once, however
+/// long a single row could be waited for.
+#[tokio::test]
+async fn a_spent_queue_budget_defers_a_held_account_without_waiting() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(mut store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    // A queued wait would outlast the pass's own bound.
+    wait_patiently(&mut store);
+    queue_nothing(&mut store);
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 1).await;
+    let (blocker, _) = hold(&pool, &[1]).await;
+
+    let batch = bounded_pass(&store, 2).await;
+
+    assert_eq!(crossed(&batch), []);
+    assert_eq!(batch.deferred(), 1);
+    blocker.rollback().await.unwrap();
+}
+
 /// The accounts to queue for are those a report can name: an older held one that
 /// cannot be named takes no place among them.
 #[tokio::test]
