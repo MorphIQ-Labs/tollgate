@@ -10,7 +10,7 @@ use tollgate_core::AccountId;
 use tollgate_store::StoreError;
 
 use crate::{
-    ACTIVE_LEASE_SUM_SQL, DUE_PERIODS_SQL, PostgresStore, RECLAIM_DUE_LEASES_SQL, id_bytes,
+    ACTIVE_LEASE_SUM_SQL, DUE_PERIODS_SQL, PostgresStore, RECLAIM_DUE_LEASES, id_bytes,
     instant::StoredInstant, storage,
 };
 
@@ -68,7 +68,7 @@ pub async fn explain_reclaim_due_leases(
         .execute(&store.pool)
         .await
         .map_err(storage)?;
-    let rows = sqlx::query(explain(RECLAIM_DUE_LEASES_SQL))
+    let rows = sqlx::query(explain(RECLAIM_DUE_LEASES.all))
         .bind(cutoff.micros)
         .bind(cutoff.submicro_nanos)
         .bind(limit)

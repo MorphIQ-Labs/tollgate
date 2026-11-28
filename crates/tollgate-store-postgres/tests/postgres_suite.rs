@@ -9913,3 +9913,287 @@ async fn restored_units_at_the_ceiling_stay_readable() {
     );
     assert_eq!(store.conservation(ACCOUNT).await.unwrap().unwrap(), full);
 }
+
+// ---- malformed stored identifiers (issue 119) ----------------------------------
+//
+// Only a credential's principal has a length constraint. These plant the other
+// identifier columns at the wrong width and require a report, never a panic.
+// `truncate_all` clears what they leave behind.
+
+/// One byte where sixteen belong.
+const SHORT_ID: &[u8] = &[0x7f];
+
+async fn plant_id(pool: &sqlx::PgPool, sql: &'static str, id: u128) {
+    let changed = sqlx::query(sql)
+        .bind(SHORT_ID)
+        .bind(id.to_be_bytes().to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1, "the corruption was planted");
+}
+
+/// A second account renamed to [`SHORT_ID`], with whatever leases it holds.
+/// The lease foreign key has no cascade, so the row is copied, its leases moved
+/// and the original removed.
+async fn rename_to_short_id(pool: &sqlx::PgPool, account: AccountId) {
+    let old = account.0.to_be_bytes().to_vec();
+    let mut tx = pool.begin().await.unwrap();
+    for sql in [
+        "CREATE TEMPORARY TABLE renamed ON COMMIT DROP AS
+             SELECT * FROM tollgate_accounts WHERE account_id = $2 AND $1::bytea IS NOT NULL",
+        "UPDATE renamed SET account_id = $1 WHERE account_id = $2",
+        "INSERT INTO tollgate_accounts SELECT * FROM renamed
+             WHERE $1::bytea IS NOT NULL AND $2::bytea IS NOT NULL",
+        "UPDATE tollgate_leases SET account_id = $1 WHERE account_id = $2",
+        "DELETE FROM tollgate_accounts WHERE account_id = $2 AND $1::bytea IS NOT NULL",
+    ] {
+        sqlx::query(sql)
+            .bind(SHORT_ID)
+            .bind(&old)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn second_account(store: &PostgresStore) -> AccountId {
+    let account = AccountId(119);
+    AdminStore::create_account(
+        store,
+        AccountConfig {
+            account_id: account,
+            initial_balance: CostUnits(1_000),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    account
+}
+
+#[tokio::test]
+async fn a_malformed_snapshot_principal_blocks_neither_enumeration_nor_a_status_change() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let (kept, damaged) = (Principal(1), Principal(2));
+    for principal in [kept, damaged] {
+        publish(
+            &store,
+            principal,
+            account_snapshot(ACCOUNT, 1, AccountStatus::Active),
+        )
+        .await;
+    }
+    let pool = corruption_pool().await;
+    plant_id(
+        &pool,
+        "UPDATE tollgate_snapshots SET principal = $1 WHERE principal = $2",
+        damaged.0,
+    )
+    .await;
+
+    assert_eq!(store.principals().await.unwrap(), Some(vec![kept]));
+
+    let mut pushes = store.subscribe();
+    let change = AdminStore::set_account_status(&*store, ACCOUNT, AccountStatus::Suspended)
+        .await
+        .unwrap()
+        .outcome;
+    assert_eq!((change.republished, change.unreadable), (2, 1));
+    assert_eq!(pushes.try_recv().unwrap().principal, kept);
+    assert!(pushes.try_recv().is_err(), "nobody to push the other to");
+    assert_eq!(
+        status_of(&store, kept).await,
+        (AccountStatus::Suspended, Generation(2))
+    );
+}
+
+#[tokio::test]
+async fn releasing_a_lease_with_a_malformed_account_id_is_a_storage_error() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let account = second_account(&store).await;
+    let lease = store
+        .acquire(account, CostUnits(500), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let pool = corruption_pool().await;
+    rename_to_short_id(&pool, account).await;
+
+    let error = store
+        .release(lease.lease_id, lease.fencing_token, CostUnits(500), t(1))
+        .await
+        .unwrap_err();
+    let AllocateError::Storage(error) = error else {
+        panic!("corruption is a storage error, got {error:?}");
+    };
+    assert!(error.0.contains("not 16 bytes"), "got: {error}");
+    let (state, balance): (i16, i64) = sqlx::query_as(
+        "SELECT l.state, a.balance FROM tollgate_leases l
+         JOIN tollgate_accounts a USING (account_id) WHERE l.lease_id = $1",
+    )
+    .bind(lease.lease_id.0.to_be_bytes().to_vec())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((state, balance), (0, 500), "nothing settled");
+}
+
+/// A lease the report cannot name stays unsettled, and never fills a page: with
+/// a limit of one, the leases due after it are still reclaimed.
+#[tokio::test]
+async fn unnameable_leases_do_not_hold_back_reclamation() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 1_000).await else {
+        return;
+    };
+    let account = second_account(&store).await;
+    let mut leases = Vec::new();
+    for (account, at) in [(ACCOUNT, 0), (account, 1), (ACCOUNT, 2)] {
+        leases.push(
+            store
+                .acquire(account, CostUnits(100), TTL, t(at))
+                .await
+                .unwrap()
+                .grant,
+        );
+    }
+    let pool = corruption_pool().await;
+    // The two oldest: one by its own identifier, one by its account's.
+    plant_id(
+        &pool,
+        "UPDATE tollgate_leases SET lease_id = $1 WHERE lease_id = $2",
+        leases[0].lease_id.0,
+    )
+    .await;
+    rename_to_short_id(&pool, account).await;
+
+    let batch = store
+        .reclaim_expired_batch(t(1_000), NonZeroUsize::MIN)
+        .await
+        .unwrap();
+    let reclaimed: Vec<_> = batch
+        .reclaimed()
+        .iter()
+        .map(|lease| lease.lease_id)
+        .collect();
+    assert_eq!(reclaimed, vec![leases[2].lease_id]);
+    assert!(store.reclaim_expired(t(1_000)).await.unwrap().is_empty());
+    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM tollgate_leases WHERE state = 0")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(active, 2, "neither was settled");
+}
+
+/// Free or held, an account that cannot be named leaves the rest of the pass,
+/// and its report, intact.
+#[tokio::test]
+async fn an_unnameable_account_does_not_fail_a_rollover_pass() {
+    let _guard = DB_LOCK.lock().await;
+    for held in [false, true] {
+        let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+            return;
+        };
+        let account = second_account(&store).await;
+        for account in [ACCOUNT, account] {
+            AdminStore::set_budget_schedule(&*store, account, Some(monthly(50)))
+                .await
+                .unwrap();
+        }
+        let pool = corruption_pool().await;
+        rename_to_short_id(&pool, account).await;
+        let mut blocker = pool.begin().await.unwrap();
+        if held {
+            sqlx::query("SELECT 1 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE")
+                .bind(SHORT_ID)
+                .fetch_one(&mut *blocker)
+                .await
+                .unwrap();
+        }
+
+        let batch = AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(8).unwrap())
+            .await
+            .unwrap();
+        let crossed: Vec<_> = batch
+            .rolled()
+            .iter()
+            .map(|rolled| rolled.account_id)
+            .collect();
+        assert_eq!(crossed, vec![ACCOUNT], "held: {held}");
+        assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(50));
+        blocker.rollback().await.unwrap();
+    }
+}
+
+/// The queue for held rows is taken from the leases a report can name: an older
+/// one that cannot be named takes no place in it, and fails neither the
+/// selection of accounts nor that of one account's leases.
+#[tokio::test]
+async fn unnameable_leases_take_no_place_in_the_reclaim_queue() {
+    let _guard = DB_LOCK.lock().await;
+    let Some((mut store, leases)) = leased_accounts(2).await else {
+        return;
+    };
+    wait_patiently(&mut store);
+    let behind = store
+        .acquire(AccountId(2), CostUnits(10), TTL, t(3))
+        .await
+        .unwrap()
+        .grant;
+    let pool = corruption_pool().await;
+    // The two oldest: one by its account's identifier, one by its own.
+    rename_to_short_id(&pool, AccountId(1)).await;
+    plant_id(
+        &pool,
+        "UPDATE tollgate_leases SET lease_id = $1 WHERE lease_id = $2",
+        leases[1].lease_id.0,
+    )
+    .await;
+    let (blocker, blocker_pid) = hold(&pool, &[2]).await;
+    let sweep = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { bounded_reclaim(&store, 1).await })
+    };
+    wait_for_blocked_operations(&pool, blocker_pid, 1).await;
+    blocker.commit().await.unwrap();
+
+    let batch = sweep.await.unwrap();
+    let reclaimed: Vec<_> = batch
+        .reclaimed()
+        .iter()
+        .map(|lease| lease.lease_id)
+        .collect();
+    assert_eq!(reclaimed, vec![behind.lease_id]);
+    assert!(batch.deferred_accounts().is_empty());
+}
+
+/// A refused account that cannot be named leaves the pass intact and takes no
+/// place in the bounded list of refusals.
+#[tokio::test]
+async fn an_unnameable_refused_account_takes_no_place_in_the_report() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 4).await;
+    for account in 1..=4 {
+        fill_deposited(&store, account).await;
+    }
+    rename_to_short_id(&pool, AccountId(1)).await;
+
+    let batch = bounded_pass(&store, 2).await;
+
+    assert!(batch.rolled().is_empty());
+    assert_eq!(batch.refused(), &[AccountId(2), AccountId(3)]);
+    assert!(batch.refused_truncated());
+}
