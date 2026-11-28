@@ -110,27 +110,27 @@ pub const CATALOG: &[Mutant] = &[
     },
     Mutant {
         id: "snapshot-initial-retry",
-        disables: "retrying a failed initial load",
+        disables: "retrying a failed initial load, by putting the unanswered read on its own schedule",
         file: CLIENT_SNAPSHOT_MANAGER,
-        find: "        pending = failed;
-",
-        replace: "        pending = failed;
-        pending.clear();
-",
+        find: "            resolutions.fetch_failed(principal);
+            // A push arrived",
+        replace: "            // A push arrived",
         witnesses: &[
             client(Target::Test("snapshot_manager"), "a_failed_initial_load_is_retried_until_the_source_answers"),
+            client(Target::Test("snapshot_manager"), "a_held_principal_that_stops_answering_leaves_the_sweep"),
         ],
     },
     Mutant {
         id: "snapshot-initial-retry-backoff",
-        disables: "the initial load's own retry interval",
+        disables: "retrying a principal with nothing resolved on the retry backoff",
         file: CLIENT_SNAPSHOT_MANAGER,
-        find: "            tokio::select! {
-                _ = tokio::time::sleep(config.retry_backoff) => {}",
-        replace: "            tokio::select! {
-                _ = tokio::time::sleep(config.refresh_interval) => {}",
+        find: "None => self.retry_backoff,",
+        replace: "None => self.refresh_interval,",
         witnesses: &[
             client(Target::Test("snapshot_manager"), "a_failed_initial_load_is_retried_until_the_source_answers"),
+            client(Target::Test("snapshot_manager"), "retries_are_paced_by_whether_a_snapshot_is_held"),
+            client(Target::Test("snapshot_manager"), "a_refused_publication_is_retried_on_the_backoff"),
+            client(Target::Lib, "snapshot_manager::tests::an_unanswered_read_is_scheduled_by_what_the_principal_holds"),
         ],
     },
     Mutant {
@@ -161,8 +161,8 @@ pub const CATALOG: &[Mutant] = &[
         id: "snapshot-lag-recovery",
         disables: "refetching after the push stream lagged",
         file: CLIENT_SNAPSHOT_MANAGER,
-        find: "&resolutions.all_tracked(),",
-        replace: "&[],",
+        find: "&source, &slots, &clock, &config, &dropped,",
+        replace: "&source, &slots, &clock, &config, &[],",
         witnesses: &[
             client(Target::Test("snapshot_manager"), "a_lagged_push_stream_refetches_every_tracked_principal"),
         ],
@@ -171,18 +171,21 @@ pub const CATALOG: &[Mutant] = &[
         id: "snapshot-lag-recovery-filtered",
         disables: "refetching negative resolutions after a lag",
         file: CLIENT_SNAPSHOT_MANAGER,
-        find: "&resolutions.all_tracked(),",
-        replace: "&resolutions.due_for_sweep(),",
+        find: "let mut principals = self.all_tracked();",
+        replace: "let mut principals = self.due_for_sweep();",
         witnesses: &[
             client(Target::Test("snapshot_manager"), "a_lagged_push_stream_refetches_every_tracked_principal"),
+            client(Target::Lib, "snapshot_manager::tests::lag_recovery_expedites_retries_and_discards_reads_in_flight"),
         ],
     },
     Mutant {
         id: "snapshot-negative-refetch",
         disables: "the targeted refetch when a negative TTL expires",
         file: CLIENT_SNAPSHOT_MANAGER,
-        find: "let due = resolutions.due_for_refetch(now, config.max_concurrent_fetches);",
-        replace: "let due: Vec<Principal> = Vec::new();",
+        find: ".due_for_refetch(now, limit)
+            .into_iter()",
+        replace: ".due_for_refetch(now, 0)
+            .into_iter()",
         witnesses: &[
             client(Target::Test("snapshot_manager"), "negative_ttl_retry_is_backed_off_and_recovers_without_push"),
             client(Target::Test("snapshot_manager"), "a_reinstated_principal_comes_back_on_the_revoked_ttl"),
@@ -193,9 +196,11 @@ pub const CATALOG: &[Mutant] = &[
         id: "snapshot-refetch-backoff",
         disables: "backing off a targeted refetch that failed",
         file: CLIENT_SNAPSHOT_MANAGER,
-        find: "                        resolutions.back_off(principal, retry_at);
+        find: "            if !completed.contains(&principal) {
+                resolutions.back_off(principal, retry_at);
 ",
-        replace: "                        let _unused = (principal, retry_at);
+        replace: "            if !completed.contains(&principal) {
+                let _unused = (principal, retry_at);
 ",
         witnesses: &[
             client(Target::Test("snapshot_manager"), "negative_ttl_retry_is_backed_off_and_recovers_without_push"),
@@ -239,18 +244,8 @@ pub const CATALOG: &[Mutant] = &[
         id: "snapshot-fetch-timeout",
         disables: "abandoning a hung fetch",
         file: CLIENT_SNAPSHOT_MANAGER,
-        find: "    for _ in 0..config.max_concurrent_fetches {
-        let Some(read) = pending.next() else {
-            break;
-        };
-        let source = Arc::clone(source);
-        let bound = config.fetch_timeout;",
-        replace: "    for _ in 0..config.max_concurrent_fetches {
-        let Some(read) = pending.next() else {
-            break;
-        };
-        let source = Arc::clone(source);
-        let bound = std::time::Duration::from_secs(86_400);",
+        find: "bound: config.fetch_timeout,",
+        replace: "bound: std::time::Duration::from_secs(86_400),",
         witnesses: &[
             client(Target::Test("snapshot_manager"), "a_hung_fetch_is_abandoned_so_the_sweep_keeps_running"),
             client(Target::Test("snapshot_manager"), "an_abandoned_fetch_is_throttled_like_a_refusal"),
@@ -264,6 +259,241 @@ pub const CATALOG: &[Mutant] = &[
         replace: "let enumerate = || tokio::time::timeout(std::time::Duration::from_secs(86_400), source.principals());",
         witnesses: &[
             client(Target::Test("snapshot_manager"), "a_hung_enumeration_is_abandoned_so_the_loop_keeps_sweeping"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-retry-held-cadence",
+        disables: "retrying a held snapshot at the refresh cadence",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "Some(Resolution::Present { .. }) => self.refresh_interval,",
+        replace: "Some(Resolution::Present { .. }) => self.retry_backoff,",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "retries_are_paced_by_whether_a_snapshot_is_held"),
+            client(Target::Lib, "snapshot_manager::tests::an_unanswered_read_is_scheduled_by_what_the_principal_holds"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-retry-wakeup",
+        disables: "waking when a scheduled retry comes due",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "wakeup.min(at.saturating_duration_since(Instant::now()))",
+        replace: "wakeup.max(at.saturating_duration_since(Instant::now()))",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_failed_initial_load_is_retried_until_the_source_answers"),
+            client(Target::Lib, "snapshot_manager::tests::an_unanswered_read_is_scheduled_by_what_the_principal_holds"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-beside-concurrency",
+        disables: "reading retries and rechecks beside the loop rather than inside it",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "            beside = start_beside(&source, &clock, &config, &mut resolutions, ready, &counters);
+",
+        replace: "            beside = start_beside(&source, &clock, &config, &mut resolutions, ready, &counters);
+            if let Some(batch) = beside.as_mut() {
+                batch.fetches.complete().await;
+            }
+",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_hanging_recheck_does_not_hold_back_the_others"),
+            client(Target::Test("snapshot_manager"), "pushes_during_an_unresolved_read_apply_on_top_of_its_answer"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-beside-start",
+        disables: "starting the batch of due retries and rechecks",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "beside = start_beside(&source, &clock, &config, &mut resolutions, ready, &counters);",
+        replace: "beside = None;",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "negative_ttl_retry_is_backed_off_and_recovers_without_push"),
+            client(Target::Test("snapshot_manager"), "a_due_retry_starts_while_pushes_leave_no_idle_moment"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-beside-completion",
+        disables: "applying the batch running beside the loop when it finishes",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "                    None => std::future::pending().await,
+                }
+            } => {",
+        replace: "                    None => std::future::pending().await,
+                }
+            }, if false => {",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_failed_initial_load_is_retried_until_the_source_answers"),
+            client(Target::Test("snapshot_manager"), "negative_ttl_retry_is_backed_off_and_recovers_without_push"),
+            client(Target::Test("snapshot_manager"), "a_newer_push_over_a_negative_answer_is_read_again_not_installed"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-sweep-skips-scheduled",
+        disables: "leaving a principal on its own schedule out of the full refresh",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: ") && !self.is_beside(**principal)",
+        replace: ")",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_held_principal_that_stops_answering_leaves_the_sweep"),
+            client(Target::Lib, "snapshot_manager::tests::an_unanswered_read_is_scheduled_by_what_the_principal_holds"),
+            client(Target::Lib, "snapshot_manager::tests::an_overtaken_read_no_longer_counts"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-push-not-inline",
+        disables: "keeping a push from reading a scheduled principal inside the loop",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "if resolutions.is_beside(push.principal) {",
+        replace: "if false && resolutions.is_beside(push.principal) {",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "pushes_during_an_unresolved_read_apply_on_top_of_its_answer"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-held-push",
+        disables: "applying the pushes held during a read on top of its answer",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "for push in held.0 {",
+        replace: "for push in held.0.into_iter().take(0) {",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "pushes_during_an_unresolved_read_apply_on_top_of_its_answer"),
+            client(Target::Test("snapshot_manager"), "a_newer_push_over_a_negative_answer_is_read_again_not_installed"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-held-push-reread",
+        disables: "reading again at once when a newer snapshot is pushed over a negative answer",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "resolutions.back_off(principal, clock.now());",
+        replace: "{}",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_newer_push_over_a_negative_answer_is_read_again_not_installed"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-push-hurry",
+        disables: "bringing a scheduled retry forward on a push",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "            self.hurry(principal);
+",
+        replace: "",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_push_brings_an_unanswered_principals_retry_forward"),
+            client(Target::Lib, "snapshot_manager::tests::a_push_is_held_for_a_read_in_flight_and_otherwise_hurries_a_retry"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-failed-read-hurry",
+        disables: "retrying at once when a push arrived during a failed read",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "resolutions.hurry(principal);",
+        replace: "{}",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_push_during_a_failed_read_retries_at_once"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-retry-settled",
+        disables: "ending the retry once the source answers",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "resolutions.answered(principal);",
+        replace: "{}",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_push_during_a_failed_read_retries_at_once"),
+            client(Target::Test("snapshot_manager"), "pushes_during_an_unresolved_read_apply_on_top_of_its_answer"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-negative-owes-no-retry",
+        disables: "ending the retry of a principal recorded negative",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "            self.answered(principal);
+        }
+        if let Some(previous)",
+        replace: "        }
+        if let Some(previous)",
+        witnesses: &[
+            client(Target::Lib, "snapshot_manager::tests::untracked_and_negative_principals_owe_no_retry"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-untracked-retry",
+        disables: "dropping the retry and read of a principal that leaves the catalogue",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "            self.answered(principal);
+            self.reading.remove(&principal);
+",
+        replace: "",
+        witnesses: &[
+            client(Target::Lib, "snapshot_manager::tests::untracked_and_negative_principals_owe_no_retry"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-overtaken-read",
+        disables: "discarding a read once a newer resolution is recorded",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "        self.reading.remove(&principal);
+        if matches!",
+        replace: "        if matches!",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_push_overtakes_a_retry_of_a_held_principal"),
+            client(Target::Lib, "snapshot_manager::tests::an_overtaken_read_no_longer_counts"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-lag-discards-reads",
+        disables: "discarding reads in flight when the push stream lagged",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "self.reading.clear();",
+        replace: "",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "lag_recovery_discards_a_read_already_in_flight"),
+            client(Target::Lib, "snapshot_manager::tests::lag_recovery_expedites_retries_and_discards_reads_in_flight"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-lag-hurry",
+        disables: "bringing every retry forward after a lag",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "self.schedule_retry(principal, now);",
+        replace: "let _unused = (principal, now);",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "lag_recovery_retries_an_unanswered_principal_at_once"),
+            client(Target::Lib, "snapshot_manager::tests::lag_recovery_expedites_retries_and_discards_reads_in_flight"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-lag-not-inline",
+        disables: "leaving scheduled principals out of the refetch lag recovery waits for",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "principals.retain(|principal| !self.retries.contains_key(principal));",
+        replace: "principals.retain(|_| true);",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "lag_recovery_does_not_wait_for_an_unanswered_principal"),
+            client(Target::Lib, "snapshot_manager::tests::lag_recovery_expedites_retries_and_discards_reads_in_flight"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-refused-publication-retry",
+        disables: "scheduling a retry after a refused publication",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "                self.fetch_failed(principal);
+",
+        replace: "",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_refused_publication_is_retried_on_the_backoff"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-refused-reservation-retry",
+        disables: "scheduling a retry after a refused reservation",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "                resolutions.fetch_failed(principal);
+                resolutions.back_off(principal, retry_at);
+",
+        replace: "                resolutions.back_off(principal, retry_at);
+",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_refused_reservation_is_retried_on_the_backoff"),
         ],
     },
     // ---- Lease manager ----
