@@ -2914,6 +2914,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tollgate-core",
+ "tollgate-store",
  "tracing",
  "tracing-subscriber",
 ]

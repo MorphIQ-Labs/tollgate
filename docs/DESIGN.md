@@ -9157,8 +9157,8 @@ name, which is what a newer server's unknown encoding would look like.
 Not changed: `CredentialSet` still refuses a set holding a mismatched or
 duplicate identity, so nothing a source withholds, or fails to withhold, can be
 installed. Duplicate principals need the unique constraint removed and still fail
-the drain. Neither store refuses a mismatched record at insertion; doing so is a
-new refusal on the public lifecycle API and is its own change.
+the drain. Refusing a mismatched record at insertion is a separate change to the
+public lifecycle API (GH-120).
 
 Compatibility: `KeysResponse` gains two fields omitted when empty,
 `KeyManagerStats` gains `unreadable_credentials`, and `KeyPage` gains a
@@ -9448,3 +9448,25 @@ bounded reclaim and the full drain, all fixed here. Ingest, release,
 consolidation, publication, status, class and credential writes each commit one
 transaction. `reclaim_account` and the reclaim page each commit one, and their
 failures are covered by the call that owns them.
+
+## A mismatched principal is refused at issuance (GH-120, 2026-11-28)
+
+Withholding (GH-107) left the write that creates the commonest such row open:
+`insert_key` accepted a principal its digest does not name, answered success,
+and the credential then never authenticated. Both stores now apply
+`CredentialRecord::validate`, the readers' own rule, before writing. The HTTP
+server reports it as `issuer-misconfigured`, the existing code for a record the
+embedder's issuer got wrong, so no wire code is added.
+
+Tests that need such a row now damage a stored one:
+`MemoryStore::damage_credential_principal`, behind the new `test-support`
+feature, and the PostgreSQL crate's helper of the same name. Without a hook the
+reference backend could no longer reach the withheld state at all.
+
+`KeyError` gains `PrincipalMismatch`, which breaks exhaustive matches. Rows
+already stored are unaffected and stay withheld. No schema, migration or
+request-path change.
+
+Not changed: `KeyDirectory::active_keys` and the account listing still fail on
+a row they cannot decode, and duplicate principals still fail the whole drain.
+Both need a decision on what the operator reads and the projection answer.

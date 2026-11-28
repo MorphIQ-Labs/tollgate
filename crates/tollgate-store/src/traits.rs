@@ -1873,6 +1873,10 @@ pub enum KeyError {
         /// The bound the caller supplied.
         limit: NonZeroUsize,
     },
+    /// The record's principal is not the leading 128 bits of its digest, so no
+    /// reader could verify it: a defect in whatever minted it. Nothing is
+    /// stored.
+    PrincipalMismatch,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -1883,6 +1887,9 @@ impl std::fmt::Display for KeyError {
             KeyError::UnknownKey => f.write_str("no such credential"),
             KeyError::UnknownAccount => f.write_str("no such account"),
             KeyError::AlreadyExists => f.write_str("credential already exists"),
+            KeyError::PrincipalMismatch => {
+                f.write_str("credential digest does not identify its principal")
+            }
             KeyError::ActiveKeyLimit { limit } => {
                 write!(f, "account already holds {limit} live credentials")
             }
@@ -2012,7 +2019,9 @@ pub trait KeyDirectory: crate::KeySource {
     ) -> Result<Vec<CredentialActivity>, StoreError>;
 
     /// Record a minted credential. The caller has already generated the
-    /// secret and computed its digest; this stores what remains.
+    /// secret and computed its digest; this stores what remains. A record
+    /// whose principal is not the leading 128 bits of its digest is refused
+    /// with [`KeyError::PrincipalMismatch`] and stored nowhere.
     async fn insert_key(&self, record: KeyRecord) -> Result<(), KeyError>;
 
     /// Retire one credential, reporting whether it was live.

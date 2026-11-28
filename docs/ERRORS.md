@@ -96,7 +96,7 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `active-key-limit` | 409 | the account already holds `max_active_keys` live credentials | after revoking one |
 | `credential-retired` | 409 | the credential is revoked and can never be bound to a policy again | no — issue a new credential |
 | `issuance-unsupported` | 501 | this server has no credential issuer configured | no — configure one; see [credential issuer](CONTROL_PLANE_SECURITY.md#credential-issuer) |
-| `issuer-misconfigured` | 500 | the configured issuer minted a secret that is not presentable text; nothing was stored | no — fix the issuer |
+| `issuer-misconfigured` | 500 | the configured issuer minted a secret that is not presentable text, or a principal its digest does not name; nothing was stored | no — fix the issuer |
 | `entropy-unavailable` | 503 | the issuer could not obtain entropy | yes, with backoff |
 
 ### Usage and availability

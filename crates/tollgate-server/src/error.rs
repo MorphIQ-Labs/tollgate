@@ -349,6 +349,11 @@ impl From<tollgate_store::KeyError> for ApiError {
             // The account is at the bound it was asked to respect, and the
             // remedy is to revoke a credential, not to rephrase the call.
             KeyError::ActiveKeyLimit { .. } => (StatusCode::CONFLICT, "active-key-limit"),
+            // The caller never states a principal: the configured issuer
+            // minted this record, as for a secret that cannot be presented.
+            KeyError::PrincipalMismatch => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "issuer-misconfigured")
+            }
             KeyError::Storage(inner) => return inner.clone().into(),
         };
         ApiError {

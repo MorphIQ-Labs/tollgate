@@ -325,7 +325,7 @@ Every failure is RFC 7807 with a stable `code`. Retry behaviour by class:
 | `snapshot-capacity-class-mismatch` | 409 | the snapshot's class disagrees with the ledger | no — use the class route |
 | `issuance-unsupported` | 501 | this deployment does not issue | no — see below |
 | `entropy-unavailable` | 503 | no credential entropy | yes, with backoff |
-| `issuer-misconfigured` | 500 | an embedder's issuer minted a secret that is not presentable text; nothing was stored | no — fix the issuer |
+| `issuer-misconfigured` | 500 | an embedder's issuer minted a secret that is not presentable text, or a principal its digest does not name; nothing was stored | no — fix the issuer |
 | `storage` | 503 | backend unavailable | yes, with backoff |
 
 State conflicts return 409: those requests are well-formed. Invalid bodies and

@@ -568,6 +568,9 @@ impl PostgresStore {
         record: KeyRecord,
         bound: Option<(NonZeroUsize, Timestamp)>,
     ) -> Result<AdminReceipt<()>, KeyError> {
+        tollgate_store::CredentialRecord::from(record.clone())
+            .validate()
+            .map_err(|_| KeyError::PrincipalMismatch)?;
         let mut tx = self
             .pool
             .begin()

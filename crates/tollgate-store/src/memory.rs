@@ -547,6 +547,25 @@ impl MemoryStore {
             .map_err(|e| AllocateError::Storage(StoreError(format!("ttl overflow: {e}"))))
     }
 
+    /// Rewrite a stored credential's principal, as damage to a durable row
+    /// would. No API stores such a record; tests of the readers plant one.
+    ///
+    /// # Panics
+    ///
+    /// When no credential is stored under `key_id`.
+    #[cfg(feature = "test-support")]
+    pub fn damage_credential_principal(&self, key_id: KeyId, principal: Principal) {
+        let mut inner = self.lock();
+        let stored = inner
+            .keys
+            .get_mut(&key_id)
+            .expect("the credential to damage is stored");
+        let previous = std::mem::replace(&mut stored.record.principal, principal);
+        inner.key_principals.remove(&previous);
+        inner.key_principals.insert(principal, key_id);
+        inner.credential_revision += 1;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // Lock poisoning would mean a panic while holding the ledger; the
         // reference backend treats that as unrecoverable.
@@ -2370,6 +2389,9 @@ fn insert_key_locked(
     inner: &mut Inner,
     record: KeyRecord,
 ) -> Result<crate::AdminReceipt<()>, KeyError> {
+    crate::CredentialRecord::from(record.clone())
+        .validate()
+        .map_err(|_| KeyError::PrincipalMismatch)?;
     if !inner.accounts.contains_key(&record.account_id) {
         return Err(KeyError::UnknownAccount);
     }

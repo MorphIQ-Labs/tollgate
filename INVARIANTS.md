@@ -2928,6 +2928,16 @@ suites, each at its backend's highest storable total),
     `credential_projection_preserves_lifecycle_truth_and_withholds_corrupt_identity`,
     and the three full-stack HTTP/TLS/mTLS conservation tests named in 32.
 
+    **No issuance stores a record its readers would reject.** `insert_key` and
+    `insert_key_within`, on both stores, refuse a principal that is not the
+    leading 128 bits of the digest with `KeyError::PrincipalMismatch` (HTTP
+    `500 issuer-misconfigured`, since only the configured issuer states one) and
+    change nothing, revision included. A mismatched row is therefore damage to
+    stored state. *Tests:*
+    `a_principal_its_digest_does_not_name_is_refused_at_issuance` (both stores)
+    and `an_issuer_minting_an_unpresentable_secret_is_refused_before_storage`
+    (HTTP).
+
     **One credential that cannot be projected is withheld, not waited for.** An
     active row that does not decode, or whose digest does not identify its
     principal, delays no other credential's issuance, revocation or expiry. The

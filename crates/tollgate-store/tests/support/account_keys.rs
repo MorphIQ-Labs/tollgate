@@ -26,11 +26,14 @@ fn limit(n: usize) -> NonZeroUsize {
 /// Distinct ids per account so a cross-account leak is visible rather than
 /// coincidentally equal.
 fn key(account: u128, id: u128, not_after: Option<Timestamp>) -> KeyRecord {
+    let principal = account * 1_000_000 + id;
+    let mut digest = [u8::try_from(id % 251).expect("fits"); 32];
+    digest[..16].copy_from_slice(&principal.to_be_bytes());
     KeyRecord {
         key_id: KeyId(account * 1_000 + id),
         account_id: AccountId(account),
-        principal: Principal(account * 1_000_000 + id),
-        digest: [u8::try_from(id % 251).expect("fits"); 32],
+        principal: Principal(principal),
+        digest,
         not_after,
     }
 }
@@ -232,6 +235,7 @@ pub async fn the_bound_is_per_account_and_preserves_issuance_rules(store: &impl 
     // caller to retire a credential over a name it already owns.
     let mut collides_on_key_id = key(1, 1, None);
     collides_on_key_id.principal = Principal(7_000_001);
+    collides_on_key_id.digest[..16].copy_from_slice(&7_000_001_u128.to_be_bytes());
     assert_eq!(
         store
             .insert_key_within(collides_on_key_id, limit(1), now)
@@ -241,6 +245,7 @@ pub async fn the_bound_is_per_account_and_preserves_issuance_rules(store: &impl 
     );
     let mut collides_on_principal = key(1, 7, None);
     collides_on_principal.principal = key(1, 1, None).principal;
+    collides_on_principal.digest = key(1, 1, None).digest;
     assert_eq!(
         store
             .insert_key_within(collides_on_principal, limit(1), now)
@@ -341,6 +346,7 @@ where
             second.key_id = first.key_id;
         } else {
             second.principal = first.principal;
+            second.digest = first.digest;
         }
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let unbounded_store = Arc::clone(&store);
