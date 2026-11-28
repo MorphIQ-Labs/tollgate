@@ -8901,7 +8901,10 @@ mechanism, one source edit that disables it and the tests that must then fail.
 The catalogue is Rust data in `tollgate-repo-check`, so an entry is typed and a
 multi-line pattern needs no parser of its own. The runner copies the repository
 under `target/` and edits the copy, so an interrupted run leaves nothing behind
-in the working tree.
+in the working tree. The cargo target directory is kept between runs, so each
+copied file is stamped with the time of the copy: cargo compares modification
+times, and a copy that kept an older one would leave a binary built from an
+earlier run's mutant in use.
 
 A mutant counts only as a witness that ran and failed. A compile error, a crash,
 a hang past the bound and a filter that matched no test are all failures of the

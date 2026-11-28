@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use tollgate_repo_check::witness_mutants::{
@@ -209,6 +209,49 @@ fn each_mutant_is_applied_alone_in_a_copy_and_the_repository_is_untouched() {
     }
     assert!(!fixture.path("logs/stale.log").exists());
     assert_eq!(std::fs::read_dir(fixture.path("logs")).unwrap().count(), 8);
+}
+
+/// The build directory is reused, so every copied source must be newer than
+/// whatever an earlier run left there, however old the repository's file is:
+/// otherwise cargo keeps a binary built from a previous mutant.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "file modification times are wall-clock; the test only orders them"
+)]
+fn every_copied_file_is_newer_than_an_earlier_build() {
+    let fixture = Fixture::new();
+    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    // Not `src.txt`: the runner rewrites that one itself.
+    let copied = ["nested/untracked.txt", ".gitignore"];
+    for name in copied {
+        std::fs::File::options()
+            .write(true)
+            .open(fixture.path("repository").join(name))
+            .and_then(|file| file.set_modified(long_ago))
+            .expect("age the source");
+    }
+    std::fs::create_dir_all(fixture.path("work/build")).unwrap();
+    let earlier = std::fs::File::create(fixture.path("work/build/earlier")).unwrap();
+    let built = SystemTime::now();
+    earlier.set_modified(built).unwrap();
+
+    let (failures, _) = fixture.run(&[ALPHA]);
+    assert_eq!(failures, Vec::<String>::new());
+
+    for name in copied {
+        let modified = std::fs::metadata(fixture.path("work/tree").join(name))
+            .and_then(|metadata| metadata.modified())
+            .expect("the copy");
+        assert!(
+            modified >= built,
+            "{name}: {modified:?} is before {built:?}"
+        );
+        let source = std::fs::metadata(fixture.path("repository").join(name))
+            .and_then(|metadata| metadata.modified())
+            .expect("the source");
+        assert_eq!(source, long_ago, "{name}: the repository is untouched");
+    }
 }
 
 /// One mutant, one witness, expected to be refused with `outcome`.
