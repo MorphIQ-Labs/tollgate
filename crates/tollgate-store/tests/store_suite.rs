@@ -2697,7 +2697,7 @@ async fn a_recorded_credential_is_active_until_it_is_revoked() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     store.insert_key(key(1, 11, 0xa1, None)).await.unwrap();
 
-    let active = store.active_keys(t(0)).await.unwrap();
+    let active = store.active_keys(t(0)).await.unwrap().keys;
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].key_id, KeyId(1));
     assert_eq!(active[0].principal, Principal(11));
@@ -2708,7 +2708,7 @@ async fn a_recorded_credential_is_active_until_it_is_revoked() {
         Ok(Revocation::Retired)
     );
     assert!(
-        store.active_keys(t(11)).await.unwrap().is_empty(),
+        store.active_keys(t(11)).await.unwrap().keys.is_empty(),
         "a retired credential is never active again"
     );
 }
@@ -2742,9 +2742,9 @@ async fn a_credential_expires_out_of_the_active_set_without_being_revoked() {
         .await
         .unwrap();
 
-    assert_eq!(store.active_keys(t(99)).await.unwrap().len(), 1);
+    assert_eq!(store.active_keys(t(99)).await.unwrap().keys.len(), 1);
     assert!(
-        store.active_keys(t(100)).await.unwrap().is_empty(),
+        store.active_keys(t(100)).await.unwrap().keys.is_empty(),
         "expiry is exclusive, and needs no operator action"
     );
     assert_eq!(
@@ -2764,7 +2764,7 @@ async fn issuance_is_never_destructive() {
         Err(KeyError::AlreadyExists),
         "an overwrite would retire a live credential whose digest cannot be recovered"
     );
-    let active = store.active_keys(t(0)).await.unwrap();
+    let active = store.active_keys(t(0)).await.unwrap().keys;
     assert_eq!(active.len(), 1);
     assert_eq!(
         active[0].digest,
@@ -2785,7 +2785,7 @@ async fn a_credential_cannot_belong_to_an_account_that_does_not_exist() {
         Err(KeyError::UnknownAccount),
         "a credential nothing can authenticate as is refused at issuance, not at every admission"
     );
-    assert!(store.active_keys(t(0)).await.unwrap().is_empty());
+    assert!(store.active_keys(t(0)).await.unwrap().keys.is_empty());
 }
 
 #[tokio::test]
@@ -2801,6 +2801,7 @@ async fn the_active_set_is_ordered_so_two_instances_project_alike() {
         .active_keys(t(0))
         .await
         .unwrap()
+        .keys
         .into_iter()
         .map(|record| record.key_id)
         .collect();
@@ -2818,7 +2819,7 @@ async fn two_credentials_cannot_share_a_principal() {
         store.insert_key(key(2, 11, 0xb2, None)).await,
         Err(KeyError::AlreadyExists)
     );
-    assert_eq!(store.active_keys(t(0)).await.unwrap().len(), 1);
+    assert_eq!(store.active_keys(t(0)).await.unwrap().keys.len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -4984,6 +4985,49 @@ async fn unreadable_credentials_are_withheld_from_every_page() {
     .await;
 }
 
+#[tokio::test]
+async fn credentials_sharing_a_principal_are_all_withheld() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    credential_unreadable::shared_principals_are_withheld(
+        &*store,
+        &*store,
+        ACCOUNT,
+        t(100),
+        async |key, from| store.copy_credential_identity(key, from),
+        async |key, principal| store.damage_credential_principal(key, principal),
+    )
+    .await;
+}
+
+/// A principal two records state stays taken while either of them holds it.
+#[tokio::test]
+async fn a_shared_principal_stays_taken_after_one_holder_moves_away() {
+    use tollgate_store::{KeyDirectory, KeyError, KeyRecord};
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let record = |id: u128, principal: u128| {
+        let mut digest = [0x07; 32];
+        digest[..16].copy_from_slice(&principal.to_be_bytes());
+        KeyRecord {
+            key_id: KeyId(id),
+            account_id: ACCOUNT,
+            principal: Principal(principal),
+            digest,
+            not_after: None,
+        }
+    };
+    store.insert_key(record(1, 1)).await.unwrap();
+    store.insert_key(record(2, 2)).await.unwrap();
+    store.copy_credential_identity(KeyId(2), KeyId(1));
+    store.damage_credential_principal(KeyId(2), Principal(9));
+    for taken in [1, 9] {
+        assert_eq!(
+            store.insert_key(record(3, taken)).await.unwrap_err(),
+            KeyError::AlreadyExists
+        );
+    }
+    store.insert_key(record(3, 2)).await.unwrap();
+}
+
 /// Readers pick damage up by revision, so the hook that plants it publishes one.
 #[tokio::test]
 async fn planted_credential_damage_is_a_new_revision() {
@@ -5861,6 +5905,7 @@ async fn a_principal_its_digest_does_not_name_is_refused_at_issuance() {
             .account_keys(ACCOUNT, None, limit)
             .await
             .unwrap()
+            .keys
             .is_empty()
     );
     let after = tollgate_store::KeySource::active_keys_page(&*store, t(0), None, limit)

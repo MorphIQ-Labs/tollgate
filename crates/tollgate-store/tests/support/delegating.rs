@@ -35,12 +35,12 @@ use tollgate_core::{
     LeaseId, Principal, PublishableSnapshot, UsageEvent,
 };
 use tollgate_store::{
-    AccountConfig, AccountView, AdminReceipt, AdminStore, AllocateError, Allocation, BudgetError,
-    CreateAccountError, CredentialActivity, IngestError, IngestReport, KeyDirectory, KeyError,
-    KeyPage, KeyRecord, KeySnapshotError, KeySource, KeySummary, LeaseAllocator,
-    PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolloverBatch,
-    RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange,
-    StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
+    AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminReceipt, AdminStore,
+    AllocateError, Allocation, BudgetError, CreateAccountError, CredentialActivity, IngestError,
+    IngestReport, KeyDirectory, KeyError, KeyPage, KeyRecord, KeySnapshotError, KeySource,
+    LeaseAllocator, PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, Revocation,
+    RolloverBatch, RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource,
+    StatusChange, StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
 };
 
 /// A hook's future. Owned and `'static`: nothing borrowed from the wrapper
@@ -109,9 +109,9 @@ type InsertKeyHook<S> = Hook<S, KeyRecord, Result<(), KeyError>>;
 type RevokeKeyHook<S> = Hook<S, (KeyId, Timestamp), Result<Revocation, KeyError>>;
 type RevokeKeyAuditedHook<S> =
     Hook<S, (KeyId, Timestamp), Result<AdminReceipt<Revocation>, KeyError>>;
-type ActiveKeysHook<S> = Hook<S, Timestamp, Result<Vec<KeyRecord>, StoreError>>;
+type ActiveKeysHook<S> = Hook<S, Timestamp, Result<ActiveKeys, StoreError>>;
 type AccountKeysHook<S> =
-    Hook<S, (AccountId, Option<KeyId>, NonZeroUsize), Result<Vec<KeySummary>, KeyError>>;
+    Hook<S, (AccountId, Option<KeyId>, NonZeroUsize), Result<AccountKeyPage, KeyError>>;
 type InsertKeyWithinHook<S> = Hook<S, (KeyRecord, NonZeroUsize, Timestamp), Result<(), KeyError>>;
 type InsertKeyWithinAuditedHook<S> =
     Hook<S, (KeyRecord, NonZeroUsize, Timestamp), Result<AdminReceipt<()>, KeyError>>;
@@ -490,7 +490,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     pub fn on_active_keys<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(Arc<S>, Timestamp) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<KeyRecord>, StoreError>> + Send + 'static,
+        Fut: Future<Output = Result<ActiveKeys, StoreError>> + Send + 'static,
     {
         self.active_keys = Some(Arc::new(move |inner, now| Box::pin(f(inner, now))));
         self
@@ -500,7 +500,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     pub fn on_account_keys<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(Arc<S>, AccountId, Option<KeyId>, NonZeroUsize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<KeySummary>, KeyError>> + Send + 'static,
+        Fut: Future<Output = Result<AccountKeyPage, KeyError>> + Send + 'static,
     {
         self.account_keys = Some(Arc::new(move |inner, (account, after, limit)| {
             Box::pin(f(inner, account, after, limit))
@@ -893,7 +893,7 @@ where
         KeyDirectory::remove_key_snapshot(&*self.inner, account, key).await
     }
 
-    async fn active_keys(&self, now: Timestamp) -> Result<Vec<KeyRecord>, StoreError> {
+    async fn active_keys(&self, now: Timestamp) -> Result<ActiveKeys, StoreError> {
         match &self.active_keys {
             Some(hook) => hook(Arc::clone(&self.inner), now).await,
             None => KeyDirectory::active_keys(&*self.inner, now).await,
@@ -905,7 +905,7 @@ where
         account: AccountId,
         after: Option<KeyId>,
         limit: NonZeroUsize,
-    ) -> Result<Vec<KeySummary>, KeyError> {
+    ) -> Result<AccountKeyPage, KeyError> {
         match &self.account_keys {
             Some(hook) => hook(Arc::clone(&self.inner), (account, after, limit)).await,
             None => KeyDirectory::account_keys(&*self.inner, account, after, limit).await,
@@ -1192,7 +1192,7 @@ impl KeyDirectory for RejectingStore {
         unreachable!("{}: KeyDirectory::remove_key_snapshot", self.reason)
     }
 
-    async fn active_keys(&self, _now: Timestamp) -> Result<Vec<KeyRecord>, StoreError> {
+    async fn active_keys(&self, _now: Timestamp) -> Result<ActiveKeys, StoreError> {
         unreachable!("{}: KeyDirectory::active_keys", self.reason)
     }
 
@@ -1201,7 +1201,7 @@ impl KeyDirectory for RejectingStore {
         _account: AccountId,
         _after: Option<KeyId>,
         _limit: NonZeroUsize,
-    ) -> Result<Vec<KeySummary>, KeyError> {
+    ) -> Result<AccountKeyPage, KeyError> {
         unreachable!("{}: KeyDirectory::account_keys", self.reason)
     }
 

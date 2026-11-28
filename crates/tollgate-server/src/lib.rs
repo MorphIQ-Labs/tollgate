@@ -1211,16 +1211,14 @@ async fn list_account_keys<S: Backend>(
         )
         .await?;
     let as_of = state.clock.now();
-    let summaries = state.store.account_keys(account, page.after, limit).await?;
-    // A full page may or may not be the last; a short one certainly is. Saying
-    // "there may be more" costs the caller one extra request and never skips a
-    // credential, which is the safe direction for a cursor.
-    let next_after = (summaries.len() == limit.get())
-        .then(|| summaries.last().map(|summary| summary.key_id))
-        .flatten();
+    let tollgate_store::AccountKeyPage {
+        keys,
+        unreadable,
+        next_after,
+    } = state.store.account_keys(account, page.after, limit).await?;
     Ok(Json(AccountKeysResponse {
         as_of,
-        keys: summaries
+        keys: keys
             .into_iter()
             .map(|summary| AccountKeyResponse {
                 key_id: summary.key_id,
@@ -1230,6 +1228,8 @@ async fn list_account_keys<S: Backend>(
             })
             .collect(),
         next_after,
+        unreadable: unreadable.key_ids,
+        unnamed_unreadable: unreadable.unnamed,
     }))
 }
 
@@ -1259,7 +1259,12 @@ async fn revoke_account_key<S: Backend>(
         .account_keys(account, key.0.checked_sub(1).map(KeyId), one())
         .await
     {
-        Ok(keys) => keys.into_iter().any(|summary| summary.key_id == key),
+        // A credential whose row cannot be read is still the account's, and
+        // retiring it is how an operator removes it.
+        Ok(page) => {
+            page.keys.iter().any(|summary| summary.key_id == key)
+                || page.unreadable.key_ids.contains(&key)
+        }
         // Keep revocation credential-scoped, including a missing owner.
         Err(tollgate_store::KeyError::UnknownAccount) => false,
         Err(error) => return Err(error.into()),

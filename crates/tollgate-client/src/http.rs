@@ -613,7 +613,8 @@ struct KeyIdentity {
 
 /// Decode one complete credential page. A record that states a key id and
 /// either does not decode or does not identify its principal is withheld, as a
-/// direct store withholds such a row. A body or a record without that much
+/// direct store withholds such a row, and so are records of the page that share
+/// a principal. A body or a record without that much
 /// remains a failed read.
 fn credential_page(
     bytes: &[u8],
@@ -657,13 +658,21 @@ fn credential_page(
             }
         }
     }
+    let (keys, shared) = tollgate_store::CredentialSet::withholding_shared(keys)?;
+    for key_id in &shared {
+        tracing::error!(
+            %key_id,
+            "served credentials share a principal; this one is withheld from the projection"
+        );
+    }
+    unreadable.extend(shared);
     unreadable.sort_unstable();
     tollgate_store::KeyPage::try_with_unreadable(
         body.revision,
         body.as_of,
         after,
         limit,
-        keys,
+        keys.into_records(),
         body.next_after,
         tollgate_store::UnreadableCredentials {
             key_ids: unreadable,
@@ -716,6 +725,20 @@ mod credential_page_tests {
             page.records().iter().map(|key| key.key_id.0).collect(),
             page.unreadable().key_ids.iter().map(|id| id.0).collect(),
         )
+    }
+
+    /// A server that serves two records of one principal, which one that
+    /// predates the shared-principal check can: neither is installed, and the
+    /// page stays full.
+    #[test]
+    fn served_records_sharing_a_principal_are_withheld() {
+        let mut copy = record(1);
+        copy["key_id"] = key_id(2);
+        let mut served = body(vec![record(1), copy], key_id(2));
+        served["unreadable"] = json!([key_id(0)]);
+        let read = page(served).unwrap();
+        assert_eq!(ids(&read), (vec![], vec![0, 1, 2]));
+        assert_eq!(read.next_after(), Some(KeyId(2)));
     }
 
     /// A server that predates withheld ids sends neither field.

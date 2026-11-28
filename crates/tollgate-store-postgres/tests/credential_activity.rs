@@ -92,7 +92,8 @@ async fn credential_expiry_preserves_the_final_fractional_second() {
     let keys = store
         .active_keys(jiff::Timestamp::UNIX_EPOCH)
         .await
-        .unwrap();
+        .unwrap()
+        .keys;
     let until = keys
         .iter()
         .find(|key| key.key_id == tollgate_core::KeyId(999))

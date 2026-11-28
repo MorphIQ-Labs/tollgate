@@ -606,6 +606,107 @@ async fn the_instance_clock_narrows_the_server_set_at_publication() {
     manager.shutdown().await;
 }
 
+/// A source that does not withhold sharing across its pages: the records reach
+/// the manager, which installs neither and counts both, and the rest of the
+/// catalogue replaces the table that held one of them.
+#[tokio::test(start_paused = true)]
+async fn a_principal_shared_across_pages_is_withheld_from_the_whole_drain() {
+    let (shared, a) = minted(1, None);
+    let (kept, b) = minted(2, None);
+    let copy = CredentialRecord {
+        key_id: KeyId(3),
+        ..a
+    };
+    let (_script, source) = scripted(vec![
+        one_page(1, None, a, true),
+        one_page(1, Some(a.key_id), b, false),
+        one_page(2, None, a, true),
+        one_page(2, Some(a.key_id), b, true),
+        one_page(2, Some(b.key_id), copy, false),
+    ]);
+    let clock = Arc::new(ManualClock::new(t(100)));
+    let manager = KeyManager::spawn(source, SECRET, clock.clone(), paged_config(3)).unwrap();
+    let verifier = manager.verifier();
+    let mut monitor = manager.monitor();
+    wait_for(&mut monitor, t(100), |r| r.ready).await;
+    assert!(verifier.verify(&shared).is_some());
+
+    clock.set(t(105));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let report = wait_for(&mut monitor, t(105), |r| r.revision == Some(2)).await;
+    assert!(report.ready);
+    assert_eq!(report.projected_keys, 1);
+    assert_eq!(report.stats.unreadable_credentials, 2);
+    assert_eq!(report.stats.failures, 0);
+    assert!(verifier.verify(&shared).is_none());
+    assert!(verifier.verify(&kept).is_some());
+    manager.shutdown().await;
+}
+
+/// A copy of a record lands behind the cursor between two pages of a real
+/// store's drain. The revision moves, so the pass starts again, and the table
+/// it publishes holds neither holder of the principal.
+#[tokio::test(start_paused = true)]
+async fn a_principal_shared_between_two_pages_is_never_installed() {
+    use tollgate_store::{AccountConfig, AdminStore, GrantPolicy, KeyDirectory, MemoryStore};
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    let account = tollgate_core::AccountId(120);
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: account,
+            initial_balance: tollgate_core::CostUnits(1),
+            status: tollgate_core::AccountStatus::Active,
+            capacity_class: tollgate_core::CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    let keys: Vec<_> = (1..=3).map(|id| minted(id, None)).collect();
+    for (_, key) in &keys {
+        store
+            .insert_key(tollgate_store::KeyRecord {
+                key_id: key.key_id,
+                account_id: account,
+                principal: key.principal,
+                digest: key.digest,
+                not_after: None,
+            })
+            .await
+            .unwrap();
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let damaged = Arc::clone(&store);
+    let source = DelegatingStore::wrapping(Arc::clone(&store)).on_active_keys_page(
+        move |inner, now, after, limit| {
+            let damaged = Arc::clone(&damaged);
+            let reads = Arc::clone(&reads);
+            async move {
+                // The second read: page one already holds key 1.
+                if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    damaged.copy_credential_identity(KeyId(3), KeyId(1));
+                }
+                KeySource::active_keys_page(&*inner, now, after, limit).await
+            }
+        },
+    );
+    let manager = KeyManager::spawn(
+        Arc::new(source),
+        SECRET,
+        Arc::new(ManualClock::new(t(100))),
+        paged_config(8),
+    )
+    .unwrap();
+    let verifier = manager.verifier();
+    let report = wait_for(&mut manager.monitor(), t(100), |r| r.ready).await;
+    assert_eq!(report.stats.revision_conflicts, 1);
+    assert_eq!(report.projected_keys, 1);
+    assert!(verifier.verify(&keys[0].0).is_none());
+    assert!(verifier.verify(&keys[1].0).is_some());
+    assert!(verifier.verify(&keys[2].0).is_none());
+    manager.shutdown().await;
+}
+
 /// The same scripted pages, each delayed past the pass deadline.
 fn slow_pages(script: &Arc<Scripted>) -> Arc<DelegatingStore<RejectingStore>> {
     let inner = scripted_pages(script);

@@ -1220,7 +1220,7 @@ async fn demo_credentials_are_durable_and_revocation_reaches_new_verification() 
     use tollgate_store::KeyDirectory;
     let (router, runtime) = build_test_app(100_000, true).await;
     let now = jiff::Timestamp::now();
-    let keys = runtime.store.active_keys(now).await.unwrap();
+    let keys = runtime.store.active_keys(now).await.unwrap().keys;
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].account_id, DEMO_ACCOUNT);
     wait_ready(&router).await;

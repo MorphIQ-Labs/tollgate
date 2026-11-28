@@ -2369,6 +2369,15 @@ async fn a_damaged_credential_row_is_withheld_and_the_feed_advances() {
         .await
         .unwrap();
     assert_eq!(later.unreadable().unnamed, 0);
+    logged_rows::capture();
+    let active = store.active_keys(t(100)).await.unwrap();
+    assert_eq!(logged_rows::take(), vec![1]);
+    assert_eq!(
+        active.keys.iter().map(|k| k.key_id).collect::<Vec<_>>(),
+        vec![KeyId(3)]
+    );
+    assert_eq!(active.unreadable.key_ids, vec![KeyId(2)]);
+    assert_eq!(active.unreadable.unnamed, 1);
 
     // Repairing the row restores it.
     let mut digest = [0x07; 32];
@@ -2387,6 +2396,184 @@ async fn a_damaged_credential_row_is_withheld_and_the_feed_advances() {
     assert!(repaired.revision() > first.revision());
     assert_eq!(repaired.records().len(), 2);
     assert_eq!(repaired.unreadable(), &Default::default());
+    pool.close().await;
+}
+
+/// An account listing row, or a credential's activity, that cannot be read
+/// costs that entry alone (INVARIANTS.md 34, 35). A row without a usable id is
+/// counted on the first page and consumes none of it; a NULL where the schema
+/// forbids one is withheld rather than panicking the read.
+#[tokio::test]
+async fn damaged_listing_and_activity_rows_are_withheld_one_by_one() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    use tollgate_store::{CredentialActivityState, KeySource};
+    for id in 1..=5_u128 {
+        store.insert_key(key(id, id, id as u8, None)).await.unwrap();
+    }
+    let pool = corruption_pool().await;
+    for id in [vec![0_u8], vec![9_u8; 17]] {
+        sqlx::query(
+            "INSERT INTO tollgate_credential_keys
+             (key_id, account_id, principal, digest, not_after_is_lower_bound)
+             VALUES ($1, $2, $3, $4, FALSE)",
+        )
+        .bind(&id)
+        .bind(account_bytes())
+        .bind(vec![id[0] + 0x40; 16])
+        .bind(vec![id[0] + 0x40; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // 2: a NULL the schema forbids. 3: a revocation outside the timestamp
+    // domain. 4: a NULL digest, which the listing never reads.
+    tollgate_store_postgres::test_support::damage_credential_listing(&store, KeyId(2))
+        .await
+        .unwrap();
+    plant_value(
+        &pool,
+        "tollgate_credential_keys",
+        "revoked_at_us",
+        "key_id",
+        3_u128.to_be_bytes().to_vec(),
+        i64::MAX,
+    )
+    .await;
+    sqlx::query("ALTER TABLE tollgate_credential_keys ALTER COLUMN digest DROP NOT NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tollgate_credential_keys SET digest = NULL WHERE key_id = $1")
+        .bind(4_u128.to_be_bytes().to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let limit = NonZeroUsize::new(2).unwrap();
+    logged_rows::capture();
+    let read = async |after: Option<u128>, limit: NonZeroUsize| {
+        let page = store
+            .account_keys(ACCOUNT, after.map(KeyId), limit)
+            .await
+            .unwrap();
+        (
+            page.keys.iter().map(|k| k.key_id.0).collect::<Vec<_>>(),
+            page.unreadable
+                .key_ids
+                .iter()
+                .map(|id| id.0)
+                .collect::<Vec<_>>(),
+            page.unreadable.unnamed,
+            page.next_after.map(|id| id.0),
+        )
+    };
+    assert_eq!(read(None, limit).await, (vec![1], vec![2], 2, Some(2)));
+    assert_eq!(logged_rows::take(), vec![2]);
+    logged_rows::capture();
+    assert_eq!(read(Some(2), limit).await, (vec![4], vec![3], 0, Some(4)));
+    assert_eq!(logged_rows::take(), Vec::<u64>::new());
+    assert_eq!(read(Some(4), limit).await, (vec![5], vec![], 0, None));
+    // A page with nothing readable on it still continues.
+    let one = NonZeroUsize::new(1).unwrap();
+    assert_eq!(read(Some(1), one).await, (vec![], vec![2], 0, Some(2)));
+
+    let page = store.active_keys_page(t(100), None, limit).await.unwrap();
+    assert_eq!(
+        page.records()
+            .iter()
+            .map(|k| k.key_id.0)
+            .collect::<Vec<_>>(),
+        vec![1, 5]
+    );
+    // 3 is revoked, however unreadably, so the feed does not select it.
+    assert_eq!(page.unreadable().key_ids, vec![KeyId(2), KeyId(4)]);
+    let active = store.active_keys(t(100)).await.unwrap();
+    assert_eq!(
+        active.keys.iter().map(|k| k.key_id.0).collect::<Vec<_>>(),
+        vec![1, 5]
+    );
+    assert_eq!(active.unreadable.key_ids, vec![KeyId(2), KeyId(4)]);
+
+    // A withheld row is retired by its id.
+    assert_eq!(
+        store.revoke_key(KeyId(2), t(100)).await.unwrap(),
+        Revocation::Retired
+    );
+
+    for id in [1_u128, 5] {
+        sqlx::query("INSERT INTO tollgate_credential_activity VALUES ($1, 7)")
+            .bind(id.to_be_bytes().to_vec())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    plant_value(
+        &pool,
+        "tollgate_credential_activity",
+        "last_committed_at_us",
+        "key_id",
+        5_u128.to_be_bytes().to_vec(),
+        i64::MAX,
+    )
+    .await;
+    let activity = store
+        .credential_activity(&[KeyId(5), KeyId(1), KeyId(4), KeyId(99)])
+        .await
+        .unwrap();
+    assert_eq!(
+        activity.iter().map(|entry| entry.state).collect::<Vec<_>>(),
+        vec![
+            CredentialActivityState::Unreadable,
+            CredentialActivityState::Committed {
+                last_committed_at: Timestamp::from_microsecond(7).unwrap()
+            },
+            CredentialActivityState::Unobserved,
+            CredentialActivityState::Unknown,
+        ]
+    );
+
+    // An operation naming one damaged row fails with an error, not a panic.
+    for column in ["account_id", "principal"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE tollgate_credential_keys ALTER COLUMN {column} DROP NOT NULL"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE tollgate_credential_keys SET account_id = NULL WHERE key_id = $1")
+        .bind(1_u128.to_be_bytes().to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.revoke_key(KeyId(1), t(100)).await,
+        Err(KeyError::Storage(_))
+    ));
+    sqlx::query("UPDATE tollgate_credential_keys SET principal = NULL WHERE key_id = $1")
+        .bind(5_u128.to_be_bytes().to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.remove_key_snapshot(ACCOUNT, KeyId(5)).await,
+        Err(tollgate_store::KeySnapshotError::Storage(_))
+    ));
+
+    tollgate_store_postgres::test_support::truncate_all(&store)
+        .await
+        .unwrap();
+    for column in ["account_id", "principal", "digest"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE tollgate_credential_keys ALTER COLUMN {column} SET NOT NULL"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     pool.close().await;
 }
 
@@ -4642,7 +4829,7 @@ async fn a_recorded_credential_is_active_until_it_is_revoked() {
     };
     store.insert_key(key(1, 11, 0xa1, None)).await.unwrap();
 
-    let active = store.active_keys(t(0)).await.unwrap();
+    let active = store.active_keys(t(0)).await.unwrap().keys;
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].key_id, KeyId(1));
     assert_eq!(active[0].principal, Principal(11));
@@ -4653,7 +4840,7 @@ async fn a_recorded_credential_is_active_until_it_is_revoked() {
         Ok(Revocation::Retired)
     );
     assert!(
-        store.active_keys(t(11)).await.unwrap().is_empty(),
+        store.active_keys(t(11)).await.unwrap().keys.is_empty(),
         "a retired credential is never active again"
     );
 }
@@ -4693,9 +4880,9 @@ async fn a_credential_expires_out_of_the_active_set_without_being_revoked() {
         .await
         .unwrap();
 
-    assert_eq!(store.active_keys(t(99)).await.unwrap().len(), 1);
+    assert_eq!(store.active_keys(t(99)).await.unwrap().keys.len(), 1);
     assert!(
-        store.active_keys(t(100)).await.unwrap().is_empty(),
+        store.active_keys(t(100)).await.unwrap().keys.is_empty(),
         "expiry is exclusive, and needs no operator action"
     );
     assert_eq!(
@@ -4718,7 +4905,7 @@ async fn issuance_is_never_destructive() {
         Err(KeyError::AlreadyExists),
         "an overwrite would retire a live credential whose digest cannot be recovered"
     );
-    let active = store.active_keys(t(0)).await.unwrap();
+    let active = store.active_keys(t(0)).await.unwrap().keys;
     assert_eq!(active.len(), 1);
     assert_eq!(
         active[0].digest,
@@ -4742,7 +4929,7 @@ async fn a_credential_cannot_belong_to_an_account_that_does_not_exist() {
         Err(KeyError::UnknownAccount),
         "a credential nothing can authenticate as is refused at issuance, not at every admission"
     );
-    assert!(store.active_keys(t(0)).await.unwrap().is_empty());
+    assert!(store.active_keys(t(0)).await.unwrap().keys.is_empty());
 }
 
 #[tokio::test]
@@ -4761,6 +4948,7 @@ async fn the_active_set_is_ordered_so_two_instances_project_alike() {
         .active_keys(t(0))
         .await
         .unwrap()
+        .keys
         .into_iter()
         .map(|record| record.key_id)
         .collect();
@@ -4780,7 +4968,7 @@ async fn the_active_set_is_ordered_so_two_instances_project_alike() {
 /// No memory mirror: `MemoryStore` has no storage layer to fail, so the
 /// distinction is unrepresentable there.
 ///
-/// A stored expiry that is neither absent nor complete is surfaced, not read
+/// A stored expiry that is neither absent nor complete is reported, not read
 /// as "no expiry".
 ///
 /// Migration 0018 makes the state unrepresentable: its
@@ -4790,12 +4978,12 @@ async fn the_active_set_is_ordered_so_two_instances_project_alike() {
 /// that is wrong, or a row that predates the constraint, must not be read as a
 /// credential that never expires. Absorbing it would hand back a credential
 /// the listing calls permanent while its real expiry is unknown, which is the
-/// silent-absorption failure rather than a loud one.
+/// silent-absorption failure rather than a reported one.
 ///
 /// The check is suspended to plant the row and restored `NOT VALID`, so the
 /// planted row survives and every later write stays guarded.
 #[tokio::test]
-async fn a_half_written_credential_expiry_is_refused_not_read_as_absent() {
+async fn a_half_written_credential_expiry_is_withheld_not_read_as_absent() {
     let _guard = DB_LOCK.lock().await;
     let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
         return;
@@ -4828,22 +5016,13 @@ async fn a_half_written_credential_expiry_is_refused_not_read_as_absent() {
 
     let listed = store
         .account_keys(ACCOUNT, None, NonZeroUsize::new(10).unwrap())
-        .await;
-    match listed {
-        Err(error) => assert!(
-            error
-                .to_string()
-                .contains("incomplete stored credential expiry"),
-            "the refusal must name the corruption it found: {error}"
-        ),
-        Ok(summaries) => panic!(
-            "a lower-bound flag with no expiry was absorbed as absent: {:?}",
-            summaries
-                .iter()
-                .map(|summary| (summary.key_id, summary.not_after))
-                .collect::<Vec<_>>()
-        ),
-    }
+        .await
+        .unwrap();
+    assert!(
+        listed.keys.is_empty(),
+        "a lower-bound flag with no expiry was absorbed as absent"
+    );
+    assert_eq!(listed.unreadable.key_ids, vec![KeyId(77)]);
 }
 
 /// The constraint is dropped before any assertion runs, so a failure here
@@ -4895,7 +5074,7 @@ async fn two_credentials_cannot_share_a_principal() {
         store.insert_key(key(2, 11, 0xb2, None)).await,
         Err(KeyError::AlreadyExists)
     );
-    assert_eq!(store.active_keys(t(0)).await.unwrap().len(), 1);
+    assert_eq!(store.active_keys(t(0)).await.unwrap().keys.len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -7940,6 +8119,48 @@ mod credential_expiry;
 mod credential_unreadable;
 
 #[tokio::test]
+async fn credentials_sharing_a_principal_are_all_withheld() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    credential_unreadable::shared_principals_are_withheld(
+        &*store,
+        &*store,
+        ACCOUNT,
+        t(100),
+        async |key, from| {
+            tollgate_store_postgres::test_support::allow_shared_principals(&store)
+                .await
+                .unwrap();
+            tollgate_store_postgres::test_support::copy_credential_identity(&store, key, from)
+                .await
+                .unwrap();
+        },
+        async |key, principal| {
+            tollgate_store_postgres::test_support::damage_credential_principal(
+                &store, key, principal,
+            )
+            .await
+            .unwrap();
+        },
+    )
+    .await;
+    // The next test gets the schema back.
+    tollgate_store_postgres::test_support::truncate_all(&store)
+        .await
+        .unwrap();
+    let constraint: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_constraint
+         WHERE conname = 'tollgate_credential_keys_principal_key'",
+    )
+    .fetch_one(&tollgate_store_postgres::test_support::pool(&store))
+    .await
+    .unwrap();
+    assert!(constraint >= 1);
+}
+
+#[tokio::test]
 async fn unreadable_credentials_are_withheld_from_every_page() {
     let _guard = DB_LOCK.lock().await;
     let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
@@ -8159,7 +8380,7 @@ async fn mixed_issuers_waiting_on_an_account_report_duplicates() {
             "one success and one duplicate, including principal collisions: {outcomes:?}"
         );
     }
-    assert_eq!(store.active_keys(t(100)).await.unwrap().len(), 2);
+    assert_eq!(store.active_keys(t(100)).await.unwrap().keys.len(), 2);
 }
 
 /// Observe the blocker and its queue through PostgreSQL's lock graph, without
@@ -10559,6 +10780,7 @@ async fn a_principal_its_digest_does_not_name_is_refused_at_issuance() {
             .account_keys(ACCOUNT, None, limit)
             .await
             .unwrap()
+            .keys
             .is_empty()
     );
     let after = tollgate_store::KeySource::active_keys_page(&*store, t(0), None, limit)

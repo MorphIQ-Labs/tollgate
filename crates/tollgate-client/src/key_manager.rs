@@ -212,9 +212,11 @@ pub struct KeyManagerStats {
     /// Passes abandoned because they used up `max_pages` page calls. Nonzero
     /// means the catalogue has outgrown the page budget.
     pub page_budget_exceeded: u64,
-    /// Credentials a page withheld because they cannot be decoded, counted on
-    /// every page read, so a standing one raises it each pass. Those
-    /// credentials do not authenticate until their rows are repaired.
+    /// Credentials withheld because they cannot be projected: they do not
+    /// decode, or share a principal. Those a source withholds are counted on
+    /// every page read, and those only the whole drain shows to share a
+    /// principal once it completes, so a standing one raises this each pass.
+    /// They do not authenticate until their rows are repaired.
     pub unreadable_credentials: u64,
     /// A counter reached `u64::MAX` and stopped counting; values are lower
     /// bounds.
@@ -517,7 +519,7 @@ fn report_unreadable(unreadable: &UnreadableCredentials, stats: &mut KeyManagerS
         withheld,
         key_ids = ?&unreadable.key_ids[..shown],
         unnamed = unreadable.unnamed,
-        "credentials cannot be decoded and do not authenticate; repair or revoke them"
+        "credentials cannot be projected and do not authenticate; repair or revoke them"
     );
 }
 
@@ -592,7 +594,18 @@ async fn refresh(
             after = page.next_after();
             records.extend(page.into_records());
             if after.is_none() {
-                let keys = CredentialSet::try_new(records).map_err(|_| "invalid-identity-set")?;
+                // A source withholds the sharing it can see; one that serves
+                // two records of a principal on different pages leaves them
+                // here, and neither is installed.
+                let (keys, shared) = CredentialSet::withholding_shared(records)
+                    .map_err(|_| "invalid-identity-set")?;
+                report_unreadable(
+                    &UnreadableCredentials {
+                        key_ids: shared,
+                        unnamed: 0,
+                    },
+                    stats,
+                );
                 let mut candidate =
                     projection(secret, keys, started, until, clock, latest_source_time)
                         .map_err(|_| "expired-projection")?;

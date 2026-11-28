@@ -101,7 +101,8 @@ pub struct KeysResponse {
     #[serde(deserialize_with = "crate::credentials::required_option")]
     pub next_after: Option<tollgate_core::KeyId>,
     /// Active credentials in this page's range that the source withholds
-    /// because it cannot decode them, in strictly increasing key-id order.
+    /// (they do not decode, or share a principal), in strictly increasing key-id
+    /// order.
     /// Omitted when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<tollgate_core::KeyId>,
@@ -737,8 +738,17 @@ pub struct AccountKeysResponse {
     pub as_of: jiff::Timestamp,
     /// Credentials in increasing key-id order, revoked and expired ones included.
     pub keys: Vec<AccountKeyResponse>,
-    /// Cursor for the next page, or `None` when this page is the last.
+    /// Cursor for the next page, or `None` when this page is the last. A page
+    /// can list fewer than `limit` credentials, or none, and still continue.
     pub next_after: Option<tollgate_core::KeyId>,
+    /// The account's credentials in this page's range whose metadata cannot be
+    /// read, in strictly increasing key-id order. Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<tollgate_core::KeyId>,
+    /// The account's credentials whose key id cannot be read either, counted on
+    /// the first page. Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unnamed_unreadable: u64,
 }
 
 /// What a revocation did. `retired: false` means the credential was already

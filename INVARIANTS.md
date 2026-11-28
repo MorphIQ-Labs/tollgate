@@ -2236,9 +2236,9 @@ suites, each at its backend's highest storable total),
 
     New credential expiry is preserved at nanosecond precision through every
     backend read and projection. PostgreSQL's `StoredInstant` representation
-    and schema constraints own the exact pair; a missing component is a storage
-    error on an operator read and a withheld credential on the feed (34), never
-    an indefinite credential. Migration 0018 marks legacy finite
+    and schema constraints own the exact pair; a credential with a missing
+    component is withheld and named by every read that selects it (34), never
+    read as indefinite. Migration 0018 marks legacy finite
     rows with the earliest compatible expiry and fences old readers/issuers.
     It cannot extend source authority. Existing cached proofs must be cleared
     during the coordinated upgrade described in `docs/CREDENTIAL_PROJECTION.md`.
@@ -2866,9 +2866,9 @@ suites, each at its backend's highest storable total),
 
 
 34. **A credential projection cannot renew stale identity evidence.** A single
-    owned publisher replaces the complete validated active-key table. Duplicate
-    principals or a digest naming a different principal reject the entire set, so
-    no such record is ever installed;
+    owned publisher replaces the complete validated active-key table.
+    `CredentialSet` holds no duplicate principal or key id and no digest naming
+    a different principal, so no such record is ever installed;
     failed, incomplete or expired reads preserve the previous table and its
     original deadline. A successful empty set withdraws all entries. Every
     installed credential carries an exclusive evidence deadline equal to the
@@ -2953,17 +2953,45 @@ suites, each at its backend's highest storable total),
     id is a failed read. The source logs each withheld row, the manager logs
     the ids and counts them in `unreadable_credentials`, and readiness is
     unaffected: a catalogue withheld whole installs an empty table and reports
-    ready. `KeyDirectory::active_keys` and the account listing remain operator
-    reads that fail on a row they cannot decode. A source that omits the report
-    cannot be told apart from one with nothing to withhold.
+    ready. A source that omits the report cannot be told apart from one with
+    nothing to withhold.
 
-    An older control plane fails the whole page, so the previous table serves
-    until its deadline. An older instance ignores the report: it installs the
-    rest whenever every page that continues carries `limit` records, which is
-    every page from a direct store unless more than `limit` rows are withheld
+    **Credentials sharing a principal are all withheld.** Issuance keeps a
+    principal to one credential, so two active rows stating one are damage, and
+    neither is evidently right. Every active row sharing a principal is
+    withheld, named and counted as above, whether or not its own digest names
+    it, so that principal authenticates nobody while everything else keeps
+    arriving. Revoked and expired rows share nothing: retiring all holders but
+    one restores that one. Three owners apply the rule, each to what it can see.
+    A direct store sees the whole catalogue in the read that selects a page, so
+    it withholds a holder wherever the others fall. `KeyPageBuilder` and
+    `HttpStore` withhold records sharing a principal within one page. The
+    manager withholds records sharing one across the pages of a drain, through
+    `CredentialSet::withholding_shared`, for a source that did not. A duplicate
+    that arrives between pages moves the revision and restarts the drain; one
+    that arrives between drains leaves the table at the next publication.
+
+    **Operator reads withhold the same way.** `KeyDirectory::active_keys` returns
+    the readable records and the withheld ids, by the feed's three rules. The
+    account listing returns an `AccountKeyPage`: the rows whose metadata reads,
+    the ids of those whose metadata does not, a count on the first page of those
+    with no readable id, and a continuation that is present whenever the page
+    holds `limit` rows of either kind, so a page short of readable credentials
+    is not the last. It reads no identity evidence and so lists a credential
+    the feed withholds for its digest or principal. Revocation by account and
+    key id accepts a withheld credential. No NULL or malformed column of a
+    credential row panics one of these reads.
+
+    An older control plane fails the whole page on a row it cannot decode only
+    if it predates withholding, and one that withholds but predates the shared
+    principal rule serves duplicates on different pages, which the manager
+    withholds, and fails the page holding two of them, so the previous table
+    serves until its deadline. An older instance ignores the report: it installs
+    the rest whenever every page that continues carries `limit` records, which
+    is every page from a direct store unless more than `limit` rows are withheld
     before it reaches `limit` readable ones, and no page where only the HTTP
-    reader withholds; otherwise it fails the pass and keeps
-    its previous table until the deadline.
+    reader withholds; otherwise it fails the pass and keeps its previous table
+    until the deadline.
     *Tests:* `an_unreadable_credential_does_not_hold_back_the_others` (running
     manager); `unreadable_credentials_are_withheld_from_every_page` (both
     stores); `a_damaged_credential_row_is_withheld_and_the_feed_advances` and
@@ -2978,7 +3006,21 @@ suites, each at its backend's highest storable total),
     `a_served_record_that_does_not_decode_is_withheld`,
     `an_unusable_credential_body_stays_a_failed_read`,
     `page_bounds_and_orders_what_it_withholds` and
-    `every_withheld_credential_is_counted_and_overflow_is_visible`. The Lean
+    `every_withheld_credential_is_counted_and_overflow_is_visible`. For shared
+    principals: `credentials_sharing_a_principal_are_all_withheld` (both
+    stores); `memory_shared_principals_cross_http_and_leave_every_instance` and
+    `postgres_shared_principals_cross_http_and_leave_every_instance` (two
+    running managers over HTTP);
+    `a_principal_shared_between_two_pages_is_never_installed`,
+    `a_principal_shared_across_pages_is_withheld_from_the_whole_drain`,
+    `served_records_sharing_a_principal_are_withheld`,
+    `a_set_withholds_every_record_that_shares_a_principal` and
+    `a_shared_principal_stays_taken_after_one_holder_moves_away`. For operator
+    reads: `every_withheld_credential_is_named_and_reported`,
+    `a_listing_page_continues_exactly_when_it_is_full`,
+    `damaged_listing_and_activity_rows_are_withheld_one_by_one` (PostgreSQL),
+    `memory_listing_names_what_it_cannot_read_over_http` and
+    `postgres_listing_names_what_it_cannot_read_over_http`. The Lean
     projection model assumes verified records and does not model withholding.
 
 35. **Credential activity derives from canonical accepted commitments.** A
@@ -3002,6 +3044,12 @@ suites, each at its backend's highest storable total),
     report cardinality is validated before a writer releases queued evidence;
     cumulative outcome overflow saturates and is reported. Storage failures
     still roll back the complete ingest transaction and remain retryable.
+
+    A key whose stored activity cannot be read answers
+    `CredentialActivityState::Unreadable`, and the other requested keys keep
+    their answers. *Tests:*
+    `damaged_listing_and_activity_rows_are_withheld_one_by_one` (PostgreSQL;
+    `MemoryStore` holds typed instants).
 
     No observation is proof only of missing recorded evidence, never of non-use.
     Pre-execution denials/cancellation, unflushed, lost, rejected and unattributed

@@ -101,6 +101,22 @@ measurement or reuse these historical query timings as validation of that
 schema. Its correctness evidence covers both page predicates and the complete
 HTTP/session boundary without changing the measured request-path code.
 
+The fixture's statements now also check each page for shared principals
+(invariant 34). On PostgreSQL 16 with the same 100,000 retired and 256 active
+rows, each of the two 65-row pages probed the principal's unique index once per
+row: about 260 more shared blocks than the page selection's four or five, and
+about 1.2 ms to execute. The cursor page still selected its rows through
+`tollgate_credential_keys_projection`; for the first page the planner chose
+`tollgate_credential_keys_live` and a sort of the 256 active rows.
+
+With 100,000 active rows and 257-row pages, the whole statement took under 1 ms
+with the unique constraint and about 15 ms without it, when the check scans the
+table once, under both generic and custom plans. Without the constraint a drain
+of that catalogue costs about six seconds more; the
+[operator guide](CREDENTIAL_PROJECTION.md#shared-principals) says what to do.
+These are single observations on a local development container, not latency
+promises.
+
 ## Reproducible assurance
 
 The invariant witnesses live in INVARIANTS.md 27 and 34. Core commands:

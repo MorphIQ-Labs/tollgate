@@ -1668,7 +1668,10 @@ async fn credential_audits_name_the_key_and_actual_lifecycle_transition() {
             .await;
             assert_eq!(status, StatusCode::CREATED);
             secret = issued["secret"].as_str().unwrap().to_owned();
-            digest = format!("{:?}", store.active_keys(t(0)).await.unwrap()[0].digest);
+            digest = format!(
+                "{:?}",
+                store.active_keys(t(0)).await.unwrap().keys[0].digest
+            );
             assert_eq!(
                 call(
                     &app,
@@ -1981,7 +1984,7 @@ async fn an_issuer_minting_an_unpresentable_secret_is_refused_before_storage() {
             Some(json!({"key_id": id(7), "max_active_keys": 1})),
         )
         .await;
-        let stored = store.active_keys(t(0)).await.unwrap();
+        let stored = store.active_keys(t(0)).await.unwrap().keys;
         if usable {
             assert_eq!(status, StatusCode::CREATED);
             assert_eq!(body["secret"], "presentable-fixture-credential");

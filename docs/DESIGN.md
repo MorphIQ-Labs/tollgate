@@ -9470,3 +9470,67 @@ request-path change.
 Not changed: `KeyDirectory::active_keys` and the account listing still fail on
 a row they cannot decode, and duplicate principals still fail the whole drain.
 Both need a decision on what the operator reads and the projection answer.
+
+## Withholding reaches every credential read (GH-120, 2026-11-28)
+
+Two reads still failed whole on one bad row, and the feed itself failed whole on
+one kind of damage.
+
+**Operator reads.** `active_keys` and the account listing collected rows into a
+`Result`, so one undecodable row hid every other credential, including from the
+operator trying to retire it: the revocation route establishes ownership through
+the listing, and answered a storage error. Both now return what reads beside the
+ids withheld. `active_keys` applies the feed's rules, because a caller can build
+a verifier from it. The listing reads no identity evidence and withholds only
+what it cannot describe.
+
+**Listing continuation.** The server inferred "more pages" from a full vector of
+summaries, so a store that merely skipped a bad row would have ended the listing
+early. `AccountKeyPage` carries the continuation, decided from rows of either
+kind. Unlike the feed it does not fill a page past withheld rows: the feed does
+so for instances that accept a continuation only from a full page, and no such
+reader of the listing exists. Its documented contract already ends on a null
+`next_after`.
+
+**Shared principals.** `CredentialSet` refuses a duplicate, and every reader
+handed it whatever arrived, so one copied row failed every page or drain holding
+both. All holders are now withheld. Withholding the newer one, or the one whose
+digest matches, would decide which row is genuine from the damaged table itself.
+The cost is that damage to one row can stop a second, healthy credential; the
+alternative authenticates a secret as whichever account the copy names.
+
+The rule has three owners because no one of them sees everything. A store sees
+the catalogue, including holders on other pages and holders it cannot otherwise
+decode. A page type sees one page, whoever built it. The manager sees one drain,
+which covers an older server that serves holders on separate pages.
+`CredentialSet` keeps refusing duplicates, so a reader that skips the step fails
+closed rather than installing one.
+
+PostgreSQL joins each page to the principals it shares with
+`principal IN (SELECT principal FROM page)`. A correlated `EXISTS` per row was
+rejected: without the unique index, the only state in which sharing exists, it
+scans the table once per row. The join scans once per page then, about 15 ms at
+100,000 credentials, and probes the index otherwise. A new index migration was
+rejected: it would put a write pause and a permanent second index on every
+deployment for a state that needs a constraint removed. `MemoryStore` keeps an
+ordered set of `(principal, key id)`, which its former one-to-one map could not
+express.
+
+**Siblings searched** across the credential components. A bulk activity read
+failed whole on one unrepresentable instant; the key now answers `Unreadable`.
+A NULL in a column the schema forbids it panicked the feed, the listing and
+`active_keys`; the row decoders now report it. The feed's HTTP reader still
+fails a page on a record with no readable key id, which no server of this
+project sends, and it has nothing to name. Revoking, publishing by credential
+and ingest read only the rows they name, so a bad one costs its own operation;
+revocation and publication by credential now answer a NULL account or principal
+with a storage error where they panicked. Verification (`HmacRegistry`,
+`SessionCredential`) installs and checks typed records and has no stored input.
+
+Compatibility: `KeyDirectory::active_keys` returns `ActiveKeys` and
+`account_keys` returns `AccountKeyPage`, which breaks implementors and callers;
+`CredentialActivityState` gains `Unreadable`, which breaks exhaustive matches;
+`AccountKeysResponse` gains two fields omitted when empty, which breaks
+exhaustive construction. No migration, error code or request-path change. A
+PostgreSQL feed page costs one index probe per row more, and the first page of an
+account listing counts that account's rows.

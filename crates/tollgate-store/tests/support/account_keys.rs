@@ -75,7 +75,8 @@ pub async fn listing_is_scoped_ordered_and_paged(store: &impl Backend) {
     let all = store
         .account_keys(AccountId(1), None, limit(10))
         .await
-        .expect("listing succeeds");
+        .expect("listing succeeds")
+        .keys;
     assert_eq!(
         all.iter().map(|k| k.key_id).collect::<Vec<_>>(),
         vec![KeyId(1_001), KeyId(1_002), KeyId(1_003)],
@@ -85,12 +86,14 @@ pub async fn listing_is_scoped_ordered_and_paged(store: &impl Backend) {
     let first = store
         .account_keys(AccountId(1), None, limit(2))
         .await
-        .expect("listing succeeds");
+        .expect("listing succeeds")
+        .keys;
     assert_eq!(first.len(), 2, "the page honours its limit");
     let rest = store
         .account_keys(AccountId(1), Some(first[1].key_id), limit(10))
         .await
-        .expect("listing succeeds");
+        .expect("listing succeeds")
+        .keys;
     assert_eq!(
         rest.iter().map(|k| k.key_id).collect::<Vec<_>>(),
         vec![KeyId(1_003)],
@@ -100,7 +103,8 @@ pub async fn listing_is_scoped_ordered_and_paged(store: &impl Backend) {
     let other = store
         .account_keys(AccountId(2), None, limit(10))
         .await
-        .expect("listing succeeds");
+        .expect("listing succeeds")
+        .keys;
     assert_eq!(
         other.iter().map(|k| k.key_id).collect::<Vec<_>>(),
         vec![KeyId(2_009)],
@@ -125,7 +129,8 @@ pub async fn listing_separates_expiry_from_revocation(store: &impl Backend) {
     let listed = store
         .account_keys(AccountId(1), None, limit(10))
         .await
-        .expect("listing succeeds");
+        .expect("listing succeeds")
+        .keys;
     assert_eq!(listed.len(), 3, "retired credentials stay visible");
 
     let after_expiry = t(200);
@@ -323,6 +328,7 @@ where
         .account_keys(AccountId(1), None, limit(32))
         .await
         .expect("listing succeeds")
+        .keys
         .into_iter()
         .filter(|summary| summary.is_live(now))
         .count();
@@ -380,6 +386,7 @@ where
             .account_keys(AccountId(1), None, limit(32))
             .await
             .unwrap()
+            .keys
             .len(),
         2
     );
@@ -414,12 +421,18 @@ pub async fn listing_distinguishes_unknown_from_empty(store: &impl Backend) {
                 .account_keys(account, after, limit(1))
                 .await
                 .unwrap()
+                .keys
                 .is_empty()
         );
     }
     store.insert_key(key(41, 1, None)).await.unwrap();
     assert_eq!(
-        store.account_keys(account, None, limit(1)).await.unwrap()[0].key_id,
+        store
+            .account_keys(account, None, limit(1))
+            .await
+            .unwrap()
+            .keys[0]
+            .key_id,
         KeyId(41_001)
     );
     assert!(
@@ -427,6 +440,7 @@ pub async fn listing_distinguishes_unknown_from_empty(store: &impl Backend) {
             .account_keys(account, Some(KeyId(41_001)), limit(1))
             .await
             .unwrap()
+            .keys
             .is_empty()
     );
 }

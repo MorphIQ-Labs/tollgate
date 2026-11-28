@@ -188,6 +188,7 @@ async fn credential_expiry_upgrade_bounds_legacy_authority_and_fences_old_querie
             .active_keys(now)
             .await
             .unwrap()
+            .keys
             .iter()
             .map(|key| (key.key_id, key.not_after.map(Timestamp::as_nanosecond)))
             .collect();
@@ -316,7 +317,7 @@ async fn credential_expiry_constraints_and_readers_refuse_incomplete_evidence() 
     }
     // Corrupt storage is outside the schema contract, but readers must still
     // report a missing counterpart rather than omit it or invent infinity: the
-    // operator listing fails, and the feed names the credential it withholds.
+    // operator read and the feed both name the credential they withhold.
     sqlx::query("ALTER TABLE tollgate_credential_keys DROP CONSTRAINT tollgate_credential_keys_expiry_domain")
         .execute(&mut connection).await.unwrap();
     let store = PostgresStore::connect(&url, GrantPolicy::default())
@@ -335,7 +336,9 @@ async fn credential_expiry_constraints_and_readers_refuse_incomplete_evidence() 
         .execute(&mut connection)
         .await
         .unwrap();
-        assert!(store.active_keys(Timestamp::UNIX_EPOCH).await.is_err());
+        let active = store.active_keys(Timestamp::UNIX_EPOCH).await.unwrap();
+        assert!(active.keys.is_empty());
+        assert_eq!(active.unreadable.key_ids.len(), 1);
         let page = store
             .active_keys_page(Timestamp::UNIX_EPOCH, None, NonZeroUsize::new(1).unwrap())
             .await
@@ -363,7 +366,7 @@ async fn an_indefinite_catalogue_migrates_without_inventing_expiry_or_revision()
     let store = PostgresStore::connect(&url, GrantPolicy::default())
         .await
         .unwrap();
-    let keys = store.active_keys(Timestamp::MAX).await.unwrap();
+    let keys = store.active_keys(Timestamp::MAX).await.unwrap().keys;
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].not_after, None);
     drop(store);
