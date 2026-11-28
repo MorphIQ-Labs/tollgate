@@ -22,7 +22,7 @@ use delegating::{DelegatingStore, RejectingStore, rejecting};
 
 use tollgate_store::{
     AccountConfig, AllocateError, GrantPolicy, IngestReport, LeaseAllocator, MemoryStore,
-    ReclaimBatch, StoreError, UsageSink,
+    ReclaimBatch, ReclaimError, StoreError, UsageSink,
 };
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
@@ -400,7 +400,7 @@ fn refusing_allocator() -> Arc<DelegatingStore<RejectingStore>> {
             })
             .on_release(|_, _lease, _fence, _unspent, _now| async { Ok(()) })
             .on_reclaim_expired_batch(|_, _now, limit| async move {
-                ReclaimBatch::try_new(Vec::new(), limit)
+                ReclaimBatch::try_new(Vec::new(), limit).map_err(ReclaimError::nothing_committed)
             }),
     )
 }

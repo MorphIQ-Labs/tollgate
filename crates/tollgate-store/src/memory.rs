@@ -60,9 +60,9 @@ use crate::traits::{
     AdminStore, AllocateError, Allocation, BudgetError, CreateAccountError, GrantPolicy,
     GrantPolicyError, IngestError, IngestReport, KeyDirectory, KeyError, KeyRecord,
     KeySnapshotError, KeySummary, LeaseAllocator, PUSH_CHANNEL_CAPACITY, PublishSnapshotError,
-    ReclaimBatch, ReclaimedLease, Revocation, RolledAccount, RolloverBatch, SetStatusError,
-    SnapshotPush, SnapshotResolution, SnapshotSource, StoreError, StoreHealth, UsageSink,
-    pushes_exceed_capacity,
+    ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolledAccount, RolloverBatch,
+    RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError,
+    StoreHealth, UsageSink, pushes_exceed_capacity,
 };
 
 /// An account's balance, split by what expires and what does not (GL-97).
@@ -714,6 +714,114 @@ impl MemoryStore {
             .map(|receipt| receipt.outcome)
     }
 
+    /// [`AdminStore::roll_due_periods`] in one critical section: the whole
+    /// page crosses, or none of it.
+    fn roll_page(&self, now: Timestamp, limit: NonZeroUsize) -> Result<RolloverBatch, StoreError> {
+        let mut inner = self.lock();
+        // Choose *which* accounts this bounded batch rolls before rolling any,
+        // oldest period first, exactly as `DUE_PERIODS_SQL` does with
+        // `ORDER BY period_start_us LIMIT $3`.
+        //
+        // Iterating `accounts` directly and breaking at `limit` selected by
+        // hash order, so with more accounts due than one batch can take, two
+        // runs over identical state rolled different accounts — and a different
+        // set again from the backend this one is the reference for (GL-100). The
+        // drain loop means every due account is rolled eventually, so this was
+        // not a ledger defect; it was an unbounded-in-principle wait for any
+        // particular account, and a divergence no test could see.
+        //
+        // The account id breaks ties so the order is total. PostgreSQL leaves
+        // equal `period_start_us` rows in an arbitrary order; being stricter
+        // than the contract is safe, and being unpredictable is what this
+        // avoids.
+        //
+        // The boundary test and the crossing happen under one lock, which is
+        // what makes two passes racing a boundary produce one roll. The
+        // reference backend gets that from the mutex; PostgreSQL gets it from
+        // a row lock over the same comparison.
+        //
+        // An account the ledger cannot fund is set apart here, before the
+        // limit, so it never takes a place in a batch from one that can cross.
+        let mut due: Vec<DueAccount> = Vec::new();
+        let mut refused: Vec<(Timestamp, AccountId)> = Vec::new();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "both lists are sorted below before any limit is applied, so the batch's membership is a function of the stored state"
+        )]
+        for (account_id, record) in &inner.accounts {
+            let Some(schedule) = record.schedule else {
+                continue;
+            };
+            let boundary = schedule.period.start_of(now);
+            if boundary <= record.period_start {
+                continue;
+            }
+            let order = (record.period_start, *account_id);
+            // One allowance, not one per missed boundary: an account left
+            // unrolled for two months is entitled to what it has now, not to a
+            // backlog.
+            match record.funding.deposit(schedule.allowance) {
+                Some(funding) => due.push(DueAccount {
+                    order,
+                    boundary,
+                    allowance: schedule.allowance,
+                    funding,
+                }),
+                None => refused.push(order),
+            }
+        }
+        due.sort_unstable_by_key(|account| account.order);
+        due.truncate(limit.get());
+
+        // Planned, validated, then applied, as `ingest` and
+        // `reclaim_expired_batch` are, so a call that fails moves no account.
+        // `PostgresStore` crosses its page in one statement, so it too moves
+        // the whole page or none of it.
+        let mut rolled = Vec::with_capacity(due.len());
+        let mut planned = Vec::with_capacity(due.len());
+        for account in due {
+            let (_, account_id) = account.order;
+            let record = inner
+                .accounts
+                .get(&account_id)
+                .expect("the due set was taken from this map under the same lock");
+            let expired = record.balance.allowance;
+            // Only deposited allowance expires, and each unit once, so this
+            // refuses only a ledger that is already corrupt.
+            let total_expired = record
+                .expired
+                .checked_add(expired)
+                .ok_or_else(|| StoreError(format!("expiry overflow for account {account_id}")))?;
+            planned.push((account_id, account.boundary, account.funding, total_expired));
+            rolled.push(RolledAccount {
+                account_id,
+                deposited: account.allowance,
+                expired,
+            });
+        }
+        let mut batch = RolloverBatch::try_new(rolled, limit)?;
+        // The batch that ends a drain names the refused, so a drain sees each
+        // once.
+        if !batch.is_saturated() {
+            refused.sort_unstable();
+            batch = batch.refusing(refused.into_iter().map(|(_, account)| account).collect());
+        }
+
+        for (rolled, (account_id, boundary, funding, total_expired)) in
+            batch.rolled().iter().zip(planned)
+        {
+            let record = inner
+                .accounts
+                .get_mut(&account_id)
+                .expect("planned from this map under the same lock");
+            record.funding = funding;
+            record.expired = total_expired;
+            record.balance.allowance = rolled.deposited;
+            record.period_start = boundary;
+        }
+        Ok(batch)
+    }
+
     fn deposit_audited(
         &self,
         account: AccountId,
@@ -1240,7 +1348,7 @@ impl LeaseAllocator for MemoryStore {
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<ReclaimBatch, StoreError> {
+    ) -> Result<ReclaimBatch, ReclaimError> {
         let mut inner = self.lock();
         // Walks the active index, oldest expiry first, and stops at the first
         // lease that is not yet due — so the cost is what is being reclaimed,
@@ -1275,7 +1383,8 @@ impl LeaseAllocator for MemoryStore {
                 forfeited,
             });
         }
-        let batch = ReclaimBatch::try_new(reclaimed, limit)?;
+        let batch =
+            ReclaimBatch::try_new(reclaimed, limit).map_err(ReclaimError::nothing_committed)?;
 
         for entry in batch.reclaimed() {
             assert!(
@@ -1576,110 +1685,11 @@ impl AdminStore for MemoryStore {
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<RolloverBatch, StoreError> {
-        let mut inner = self.lock();
-        // Choose *which* accounts this bounded batch rolls before rolling any,
-        // oldest period first, exactly as `DUE_PERIODS_SQL` does with
-        // `ORDER BY period_start_us LIMIT $3`.
-        //
-        // Iterating `accounts` directly and breaking at `limit` selected by
-        // hash order, so with more accounts due than one batch can take, two
-        // runs over identical state rolled different accounts — and a different
-        // set again from the backend this one is the reference for (GL-100). The
-        // drain loop means every due account is rolled eventually, so this was
-        // not a ledger defect; it was an unbounded-in-principle wait for any
-        // particular account, and a divergence no test could see.
-        //
-        // The account id breaks ties so the order is total. PostgreSQL leaves
-        // equal `period_start_us` rows in an arbitrary order; being stricter
-        // than the contract is safe, and being unpredictable is what this
-        // avoids.
-        //
-        // The boundary test and the crossing happen under one lock, which is
-        // what makes two passes racing a boundary produce one roll. The
-        // reference backend gets that from the mutex; PostgreSQL gets it from
-        // a row lock over the same comparison.
-        //
-        // An account the ledger cannot fund is set apart here, before the
-        // limit, so it never takes a place in a batch from one that can cross.
-        let mut due: Vec<DueAccount> = Vec::new();
-        let mut refused: Vec<(Timestamp, AccountId)> = Vec::new();
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "both lists are sorted below before any limit is applied, so the batch's membership is a function of the stored state"
-        )]
-        for (account_id, record) in &inner.accounts {
-            let Some(schedule) = record.schedule else {
-                continue;
-            };
-            let boundary = schedule.period.start_of(now);
-            if boundary <= record.period_start {
-                continue;
-            }
-            let order = (record.period_start, *account_id);
-            // One allowance, not one per missed boundary: an account left
-            // unrolled for two months is entitled to what it has now, not to a
-            // backlog.
-            match record.funding.deposit(schedule.allowance) {
-                Some(funding) => due.push(DueAccount {
-                    order,
-                    boundary,
-                    allowance: schedule.allowance,
-                    funding,
-                }),
-                None => refused.push(order),
-            }
-        }
-        due.sort_unstable_by_key(|account| account.order);
-        due.truncate(limit.get());
-
-        // Planned, validated, then applied, as `ingest` and
-        // `reclaim_expired_batch` are, so a call that fails moves no account.
-        // `PostgresStore` crosses its page in one statement, so it too moves
-        // the whole page or none of it.
-        let mut rolled = Vec::with_capacity(due.len());
-        let mut planned = Vec::with_capacity(due.len());
-        for account in due {
-            let (_, account_id) = account.order;
-            let record = inner
-                .accounts
-                .get(&account_id)
-                .expect("the due set was taken from this map under the same lock");
-            let expired = record.balance.allowance;
-            // Only deposited allowance expires, and each unit once, so this
-            // refuses only a ledger that is already corrupt.
-            let total_expired = record
-                .expired
-                .checked_add(expired)
-                .ok_or_else(|| StoreError(format!("expiry overflow for account {account_id}")))?;
-            planned.push((account_id, account.boundary, account.funding, total_expired));
-            rolled.push(RolledAccount {
-                account_id,
-                deposited: account.allowance,
-                expired,
-            });
-        }
-        let mut batch = RolloverBatch::try_new(rolled, limit)?;
-        // The batch that ends a drain names the refused, so a drain sees each
-        // once.
-        if !batch.is_saturated() {
-            refused.sort_unstable();
-            batch = batch.refusing(refused.into_iter().map(|(_, account)| account).collect());
-        }
-
-        for (rolled, (account_id, boundary, funding, total_expired)) in
-            batch.rolled().iter().zip(planned)
-        {
-            let record = inner
-                .accounts
-                .get_mut(&account_id)
-                .expect("planned from this map under the same lock");
-            record.funding = funding;
-            record.expired = total_expired;
-            record.balance.allowance = rolled.deposited;
-            record.period_start = boundary;
-        }
-        Ok(batch)
+    ) -> Result<RolloverBatch, RolloverError> {
+        // One guard, and every write after the last fallible step, so a call
+        // that fails has committed nothing.
+        self.roll_page(now, limit)
+            .map_err(|source| RolloverError::nothing_committed(limit, source))
     }
 
     async fn set_account_status(
@@ -2654,12 +2664,12 @@ mod tests {
             store.ingest(&[overage(1, 11)], t(1)).await,
             Err(IngestError::Refused(_))
         ));
-        assert!(
-            store
-                .roll_due_periods(t(40 * 86_400), NonZeroUsize::new(8).unwrap())
-                .await
-                .is_err()
-        );
+        let batch = store
+            .roll_due_periods(t(40 * 86_400), NonZeroUsize::new(8).unwrap())
+            .await
+            .expect("the account alone is refused");
+        assert!(batch.is_empty());
+        assert_eq!(batch.refused(), [ACCOUNT]);
         assert_eq!(store.conservation(ACCOUNT).expect("the account"), before);
 
         // What fits beside the restored units is still accepted, to the unit.
@@ -2669,6 +2679,54 @@ mod tests {
             store.deposit(ACCOUNT, CostUnits(1)),
             Err(AllocateError::BalanceOverflow)
         );
+    }
+
+    /// GH-113: a failed call reports exactly the crossings it committed, which
+    /// here is none: the pass writes only after its last fallible step. No
+    /// operation can produce a ledger whose page fails, so this corrupts one.
+    #[tokio::test]
+    async fn a_failed_pass_reports_exactly_the_crossings_it_committed() {
+        const SECOND: AccountId = AccountId(2);
+        let store = store_with(0);
+        store.create_account(AccountConfig {
+            account_id: SECOND,
+            initial_balance: CostUnits::ZERO,
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        });
+        for account in [ACCOUNT, SECOND] {
+            AdminStore::set_budget_schedule(
+                &*store,
+                account,
+                Some(BudgetSchedule::monthly(CostUnits(500))),
+            )
+            .await
+            .expect("scheduled");
+        }
+        let limit = NonZeroUsize::new(8).unwrap();
+        let january = t(40 * 86_400);
+        store
+            .roll_due_periods(january, limit)
+            .await
+            .expect("funded");
+        let expired = |units| {
+            let mut inner = store.lock();
+            let record = inner.accounts.get_mut(&SECOND).expect("the account");
+            std::mem::replace(&mut record.expired, units)
+        };
+        let sound = expired(CostUnits(u64::MAX));
+
+        let next = t(70 * 86_400);
+        let error = store
+            .roll_due_periods(next, limit)
+            .await
+            .expect_err("expiring the second allowance overflows");
+
+        assert!(error.committed.is_empty());
+        // Both accounts are still due.
+        expired(sound);
+        let batch = store.roll_due_periods(next, limit).await.expect("sound");
+        assert_eq!(batch.len(), 2);
     }
 
     /// Build a store holding `settled` long-settled leases plus one that is

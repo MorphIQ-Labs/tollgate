@@ -526,6 +526,65 @@ impl ReclaimBatch {
     }
 }
 
+/// A reclaim that failed, with what it had committed first.
+///
+/// One call may commit several transactions, so a failure can follow
+/// settlements that stand. They are reported here and nowhere else: a later
+/// call does not select them again. There is deliberately no conversion into
+/// [`StoreError`], so `?` cannot drop the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimError {
+    /// What the call had committed, as far as the backend confirmed it: the
+    /// settled leases, and the accounts deferred before the failure. Empty
+    /// when nothing was confirmed. A lower bound, because the transaction that
+    /// failed may itself have committed before its reply was lost. Never a
+    /// reason to run another batch.
+    pub committed: ReclaimBatch,
+    /// Why the call failed.
+    pub source: StoreError,
+}
+
+impl ReclaimError {
+    /// A failure with no confirmed settlement.
+    #[must_use]
+    pub fn nothing_committed(source: StoreError) -> Self {
+        ReclaimError {
+            committed: ReclaimBatch {
+                reclaimed: Vec::new(),
+                saturated: false,
+                deferred_accounts: Vec::new(),
+            },
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for ReclaimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.committed.is_empty() {
+            return self.source.fmt(f);
+        }
+        let forfeited: u128 = self
+            .committed
+            .reclaimed()
+            .iter()
+            .map(|lease| u128::from(lease.forfeited.get()))
+            .sum();
+        write!(
+            f,
+            "reclaim failed after settling {} leases forfeiting {forfeited} units: {}",
+            self.committed.len(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for ReclaimError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// A grant, and the ledger's remaining funding as of the transaction that
 /// made it.
 ///
@@ -660,25 +719,26 @@ pub trait LeaseAllocator: Send + Sync {
     /// [`ReclaimBatch::is_saturated`] is verified evidence that the caller
     /// should immediately run another batch. A backend that other work can keep
     /// from an account bounds its wait, settles the other accounts' leases, and
-    /// names the ones it left in [`ReclaimBatch::deferred_accounts`]. An error
-    /// may follow transactions of the same call that committed. It must be safe
+    /// names the ones it left in [`ReclaimBatch::deferred_accounts`]. A
+    /// failure may follow transactions of the same call that committed, and
+    /// [`ReclaimError::committed`] reports what they settled. It must be safe
     /// to run concurrently with everything else.
     async fn reclaim_expired_batch(
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<ReclaimBatch, StoreError>;
+    ) -> Result<ReclaimBatch, ReclaimError>;
 
     /// Settle every currently expired lease through bounded transactions.
     /// Leases a batch deferred are not settled, and this return value does not
     /// say so; call [`reclaim_expired_batch`](Self::reclaim_expired_batch) to
     /// learn which accounts were left.
     ///
-    /// This preserves the original full-drain caller API. If a later batch
-    /// fails, earlier batches are already committed, so the returned error
-    /// explicitly reports that partial progress rather than presenting the
-    /// operation as all-or-nothing.
-    async fn reclaim_expired(&self, now: Timestamp) -> Result<Vec<ReclaimedLease>, StoreError> {
+    /// A drain is not all or nothing. If a batch fails, the batches before it
+    /// are already committed, and [`ReclaimError::committed`] holds every
+    /// lease the drain settled, those of the failed batch included, with the
+    /// accounts it had deferred. That evidence can exceed one batch's limit.
+    async fn reclaim_expired(&self, now: Timestamp) -> Result<Vec<ReclaimedLease>, ReclaimError> {
         drain_reclaim_expired(self, now).await
     }
 }
@@ -703,30 +763,33 @@ pub trait LeaseAllocator: Send + Sync {
 pub async fn drain_reclaim_expired<A>(
     allocator: &A,
     now: Timestamp,
-) -> Result<Vec<ReclaimedLease>, StoreError>
+) -> Result<Vec<ReclaimedLease>, ReclaimError>
 where
     A: LeaseAllocator + ?Sized,
 {
     let mut reclaimed: Vec<ReclaimedLease> = Vec::new();
+    let mut deferred = std::collections::BTreeSet::new();
     loop {
         let batch = match allocator
             .reclaim_expired_batch(now, DEFAULT_RECLAIM_BATCH_LIMIT)
             .await
         {
             Ok(batch) => batch,
-            Err(error) if reclaimed.is_empty() => return Err(error),
-            Err(error) => {
-                let units: u128 = reclaimed
-                    .iter()
-                    .map(|lease| u128::from(lease.forfeited.get()))
-                    .sum();
-                return Err(StoreError(format!(
-                    "reclaim drain failed after {} leases forfeiting {units} units were committed: {error}",
-                    reclaimed.len()
-                )));
+            Err(ReclaimError { committed, source }) => {
+                deferred.extend(committed.deferred_accounts().iter().copied());
+                reclaimed.extend(committed.into_reclaimed());
+                return Err(ReclaimError {
+                    committed: ReclaimBatch {
+                        reclaimed,
+                        saturated: false,
+                        deferred_accounts: deferred.into_iter().collect(),
+                    },
+                    source,
+                });
             }
         };
         let saturated = batch.is_saturated();
+        deferred.extend(batch.deferred_accounts().iter().copied());
         reclaimed.extend(batch.into_reclaimed());
         if !saturated {
             return Ok(reclaimed);
@@ -1050,6 +1113,65 @@ impl RolloverBatch {
     #[must_use]
     pub fn is_saturated(&self) -> bool {
         self.saturated
+    }
+}
+
+/// A rollover call that failed, with what it had committed first.
+///
+/// One call crosses accounts in several transactions, so a failure can follow
+/// crossings that stand. They are reported here and nowhere else: a later call
+/// finds those accounts current. There is deliberately no conversion into
+/// [`StoreError`], so `?` cannot drop the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloverError {
+    /// What the call had committed, as far as the backend confirmed it: the
+    /// crossed accounts, and the count deferred before the failure. Empty when
+    /// nothing was confirmed. A lower bound, because the transaction that
+    /// failed may itself have committed before its reply was lost.
+    ///
+    /// It is not the result of a pass. It is never a reason to run another
+    /// batch, and its empty [`refused`](RolloverBatch::refused) list says
+    /// nothing about which accounts cannot be funded.
+    pub committed: RolloverBatch,
+    /// Why the call failed.
+    pub source: StoreError,
+}
+
+impl RolloverError {
+    /// A failure with no confirmed crossing, of a call limited to `limit`.
+    #[must_use]
+    pub fn nothing_committed(limit: NonZeroUsize, source: StoreError) -> Self {
+        RolloverError {
+            committed: RolloverBatch {
+                rolled: Vec::new(),
+                saturated: false,
+                deferred: 0,
+                limit,
+                refused: Vec::new(),
+                refused_truncated: false,
+            },
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for RolloverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.committed.is_empty() {
+            return self.source.fmt(f);
+        }
+        write!(
+            f,
+            "rollover failed after crossing {} accounts: {}",
+            self.committed.len(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for RolloverError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
     }
 }
 
@@ -1458,6 +1580,12 @@ pub trait AdminStore: Send + Sync {
     /// caller; what it could not cross is reported as
     /// [`RolloverBatch::deferred`].
     ///
+    /// A call that crosses accounts in several transactions can fail after
+    /// some of them committed. Those crossings stand, no later call reports
+    /// them, and [`RolloverError::committed`] does: every crossing the backend
+    /// confirmed before the failure, whichever step failed afterwards. A
+    /// backend that crosses a call in one transaction reports none.
+    ///
     /// An account whose allowance the ledger cannot absorb, because its
     /// deposited counter or funding total would leave the backend's unit
     /// domain, is refused alone: nothing is deposited or expired, its period
@@ -1470,7 +1598,7 @@ pub trait AdminStore: Send + Sync {
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<RolloverBatch, StoreError>;
+    ) -> Result<RolloverBatch, RolloverError>;
     /// Publish a principal's compiled snapshot.
     ///
     /// Refused with [`PublishSnapshotError::StatusMismatch`] when the
@@ -2103,19 +2231,28 @@ mod tests {
             &self,
             _now: Timestamp,
             limit: NonZeroUsize,
-        ) -> Result<ReclaimBatch, StoreError> {
+        ) -> Result<ReclaimBatch, ReclaimError> {
             let call = self.calls.fetch_add(1, Ordering::AcqRel);
-            if matches!(self.script, ReclaimScript::FailFirst) || call > 0 {
-                return Err(StoreError("scripted reclaim failure".into()));
+            let lease = |id: usize| ReclaimedLease {
+                lease_id: LeaseId(u128::try_from(id).unwrap()),
+                account_id: AccountId(1),
+                forfeited: CostUnits(1),
+            };
+            let failure = StoreError("scripted reclaim failure".into());
+            match (self.script, call) {
+                (ReclaimScript::FullBatchThenFail, 0) => {
+                    ReclaimBatch::try_new((0..limit.get()).map(lease).collect(), limit)
+                        .map_err(ReclaimError::nothing_committed)
+                }
+                (ReclaimScript::FailFirst, _) => Err(ReclaimError::nothing_committed(failure)),
+                // The failing batch had settled one lease and left an account.
+                (ReclaimScript::FullBatchThenFail, _) => Err(ReclaimError {
+                    committed: ReclaimBatch::try_new(vec![lease(limit.get())], limit)
+                        .map_err(ReclaimError::nothing_committed)?
+                        .deferring(vec![AccountId(2)]),
+                    source: failure,
+                }),
             }
-            let reclaimed = (0..limit.get())
-                .map(|id| ReclaimedLease {
-                    lease_id: LeaseId(u128::try_from(id).unwrap()),
-                    account_id: AccountId(1),
-                    forfeited: CostUnits(1),
-                })
-                .collect();
-            ReclaimBatch::try_new(reclaimed, limit)
         }
     }
 
@@ -2470,13 +2607,72 @@ mod tests {
         assert!(batch.reclaimed().is_empty());
     }
 
+    /// GH-113: the message says what a failed call had committed, and is the
+    /// cause's own when it had committed nothing.
+    #[test]
+    fn a_partial_reclaim_failure_carries_what_was_settled() {
+        let failed = || StoreError("postgres: lost".into());
+        assert_eq!(
+            ReclaimError::nothing_committed(failed()).to_string(),
+            "store error: postgres: lost"
+        );
+        let lease = |forfeited| ReclaimedLease {
+            lease_id: LeaseId(1),
+            account_id: AccountId(1),
+            forfeited: CostUnits(forfeited),
+        };
+        let error = ReclaimError {
+            committed: ReclaimBatch::try_new(
+                vec![lease(3), lease(4)],
+                NonZeroUsize::new(8).unwrap(),
+            )
+            .unwrap(),
+            source: failed(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "reclaim failed after settling 2 leases forfeiting 7 units: store error: postgres: lost"
+        );
+        assert_eq!(
+            std::error::Error::source(&error).map(ToString::to_string),
+            Some(failed().to_string())
+        );
+    }
+
+    #[test]
+    fn a_partial_rollover_failure_carries_what_was_crossed() {
+        let limit = NonZeroUsize::new(4).unwrap();
+        let failed = || StoreError("postgres: lost".into());
+        let nothing = RolloverError::nothing_committed(limit, failed());
+        assert!(nothing.committed.is_empty() && !nothing.committed.is_saturated());
+        assert_eq!(nothing.to_string(), "store error: postgres: lost");
+        let rolled = RolledAccount {
+            account_id: AccountId(1),
+            deposited: CostUnits(1),
+            expired: CostUnits::ZERO,
+        };
+        let error = RolloverError {
+            committed: RolloverBatch::try_new(vec![rolled], limit).unwrap(),
+            source: failed(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "rollover failed after crossing 1 accounts: store error: postgres: lost"
+        );
+        assert_eq!(
+            std::error::Error::source(&error).map(ToString::to_string),
+            Some(failed().to_string())
+        );
+    }
+
     #[tokio::test]
     async fn full_drain_preserves_an_initial_batch_error() {
         let allocator = ScriptedReclaimer {
             script: ReclaimScript::FailFirst,
             calls: AtomicUsize::new(0),
         };
-        let expected = StoreError("scripted reclaim failure".into());
+        let expected =
+            ReclaimError::nothing_committed(StoreError("scripted reclaim failure".into()));
         assert_eq!(
             allocator.reclaim_expired(Timestamp::MIN).await,
             Err(expected)
@@ -2484,17 +2680,26 @@ mod tests {
         assert_eq!(allocator.calls.load(Ordering::Acquire), 1);
     }
 
+    /// GH-113: every lease the drain settled, in earlier batches and in the
+    /// failed one, with the account that batch deferred.
     #[tokio::test]
     async fn full_drain_reports_progress_before_a_later_batch_error() {
         let allocator = ScriptedReclaimer {
             script: ReclaimScript::FullBatchThenFail,
             calls: AtomicUsize::new(0),
         };
-        let original = StoreError("scripted reclaim failure".into());
         let error = allocator.reclaim_expired(Timestamp::MIN).await.unwrap_err();
-        assert_ne!(error, original);
-        assert!(error.0.contains("256 leases"));
-        assert!(error.0.contains("256 units"));
+        assert_eq!(error.source, StoreError("scripted reclaim failure".into()));
+        let settled: Vec<_> = error
+            .committed
+            .reclaimed()
+            .iter()
+            .map(|lease| lease.lease_id.0)
+            .collect();
+        let expected: Vec<_> = (0..=DEFAULT_RECLAIM_BATCH_LIMIT.get() as u128).collect();
+        assert_eq!(settled, expected);
+        assert_eq!(error.committed.deferred_accounts(), [AccountId(2)]);
+        assert!(!error.committed.is_saturated());
         assert_eq!(allocator.calls.load(Ordering::Acquire), 2);
     }
 

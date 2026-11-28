@@ -61,10 +61,10 @@ use tollgate_store::{
     AccountConfig, AccountView, AdminAuthority, AdminReceipt, AdminState, AdminStore,
     AllocateError, Allocation, BudgetError, Conservation, CreateAccountError, GrantPolicy,
     IngestError, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError, KeySummary,
-    LeaseAllocator, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimedLease,
-    Revocation, RolledAccount, RolloverBatch, SetStatusError, SnapshotPush, SnapshotResolution,
-    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageSink, pushes_exceed_capacity,
-    validate_key_page_limit,
+    LeaseAllocator, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimError,
+    ReclaimedLease, Revocation, RolledAccount, RolloverBatch, RolloverError, SetStatusError,
+    SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
+    UsageSink, pushes_exceed_capacity, validate_key_page_limit,
 };
 
 const STATE_ACTIVE: i16 = 0;
@@ -1136,6 +1136,46 @@ fn rolled_account(row: &sqlx::postgres::PgRow) -> Result<(i64, RolledAccount), S
     ))
 }
 
+/// What one rollover call has committed so far, and how many accounts it left.
+#[derive(Default)]
+struct Crossings {
+    /// Each committed crossing, with the boundary it crossed from.
+    rolled: Vec<(i64, RolledAccount)>,
+    deferred: usize,
+}
+
+impl Crossings {
+    /// Record the result rows of a crossing statement that has committed.
+    /// Every row that decodes is kept even when another does not, because the
+    /// statement crossed them all.
+    fn record(&mut self, rows: &[PgRow]) -> Result<(), StoreError> {
+        let mut outcome = Ok(());
+        for row in rows {
+            match rolled_account(row) {
+                Ok(crossing) => self.rolled.push(crossing),
+                Err(error) => outcome = Err(error),
+            }
+        }
+        outcome
+    }
+
+    /// The report of a call limited to `limit`.
+    fn into_batch(mut self, limit: NonZeroUsize) -> RolloverBatch {
+        // Oldest boundary first, account id breaking ties, which is the order
+        // `MemoryStore` reports and therefore the one this backend owes. The
+        // rows arrive unordered from `RETURNING` and, across more than one
+        // period kind, in per-period groups; sorting the assembled page is
+        // what makes the report a function of the stored state rather than of
+        // the planner. Bounded by `limit`, not by how many accounts are due.
+        self.rolled
+            .sort_unstable_by_key(|(crossed_from, account)| (*crossed_from, account.account_id.0));
+        let rolled = self.rolled.into_iter().map(|(_, account)| account);
+        RolloverBatch::try_new(rolled.collect(), limit)
+            .expect("the page's LIMIT and each queued crossing's room bound the batch")
+            .deferring(self.deferred)
+    }
+}
+
 /// The rollover sweep's selection, hoisted and fixed for the same reason
 /// (GL-65's sibling) — but it needed two changes, not one.
 ///
@@ -2120,61 +2160,36 @@ impl LeaseAllocator for PostgresStore {
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<ReclaimBatch, StoreError> {
-        let limit_i = i64::try_from(limit.get())
-            .map_err(|_| StoreError(format!("reclaim batch limit exceeds i64 range: {limit}")))?;
+    ) -> Result<ReclaimBatch, ReclaimError> {
         let Some(cutoff) = self.policy.reclaim_cutoff(now) else {
-            return ReclaimBatch::try_new(Vec::new(), limit);
+            return ReclaimBatch::try_new(Vec::new(), limit)
+                .map_err(ReclaimError::nothing_committed);
         };
         let cutoff = StoredInstant::from(cutoff);
         let queue_deadline = Instant::now() + self.waits.queue;
-        // Reclaim only once the grace window past expiry has fully lapsed:
-        // expires_at + grace <= now  iff  expires_at <= now - grace.
-        // Both tuple components preserve the exact timestamp ordering.
-        // The page takes only leases whose own row and account row are both
-        // free, so it never waits and a held account does not fill it. SKIP
-        // LOCKED also lets concurrent sweepers cooperate, and the limit keeps
-        // both the locks and the transaction's row work bounded.
-        let mut tx = self.pool.begin().await.map_err(storage)?;
-        let result = async {
-            let rows = sqlx::query(RECLAIM_DUE_LEASES_SQL)
-                .bind(cutoff.micros)
-                .bind(cutoff.submicro_nanos)
-                .bind(limit_i)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage)?;
-            settle_expired(&mut tx, rows).await
-        }
-        .await;
-        let mut reclaimed = finish_transaction(tx, result).await?;
-        let mut held = Vec::new();
-        if let Err(error) = self
-            .reclaim_queued(cutoff, limit, queue_deadline, &mut reclaimed, &mut held)
+        // The first transaction: a failure in it leaves this call nothing
+        // confirmed to report.
+        let mut reclaimed = self
+            .reclaim_page(cutoff, limit)
             .await
-        {
-            // Earlier transactions of this call stand, and their report is
-            // replaced by this error, so the error carries the totals.
-            return Err(partial_reclaim(error, &reclaimed));
+            .map_err(ReclaimError::nothing_committed)?;
+        let mut held = Vec::new();
+        let queued = self
+            .reclaim_queued(cutoff, limit, queue_deadline, &mut reclaimed, &mut held)
+            .await;
+        // The transactions that committed stand whatever failed after them, so
+        // both outcomes carry the same record (GH-113).
+        let batch = ReclaimBatch::try_new(reclaimed, limit)
+            .expect("the page's LIMIT and each queued account's room bound the batch")
+            .deferring(held);
+        match queued {
+            Ok(()) => Ok(batch),
+            Err(source) => Err(ReclaimError {
+                committed: batch,
+                source,
+            }),
         }
-        Ok(ReclaimBatch::try_new(reclaimed, limit)?.deferring(held))
     }
-}
-
-/// A later transaction's failure, saying what the call had already settled.
-fn partial_reclaim(error: StoreError, settled: &[ReclaimedLease]) -> StoreError {
-    if settled.is_empty() {
-        return error;
-    }
-    let forfeited: u128 = settled
-        .iter()
-        .map(|lease| u128::from(lease.forfeited.get()))
-        .sum();
-    StoreError(format!(
-        "reclaim failed after settling {} leases forfeiting {forfeited} units: {}",
-        settled.len(),
-        error.0
-    ))
 }
 
 /// Settle the expired leases `rows` selected, in the transaction that holds
@@ -2269,6 +2284,166 @@ async fn settle_expired(
 }
 
 impl PostgresStore {
+    /// Cross up to `limit` due accounts, adding each committed crossing to
+    /// `crossings`, then name the accounts that cannot be funded. A batch that
+    /// fills its limit names none.
+    async fn cross_due_periods(
+        &self,
+        now: Timestamp,
+        limit: NonZeroUsize,
+        crossings: &mut Crossings,
+    ) -> Result<Vec<AccountId>, StoreError> {
+        let limit_i = i64::try_from(limit.get())
+            .map_err(|_| StoreError(format!("rollover batch limit exceeds i64 range: {limit}")))?;
+        let queue_deadline = Instant::now() + self.waits.queue;
+        // One statement per period kind, because the boundary is a property of
+        // the period: a weekly schedule and a monthly one are due at different
+        // instants, and a single comparison could only be right for one of
+        // them. The exhaustive match in `every_period_is_swept` is what makes
+        // a new variant a compile error here rather than a silently unswept
+        // schedule.
+        for period in Period::ALL {
+            let boundary_us = ts_micros(period.start_of(now));
+            let remaining = limit_i
+                - i64::try_from(crossings.rolled.len())
+                    .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
+            if remaining <= 0 {
+                break;
+            }
+            // One statement, so the selection and the crossing cannot be
+            // separated: once it commits, `period_start_us < boundary` is
+            // false for every row it took, so a boundary is crossed exactly
+            // once however many passes race it. The page skips locked rows so
+            // that one of them does not hold up the rest.
+            //
+            // The prior `allowance_balance` is read in the CTE because the
+            // UPDATE cannot return it: PostgreSQL's RETURNING sees the new row
+            // only, and `expired` has to be reported as the delta it is.
+            let rows = sqlx::query(DUE_PERIODS_SQL)
+                .bind(period.as_str())
+                .bind(boundary_us)
+                .bind(remaining)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(storage)?;
+            crossings.record(&rows)?;
+
+            let page = i64::try_from(rows.len())
+                .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
+            if page >= remaining {
+                continue;
+            }
+
+            // A skipped row may be held by ordinary traffic rather than by
+            // another pass: every acquire locks its account, and instances
+            // asking for an exhausted account's next lease keep its row held
+            // almost continuously. Skipping it again on every tick would
+            // withhold the allowance from exactly the account waiting for it,
+            // so what is left is crossed one row at a time, queueing for each
+            // within this call's budget.
+            let mut overdue = sqlx::query_scalar::<_, Vec<u8>>(OVERDUE_ACCOUNTS_SQL)
+                .bind(period.as_str())
+                .bind(boundary_us)
+                .bind(limit_i)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(storage)?;
+            if overdue.is_empty() {
+                continue;
+            }
+            // Each pass starts one further along, so that a row held for good
+            // cannot always be the one the budget is spent on.
+            let turn = self.rollover_turn.fetch_add(1, Ordering::Relaxed) % overdue.len();
+            overdue.rotate_left(turn);
+            let mut room = remaining - page;
+            for account in overdue {
+                if room == 0 {
+                    break;
+                }
+                let Some(wait) = self.waits.queued(queue_deadline) else {
+                    crossings.deferred += 1;
+                    continue;
+                };
+                let statement = queued_crossing_sql(*period, boundary_us, id_from(&account), wait);
+                // Every result is read, so success is reported only after the
+                // implicit transaction has committed.
+                // Safe to send as text: see `queued_crossing_sql`.
+                match sqlx::raw_sql(AssertSqlSafe(statement))
+                    .fetch_all(&self.pool)
+                    .await
+                {
+                    // No row: another pass crossed it while this one waited.
+                    Ok(rows) => {
+                        crossings.record(&rows)?;
+                        for _ in &rows {
+                            room -= 1;
+                        }
+                    }
+                    Err(error) if gave_up_waiting(&error) => crossings.deferred += 1,
+                    Err(error) => return Err(storage(error)),
+                }
+            }
+        }
+        // The batch that ends a drain names the refused, so a drain sees each
+        // once.
+        if crossings.rolled.len() == limit.get() {
+            return Ok(Vec::new());
+        }
+        // Read after the crossings, so an account that became unfundable while
+        // this call waited for its row is named by this batch. One past the
+        // limit from each period is enough to tell that the list was cut.
+        let mut refused = Vec::new();
+        for period in Period::ALL {
+            let rows = sqlx::query(REFUSED_CROSSINGS_SQL)
+                .bind(period.as_str())
+                .bind(ts_micros(period.start_of(now)))
+                .bind(limit_i.saturating_add(1))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(storage)?;
+            refused.extend(
+                rows.iter()
+                    .map(|row| (row.get::<i64, _>(0), id_from(&row.get::<Vec<u8>, _>(1)))),
+            );
+        }
+        refused.sort_unstable();
+        Ok(refused
+            .into_iter()
+            .map(|(_, account)| AccountId(account))
+            .collect())
+    }
+
+    /// Settle, in one transaction, the due leases whose lease and account rows
+    /// are both free.
+    async fn reclaim_page(
+        &self,
+        cutoff: StoredInstant,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<ReclaimedLease>, StoreError> {
+        let limit_i = i64::try_from(limit.get())
+            .map_err(|_| StoreError(format!("reclaim batch limit exceeds i64 range: {limit}")))?;
+        // Reclaim only once the grace window past expiry has fully lapsed:
+        // expires_at + grace <= now  iff  expires_at <= now - grace.
+        // Both tuple components preserve the exact timestamp ordering.
+        // The page takes only leases whose own row and account row are both
+        // free, so it never waits and a held account does not fill it. SKIP
+        // LOCKED also lets concurrent sweepers cooperate, and the limit keeps
+        // both the locks and the transaction's row work bounded.
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let result = async {
+            let rows = sqlx::query(RECLAIM_DUE_LEASES_SQL)
+                .bind(cutoff.micros)
+                .bind(cutoff.submicro_nanos)
+                .bind(limit_i)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage)?;
+            settle_expired(&mut tx, rows).await
+        }
+        .await;
+        finish_transaction(tx, result).await
+    }
+
     /// Queue for the accounts whose due leases a partial page left, one
     /// transaction per account, adding what settles to `reclaimed` and the
     /// accounts that could not be locked in time to `held`.
@@ -3601,144 +3776,20 @@ impl AdminStore for PostgresStore {
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<RolloverBatch, StoreError> {
-        let limit_i = i64::try_from(limit.get())
-            .map_err(|_| StoreError(format!("rollover batch limit exceeds i64 range: {limit}")))?;
-        let mut rolled = Vec::new();
-        let mut deferred = 0_usize;
-        let queue_deadline = Instant::now() + self.waits.queue;
-        // One statement per period kind, because the boundary is a property of
-        // the period: a weekly schedule and a monthly one are due at different
-        // instants, and a single comparison could only be right for one of
-        // them. The exhaustive match in `every_period_is_swept` is what makes
-        // a new variant a compile error here rather than a silently unswept
-        // schedule.
-        for period in Period::ALL {
-            let boundary_us = ts_micros(period.start_of(now));
-            let remaining = limit_i
-                - i64::try_from(rolled.len())
-                    .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
-            if remaining <= 0 {
-                break;
-            }
-            // One statement, so the selection and the crossing cannot be
-            // separated: once it commits, `period_start_us < boundary` is
-            // false for every row it took, so a boundary is crossed exactly
-            // once however many passes race it. The page skips locked rows so
-            // that one of them does not hold up the rest.
-            //
-            // The prior `allowance_balance` is read in the CTE because the
-            // UPDATE cannot return it: PostgreSQL's RETURNING sees the new row
-            // only, and `expired` has to be reported as the delta it is.
-            let rows = sqlx::query(DUE_PERIODS_SQL)
-                .bind(period.as_str())
-                .bind(boundary_us)
-                .bind(remaining)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage)?;
-
-            let page = i64::try_from(rows.len())
-                .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
-            for row in &rows {
-                rolled.push(rolled_account(row)?);
-            }
-            if page >= remaining {
-                continue;
-            }
-
-            // A skipped row may be held by ordinary traffic rather than by
-            // another pass: every acquire locks its account, and instances
-            // asking for an exhausted account's next lease keep its row held
-            // almost continuously. Skipping it again on every tick would
-            // withhold the allowance from exactly the account waiting for it,
-            // so what is left is crossed one row at a time, queueing for each
-            // within this call's budget.
-            let mut overdue = sqlx::query_scalar::<_, Vec<u8>>(OVERDUE_ACCOUNTS_SQL)
-                .bind(period.as_str())
-                .bind(boundary_us)
-                .bind(limit_i)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage)?;
-            if overdue.is_empty() {
-                continue;
-            }
-            // Each pass starts one further along, so that a row held for good
-            // cannot always be the one the budget is spent on.
-            let turn = self.rollover_turn.fetch_add(1, Ordering::Relaxed) % overdue.len();
-            overdue.rotate_left(turn);
-            let mut room = remaining - page;
-            for account in overdue {
-                if room == 0 {
-                    break;
-                }
-                let Some(wait) = self.waits.queued(queue_deadline) else {
-                    deferred += 1;
-                    continue;
-                };
-                let statement = queued_crossing_sql(*period, boundary_us, id_from(&account), wait);
-                // Every result is read, so success is reported only after the
-                // implicit transaction has committed.
-                // Safe to send as text: see `queued_crossing_sql`.
-                match sqlx::raw_sql(AssertSqlSafe(statement))
-                    .fetch_all(&self.pool)
-                    .await
-                {
-                    // No row: another pass crossed it while this one waited.
-                    Ok(rows) => {
-                        for row in &rows {
-                            rolled.push(rolled_account(row)?);
-                            room -= 1;
-                        }
-                    }
-                    Err(error) if gave_up_waiting(&error) => deferred += 1,
-                    Err(error) => return Err(storage(error)),
-                }
-            }
+    ) -> Result<RolloverBatch, RolloverError> {
+        // Every step that can fail runs inside `cross_due_periods`, which
+        // records each crossing as soon as it has committed, so both outcomes
+        // below carry the same record (GH-113).
+        let mut crossings = Crossings::default();
+        let outcome = self.cross_due_periods(now, limit, &mut crossings).await;
+        let batch = crossings.into_batch(limit);
+        match outcome {
+            Ok(refused) => Ok(batch.refusing(refused)),
+            Err(source) => Err(RolloverError {
+                committed: batch,
+                source,
+            }),
         }
-        // Oldest boundary first, account id breaking ties, which is the order
-        // `MemoryStore` reports and therefore the one this backend owes. The
-        // rows arrive unordered from `RETURNING` and, across more than one
-        // period kind, in per-period groups; sorting the assembled page is what
-        // makes the report a function of the stored state rather than of the
-        // planner. Bounded by `limit`, not by how many accounts are due.
-        rolled
-            .sort_unstable_by_key(|(crossed_from, account)| (*crossed_from, account.account_id.0));
-        let batch = RolloverBatch::try_new(
-            rolled.into_iter().map(|(_, account)| account).collect(),
-            limit,
-        )?
-        .deferring(deferred);
-        // The batch that ends a drain names the refused, so a drain sees each
-        // once.
-        if batch.is_saturated() {
-            return Ok(batch);
-        }
-        // Read after the crossings, so an account that became unfundable while
-        // this call waited for its row is named by this batch. One past the
-        // limit from each period is enough to tell that the list was cut.
-        let mut refused = Vec::new();
-        for period in Period::ALL {
-            let rows = sqlx::query(REFUSED_CROSSINGS_SQL)
-                .bind(period.as_str())
-                .bind(ts_micros(period.start_of(now)))
-                .bind(limit_i.saturating_add(1))
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage)?;
-            refused.extend(
-                rows.iter()
-                    .map(|row| (row.get::<i64, _>(0), id_from(&row.get::<Vec<u8>, _>(1)))),
-            );
-        }
-        refused.sort_unstable();
-        Ok(batch.refusing(
-            refused
-                .into_iter()
-                .map(|(_, account)| AccountId(account))
-                .collect(),
-        ))
     }
 
     async fn set_account_status(
@@ -4159,21 +4210,6 @@ mod tests {
             Some(2_000)
         );
         assert_eq!(waits.queue, Duration::from_secs(3));
-    }
-
-    #[test]
-    fn a_partial_reclaim_failure_carries_what_was_settled() {
-        let failed = || StoreError("postgres: lost".into());
-        assert_eq!(partial_reclaim(failed(), &[]), failed());
-        let lease = |forfeited| ReclaimedLease {
-            lease_id: LeaseId(1),
-            account_id: AccountId(1),
-            forfeited: CostUnits(forfeited),
-        };
-        assert_eq!(
-            partial_reclaim(failed(), &[lease(3), lease(4)]).0,
-            "reclaim failed after settling 2 leases forfeiting 7 units: postgres: lost"
-        );
     }
 
     /// a store object exists (INVARIANTS.md GL-19).

@@ -25,7 +25,7 @@ use delegating::{DelegatingStore, RejectingStore, rejecting};
 
 use tollgate_store::{
     AccountConfig, GrantPolicy, IngestError, IngestReport, LeaseAllocator, MemoryStore,
-    ReclaimBatch, StoreError, UsageSink,
+    ReclaimBatch, ReclaimError, StoreError, UsageSink,
 };
 
 const ACCOUNT: AccountId = AccountId(1);
@@ -1871,7 +1871,7 @@ fn hanging_acquire() -> Arc<DelegatingStore<RejectingStore>> {
             })
             .on_release(|_, _lease, _fence, _unspent, _now| async { Ok(()) })
             .on_reclaim_expired_batch(|_, _now, limit| async move {
-                ReclaimBatch::try_new(Vec::new(), limit)
+                ReclaimBatch::try_new(Vec::new(), limit).map_err(ReclaimError::nothing_committed)
             }),
     )
 }

@@ -28,7 +28,7 @@ use tollgate_store::wire::{
 };
 use tollgate_store::{
     AllocateError, Allocation, IngestError, IngestReport, LeaseAllocator, ReclaimBatch,
-    SnapshotPush, SnapshotResolution, SnapshotSource, StoreError, UsageSink,
+    ReclaimError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError, UsageSink,
 };
 
 /// A `tollgate-server` client implementing [`LeaseAllocator`],
@@ -333,12 +333,12 @@ impl LeaseAllocator for HttpStore {
         &self,
         _now: Timestamp,
         _limit: NonZeroUsize,
-    ) -> Result<ReclaimBatch, StoreError> {
+    ) -> Result<ReclaimBatch, ReclaimError> {
         // Reclaim is the server's own maintenance loop; the HTTP transport
         // can trigger it but instances never need to.
-        Err(StoreError(
+        Err(ReclaimError::nothing_committed(StoreError(
             "reclaim is server-side; not exposed through the instance transport".into(),
-        ))
+        )))
     }
 }
 

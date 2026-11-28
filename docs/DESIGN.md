@@ -1191,7 +1191,7 @@ nonzero limit and returns `ReclaimBatch`: its private saturation evidence is
 derived from the returned row count, so the server consumes verified evidence
 rather than guessing whether to continue. The original `reclaim_expired(now)`
 API remains as a full-drain convenience over bounded batches; if a later batch
-fails, its error names the already-committed partial progress. Existing callers
+fails, its error carries the already-committed leases (GH-113). Existing callers
 and the `/v1/leases/reclaim` JSON array therefore retain their contract. Store
 trait implementors must add the bounded primitive; that is the sole source
 migration.
@@ -4849,9 +4849,10 @@ shutdown future still drops the owner and aborts its task.
 
 Progress is evidence, not a second ledger. A store error, timeout, or cancelled
 call can conceal committed work. Such calls increment `uncertain_calls`, while
-returned batches contribute confirmed accounts and unit totals. Retrying is
-safe because the backend owns the period marker; a retry does not reconstruct
-missing accounting observations. Reports retain uncertainty across successful
+returned batches, and the crossings a failed call reports (GH-113), contribute
+confirmed accounts and unit totals. Retrying is safe because the backend owns
+the period marker; a retry does not reconstruct missing accounting
+observations. Reports retain uncertainty across successful
 recovery and shutdown. Unit totals are checked u128 values because one batch
 can legitimately exceed u64; all cumulative counters report overflow and stop
 scheduling rather than wrap. The shutdown deadline is an independent bound on
@@ -9181,10 +9182,10 @@ PostgreSQL's columns are nonnegative `BIGINT`s, whose sum cannot reach the
 bound, so it needs no new check. A tighter total of `i64::MAX` there would have
 refused ledgers that already work, for no read that needs it.
 
-A rollover that meets the bound fails its call whole, as one that overflows a
-column does (GH-91). There is no wire, schema or request-path change. A ledger
-already past the bound could exist only inside a running `MemoryStore`, which
-persists nothing.
+A rollover that meets the bound refuses that account, as one whose allowance
+overflows a column does (GH-125). There is no wire, schema or request-path
+change. A ledger already past the bound could exist only inside a running
+`MemoryStore`, which persists nothing.
 
 ## TLS to PostgreSQL (GH-100, 2026-11-27)
 
@@ -9291,11 +9292,6 @@ The variants are a breaking change for exhaustive matches on
 `CreateAccountError`, `BudgetError` and `PublishSnapshotError`. There is no
 schema, migration or request-path change.
 
-A rollover that meets the bound refuses that account, as one whose allowance
-overflows a column does (GH-125). There is no wire, schema or request-path
-change. A ledger already past the bound could exist only inside a running
-`MemoryStore`, which persists nothing.
-
 ## An unfundable allowance is refused for its account alone (GH-125)
 
 A rollover pass funds many accounts. One whose allowance the ledger could not
@@ -9324,10 +9320,11 @@ row is named by that call. The list is bounded by the batch limit and flagged
 when cut.
 
 What still commits whole is the page: a failure while writing it moves none of
-its accounts. A refused account is no failure, so the call succeeds and a
-caller has to read the list. The server and `PeriodRoller` warn with it, and
-the roller does not claim the pass's cutoff. Readiness does not fall: one
-account's configuration is no reason to withdraw the control plane.
+its accounts, and a call that fails after its page reports it (GH-113). A
+refused account is no failure, so the call succeeds and a caller has to read
+the list. The server and `PeriodRoller` warn with it, and the roller does not
+claim the pass's cutoff. Readiness does not fall: one account's configuration
+is no reason to withdraw the control plane.
 
 PostgreSQL states the column condition in its selections and adds one read per
 period kind on the batch that ends a drain. Refused rows stay at the head of the
@@ -9366,3 +9363,52 @@ overage and every leased unit a credit can restore, so a constraint keeping
 columns left it (GH-110). The bound is the stronger statement as well: no write
 can restore a unit no charge consumed. `MemoryStore`'s domain is the whole of
 `u64`, so its funding type checks all three terms.
+
+## A failed call reports what it committed (GH-113, 2026-11-28)
+
+One PostgreSQL rollover call commits a page, then each queued crossing, then
+reads the refused accounts. Any later step that failed returned `StoreError`
+alone, and the accounts already crossed were in no report: the next call finds
+them current. The roller's totals and the server's log both missed them.
+
+**Why nothing caught it.** The contract from GH-80 made a call several
+transactions and left its result type describing one. The witness for a failed
+queued crossing had one due account, so nothing had committed before it failed.
+Reclaim took the same shape in GH-109 and kept only totals, formatted into the
+error's text, where no caller could count them.
+
+`roll_due_periods` now fails with `RolloverError { committed, source }`, and
+the two reclaim methods with `ReclaimError` of the same shape. In the
+PostgreSQL backend each call keeps one record that a crossing or settlement
+enters as soon as it commits, and builds the success and the failure from it,
+so a new fallible step cannot be added outside the report. The server and
+`PeriodRoller` count what `committed` holds and otherwise treat the call as
+failed.
+
+Neither error converts into `StoreError`. A conversion would let `?` discard
+the report at any caller, which is the defect.
+
+Rejected alternatives:
+
+- Succeeding with the partial batch and a failure flag keeps the old signature
+  and lets every existing caller count a failed pass as a completed one.
+- Formatting the totals into the error, as reclaim did, cannot be counted and
+  does not name the accounts.
+- One transaction per call would hold every crossed row while queueing for a
+  held one, which GH-80 and GH-109 removed.
+
+`committed` is a lower bound. A statement whose reply is lost may have
+committed, and nothing in this call can say; `PeriodRoller` keeps counting the
+call as uncertain.
+
+**Compatibility.** A breaking change for implementors of `LeaseAllocator` and
+`AdminStore` and for callers that name these error types. A caller that only
+needs the cause reads `source`. No schema, wire, configuration or request-path
+change; `/v1/leases/reclaim` still answers `503 storage`.
+
+**Siblings searched.** Every operation that commits more than once: rollover,
+bounded reclaim and the full drain, all fixed here. Ingest, release,
+consolidation, publication, status, class and credential writes each commit one
+transaction. `reclaim_account` and the reclaim page each commit one, and their
+failures are covered by the call that owns them.
+

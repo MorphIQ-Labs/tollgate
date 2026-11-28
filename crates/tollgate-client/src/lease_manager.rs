@@ -1514,7 +1514,9 @@ mod tests {
     use async_trait::async_trait;
     use jiff::Timestamp;
     use tollgate_core::{FencingToken, LeaseGrant, LeaseId};
-    use tollgate_store::{AllocateError, Allocation, ReclaimBatch, StoreError, SystemClock};
+    use tollgate_store::{
+        AllocateError, Allocation, ReclaimBatch, ReclaimError, StoreError, SystemClock,
+    };
 
     use super::*;
 
@@ -1699,7 +1701,7 @@ mod tests {
             &self,
             _now: Timestamp,
             _limit: std::num::NonZeroUsize,
-        ) -> Result<ReclaimBatch, StoreError> {
+        ) -> Result<ReclaimBatch, ReclaimError> {
             unreachable!("release_quiesced never reclaims")
         }
     }
@@ -1773,7 +1775,7 @@ mod tests {
             &self,
             _now: Timestamp,
             _limit: std::num::NonZeroUsize,
-        ) -> Result<ReclaimBatch, StoreError> {
+        ) -> Result<ReclaimBatch, ReclaimError> {
             unreachable!("these tests never reclaim")
         }
     }

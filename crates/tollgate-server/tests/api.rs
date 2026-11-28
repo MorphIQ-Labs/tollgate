@@ -161,6 +161,49 @@ async fn reclaim_over_http_reports_each_settled_lease() {
     );
 }
 
+/// GH-113: a requested reclaim that fails after settling leases answers the
+/// failure and logs what had committed, which no response carries.
+#[tokio::test]
+async fn a_failed_requested_reclaim_logs_what_it_had_settled() {
+    let inner = MemoryStore::new(GrantPolicy::default()).unwrap();
+    let store = delegating::DelegatingStore::wrapping(inner).on_reclaim_expired(|_, _| async {
+        let lease = tollgate_store::ReclaimedLease {
+            lease_id: tollgate_core::LeaseId(1),
+            account_id: AccountId(1),
+            forfeited: CostUnits(7),
+        };
+        let limit = std::num::NonZeroUsize::MAX;
+        Err(tollgate_store::ReclaimError {
+            committed: tollgate_store::ReclaimBatch::try_new(vec![lease], limit)
+                .map_err(tollgate_store::ReclaimError::nothing_committed)?,
+            source: tollgate_store::StoreError("private-fixture-reclaim-113".into()),
+        })
+    });
+    let router = router(ServerState {
+        security: common::security(),
+        issuer: None,
+        store: Arc::new(store),
+        clock: Arc::new(ManualClock::new(t(0))),
+    });
+    let capture = common::EventCapture::default();
+
+    let (status, problem) = capture
+        .during(call(&router, "POST", &api("/leases/reclaim"), None))
+        .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem["code"], "storage");
+    let events = capture.events();
+    let warning = events
+        .iter()
+        .find(|event| event.fields.contains_key("reclaimed_leases"))
+        .expect("the settled leases are logged");
+    assert_eq!(warning.level, tracing::Level::WARN);
+    assert_eq!(warning.fields["reclaimed_leases"], "1");
+    assert_eq!(warning.fields["forfeited_units"], "7");
+    assert!(!format!("{events:?}").contains("private-fixture-reclaim-113"));
+}
+
 #[tokio::test]
 async fn problem_codes_are_stable() {
     let (store, router) = state();

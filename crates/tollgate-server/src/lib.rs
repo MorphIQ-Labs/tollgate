@@ -61,8 +61,8 @@ use tollgate_store::wire::{
 use tollgate_store::{
     AccountConfig, AdminState, AdminStore, Clock, DEFAULT_KEY_PAGE_LIMIT,
     DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, IngestReport, KeyDirectory,
-    KeyRecord, KeySource, LeaseAllocator, ReclaimBatch, ReclaimedLease, SnapshotResolution,
-    SnapshotSource, StoreError, StoreHealth, UsageSink,
+    KeyRecord, KeySource, LeaseAllocator, ReclaimBatch, ReclaimedLease, RolloverBatch,
+    SnapshotResolution, SnapshotSource, StoreError, StoreHealth, UsageSink,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
@@ -337,7 +337,19 @@ async fn maintenance_sweep<S: Backend>(
     }
 
     impl Progress {
+        /// Count a returned batch and what it settled.
         fn record(&mut self, batch: &ReclaimBatch) -> Result<(), StoreError> {
+            let batches = self
+                .batches
+                .checked_add(1)
+                .ok_or_else(|| StoreError("reclaim cycle batch count overflow".into()))?;
+            self.settled(batch)?;
+            self.batches = batches;
+            Ok(())
+        }
+
+        /// Count what a returned batch, or a failed call, committed.
+        fn settled(&mut self, batch: &ReclaimBatch) -> Result<(), StoreError> {
             let batch_leases =
                 u128::from(u64::try_from(batch.len()).map_err(|_| {
                     StoreError("reclaim batch lease count exceeds u64 range".into())
@@ -355,12 +367,8 @@ async fn maintenance_sweep<S: Backend>(
                 .units
                 .checked_add(batch_units)
                 .ok_or_else(|| StoreError("reclaim cycle unit total overflow".into()))?;
-            let batches = self
-                .batches
-                .checked_add(1)
-                .ok_or_else(|| StoreError("reclaim cycle batch count overflow".into()))?;
             self.held.extend(batch.deferred_accounts());
-            (self.leases, self.units, self.batches) = (leases, units, batches);
+            (self.leases, self.units) = (leases, units);
             Ok(())
         }
     }
@@ -395,7 +403,18 @@ async fn maintenance_sweep<S: Backend>(
                     // PostgreSQL benefits from the same explicit fairness.
                     tokio::task::yield_now().await;
                 }
-                Err(error) => break Err(error),
+                // The transactions the call committed stand, and no later
+                // call settles those leases again.
+                Err(error) => {
+                    if progress.settled(&error.committed).is_err() {
+                        tracing::error!(
+                            operation = "reclaim",
+                            "reclaim progress counter overflowed; stopping maintenance"
+                        );
+                        return;
+                    }
+                    break Err(error);
+                }
             }
         };
 
@@ -457,7 +476,7 @@ async fn maintenance_sweep<S: Backend>(
                             reclaimed_leases = %progress.leases,
                             forfeited_units = %progress.units,
                             completed_batches = progress.batches,
-                            "reclaim sweep failed; completed batches stay committed and remaining expired leases stay stranded until it recovers"
+                            "reclaim sweep failed; confirmed settlements stay committed and remaining expired leases stay stranded until it recovers"
                         );
                     };
                 }
@@ -475,6 +494,25 @@ async fn maintenance_sweep<S: Backend>(
             return;
         }
     }
+}
+
+/// `accounts` plus the crossings `batch` confirms, or `None` past the counter.
+fn count(accounts: u64, batch: &RolloverBatch) -> Option<u64> {
+    u64::try_from(batch.len())
+        .ok()
+        .and_then(|rolled| accounts.checked_add(rolled))
+}
+
+/// Unreachable short of a backend ignoring the batch limit forever, and still
+/// not a place to wrap: a counter that silently restarts would under-report a
+/// boundary that rolled more accounts than it claimed.
+fn stop_on_overflow(accounts: u64, batches: u64) -> std::ops::ControlFlow<()> {
+    tracing::error!(
+        accounts,
+        batches,
+        "budget rollover progress counter overflowed; stopping maintenance"
+    );
+    std::ops::ControlFlow::Break(())
 }
 
 /// Drain the rollover pass for one tick.
@@ -505,23 +543,10 @@ async fn roll_due_periods<S: Backend>(
             .await
         {
             Ok(batch) => {
-                let Some(total) = u64::try_from(batch.len())
-                    .ok()
-                    .and_then(|rolled| accounts.checked_add(rolled))
-                    .zip(batches.checked_add(1))
-                else {
-                    // Unreachable short of a backend ignoring the batch limit
-                    // forever, and still not a place to wrap: a counter that
-                    // silently restarts would under-report a boundary that
-                    // rolled more accounts than it claimed.
-                    tracing::error!(
-                        accounts,
-                        batches,
-                        "budget rollover progress counter overflowed; stopping maintenance"
-                    );
-                    return std::ops::ControlFlow::Break(());
+                let Some(total) = count(accounts, &batch).zip(batches.checked_add(1)) else {
+                    return stop_on_overflow(accounts, batches);
                 };
-                (accounts, batches) = (total.0, total.1);
+                (accounts, batches) = total;
                 // `usize` terms cannot fill a `u128`.
                 deferrals += batch.deferred() as u128;
                 if !batch.is_saturated() {
@@ -533,7 +558,13 @@ async fn roll_due_periods<S: Backend>(
                 // yields; let request handlers run between chunks.
                 tokio::task::yield_now().await;
             }
-            Err(_) => {
+            Err(error) => {
+                // The crossings the failed call committed stand, and no later
+                // pass reports them.
+                let Some(accounts) = count(accounts, &error.committed) else {
+                    return stop_on_overflow(accounts, batches);
+                };
+                deferrals += error.committed.deferred() as u128;
                 let Ok(report) = health.record(maintenance::Operation::Rollover, false) else {
                     tracing::error!(
                         operation = "budget-rollover",
@@ -549,6 +580,7 @@ async fn roll_due_periods<S: Backend>(
                             consecutive_failures = report.failures,
                             rolled_accounts = accounts,
                             completed_batches = batches,
+                            deferred_accounts = %deferrals,
                             "budget rollover failed; accounts past their boundary keep last period's allowance until it recovers"
                         );
                     };
@@ -679,7 +711,27 @@ async fn reclaim<S: Backend>(
     _identity: InstanceIdentity,
     State(state): State<ServerState<S>>,
 ) -> Result<Json<Vec<ReclaimedLease>>, ApiError> {
-    Ok(Json(state.store.reclaim_expired(state.clock.now()).await?))
+    match state.store.reclaim_expired(state.clock.now()).await {
+        Ok(reclaimed) => Ok(Json(reclaimed)),
+        Err(error) => {
+            // The response is the failure; the log is where an operator finds
+            // what the drain had already committed.
+            let forfeited: u128 = error
+                .committed
+                .reclaimed()
+                .iter()
+                .map(|lease| u128::from(lease.forfeited.get()))
+                .sum();
+            tracing::warn!(
+                operation = "reclaim",
+                code = "storage",
+                reclaimed_leases = error.committed.len(),
+                forfeited_units = %forfeited,
+                "requested reclaim failed; confirmed settlements stay committed"
+            );
+            Err(error.source.into())
+        }
+    }
 }
 
 async fn fetch_snapshot<S: Backend>(
