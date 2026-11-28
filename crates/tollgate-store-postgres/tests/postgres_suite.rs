@@ -27,7 +27,7 @@ use tollgate_store::{
     KeyError, KeyRecord, KeySnapshotError, LeaseAllocator, PublishSnapshotError, Revocation,
     RolledAccount, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, UsageSink,
 };
-use tollgate_store_postgres::test_support::wait_patiently;
+use tollgate_store_postgres::test_support::{queue_nothing, wait_patiently};
 use tollgate_store_postgres::{PoolConfig, PostgresStore};
 
 static DB_LOCK: Mutex<()> = Mutex::const_new(());
@@ -10400,6 +10400,25 @@ async fn a_crossed_unnameable_account_does_not_hide_saturation() {
     let rest = bounded_pass(&store, 2).await;
     assert_eq!(crossed(&rest), [AccountId(4)]);
     assert!(!rest.is_saturated());
+}
+
+/// A row the page can take free costs no queue budget: after a full page that
+/// held an unnameable account, the next page crosses what its place left.
+#[tokio::test]
+async fn the_room_an_unnameable_account_leaves_needs_no_queue() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(mut store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    queue_nothing(&mut store);
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 3).await;
+    rename_to_short_id(&pool, AccountId(1)).await;
+
+    let batch = bounded_pass(&store, 2).await;
+
+    assert_eq!(crossed(&batch), [AccountId(2), AccountId(3)]);
+    assert_eq!(batch.deferred(), 0);
 }
 
 /// The accounts to queue for are those a report can name: an older held one that
