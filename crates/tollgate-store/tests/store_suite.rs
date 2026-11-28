@@ -5641,3 +5641,49 @@ async fn overage_in_one_batch_is_bounded_together() {
     assert_eq!(exact.accepted, 2);
     assert!(store.conservation(ACCOUNT).unwrap().holds());
 }
+
+/// A claim no lease could hold is the same over-claim at any size, never a
+/// backend failure to retry (INVARIANTS.md 7).
+#[tokio::test]
+async fn an_over_claim_of_any_size_is_an_invalid_release() {
+    let store = store_with_balance(full_grant_policy(), 1_000).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(500), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    for unspent in [501, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+        assert_eq!(
+            store
+                .release(
+                    lease.lease_id,
+                    lease.fencing_token,
+                    CostUnits(unspent),
+                    t(1)
+                )
+                .await
+                .unwrap_err(),
+            AllocateError::InvalidRelease,
+        );
+        assert_eq!(
+            store
+                .consolidate(
+                    lease.lease_id,
+                    lease.fencing_token,
+                    CostUnits(unspent),
+                    CostUnits(100),
+                    CostUnits::ZERO,
+                    TTL,
+                    t(1),
+                )
+                .await
+                .unwrap_err(),
+            AllocateError::InvalidRelease,
+        );
+    }
+    // Nothing settled: the lease still releases its whole grant.
+    store
+        .release(lease.lease_id, lease.fencing_token, CostUnits(500), t(2))
+        .await
+        .unwrap();
+}

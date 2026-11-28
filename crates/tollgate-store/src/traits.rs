@@ -852,6 +852,9 @@ pub trait StoreHealth: Send + Sync {
 pub enum CreateAccountError {
     /// An account with this id already exists. It is left untouched.
     AlreadyExists,
+    /// The opening balance is outside the backend's unit domain. Nothing is
+    /// created, and the unchanged request can never succeed.
+    UnitsOutOfRange,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -860,6 +863,9 @@ impl std::fmt::Display for CreateAccountError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CreateAccountError::AlreadyExists => f.write_str("account already exists"),
+            CreateAccountError::UnitsOutOfRange => {
+                f.write_str("opening balance is outside the backend's unit domain")
+            }
             CreateAccountError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -999,6 +1005,9 @@ pub enum BudgetError {
     /// No such account. Never a silent no-op: an operator setting a schedule
     /// on a mistyped id has to learn it now rather than at the next boundary.
     UnknownAccount,
+    /// The allowance is outside the backend's unit domain. The schedule is
+    /// unchanged, and the unchanged request can never succeed.
+    UnitsOutOfRange,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -1007,6 +1016,9 @@ impl std::fmt::Display for BudgetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BudgetError::UnknownAccount => f.write_str("no such account"),
+            BudgetError::UnitsOutOfRange => {
+                f.write_str("budget allowance is outside the backend's unit domain")
+            }
             BudgetError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -1103,6 +1115,12 @@ pub enum PublishSnapshotError {
         /// The class the snapshot carried.
         submitted: CapacityClass,
     },
+    /// The submitted generation is outside the backend's generation domain.
+    /// Nothing is published, and the unchanged request can never succeed.
+    GenerationOutOfRange {
+        /// The generation the snapshot carried.
+        submitted: Generation,
+    },
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -1127,6 +1145,11 @@ impl std::fmt::Display for PublishSnapshotError {
                 "snapshot capacity class {} contradicts account capacity class {}",
                 submitted.as_str(),
                 ledger.as_str()
+            ),
+            PublishSnapshotError::GenerationOutOfRange { submitted } => write!(
+                f,
+                "snapshot generation {} is outside the backend's generation domain",
+                submitted.0
             ),
             PublishSnapshotError::Storage(e) => write!(f, "{e}"),
         }

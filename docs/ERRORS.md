@@ -78,12 +78,14 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `invalid-credential-binding` | 422 | the snapshot's `key_id` names a different credential, principal or account than the one being published | no — fix the snapshot |
 | `snapshot-status-mismatch` | 409 | the snapshot's status contradicts the account ledger | no — change status through the status route |
 | `snapshot-capacity-class-mismatch` | 409 | the snapshot's capacity class contradicts the account ledger | no — change it through the capacity-class route |
+| `generation-out-of-range` | 422 | the submitted generation is outside the backend's domain (`i64::MAX` on PostgreSQL); nothing is published | never |
 
 ### Accounts and credentials
 
 | code | status | meaning | retry |
 | --- | --- | --- | --- |
 | `account-exists` | 409 | the account is already created | no — creation already succeeded |
+| `units-out-of-range` | 422 | an opening balance or budget allowance outside the backend's unit domain (`i64::MAX` on PostgreSQL); nothing changes | never |
 | `account-closed` | 409 | the account is `Closed`, which no status or class change leaves | no |
 | `account-not-provisioned` | 403 | a `provisioner` addressed an account an operator created | no — an operator administers it |
 | `operator-hold` | 403 | a `provisioner` tried to activate an account whose current status an operator set | no — only an operator lifts the hold |

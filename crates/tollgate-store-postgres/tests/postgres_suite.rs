@@ -24,8 +24,8 @@ use tollgate_core::{
 use tollgate_store::{
     AccountConfig, AdminAuthority, AdminState, AdminStore, AllocateError, BudgetError,
     Conservation, CreateAccountError, DEFAULT_RECLAIM_BATCH_LIMIT, GrantPolicy, KeyDirectory,
-    KeyError, KeyRecord, LeaseAllocator, PublishSnapshotError, Revocation, RolledAccount,
-    SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, UsageSink,
+    KeyError, KeyRecord, KeySnapshotError, LeaseAllocator, PublishSnapshotError, Revocation,
+    RolledAccount, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, UsageSink,
 };
 use tollgate_store_postgres::test_support::wait_patiently;
 use tollgate_store_postgres::{PoolConfig, PostgresStore};
@@ -9337,4 +9337,164 @@ async fn funding_at_the_unit_ceiling_stays_readable_and_refuses_more() {
         .acquire(ACCOUNT, CostUnits(10), TTL, t(JAN + 4))
         .await
         .unwrap();
+}
+
+/// A claim no lease could hold is the same over-claim at any size, never a
+/// backend failure to retry (INVARIANTS.md 7).
+#[tokio::test]
+async fn an_over_claim_of_any_size_is_an_invalid_release() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 1_000).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(500), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    for unspent in [501, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+        assert_eq!(
+            store
+                .release(
+                    lease.lease_id,
+                    lease.fencing_token,
+                    CostUnits(unspent),
+                    t(1)
+                )
+                .await
+                .unwrap_err(),
+            AllocateError::InvalidRelease,
+        );
+        assert_eq!(
+            store
+                .consolidate(
+                    lease.lease_id,
+                    lease.fencing_token,
+                    CostUnits(unspent),
+                    CostUnits(100),
+                    CostUnits::ZERO,
+                    TTL,
+                    t(1),
+                )
+                .await
+                .unwrap_err(),
+            AllocateError::InvalidRelease,
+        );
+    }
+    // Nothing settled: the lease still releases its whole grant.
+    store
+        .release(lease.lease_id, lease.fencing_token, CostUnits(500), t(2))
+        .await
+        .unwrap();
+}
+
+/// A caller's balance or allowance outside `BIGINT` is refused for good and
+/// writes nothing; `i64::MAX` itself is stored (INVARIANTS.md 7).
+#[tokio::test]
+async fn account_units_outside_bigint_are_a_permanent_refusal() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let account = AccountId(126);
+    let config = |units| AccountConfig {
+        account_id: account,
+        initial_balance: CostUnits(units),
+        status: AccountStatus::Active,
+        capacity_class: CapacityClass::Assured,
+    };
+    let schedule = |units| {
+        Some(BudgetSchedule {
+            allowance: CostUnits(units),
+            period: tollgate_core::Period::UtcCalendarMonth,
+            rollover: tollgate_core::Rollover::None,
+        })
+    };
+    let ceiling = i64::MAX as u64;
+
+    for units in [ceiling + 1, u64::MAX] {
+        assert_eq!(
+            AdminStore::create_account(&*store, config(units))
+                .await
+                .unwrap_err(),
+            CreateAccountError::UnitsOutOfRange,
+        );
+        assert!(
+            AdminStore::account_view(&*store, account)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    AdminStore::create_account(&*store, config(ceiling))
+        .await
+        .unwrap();
+
+    AdminStore::set_budget_schedule(&*store, account, schedule(ceiling))
+        .await
+        .unwrap();
+    let before = AdminStore::account_view(&*store, account).await.unwrap();
+    for units in [ceiling + 1, u64::MAX] {
+        assert_eq!(
+            AdminStore::set_budget_schedule(&*store, account, schedule(units))
+                .await
+                .unwrap_err(),
+            BudgetError::UnitsOutOfRange,
+        );
+        assert_eq!(
+            AdminStore::account_view(&*store, account).await.unwrap(),
+            before
+        );
+    }
+}
+
+/// A submitted generation outside `BIGINT` is refused for good by both
+/// publication routes and publishes nothing; `i64::MAX` itself is stored.
+#[tokio::test]
+async fn a_generation_outside_bigint_is_a_permanent_refusal() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let principal = Principal(126);
+    let ceiling = i64::MAX as u64;
+    for generation in [ceiling + 1, u64::MAX] {
+        let snapshot = || {
+            publishable(Arc::new(account_snapshot(
+                ACCOUNT,
+                generation,
+                AccountStatus::Active,
+            )))
+        };
+        let expected = PublishSnapshotError::GenerationOutOfRange {
+            submitted: Generation(generation),
+        };
+        assert_eq!(
+            AdminStore::publish_snapshot(&*store, principal, snapshot())
+                .await
+                .unwrap_err(),
+            expected,
+        );
+        assert_eq!(
+            store
+                .publish_key_snapshot(ACCOUNT, KeyId(126), snapshot())
+                .await
+                .unwrap_err(),
+            KeySnapshotError::Publish(expected),
+        );
+        assert!(matches!(
+            store.snapshot(principal).await.unwrap(),
+            SnapshotResolution::Unknown
+        ));
+    }
+    publish(
+        &store,
+        principal,
+        account_snapshot(ACCOUNT, ceiling, AccountStatus::Active),
+    )
+    .await;
+    assert_eq!(
+        status_of(&store, principal).await,
+        (AccountStatus::Active, Generation(ceiling))
+    );
 }
