@@ -53,14 +53,14 @@ use tollgate_core::{
 use tollgate_store::wire::{
     API_PREFIX, AccountKeyResponse, AccountKeysResponse, AccountResponse, AcquireRequest,
     AcquireResponse, ConsolidateRequest, ConsolidateResponse, CreateAccountRequest, DepositRequest,
-    IngestRequest, IssueKeyRequest, IssuedKeyResponse, MAX_INGEST_BODY_BYTES,
+    IngestRequest, IngestResponse, IssueKeyRequest, IssuedKeyResponse, MAX_INGEST_BODY_BYTES,
     MAX_SNAPSHOT_BODY_BYTES, PrincipalsResponse, PublishSnapshotRequest, ReleaseRequest,
     RevokeKeyResponse, SetBudgetRequest, SetBudgetResponse, SetCapacityClassRequest,
     SetStatusRequest, SetStatusResponse,
 };
 use tollgate_store::{
     AccountConfig, AdminState, AdminStore, Clock, DEFAULT_KEY_PAGE_LIMIT,
-    DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, IngestReport, KeyDirectory,
+    DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, IngestOutcome, KeyDirectory,
     KeyRecord, KeySource, LeaseAllocator, ReclaimBatch, ReclaimedLease, RolloverBatch,
     SnapshotResolution, SnapshotSource, StoreError, StoreHealth, UsageSink,
 };
@@ -771,7 +771,7 @@ async fn ingest<S: Backend>(
     _identity: InstanceIdentity,
     State(state): State<ServerState<S>>,
     body: Result<ApiJson<IngestRequest>, ApiError>,
-) -> Result<Json<IngestReport>, ApiError> {
+) -> Result<Json<IngestResponse>, ApiError> {
     let ApiJson(request) = body.map_err(|mut error| {
         // Only this route accepts usage batches. The shared JSON rejection
         // describes the byte limit without advice about another route's data.
@@ -783,12 +783,15 @@ async fn ingest<S: Backend>(
         }
         error
     })?;
-    Ok(Json(
-        state
-            .store
-            .ingest(&request.events, state.clock.now())
-            .await?,
-    ))
+    let now = state.clock.now();
+    // A deferral is answered only to a sender that asked for one: to any other,
+    // success means every event was classified.
+    let outcome = if request.defer_held {
+        state.store.ingest_deferring(&request.events, now).await?
+    } else {
+        IngestOutcome::complete(state.store.ingest(&request.events, now).await?)
+    };
+    Ok(Json(outcome.into()))
 }
 
 #[derive(serde::Deserialize)]

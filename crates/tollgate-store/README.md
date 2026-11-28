@@ -8,7 +8,9 @@ Narrow traits separate the data plane from lifecycle authority:
 - `LeaseAllocator` atomically debits an account's balance into fenced,
   TTL-bounded leases, and settles them by release or expiry reclaim.
 - `SnapshotSource` fetches compiled account snapshots and subscribes to pushes.
-- `UsageSink` ingests usage events in idempotent, fencing-checked batches.
+- `UsageSink` ingests usage events in idempotent, fencing-checked batches, all
+  or nothing, or deferring the accounts it cannot reach for a caller that
+  accepts that.
 - `KeySource` serves validated, revisioned pages of active credential digests.
 - `AdminStore` and `KeyDirectory` hold administrative and credential-lifecycle
   authority, which instances do not need.

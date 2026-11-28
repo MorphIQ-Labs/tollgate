@@ -807,6 +807,8 @@ async fn metrics_report_accounting_health_while_running() {
     );
     assert_eq!(accounting["rejected"], 0);
     assert_eq!(accounting["unaccounted"], 0, "all three have an outcome");
+    assert_eq!(accounting["deferred"], 0);
+    assert_eq!(accounting["deferred_accounts"], 0);
     assert!(
         accounting["last_ingest_at"].is_string(),
         "the sink has answered, so there is a time to age from"

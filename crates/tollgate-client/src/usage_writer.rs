@@ -27,8 +27,19 @@
 //! the [`UsageSink`]. Ingest is idempotent on
 //! request id (INVARIANTS.md GL-7), so retrying a whole batch after a backend
 //! error is always safe. A failing backend is retried with backoff forever
-//! while the channel backs up and sheds upstream — memory stays bounded at
-//! one in-flight batch plus the channel.
+//! while the channel backs up and sheds upstream.
+//!
+//! A sink that can record some accounts and not others — PostgreSQL while
+//! another session holds an account's row — defers the others
+//! ([`UsageSink::ingest_deferring`]). The writer holds those events beside the
+//! queue and diverts the account's later ones to them, so one held account
+//! delays no other account's billing. A second ingest call, running beside the
+//! first, retries one held account at a time through [`UsageSink::ingest`],
+//! which waits for the record, once per
+//! [`UsageWriterConfig::retry_backoff`] until it is recorded. Held events stay
+//! unaccounted until then. Once they number `queue_capacity` the writer stops
+//! draining the queue, which fills and sheds as in an outage, so memory stays
+//! bounded at the channel, `queue_capacity` held events and two batches.
 //!
 //! Every ingest is wall-clock bounded by
 //! [`UsageWriterConfig::ingest_timeout`] (INVARIANTS.md GL-18): a sink that
@@ -69,6 +80,10 @@
 //! within `expiry_safety_margin + reclaim_grace`, so a slow drain surfaces
 //! as `rejected` at the sink rather than silent loss.
 
+use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -77,9 +92,9 @@ use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::Instrument as _;
 
-use tollgate_core::{DenyReason, LocalSharding, Locality, UsageEvent};
+use tollgate_core::{AccountId, DenyReason, LocalSharding, Locality, UsageEvent};
 use tollgate_store::Clock;
-use tollgate_store::{MAX_INGEST_BATCH, UsageSink};
+use tollgate_store::{IngestError, IngestReport, MAX_INGEST_BATCH, UsageSink};
 
 /// The usage queue's size and the writer's batching, retry and shutdown
 /// timing.
@@ -94,7 +109,9 @@ pub struct UsageWriterConfig {
     ///
     /// Counted in usage events, one per in-flight or committed-but-unwritten
     /// request. Every reserved permit holds a slot, so it also caps
-    /// concurrent admitted requests. Too small sheds
+    /// concurrent admitted requests. It also bounds, separately, the events
+    /// held for accounts the sink deferred, which leave the queue to wait
+    /// beside it. Too small sheds
     /// (`AccountingBackpressure`, zero charge) during brief sink hiccups or
     /// bursts; too large lets a longer outage pile up unbilled events in
     /// memory and in the shutdown drain. The writer splits it exactly into
@@ -116,7 +133,8 @@ pub struct UsageWriterConfig {
     /// queue when a process dies; too short sends many small batches. Must be
     /// positive.
     pub flush_interval: std::time::Duration,
-    /// Backoff between retries of a failing ingest.
+    /// Backoff between retries of a failing ingest, and between retries of a
+    /// deferred account.
     ///
     /// A failing sink is retried forever at this pace while the queue fills
     /// and sheds upstream. Too short hot-spins against a failing sink; too
@@ -142,8 +160,10 @@ pub struct UsageWriterConfig {
     /// A timed-out call is a failed attempt and is retried; the sink may
     /// still have recorded the batch, which the retry then reports as
     /// `duplicate`. Set it above the sink's slowest legitimate ingest of a
-    /// full batch: too short turns a slow sink into endless retries; too long
-    /// holds the queue behind a hung call.
+    /// full batch, including the time the sink spends waiting before it defers
+    /// an account: too short turns a slow sink into endless retries, and a
+    /// deferral that is never heard; too long holds the queue behind a hung
+    /// call.
     pub ingest_timeout: std::time::Duration,
 }
 
@@ -254,6 +274,10 @@ pub struct WriterCounters {
     last_ingest_ms: AtomicI64,
     /// Charges the writer has given an outcome. Written only by the task.
     settled: AtomicU64,
+    /// Events held for deferred accounts, and how many accounts. Written only
+    /// by the task.
+    deferred: AtomicU64,
+    deferred_accounts: AtomicU64,
     /// Each lane's count of charges that entered it (GL-137). Set once when the
     /// writer spawns; a counter set nobody attached reads as holding nothing.
     lanes: OnceLock<Arc<[LaneStats]>>,
@@ -277,6 +301,8 @@ impl WriterCounters {
             unresolved: AtomicU64::new(0),
             last_ingest_ms: AtomicI64::new(i64::MIN),
             settled: AtomicU64::new(0),
+            deferred: AtomicU64::new(0),
+            deferred_accounts: AtomicU64::new(0),
             lanes: OnceLock::new(),
             shed: Contended::zero(),
         }
@@ -391,6 +417,8 @@ impl WriterCounters {
         WriterHealth {
             stats: self.stats(),
             unaccounted: self.unaccounted(),
+            deferred: self.deferred.load(Ordering::Relaxed),
+            deferred_accounts: self.deferred_accounts.load(Ordering::Relaxed),
             shed: self.shed.get(),
             queue_depth,
             queue_capacity,
@@ -408,20 +436,26 @@ impl Default for WriterCounters {
 /// A reading of the writer's accounting health, safe to serialise.
 ///
 /// Note what `lost` does *not* tell you at runtime: the steady-state path
-/// retries an *unavailable* sink forever, so an outage declares nothing lost
-/// until the final flush gives up. A healthy-but-cut-off process reports
+/// retries an *unavailable* sink, and a deferred account, forever, so neither
+/// declares anything lost until the final flush gives up. A healthy-but-cut-off process reports
 /// `lost == 0` for its whole life. The one steady-state loss is a batch the
 /// sink *refuses* (a permanent error, such as an accounting overflow): it is
 /// counted in `lost` and dropped at once, because replaying it would earn the
 /// same refusal forever and block every event behind it. The leading indicators are [`WriterHealth::ingest_age`], a
-/// `queue_depth` approaching `queue_capacity`, and `stats.rejected` — which the
-/// sink has already refused, and which is bounded billing loss.
+/// `queue_depth` approaching `queue_capacity`, `deferred` events that do not
+/// drain, and `stats.rejected` — which the sink has already refused, and which
+/// is bounded billing loss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriterHealth {
     /// The same accounting and coverage diagnostics a clean shutdown returns, read live.
     pub stats: WriterStats,
     /// Charges in the queue with no billing outcome yet.
     pub unaccounted: u64,
+    /// Of `unaccounted`, the events held beside the queue for accounts the sink
+    /// deferred. They hold no queue slot.
+    pub deferred: u64,
+    /// The accounts those events belong to.
+    pub deferred_accounts: u64,
     /// Requests refused for want of queue capacity (INVARIANTS.md GL-8).
     pub shed: u64,
     /// Slots currently held by queued events and outstanding permits.
@@ -659,7 +693,7 @@ pub struct WriterStats {
     pub rejected: u64,
     /// Events that will never reach the ledger: batches the sink refused
     /// with a non-retryable error, and events the final flush could not
-    /// deliver before its deadline. Any nonzero value is committed charges
+    /// deliver before its deadline, a deferred account's among them. Any nonzero value is committed charges
     /// that went unbilled. A healthy but unreachable sink leaves this at zero
     /// until shutdown, so alert on [`WriterHealth::ingest_age`] instead.
     pub lost: u64,
@@ -937,10 +971,10 @@ struct Writer {
 }
 
 impl Writer {
-    /// Every event in `batch` now has a billing outcome, so it no longer
-    /// counts against what a dying writer would be holding.
-    fn account_for(&self, batch: &[UsageEvent]) {
-        self.counters.settled(batch.len() as u64);
+    /// `events` events now have a billing outcome, so they no longer count
+    /// against what a dying writer would be holding.
+    fn account_for(&self, events: usize) {
+        self.counters.settled(events as u64);
     }
 }
 
@@ -959,6 +993,8 @@ enum Collected {
     /// again: every handle is gone, or the lanes were closed and every permit
     /// has resolved.
     Empty { disconnected: bool },
+    /// The held events are at their bound, so the lanes are left to fill.
+    Blocked,
 }
 
 impl Lanes {
@@ -977,9 +1013,15 @@ impl Lanes {
     }
 
     /// Move whatever the lanes hold into `batch`, up to `max_batch`, without
-    /// waiting. A lane's doorbell flag is cleared *before* the lane is read, so
-    /// a send that lands after the read rings again rather than waiting a tick.
-    fn collect(&mut self, batch: &mut Vec<UsageEvent>, max_batch: usize) -> Collected {
+    /// waiting. An event of a deferred account joins the held ones instead. A
+    /// lane's doorbell flag is cleared *before* the lane is read, so a send
+    /// that lands after the read rings again rather than waiting a tick.
+    fn collect(
+        &mut self,
+        held: &mut Held,
+        batch: &mut Vec<UsageEvent>,
+        max_batch: usize,
+    ) -> Collected {
         let mut disconnected = true;
         for (index, rx) in self.rx.iter_mut().enumerate() {
             self.queue.stats[index].rung.store(false, Ordering::Release);
@@ -987,8 +1029,15 @@ impl Lanes {
                 if batch.len() >= max_batch {
                     return Collected::Full;
                 }
+                if held.blocks() {
+                    return Collected::Blocked;
+                }
                 match rx.try_recv() {
-                    Ok(event) => batch.push(event),
+                    Ok(event) => {
+                        if let Some(event) = held.divert(event) {
+                            batch.push(event);
+                        }
+                    }
                     Err(TryRecvError::Empty) => {
                         disconnected = false;
                         break;
@@ -1005,12 +1054,13 @@ async fn run(writer: Writer, mut lanes: Lanes, mut shutdown: watch::Receiver<boo
     let config = writer.config;
     let max_batch = config.max_batch;
     let mut batch: Vec<UsageEvent> = Vec::with_capacity(max_batch);
+    let mut held = Held::new(config.queue_capacity, Arc::clone(&writer.counters));
 
     loop {
         // Level check at every loop boundary: a shutdown observed anywhere
         // below (including inside the retry backoff) lands here.
         if *shutdown.borrow() {
-            return final_flush(&writer, &mut lanes, &mut batch).await;
+            return final_flush(&writer, &mut lanes, &mut held, &mut batch).await;
         }
 
         // The writer never parks on a lane's receiver, so a send finds no
@@ -1030,25 +1080,28 @@ async fn run(writer: Writer, mut lanes: Lanes, mut shutdown: watch::Receiver<boo
                     }
                     continue;
                 }
+                never = held.drive(&writer) => match never {},
             };
             let disconnected = loop {
-                match lanes.collect(&mut batch, max_batch) {
+                match lanes.collect(&mut held, &mut batch, max_batch) {
                     Collected::Full => {
                         // Retry until delivered or shutdown interrupts; either
                         // way the loop-top level check decides what happens next.
-                        flush_retrying(&writer, &mut lanes, &mut batch, &mut shutdown).await;
+                        flush_retrying(&writer, &mut lanes, &mut held, &mut batch, &mut shutdown)
+                            .await;
                         if *shutdown.borrow() || shutdown.has_changed().is_err() {
                             break false;
                         }
                     }
                     Collected::Empty { disconnected } => break disconnected,
+                    Collected::Blocked => break false,
                 }
             };
             if *shutdown.borrow() || shutdown.has_changed().is_err() {
                 break true;
             }
             if due && !batch.is_empty() {
-                flush_retrying(&writer, &mut lanes, &mut batch, &mut shutdown).await;
+                flush_retrying(&writer, &mut lanes, &mut held, &mut batch, &mut shutdown).await;
             }
             // Every handle is gone: nothing can arrive, so stop as the channel's
             // close used to (the recorder's lanes ring as they drop).
@@ -1060,13 +1113,14 @@ async fn run(writer: Writer, mut lanes: Lanes, mut shutdown: watch::Receiver<boo
             }
         };
         if stop {
-            return final_flush(&writer, &mut lanes, &mut batch).await;
+            return final_flush(&writer, &mut lanes, &mut held, &mut batch).await;
         }
     }
 }
 
-/// Ingest `batch`, retrying with backoff until it is delivered (batch
-/// cleared) or shutdown is observed (batch left intact for the final flush).
+/// Ingest `batch`, retrying with backoff until the sink answers (batch
+/// cleared, anything it deferred moved to `held`) or shutdown is observed
+/// (batch left intact for the final flush). Held accounts are retried meanwhile.
 ///
 /// A call already in flight when shutdown arrives is finished rather than
 /// dropped: the sink may have committed it, and discarding its answer would
@@ -1075,6 +1129,7 @@ async fn run(writer: Writer, mut lanes: Lanes, mut shutdown: watch::Receiver<boo
 async fn flush_retrying(
     writer: &Writer,
     lanes: &mut Lanes,
+    held: &mut Held,
     batch: &mut Vec<UsageEvent>,
     shutdown: &mut watch::Receiver<bool>,
 ) {
@@ -1098,26 +1153,26 @@ async fn flush_retrying(
         // the last time the sink answered, so the health reading and the
         // ledger agree about when this batch happened.
         let now = clock.now();
-        let outcome = {
-            let ingest =
-                tokio::time::timeout(config.ingest_timeout, ingest_checked(&**sink, batch, now));
+        let outcome = alongside(writer, held, async {
+            let ingest = tokio::time::timeout(config.ingest_timeout, deliver(&**sink, batch, now));
             tokio::pin!(ingest);
             tokio::select! {
-                outcome = &mut ingest => outcome,
+                outcome = &mut ingest => Some(outcome),
                 _ = shutdown.changed() => {
                     // New reservations are refused from the signal, not from
                     // the end of this call.
                     lanes.close();
                     let deadline = writer.deadline.begin(config.shutdown_drain_deadline);
-                    match tokio::time::timeout_at(deadline, ingest).await {
-                        Ok(outcome) => outcome,
-                        Err(_) => return,
-                    }
+                    tokio::time::timeout_at(deadline, ingest).await.ok()
                 }
             }
+        })
+        .await;
+        let Some(outcome) = outcome else {
+            return;
         };
         match outcome {
-            Ok(Ok(report)) => {
+            Ok(Ok(delivered)) => {
                 if let Some((began, attempts)) = outage {
                     tracing::info!(
                         attempts,
@@ -1125,9 +1180,9 @@ async fn flush_retrying(
                         "usage sink recovered"
                     );
                 }
-                counters.record_ingest(&report, now);
-                writer.account_for(batch);
-                batch.clear();
+                counters.record_ingest(&delivered.report, now);
+                writer.account_for(delivered.classified);
+                held.defer(writer, batch);
                 return;
             }
             // A refusal is a fact about this batch, not about the sink's
@@ -1149,7 +1204,7 @@ async fn flush_retrying(
                     "usage sink refused this batch and will refuse it again; \
                      counted lost so later events are not blocked behind it"
                 );
-                writer.account_for(batch);
+                writer.account_for(batch.len());
                 batch.clear();
                 return;
             }
@@ -1179,10 +1234,13 @@ async fn flush_retrying(
                 // A signal observed during the call has been consumed, so a
                 // stopping writer must not sit out the backoff waiting for it.
                 if !(*shutdown.borrow() || shutdown.has_changed().is_err()) {
-                    tokio::select! {
-                        _ = tokio::time::sleep(config.retry_backoff) => {}
-                        _ = shutdown.changed() => {}
-                    }
+                    alongside(writer, held, async {
+                        tokio::select! {
+                            _ = tokio::time::sleep(config.retry_backoff) => {}
+                            _ = shutdown.changed() => {}
+                        }
+                    })
+                    .await;
                 }
                 // Level check covers every wake-up path: backoff elapsed,
                 // signal received, or sender dropped.
@@ -1208,27 +1266,33 @@ async fn flush_retrying(
 /// delivery attempts. Whatever cannot be delivered is *reported* lost;
 /// permits still outstanding at the deadline are *reported* unresolved. A
 /// deadline expiry can therefore never look like a clean flush, and the
-/// drain can never block past its bound.
+/// drain can never block past its bound. Held accounts are retried alongside,
+/// and until the deadline once the lanes are drained; each is given the same
+/// bounded number of failed attempts before its events are reported lost.
 async fn final_flush(
     writer: &Writer,
     lanes: &mut Lanes,
+    held: &mut Held,
     batch: &mut Vec<UsageEvent>,
 ) -> WriterStats {
     let config = &writer.config;
     let max_batch = config.max_batch;
     lanes.close();
+    held.begin_drain();
     let deadline = writer.deadline.within(config.shutdown_drain_deadline);
     let mut expired = false;
     loop {
         let drained = loop {
-            match lanes.collect(batch, max_batch) {
-                Collected::Full => flush_bounded(writer, batch, deadline).await,
+            match lanes.collect(held, batch, max_batch) {
+                Collected::Full => flush_bounded(writer, held, batch, deadline).await,
                 Collected::Empty { disconnected } => break disconnected,
+                // A draining writer takes everything the lanes hold.
+                Collected::Blocked => break false,
             }
         };
         if drained || expired {
             if !batch.is_empty() {
-                flush_bounded(writer, batch, deadline).await;
+                flush_bounded(writer, held, batch, deadline).await;
             }
             // A final sweep after the deadline has already collected anything
             // that was queued, so what remains outstanding is permits.
@@ -1237,24 +1301,32 @@ async fn final_flush(
                     .counters
                     .set_unresolved(outstanding_permits(&lanes.weak));
             }
+            // Expiry is reported below, by what is still held.
+            tokio::time::timeout_at(deadline, held.finish(writer))
+                .await
+                .ok();
+            held.abandon(writer);
             return writer.counters.stats();
         }
         // Each wake is a resolved permit, a dropped lane, or the deadline; the
         // finite permit set bounds the loop. One more sweep follows an expiry.
-        if tokio::time::timeout_at(deadline, lanes.queue.doorbell.notified())
-            .await
-            .is_err()
-        {
+        let resolved = tokio::time::timeout_at(deadline, lanes.queue.doorbell.notified());
+        if alongside(writer, held, resolved).await.is_err() {
             expired = true;
         }
     }
 }
 
+/// Attempts the final flush gives a batch, and a deferred account, before it
+/// counts their events lost.
+const FINAL_FLUSH_ATTEMPTS: u32 = 3;
+
 /// Ingest `batch` with a bounded number of attempts, none of which may run
-/// past the drain `deadline`; an undeliverable batch is counted lost. The
-/// batch is cleared either way.
+/// past the drain `deadline`; an undeliverable batch is counted lost, and
+/// whatever the sink deferred moves to `held`. The batch is cleared either way.
 async fn flush_bounded(
     writer: &Writer,
+    held: &mut Held,
     batch: &mut Vec<UsageEvent>,
     deadline: tokio::time::Instant,
 ) {
@@ -1265,18 +1337,18 @@ async fn flush_bounded(
         counters,
         ..
     } = writer;
-    const FINAL_FLUSH_ATTEMPTS: u32 = 3;
-    let mut delivered = false;
+    let mut classified = None;
     for attempt in 1..=FINAL_FLUSH_ATTEMPTS {
         // Two bounds, whichever is sooner: one call may not exceed the ingest
         // timeout, and the drain as a whole may not exceed its deadline. A
         // timed-out call is a failed attempt — never a silent success.
         let attempt_deadline = deadline.min(tokio::time::Instant::now() + config.ingest_timeout);
         let now = clock.now();
-        match tokio::time::timeout_at(attempt_deadline, ingest_checked(&**sink, batch, now)).await {
-            Ok(Ok(report)) => {
-                counters.record_ingest(&report, now);
-                delivered = true;
+        let attempted = tokio::time::timeout_at(attempt_deadline, deliver(&**sink, batch, now));
+        match alongside(writer, held, attempted).await {
+            Ok(Ok(delivered)) => {
+                counters.record_ingest(&delivered.report, now);
+                classified = Some(delivered.classified);
                 break;
             }
             Ok(Err(_)) if attempt < FINAL_FLUSH_ATTEMPTS => {
@@ -1294,10 +1366,10 @@ async fn flush_bounded(
                 // against a lease the allocator has re-granted, and are
                 // refused. Bounding by attempt *count* alone is not a bound
                 // (GL-18).
-                tokio::time::sleep_until(
+                let backoff = tokio::time::sleep_until(
                     deadline.min(tokio::time::Instant::now() + config.retry_backoff),
-                )
-                .await;
+                );
+                alongside(writer, held, backoff).await;
                 if tokio::time::Instant::now() >= deadline {
                     break;
                 }
@@ -1308,24 +1380,326 @@ async fn flush_bounded(
             Ok(Err(_)) => {}
         }
     }
-    if !delivered {
+    // Delivered or lost, every event is reported or held for a later report.
+    if let Some(classified) = classified {
+        writer.account_for(classified);
+        held.defer(writer, batch);
+    } else {
         counters.record_lost(batch.len() as u64);
+        writer.account_for(batch.len());
+        batch.clear();
     }
-    // Delivered or lost, the batch has been reported either way.
-    writer.account_for(batch);
-    batch.clear();
 }
 
+/// What a fresh batch's ingest classified.
+struct Delivered {
+    report: IngestReport,
+    /// How many events left the batch with an outcome.
+    classified: usize,
+}
+
+/// Offer `batch` to the sink, accepting a deferral. On success only the
+/// deferred events remain in `batch`; otherwise it is unchanged, as it is if
+/// this future is dropped.
+async fn deliver(
+    sink: &dyn UsageSink,
+    batch: &mut Vec<UsageEvent>,
+    now: Timestamp,
+) -> Result<Delivered, IngestError> {
+    let outcome = sink.ingest_deferring(batch, now).await?;
+    let submitted = batch.len();
+    let report = outcome.settle(batch).map_err(IngestError::Unavailable)?;
+    Ok(Delivered {
+        report,
+        classified: submitted - batch.len(),
+    })
+}
+
+/// Offer `events` to the sink all or nothing, so that it waits for a held
+/// record rather than deferring it again.
 async fn ingest_checked(
     sink: &dyn UsageSink,
     events: &[UsageEvent],
     now: Timestamp,
-) -> Result<tollgate_store::IngestReport, tollgate_store::IngestError> {
+) -> Result<IngestReport, IngestError> {
     let report = sink.ingest(events, now).await?;
     report
         .validate(events.len())
-        .map_err(tollgate_store::IngestError::Unavailable)?;
+        .map_err(IngestError::Unavailable)?;
     Ok(report)
+}
+
+/// Run `work`, retrying held accounts while it is pending.
+async fn alongside<T>(writer: &Writer, held: &mut Held, work: impl Future<Output = T>) -> T {
+    tokio::select! {
+        output = work => output,
+        never = held.drive(writer) => match never {},
+    }
+}
+
+/// The events of deferred accounts, held beside the queue until the sink
+/// records them, and the one retry in flight for them.
+///
+/// Each event is still unaccounted: it leaves this structure only recorded or
+/// counted lost. An account is retried alone, through [`UsageSink::ingest`],
+/// so the sink waits for its record and no other account's events wait with it.
+struct Held {
+    backlogs: BTreeMap<AccountId, Backlog>,
+    /// Events across every backlog.
+    events: usize,
+    /// How many may be held before the lanes are left to fill. A batch already
+    /// with the sink can add its own events beyond it.
+    limit: usize,
+    /// Set by the final flush: nothing blocks, and failed attempts are counted.
+    draining: bool,
+    /// The bound has been reported and has not been left since.
+    reported_full: bool,
+    retry: Option<Retry>,
+    /// Where the held counts are published, on every change.
+    counters: Arc<WriterCounters>,
+}
+
+struct Backlog {
+    /// Oldest first.
+    events: VecDeque<UsageEvent>,
+    /// When the account is next retried. The account due longest goes first,
+    /// so one that keeps failing cannot keep the others waiting.
+    due: tokio::time::Instant,
+    since: tokio::time::Instant,
+    /// Consecutive failed attempts since the drain began.
+    failed: u32,
+}
+
+type RetryCall = Pin<
+    Box<
+        dyn Future<Output = Result<Result<IngestReport, IngestError>, tokio::time::error::Elapsed>>
+            + Send,
+    >,
+>;
+
+/// One account's retry. It is kept here, not in a caller's future, so that it
+/// is finished rather than dropped when the writer moves on to something else,
+/// shutdown included (INVARIANTS.md 18).
+struct Retry {
+    account: AccountId,
+    /// How many of the backlog's oldest events the call carries.
+    events: usize,
+    now: Timestamp,
+    call: RetryCall,
+}
+
+impl Held {
+    fn new(limit: usize, counters: Arc<WriterCounters>) -> Held {
+        Held {
+            backlogs: BTreeMap::new(),
+            events: 0,
+            limit,
+            draining: false,
+            reported_full: false,
+            retry: None,
+            counters,
+        }
+    }
+
+    /// Whether the lanes must be left alone for now.
+    fn blocks(&mut self) -> bool {
+        let full = !self.draining && self.events >= self.limit;
+        if full && !self.reported_full {
+            self.reported_full = true;
+            tracing::warn!(
+                deferred = self.events,
+                limit = self.limit,
+                "deferred usage is at its bound; the queue is left to fill until \
+                 a held account is recorded"
+            );
+        }
+        full
+    }
+
+    /// Keep `event` if its account is held, so that it cannot overtake the ones
+    /// waiting; otherwise hand it back.
+    fn divert(&mut self, event: UsageEvent) -> Option<UsageEvent> {
+        let Some(backlog) = self.backlogs.get_mut(&event.account_id) else {
+            return Some(event);
+        };
+        backlog.events.push_back(event);
+        self.events += 1;
+        self.publish();
+        None
+    }
+
+    /// Take everything left in `batch`, which the sink deferred. An account
+    /// held from now is retried after one backoff.
+    fn defer(&mut self, writer: &Writer, batch: &mut Vec<UsageEvent>) {
+        let now = tokio::time::Instant::now();
+        for event in batch.drain(..) {
+            let backlog = self.backlogs.entry(event.account_id).or_insert_with(|| {
+                tracing::warn!(
+                    account = %event.account_id,
+                    "usage sink deferred an account; holding its events and retrying them \
+                     apart from other accounts"
+                );
+                Backlog {
+                    events: VecDeque::new(),
+                    due: now + writer.config.retry_backoff,
+                    since: now,
+                    failed: 0,
+                }
+            });
+            backlog.events.push_back(event);
+            self.events += 1;
+        }
+        self.publish();
+    }
+
+    /// Retry held accounts, never returning. Dropping the future loses nothing:
+    /// a call in flight stays in `self`.
+    async fn drive(&mut self, writer: &Writer) -> Infallible {
+        self.finish(writer).await;
+        std::future::pending().await
+    }
+
+    /// Retry held accounts until none is left.
+    async fn finish(&mut self, writer: &Writer) {
+        while !self.backlogs.is_empty() {
+            self.step(writer).await;
+        }
+    }
+
+    /// Finish the retry in flight, first starting one for the account that has
+    /// been due longest if there is none.
+    async fn step(&mut self, writer: &Writer) {
+        if self.retry.is_none() {
+            let (&account, backlog) = self
+                .backlogs
+                .iter()
+                .min_by_key(|(_, backlog)| backlog.due)
+                .expect("a step is taken only while an account is held");
+            tokio::time::sleep_until(backlog.due).await;
+            let events: Vec<UsageEvent> = backlog
+                .events
+                .iter()
+                .take(writer.config.max_batch)
+                .copied()
+                .collect();
+            let sink = Arc::clone(&writer.sink);
+            let timeout = writer.config.ingest_timeout;
+            let now = writer.clock.now();
+            self.retry = Some(Retry {
+                account,
+                events: events.len(),
+                now,
+                call: Box::pin(async move {
+                    tokio::time::timeout(timeout, ingest_checked(&*sink, &events, now)).await
+                }),
+            });
+        }
+        let retry = self.retry.as_mut().expect("started above");
+        let outcome = retry.call.as_mut().await;
+        let retry = self.retry.take().expect("it just answered");
+        self.answered(writer, &retry, outcome);
+    }
+
+    fn answered(
+        &mut self,
+        writer: &Writer,
+        retry: &Retry,
+        outcome: Result<Result<IngestReport, IngestError>, tokio::time::error::Elapsed>,
+    ) {
+        let account = retry.account;
+        match outcome {
+            Ok(Ok(report)) => {
+                writer.counters.record_ingest(&report, retry.now);
+                self.resolve(writer, account, retry.events);
+            }
+            // Final for these events, as for a fresh batch.
+            Ok(Err(error)) if !error.is_retryable() => {
+                writer.counters.record_lost(retry.events as u64);
+                tracing::error!(
+                    %account,
+                    events = retry.events,
+                    refused = %error,
+                    "usage sink refused a deferred account's events and will refuse \
+                     them again; counted lost"
+                );
+                self.resolve(writer, account, retry.events);
+            }
+            outcome => {
+                let backlog = self
+                    .backlogs
+                    .get_mut(&account)
+                    .expect("a retried account stays held until it answers");
+                tracing::debug!(
+                    %account,
+                    timed_out = outcome.is_err(),
+                    "deferred account still not recorded"
+                );
+                if self.draining {
+                    backlog.failed += 1;
+                    if backlog.failed == FINAL_FLUSH_ATTEMPTS {
+                        let events = backlog.events.len();
+                        writer.counters.record_lost(events as u64);
+                        self.resolve(writer, account, events);
+                        return;
+                    }
+                }
+                backlog.due = tokio::time::Instant::now() + writer.config.retry_backoff;
+            }
+        }
+    }
+
+    /// The oldest `events` of `account`'s backlog now have an outcome. What
+    /// remains is due at once, behind any account that has waited longer.
+    fn resolve(&mut self, writer: &Writer, account: AccountId, events: usize) {
+        let backlog = self
+            .backlogs
+            .get_mut(&account)
+            .expect("a retried account stays held until it answers");
+        backlog.events.drain(..events);
+        backlog.failed = 0;
+        backlog.due = tokio::time::Instant::now();
+        if backlog.events.is_empty() {
+            tracing::info!(
+                %account,
+                held_ms = backlog.since.elapsed().as_millis(),
+                "deferred account has no events left held"
+            );
+            self.backlogs.remove(&account);
+        }
+        self.events -= events;
+        self.reported_full &= self.events >= self.limit;
+        self.publish();
+        writer.account_for(events);
+    }
+
+    /// The final flush has begun: every account is due, and failures count.
+    fn begin_drain(&mut self) {
+        self.draining = true;
+        let now = tokio::time::Instant::now();
+        for backlog in self.backlogs.values_mut() {
+            backlog.due = now;
+        }
+    }
+
+    /// The drain is over. Whatever is still held will never be recorded by this
+    /// writer, including a retry still in flight.
+    fn abandon(&mut self, writer: &Writer) {
+        self.retry = None;
+        writer.counters.record_lost(self.events as u64);
+        writer.account_for(self.events);
+        self.backlogs.clear();
+        self.events = 0;
+        self.publish();
+    }
+
+    fn publish(&self) {
+        self.counters
+            .deferred
+            .store(self.events as u64, Ordering::Relaxed);
+        self.counters
+            .deferred_accounts
+            .store(self.backlogs.len() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Slots still held at the drain deadline. The upgrade succeeds exactly

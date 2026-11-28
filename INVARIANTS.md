@@ -616,6 +616,30 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    events change either ledger, and their grouped lease/account effects stay
    in the same atomic transaction.
 
+   A success of `UsageSink::ingest` classifies the whole batch. Only
+   `UsageSink::ingest_deferring`, which a caller invokes to accept it, may
+   leave events out: it defers whole accounts, records nothing for them and
+   claims none of their request ids, and classifies every other event exactly
+   once. A deferred event cannot be mistaken for a classified one. The answer,
+   `IngestOutcome`, gives out its report only through `settle`, which removes
+   the classified events from the caller's batch and leaves the deferred ones in
+   it, and which removes nothing from a batch the answer does not describe. Over
+   HTTP a deferral is requested by `defer_held`; a request without it is served
+   by `ingest`, so no client that did not ask can read a success that left
+   events out, and a server that predates the field ignores it and defers
+   nothing. A sink that implements `ingest` alone defers nothing.
+   Witnesses: `settling_a_complete_answer_removes_every_event`,
+   `settling_leaves_exactly_the_deferred_events_in_order`,
+   `an_answer_that_does_not_describe_the_batch_removes_nothing`,
+   `a_sink_without_deferral_answers_a_deferring_caller_completely`,
+   `deferral_is_requested_only_by_naming_it`,
+   `an_acknowledgement_without_deferral_is_the_report_alone`,
+   `a_maximal_deferring_acknowledgement_fits_its_declared_limit`,
+   `deferral_is_answered_only_to_a_caller_that_asks_for_it`,
+   `a_deferring_caller_is_answered_completely_by_an_earlier_server`, and
+   `a_deferring_ingest_with_nothing_held_records_what_ingest_records` (both
+   store suites).
+
    A duplicate is recognized before its payload is examined. A new event
    outside the backend's unit domain is rejected individually and does not
    claim its request ID. Memory retains its full `u64` domain; PostgreSQL's
@@ -677,7 +701,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    grows by exactly the accepted units
    (`Tollgate.IdempotentIngest.billed_grows_by_accepted`); and a failed batch
    changes nothing (`Tollgate.IdempotentIngest.failed_batch_changes_nothing`).
-   It assumes the batch applies atomically, as stated above.
+   It assumes the batch applies atomically, as stated above. Deferral is outside
+   the model: it chooses which events form the batch that is applied, and the
+   statements hold for that batch.
 
    *Tests:* `usage_replay_is_idempotent`,
    `mixed_usage_batch_preserves_partial_acceptance`,
@@ -690,7 +716,18 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
 
 8. **Accounting backpressure sheds.** When the usage queue is full, new work is
    refused with zero units charged. Usage events are never silently dropped
-   and enqueue never blocks unboundedly. The queue is partitioned into lanes
+   and enqueue never blocks unboundedly. Events of an account the sink deferred
+   (7) leave the queue and are held beside it, still unaccounted, and the
+   account's later events join them instead of being offered with other
+   accounts'. Held events are bounded: once they number `queue_capacity` the
+   writer stops draining, so the queue fills and sheds as in an outage, and
+   memory is at most the queue, `queue_capacity` held events and two batches.
+   The bound is exceeded only by what a batch already with the sink adds to it,
+   fewer than `max_batch`. Until it is reached, a held account delays no other
+   account's billing. Held events are counted by `WriterHealth::deferred` and
+   `deferred_accounts`, and the shutdown drain, which takes the whole queue
+   whatever is held, retries them (18) and counts in `lost` what it cannot
+   record. The queue is partitioned into lanes
    by request locality, and "full" means every lane is full: a request whose
    own lane is full takes a slot in another before it sheds, so the shed
    point is exactly the configured `queue_capacity` (GL-137). Shutdown closes
@@ -748,7 +785,16 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    `the_drain_delivers_every_lane_and_reports_every_lanes_permits`,
    `a_resolving_permit_in_any_lane_completes_the_drain`,
    `a_failing_sink_does_not_advance_the_last_ingest_time`,
-   `rejected_events_are_visible_while_running`, and
+   `rejected_events_are_visible_while_running`,
+   `a_held_account_delays_no_other_accounts_billing`,
+   `held_events_at_their_bound_leave_the_queue_to_fill_and_shed`,
+   `the_drain_accounts_for_a_queue_behind_a_full_hold`,
+   `the_final_flush_holds_what_the_sink_defers_until_it_is_free`,
+   `held_events_stay_unaccounted_if_the_writer_is_aborted`,
+   `a_refused_retry_is_counted_lost_and_the_account_released`,
+   `an_acknowledgement_that_does_not_describe_the_batch_is_retried`,
+   `deferred_accounts_and_the_held_bound_are_reported_once_per_episode`,
+   `a_refused_deferred_account_is_reported_as_an_error`, and
    `metrics_report_accounting_health_while_running`.
 
 9. **A crashed holder can never over-spend.** A lease its holder never
@@ -1444,7 +1490,7 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     `a_reclaim_batch_names_the_accounts_it_deferred` and
     `a_tick_names_the_accounts_whose_expired_leases_it_left`.
 
-    Ingest is all or nothing, so a held row refuses its whole batch as
+    `ingest` is all or nothing, so a held row refuses its whole batch as
     `IngestError::Unavailable`: nothing is recorded, the replay is exact (7),
     and the refusal and a warning name the batch's accounts held at that moment.
     No single wait of an ingest transaction exceeds two seconds, whether for a
@@ -1452,17 +1498,61 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     an uncommitted event with the same request id, and each of its two
     row-locking selections has two seconds for all of its waiting together. The
     refusal releases every lock the batch held, so other work on its other
-    accounts proceeds. Events that share a batch with a held account are not
-    recorded until that row is free: the usage writer retries the same batch.
-    Witnesses (PostgreSQL):
+    accounts proceeds. Witnesses (PostgreSQL):
     `ingest_gives_up_on_a_held_account_and_records_nothing`,
     `ingest_gives_up_on_a_held_lease_row`,
     `ingest_gives_up_on_rows_its_inserts_wait_for`,
     `ingest_queues_for_an_account_that_other_work_holds`,
     `an_ingest_that_loses_its_session_is_not_reported_as_a_held_row`,
     `a_tightened_timeout_never_loosens_a_configured_one` and
-    `bounded_waits_end_before_the_work_that_follows_them`. `MemoryStore` has no
-    row another session can hold and defers nothing.
+    `bounded_waits_end_before_the_work_that_follows_them`.
+
+    `ingest_deferring` first waits exactly as `ingest` does, so contention that
+    clears within the bound defers nothing. When a wait runs out it records the
+    batch in a second transaction that waits for no lease or account row: an
+    account is deferred when its account row, a lease the batch names for it, or
+    a credential or activity row its events name for it cannot be locked at
+    once. Every other account's events are recorded, and the server warns with
+    the deferred accounts. What skipping rows cannot avoid, an insert behind an
+    uncommitted event with the same request id or a table lock, still fails the
+    call, with nothing recorded. `MemoryStore` has no row another session can
+    hold and defers nothing. Witnesses (PostgreSQL):
+    `a_deferring_ingest_records_the_free_accounts_and_defers_a_held_one`,
+    `a_deferring_ingest_defers_the_account_of_a_held_lease`,
+    `a_deferring_ingest_defers_the_account_of_a_held_credential`,
+    `a_deferring_ingest_keeps_a_credential_never_yet_active`,
+    `a_deferring_ingest_queues_for_an_account_that_other_work_holds` and
+    `a_deferring_ingest_fails_for_what_deferral_cannot_answer`.
+
+    *Progress:* the usage writer retries each held account alone, through
+    `ingest`, which queues for its rows, in a call that runs beside its fresh
+    batches and its shutdown drain. A retry that fails or exceeds
+    `ingest_timeout` is repeated after `retry_backoff`; the account due longest
+    goes first, so an account that stays held delays another's turn by at most
+    one call per held account. An account is therefore recorded provided its
+    rows can be locked within the sink's wait when its turn comes, and once
+    recorded its remaining events follow without a backoff. A retry the sink
+    refuses is counted lost, as a refused batch is. A retry in flight when
+    shutdown is signalled is finished, not resent. The drain makes every held
+    account due, gives each three consecutive failed attempts, and counts in
+    `lost` what is still held at its deadline. `ingest_timeout`, and the HTTP
+    client's request timeout, must exceed the time the sink spends waiting
+    before it defers, up to two waits of two seconds on PostgreSQL; a writer
+    that gives up first retries the whole batch and never hears the deferral.
+    Witnesses:
+    `the_usage_writer_bills_free_accounts_while_a_row_is_held_and_the_rest_after`
+    (PostgreSQL), and in the client
+    `a_held_account_is_retried_alone_once_per_backoff`,
+    `a_held_account_does_not_keep_the_accounts_behind_it_waiting`,
+    `a_slow_retry_does_not_hold_back_fresh_batches`,
+    `held_accounts_are_retried_while_a_fresh_batch_waits`,
+    `held_accounts_are_retried_while_the_drain_waits_for_a_permit`,
+    `a_hung_retry_is_abandoned_and_the_account_retried`,
+    `a_retry_in_flight_at_shutdown_is_finished_not_resent`,
+    `the_drain_retries_a_held_account_without_waiting_out_its_backoff`,
+    `the_drain_gives_a_held_account_three_attempts_then_counts_it_lost`,
+    `a_batch_recorded_during_the_drain_restores_the_accounts_attempts` and
+    `the_drain_deadline_bounds_a_retry_that_never_answers`.
 
     Dropping a `PostgresStore` call, at a caller's timeout or because a server
     handler's client left, leaves no pooled connection inside a transaction: a

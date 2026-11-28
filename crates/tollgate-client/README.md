@@ -12,7 +12,9 @@ usage accounted, all off the request path.
   tail lease into its replacement.
 - `UsageWriter` drains a bounded channel of usage events into a `UsageSink`
   in idempotent batches. When the channel is full, admission sheds before work
-  is accepted, so committed work always has somewhere to be billed.
+  is accepted, so committed work always has somewhere to be billed. Events of an
+  account the sink defers are held beside the queue and retried on their own, so
+  they do not delay other accounts' billing.
 - `KeyManager` refreshes customer credentials from a read-only `KeySource`,
   bounding cached evidence by feed freshness and key expiry.
 - `PeriodRoller` funds budget schedules and rolls due periods, for

@@ -1,6 +1,9 @@
 # Usage ingestion and database guards
 
 `UsageSink::ingest` classifies each input as accepted, duplicate or rejected.
+`UsageSink::ingest_deferring`, which the usage writer calls, may instead
+[defer an account](#a-row-another-session-holds), whose events are then none of
+the three.
 Only accepted events affect billing, lease usage and credential activity.
 Duplicate detection precedes payload validation, including when a replay changes
 its units or funding source. A rejected input does not claim its request ID;
@@ -29,17 +32,60 @@ MemoryStore's leased-usage overflow becomes a refusal instead of a panic.
 
 PostgreSQL ingest locks the batch's lease and account rows. When another session
 holds one, ingest waits at most two seconds for it, or less under a shorter
-configured `lock_timeout` or `statement_timeout`, then rolls the whole batch back
-and returns `IngestError::Unavailable`. A warning with `operation=ingest` and
-`held` names the batch's accounts whose rows are held at that moment; over HTTP
-the caller receives the ordinary unavailable response, so read the server's log.
-Nothing is recorded, and the replay is exact.
+configured `lock_timeout` or `statement_timeout`. What follows depends on the
+call. Nothing is recorded twice and no event is dropped in either case.
 
-The usage writer retries that batch with its usual backoff, so the events that
-share it, and those queued behind it in that instance, wait until the row is
-free. Batches that do not touch the row are unaffected. A refusal that persists
-means a session is keeping the row: find it in `pg_stat_activity` with
-`pg_blocking_pids`, and end it if it is not doing legitimate work.
+| Call | After the wait runs out |
+| --- | --- |
+| `ingest` | The whole batch is rolled back and `IngestError::Unavailable` returned. A warning with `operation=ingest` and `held` names the batch's accounts held at that moment; over HTTP the caller receives the ordinary unavailable response. |
+| `ingest_deferring` | A second transaction records the events of every account whose rows can be locked at once, and defers the others. A warning with `operation=ingest`, `held_accounts` and `account_ids` names the deferred accounts. |
+
+An account is deferred when its account row, a lease the batch names for it, or
+a credential or activity row its events name for it is held. A wait that
+deferral cannot avoid, behind an uncommitted event with the same request id or
+behind a table lock, fails either call with nothing recorded.
+
+### What the usage writer does
+
+The writer keeps the deferred events beside its queue, puts the account's later
+events with them, and goes on billing every other account. A second call, running
+beside the first, retries one held account at a time through `ingest`, which
+queues for the row, every `retry_backoff` until it is recorded. Nothing needs to
+be restarted once the row is free.
+
+- `WriterHealth::deferred` and `deferred_accounts` show what is held. A warning
+  with `account` marks an account becoming held, and an information event with
+  `held_ms` that nothing of it is held any longer, recorded or counted lost.
+- Held events stay in memory only, like queued ones, and are bounded at
+  `queue_capacity`. At the bound the writer warns with `deferred` and `limit`
+  and stops draining: the queue fills and requests of every account are shed
+  with `AccountingBackpressure`, charged nothing. A row held for long enough
+  under traffic therefore still ends in backpressure.
+- At shutdown each held account gets three more attempts within
+  `shutdown_drain_deadline`; what is not recorded is counted in
+  `WriterStats::lost`.
+- `ingest_timeout` must exceed the sink's wait, which for PostgreSQL is up to
+  two waits of two seconds, and so must the HTTP client's request timeout.
+  Below that the writer abandons the call before the deferral is answered, and
+  retries the whole batch.
+
+A warning that persists means a session is keeping the row: find it in
+`pg_stat_activity` with `pg_blocking_pids`, and end it if it is not doing
+legitimate work.
+
+### Mixed versions
+
+Deferral is asked for by the client. Upgrading either side first is safe, and
+billing continues unchanged until both are upgraded.
+
+| Client | Server | Behaviour |
+| --- | --- | --- |
+| Earlier | Current | The request does not ask; the batch is applied whole or refused whole. |
+| Current | Earlier | The server ignores the request; the batch is applied whole or refused whole. |
+| Current | Current | Held accounts are deferred. |
+
+While both server releases serve the same clients, a retry may reach either:
+retries use the all-or-nothing call, which both implement.
 
 ## Migration and rollout
 

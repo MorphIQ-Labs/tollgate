@@ -44,11 +44,11 @@ pub use traits::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminStore, AllocateError, Allocation,
     BudgetError, Conservation, CreateAccountError, CredentialActivity, CredentialActivityState,
     DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, GrantPolicy, GrantPolicyError,
-    IngestError, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError, KeySummary,
-    LeaseAllocator, MAX_INGEST_BATCH, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch,
-    ReclaimError, ReclaimedLease, Revocation, RolledAccount, RolloverBatch, RolloverError,
-    SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError,
-    StoreHealth, UsageSink, drain_reclaim_expired, pushes_exceed_capacity,
+    IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError,
+    KeySummary, LeaseAllocator, MAX_INGEST_BATCH, PUSH_CHANNEL_CAPACITY, PublishSnapshotError,
+    ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolledAccount, RolloverBatch,
+    RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange,
+    StoreError, StoreHealth, UsageSink, drain_reclaim_expired, pushes_exceed_capacity,
 };
 
 // Compiles and runs the README's examples as doctests without adding them to

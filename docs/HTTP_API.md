@@ -299,13 +299,26 @@ Request `IngestRequest`:
 units admitted under elastic enforcement without one. `policy_revision` and
 `key_id` may be omitted.
 
-`200` with an `IngestReport`. `accepted + duplicate + rejected` equals the
-number of events sent. `unattributed` counts newly accepted events whose key
+`defer_held`, a boolean beside `events`, may be omitted and is then `false`.
+`true` says the caller accepts a response that
+[defers accounts](USAGE_ACCOUNTING.md#a-row-another-session-holds) and will send
+their events again. Without it every `200` classifies every event. A server that
+predates the field ignores it.
+
+`200` with an `IngestResponse`: the fields of an `IngestReport` and, only when
+the request set `defer_held` and something was deferred, `deferred_accounts`.
+None of a deferred account's events was recorded. `accepted + duplicate +
+rejected` equals the number of events sent for every other account. `unattributed` counts newly accepted events whose key
 attribution was absent, unknown or for another account; it is `null` from a
 sink that does not report attribution.
 
 ```json
 {"accepted": 63, "duplicate": 1, "rejected": 0, "unattributed": 0}
+```
+
+```json
+{"accepted": 60, "duplicate": 0, "rejected": 0, "unattributed": 0,
+ "deferred_accounts": ["…32 hex…"]}
 ```
 
 Errors: `422 usage-refused` when the store examined the batch and will refuse

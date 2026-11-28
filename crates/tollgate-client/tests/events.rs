@@ -21,8 +21,8 @@ mod delegating;
 use delegating::{DelegatingStore, RejectingStore, rejecting};
 
 use tollgate_store::{
-    AccountConfig, AllocateError, GrantPolicy, IngestReport, LeaseAllocator, MemoryStore,
-    ReclaimBatch, ReclaimError, StoreError, UsageSink,
+    AccountConfig, AllocateError, GrantPolicy, IngestOutcome, IngestReport, LeaseAllocator,
+    MemoryStore, ReclaimBatch, ReclaimError, StoreError, UsageSink,
 };
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
@@ -867,4 +867,149 @@ async fn a_rollover_pass_warns_of_deferred_accounts_only_when_it_left_some() {
     let warnings = captor.at_least(Level::WARN, "tollgate_client::period_roller");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0].field("deferred_accounts"), Some("1"));
+}
+
+/// A sink standing for a held account row while `held` is set: the deferring
+/// call defers everything, and the all-or-nothing call fails, or refuses once
+/// `refusing` is set.
+#[derive(Default)]
+struct HeldSink {
+    held: std::sync::atomic::AtomicBool,
+    refusing: std::sync::atomic::AtomicBool,
+}
+
+fn held_sink(inner: Arc<MemoryStore>, gate: &Arc<HeldSink>) -> Arc<DelegatingStore<MemoryStore>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (deferring, retrying) = (Arc::clone(gate), Arc::clone(gate));
+    Arc::new(
+        DelegatingStore::wrapping(inner)
+            .on_ingest_deferring(move |inner, events, now| {
+                let held = deferring.held.load(SeqCst);
+                async move {
+                    if held {
+                        return Ok(IngestOutcome::deferring(
+                            IngestReport::default(),
+                            events.iter().map(|event| event.account_id),
+                        ));
+                    }
+                    inner.ingest_deferring(&events, now).await
+                }
+            })
+            .on_ingest(move |inner, events, now| {
+                let held = retrying.held.load(SeqCst);
+                let refusing = retrying.refusing.load(SeqCst);
+                async move {
+                    if refusing {
+                        return Err(tollgate_store::IngestError::Refused(StoreError(
+                            "cannot absorb".into(),
+                        )));
+                    }
+                    if held {
+                        return Err(StoreError("row held".into()).into());
+                    }
+                    inner.ingest(&events, now).await
+                }
+            }),
+    )
+}
+
+fn deferral_writer(gate: &Arc<HeldSink>) -> (tollgate_client::UsageRecorder, UsageWriter) {
+    UsageWriter::spawn(
+        held_sink(store(100), gate),
+        Arc::new(ManualClock::new(t(0))),
+        tollgate_client::UsageWriterConfig {
+            queue_capacity: 2,
+            max_batch: 2,
+            flush_interval: std::time::Duration::from_millis(10),
+            retry_backoff: std::time::Duration::from_millis(100),
+            shutdown_drain_deadline: std::time::Duration::from_secs(1),
+            ingest_timeout: std::time::Duration::from_secs(5),
+        },
+    )
+    .unwrap()
+}
+
+async fn record_overage(recorder: &tollgate_client::UsageRecorder, request: u128) {
+    recorder.try_reserve().unwrap().record(UsageEvent::new(
+        tollgate_core::RequestId(request),
+        ACCOUNT,
+        UsageSource::Overage,
+        CostUnits(1),
+        t(0),
+        PolicyRevision::UNSTATED,
+        None,
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+}
+
+/// A held account is reported once when it is first held, quietly while it
+/// stays so, and once when it is recorded. The bound on held events is reported
+/// once for each time it is reached.
+#[tokio::test(start_paused = true)]
+async fn deferred_accounts_and_the_held_bound_are_reported_once_per_episode() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (captor, _guard) = capture();
+    let gate = Arc::new(HeldSink::default());
+    let (recorder, writer) = deferral_writer(&gate);
+    let mut request = 0;
+    for episode in 1..=2 {
+        gate.held.store(true, SeqCst);
+        // Two fill the bound; the third stays queued while the writer blocks
+        // on every tick.
+        for _ in 0..3 {
+            request += 1;
+            record_overage(&recorder, request).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert_eq!(recorder.health().deferred, 2);
+        let warnings = captor.at_least(Level::WARN, "tollgate_client::usage_writer");
+        let held: Vec<_> = warnings
+            .iter()
+            .filter(|event| event.field("account").is_some())
+            .collect();
+        let full: Vec<_> = warnings
+            .iter()
+            .filter(|event| event.field("limit").is_some())
+            .collect();
+        assert_eq!(held.len(), episode, "{warnings:?}");
+        assert_eq!(held[0].field("account"), Some(&*ACCOUNT.to_string()));
+        assert_eq!(full.len(), episode, "{warnings:?}");
+        assert_eq!(full[0].field("deferred"), Some("2"));
+        assert_eq!(full[0].field("limit"), Some("2"));
+
+        gate.held.store(false, SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(recorder.health().unaccounted, 0);
+        let events = captor.at_least(Level::DEBUG, "tollgate_client::usage_writer");
+        let recorded = events
+            .iter()
+            .filter(|event| event.level == Level::INFO && event.field("held_ms").is_some())
+            .count();
+        assert_eq!(recorded, episode, "{events:?}");
+        assert!(
+            events.iter().any(|event| event.level == Level::DEBUG
+                && event.field("account").is_some()
+                && event.field("timed_out") == Some("false")),
+            "{events:?}"
+        );
+    }
+    assert_eq!(writer.shutdown().await.unwrap().accepted, 6);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_deferred_account_is_reported_as_an_error() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (captor, _guard) = capture();
+    let gate = Arc::new(HeldSink::default());
+    gate.held.store(true, SeqCst);
+    gate.refusing.store(true, SeqCst);
+    let (recorder, writer) = deferral_writer(&gate);
+    record_overage(&recorder, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let errors = captor.at_least(Level::ERROR, "tollgate_client::usage_writer");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].field("account"), Some(&*ACCOUNT.to_string()));
+    assert_eq!(errors[0].field("events"), Some("1"));
+    assert!(errors[0].field("refused").is_some());
+    assert_eq!(writer.shutdown().await.unwrap().lost, 1);
 }
