@@ -4984,6 +4984,37 @@ async fn unreadable_credentials_are_withheld_from_every_page() {
     .await;
 }
 
+/// Readers pick damage up by revision, so the hook that plants it publishes one.
+#[tokio::test]
+async fn planted_credential_damage_is_a_new_revision() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let digest = [0x07; 32];
+    let principal = Principal(u128::from_be_bytes([0x07; 16]));
+    tollgate_store::KeyDirectory::insert_key(
+        &*store,
+        tollgate_store::KeyRecord {
+            key_id: tollgate_core::KeyId(1),
+            account_id: ACCOUNT,
+            principal,
+            digest,
+            not_after: None,
+        },
+    )
+    .await
+    .unwrap();
+    let revision = async || {
+        tollgate_store::KeySource::active_keys_page(&*store, t(100), None, NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .revision()
+    };
+    let before = revision().await;
+
+    store.damage_credential_principal(tollgate_core::KeyId(1), Principal(1));
+
+    assert!(revision().await > before);
+}
+
 #[tokio::test]
 async fn credential_expiry_is_exact_in_directory_and_every_page() {
     let store = store_with_balance(full_grant_policy(), 100).await;
