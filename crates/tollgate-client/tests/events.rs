@@ -836,3 +836,35 @@ async fn credential_refresh_failure_is_structured_without_exposing_the_source_bo
     }
     manager.shutdown().await;
 }
+
+/// A pass that leaves accounts to other work says how many, once, and a pass
+/// that leaves none says nothing.
+#[tokio::test(start_paused = true)]
+async fn a_rollover_pass_warns_of_deferred_accounts_only_when_it_left_some() {
+    let (captor, _guard) = capture();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let deferring = Arc::new(DelegatingStore::wrapping(store(7)).on_roll_due_periods(
+        move |inner, now, limit| {
+            let first = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                let batch =
+                    tollgate_store::AdminStore::roll_due_periods(&*inner, now, limit).await?;
+                Ok(if first { batch.deferring(1) } else { batch })
+            }
+        },
+    ));
+    let roller = tollgate_client::PeriodRoller::spawn(
+        deferring,
+        Arc::new(ManualClock::new(t(0))),
+        tollgate_client::PeriodRollerConfig::default(),
+    )
+    .unwrap();
+    let mut monitor = roller.monitor();
+    while monitor.report().stats.passes_completed < 3 {
+        monitor.changed().await.unwrap();
+    }
+    roller.shutdown().await;
+    let warnings = captor.at_least(Level::WARN, "tollgate_client::period_roller");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].field("deferred_accounts"), Some("1"));
+}
