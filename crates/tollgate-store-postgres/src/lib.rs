@@ -1158,8 +1158,8 @@ macro_rules! cross_periods {
 /// A crossing's result row, with the boundary it crossed from.
 ///
 /// `None` for a row whose account identifier does not decode: the crossing is
-/// already part of its statement, and failing the batch would lose the report of
-/// every account crossed beside it. It is logged instead.
+/// already part of its statement and cannot be named, which is no reason to fail
+/// the call for the accounts crossed beside it. It is logged instead.
 fn rolled_account(row: &sqlx::postgres::PgRow) -> Result<Option<(i64, RolledAccount)>, StoreError> {
     let deposited = to_units(row.get::<i64, _>(1), "budget allowance")?;
     let expired = to_units(row.get::<i64, _>(2), "expiring allowance")?;
@@ -4400,7 +4400,6 @@ mod tests {
         }
     }
 
-    /// A readiness probe is evidence that PostgreSQL answered, not merely that
     #[test]
     fn a_queued_wait_is_capped_and_ends_with_the_budget() {
         let waits = HeldRowWaits::STANDARD;
@@ -4412,6 +4411,7 @@ mod tests {
         assert_eq!(waits.queue, Duration::from_secs(3));
     }
 
+    /// A readiness probe is evidence that PostgreSQL answered, not merely that
     /// a store object exists (INVARIANTS.md GL-19).
     #[tokio::test]
     async fn ping_surfaces_a_closed_pool() {
