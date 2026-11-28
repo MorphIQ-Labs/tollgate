@@ -1004,11 +1004,11 @@ pub(crate) const LIVE_KEY_COUNT_SQL: &str = "SELECT count(*) FROM tollgate_crede
        AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
             OR (not_after_floor_us, not_after_submicro_ns) > ($2, $3))";
 
-/// A selection of due leases as written, and again without the leases a report
-/// could not name: excluded by the selection, they cannot fill its `LIMIT` and
-/// hold back the leases behind them. [`due_leases`] runs the second only when
-/// the first met such a row.
-struct DueSelection {
+/// A bounded selection as written, and again without the rows a report could not
+/// name: excluded by the selection, they cannot fill its `LIMIT` and hold back
+/// the rows behind them. [`nameable_rows`] runs the second only when the first
+/// met such a row.
+struct NameableSelection {
     all: &'static str,
     nameable: &'static str,
 }
@@ -1017,7 +1017,7 @@ struct DueSelection {
 /// `$head`'s filter and `$tail`'s ordering.
 macro_rules! due_selection {
     ($head:literal, $tail:literal) => {
-        DueSelection {
+        NameableSelection {
             all: concat!($head, $tail),
             nameable: concat!(
                 $head,
@@ -1048,7 +1048,7 @@ macro_rules! due_selection {
 ///
 /// The length predicates are not in the text a healthy sweep runs: the planner
 /// estimates them as selective enough to give up the ordered index walk.
-const RECLAIM_DUE_LEASES: DueSelection = due_selection!(
+const RECLAIM_DUE_LEASES: NameableSelection = due_selection!(
     "SELECT lease.lease_id, lease.account_id, lease.granted, lease.used
      FROM tollgate_leases AS lease
      JOIN tollgate_accounts AS account USING (account_id)
@@ -1061,7 +1061,7 @@ const RECLAIM_DUE_LEASES: DueSelection = due_selection!(
 
 /// The leases still due, oldest first, for the accounts to queue for: what the
 /// page above left because something held a row.
-const OVERDUE_LEASES: DueSelection = due_selection!(
+const OVERDUE_LEASES: NameableSelection = due_selection!(
     "SELECT lease_id, account_id FROM tollgate_leases
      WHERE state = 0 AND (expires_at_floor_us, expires_at_submicro_ns) <= ($1, $2)",
     "
@@ -1071,7 +1071,7 @@ const OVERDUE_LEASES: DueSelection = due_selection!(
 
 /// One account's due leases, selected once its row is already locked. Skipping
 /// locked leases means this never waits while the account row is held.
-const ACCOUNT_DUE_LEASES: DueSelection = due_selection!(
+const ACCOUNT_DUE_LEASES: NameableSelection = due_selection!(
     "SELECT lease_id, account_id, granted, used
      FROM tollgate_leases
      WHERE state = 0 AND (expires_at_floor_us, expires_at_submicro_ns) <= ($1, $2)
@@ -1259,24 +1259,27 @@ const DUE_PERIODS_SQL: &str = cross_periods!(
     "ORDER BY period_start_us LIMIT $3 FOR UPDATE SKIP LOCKED"
 );
 
-/// Accounts still behind their boundary, oldest first: what the page above left
-/// because something held the row.
-const OVERDUE_ACCOUNTS_SQL: &str = concat!(
-    "SELECT account_id FROM tollgate_accounts
+macro_rules! overdue_accounts {
+    ($filter:literal) => {
+        concat!(
+            "SELECT account_id FROM tollgate_accounts
      WHERE budget_allowance IS NOT NULL
        AND budget_period = $1 AND period_start_us < $2
        AND ",
-    allowance_fits!(),
-    "
+            allowance_fits!(),
+            $filter,
+            "
      ORDER BY period_start_us LIMIT $3"
-);
-
-/// [`REFUSED_CROSSINGS`] as written, and again without the accounts a report
-/// could not name.
-struct RefusedSelection {
-    all: &'static str,
-    nameable: &'static str,
+        )
+    };
 }
+
+/// Accounts still behind their boundary, oldest first: what the page above left
+/// because something held the row.
+const OVERDUE_ACCOUNTS: NameableSelection = NameableSelection {
+    all: overdue_accounts!(""),
+    nameable: overdue_accounts!(" AND octet_length(account_id) = 16"),
+};
 
 macro_rules! refused_crossings {
     ($filter:literal) => {
@@ -1296,7 +1299,7 @@ macro_rules! refused_crossings {
 
 /// Due accounts whose allowance the ledger cannot absorb, in the order the
 /// batch reports them, with the boundary each is still behind.
-const REFUSED_CROSSINGS: RefusedSelection = RefusedSelection {
+const REFUSED_CROSSINGS: NameableSelection = NameableSelection {
     all: refused_crossings!(""),
     nameable: refused_crossings!(" AND octet_length(account_id) = 16"),
 };
@@ -2265,13 +2268,16 @@ impl LeaseAllocator for PostgresStore {
     }
 }
 
-/// Run `selection`, whose first two columns are a lease's identifier and its
-/// account's, and return only rows that name both. A selection that met one that
-/// does not is taken again without any, so they are neither settled nor counted
-/// against its `LIMIT`. `bind` supplies the parameters, which both texts share.
-async fn due_leases<F>(
+/// Run `selection` and return only rows whose `identifiers` columns can all be
+/// named. A selection that met one that cannot logs `unnameable_message` with
+/// the count and is taken again without any, so they are neither acted on nor
+/// counted against its `LIMIT`. `bind` supplies the parameters, which both
+/// texts share.
+async fn nameable_rows<F>(
     connection: &mut PgConnection,
-    selection: &DueSelection,
+    selection: &NameableSelection,
+    identifiers: &[usize],
+    unnameable_message: &'static str,
     bind: F,
 ) -> Result<Vec<PgRow>, StoreError>
 where
@@ -2284,22 +2290,39 @@ where
     let unnameable = rows
         .iter()
         .filter(|row| {
-            [0, 1].into_iter().any(|column| {
-                stored_id(&row.get::<Vec<u8>, _>(column), "lease identifier").is_err()
+            identifiers.iter().any(|&column| {
+                stored_id(&row.get::<Vec<u8>, _>(column), "stored identifier").is_err()
             })
         })
         .count();
     if unnameable == 0 {
         return Ok(rows);
     }
-    tracing::error!(
-        rows = unnameable,
-        "expired leases have identifiers that are not 16 bytes; they are not reclaimed"
-    );
+    tracing::error!(rows = unnameable, "{unnameable_message}");
     bind(selection.nameable)
         .fetch_all(connection)
         .await
         .map_err(storage)
+}
+
+/// [`nameable_rows`] over a selection whose first two columns are a lease's
+/// identifier and its account's.
+async fn due_leases<F>(
+    connection: &mut PgConnection,
+    selection: &NameableSelection,
+    bind: F,
+) -> Result<Vec<PgRow>, StoreError>
+where
+    F: Fn(&'static str) -> Query<'static, Postgres, PgArguments>,
+{
+    nameable_rows(
+        connection,
+        selection,
+        &[0, 1],
+        "expired leases have identifiers that are not 16 bytes; they are not reclaimed",
+        bind,
+    )
+    .await
 }
 
 /// Settle the expired leases `rows` selected, in the transaction that holds
@@ -2412,36 +2435,39 @@ impl PostgresStore {
         // them. The exhaustive match in `every_period_is_swept` is what makes
         // a new variant a compile error here rather than a silently unswept
         // schedule.
-        for period in Period::ALL {
+        'periods: for period in Period::ALL {
             let boundary_us = ts_micros(period.start_of(now));
-            let remaining = limit_i
-                - i64::try_from(crossings.rolled.len())
-                    .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
-            if remaining <= 0 {
-                break;
-            }
-            // One statement, so the selection and the crossing cannot be
-            // separated: once it commits, `period_start_us < boundary` is
-            // false for every row it took, so a boundary is crossed exactly
-            // once however many passes race it. The page skips locked rows so
-            // that one of them does not hold up the rest.
-            //
-            // The prior `allowance_balance` is read in the CTE because the
-            // UPDATE cannot return it: PostgreSQL's RETURNING sees the new row
-            // only, and `expired` has to be reported as the delta it is.
-            let rows = sqlx::query(DUE_PERIODS_SQL)
-                .bind(period.as_str())
-                .bind(boundary_us)
-                .bind(remaining)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage)?;
-            crossings.record(&rows)?;
-
-            let page = i64::try_from(rows.len())
-                .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
-            if page >= remaining {
-                continue;
+            loop {
+                let room = limit.get() - crossings.rolled.len();
+                if room == 0 {
+                    break 'periods;
+                }
+                // One statement, so the selection and the crossing cannot be
+                // separated: once it commits, `period_start_us < boundary` is
+                // false for every row it took, so a boundary is crossed exactly
+                // once however many passes race it. The page skips locked rows
+                // so that one of them does not hold up the rest.
+                //
+                // The prior `allowance_balance` is read in the CTE because the
+                // UPDATE cannot return it: PostgreSQL's RETURNING sees the new
+                // row only, and `expired` has to be reported as the delta it
+                // is.
+                let rows = sqlx::query(DUE_PERIODS_SQL)
+                    .bind(period.as_str())
+                    .bind(boundary_us)
+                    .bind(i64::try_from(room).map_err(|_| {
+                        StoreError("rollover batch row count exceeds i64 range".into())
+                    })?)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(storage)?;
+                crossings.record(&rows)?;
+                // A short page took every due row that was free. A full one is
+                // followed by another: a row it crossed but could not name took
+                // no place in the batch, and is no longer due.
+                if rows.len() < room {
+                    break;
+                }
             }
 
             // A skipped row may be held by ordinary traffic rather than by
@@ -2451,38 +2477,38 @@ impl PostgresStore {
             // withhold the allowance from exactly the account waiting for it,
             // so what is left is crossed one row at a time, queueing for each
             // within this call's budget.
-            let mut overdue = sqlx::query_scalar::<_, Vec<u8>>(OVERDUE_ACCOUNTS_SQL)
-                .bind(period.as_str())
-                .bind(boundary_us)
-                .bind(limit_i)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage)?;
-            if overdue.is_empty() {
+            let mut connection = self.pool.acquire().await.map_err(storage)?;
+            let rows = nameable_rows(
+                &mut connection,
+                &OVERDUE_ACCOUNTS,
+                &[0],
+                "accounts due to cross their budget boundary are held and cannot be named",
+                |sql| {
+                    sqlx::query(sql)
+                        .bind(period.as_str())
+                        .bind(boundary_us)
+                        .bind(limit_i)
+                },
+            )
+            .await?;
+            // The queue below takes connections of its own.
+            drop(connection);
+            if rows.is_empty() {
                 continue;
             }
+            let mut overdue: Vec<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
             // Each pass starts one further along, so that a row held for good
             // cannot always be the one the budget is spent on.
             let turn = self.rollover_turn.fetch_add(1, Ordering::Relaxed) % overdue.len();
             overdue.rotate_left(turn);
-            let mut room = remaining - page;
             for account in overdue {
-                if room == 0 {
+                if crossings.rolled.len() == limit.get() {
                     break;
                 }
+                let account = stored_id(&account, "account identifier")?;
                 let Some(wait) = self.waits.queued(queue_deadline) else {
                     crossings.deferred += 1;
                     continue;
-                };
-                let account = match stored_id(&account, "account identifier") {
-                    Ok(account) => account,
-                    Err(error) => {
-                        tracing::error!(
-                            %error,
-                            "an account due to cross its budget boundary is held and cannot be named"
-                        );
-                        continue;
-                    }
                 };
                 let statement = queued_crossing_sql(*period, boundary_us, account, wait);
                 // Every result is read, so success is reported only after the
@@ -2493,13 +2519,7 @@ impl PostgresStore {
                     .await
                 {
                     // No row: another pass crossed it while this one waited.
-                    Ok(rows) => {
-                        let before = crossings.rolled.len();
-                        crossings.record(&rows)?;
-                        room -= i64::try_from(crossings.rolled.len() - before).map_err(|_| {
-                            StoreError("rollover batch row count exceeds i64 range".into())
-                        })?;
-                    }
+                    Ok(rows) => crossings.record(&rows)?,
                     Err(error) if gave_up_waiting(&error) => crossings.deferred += 1,
                     Err(error) => return Err(storage(error)),
                 }
@@ -2515,27 +2535,22 @@ impl PostgresStore {
         // limit from each period is enough to tell that the list was cut.
         let mut refused = Vec::new();
         for period in Period::ALL {
-            let page = |sql: &'static str| {
-                sqlx::query(sql)
-                    .bind(period.as_str())
-                    .bind(ts_micros(period.start_of(now)))
-                    .bind(limit_i.saturating_add(1))
-                    .fetch_all(&self.pool)
-            };
-            let mut rows = page(REFUSED_CROSSINGS.all).await.map_err(storage)?;
-            let unnameable = rows
-                .iter()
-                .filter(|row| stored_id(&row.get::<Vec<u8>, _>(1), "account identifier").is_err())
-                .count();
-            if unnameable > 0 {
-                // Refused rows stay at the head of the due index, so these are
-                // excluded rather than left to take the places of others.
-                tracing::error!(
-                    rows = unnameable,
-                    "accounts with an unfundable allowance cannot be named in the report"
-                );
-                rows = page(REFUSED_CROSSINGS.nameable).await.map_err(storage)?;
-            }
+            let mut connection = self.pool.acquire().await.map_err(storage)?;
+            // Refused rows stay at the head of the due index, so unnameable
+            // ones are excluded rather than left to take the places of others.
+            let rows = nameable_rows(
+                &mut connection,
+                &REFUSED_CROSSINGS,
+                &[1],
+                "accounts with an unfundable allowance cannot be named in the report",
+                |sql| {
+                    sqlx::query(sql)
+                        .bind(period.as_str())
+                        .bind(ts_micros(period.start_of(now)))
+                        .bind(limit_i.saturating_add(1))
+                },
+            )
+            .await?;
             for row in &rows {
                 let account = stored_id(&row.get::<Vec<u8>, _>(1), "account identifier")?;
                 refused.push((row.get::<i64, _>(0), account));

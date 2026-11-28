@@ -1558,15 +1558,20 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     account's leases) that meets one logs how many and is taken again without
     them, so they do not count against its bound or its queue; a rollover
     leaves the account out of its batch and logs it, crossing it only where the
-    set-wise page does, and one it would refuse takes no place in the bounded
-    list of refusals. `MemoryStore` holds typed identifiers and cannot be in
+    set-wise page does. Such an account takes no place in the batch, in the
+    accounts to queue for or in the bounded list of refusals: a full page that
+    crossed one is followed by another, so a batch with due accounts left over
+    is still saturated. `MemoryStore` holds typed identifiers and cannot be in
     this state.
     *Tests (PostgreSQL):*
     `a_malformed_snapshot_principal_blocks_neither_enumeration_nor_a_status_change`,
     `releasing_a_lease_with_a_malformed_account_id_is_a_storage_error`,
     `unnameable_leases_do_not_hold_back_reclamation`,
     `unnameable_leases_take_no_place_in_the_reclaim_queue`,
-    `an_unnameable_account_does_not_fail_a_rollover_pass` and
+    `an_unnameable_account_does_not_fail_a_rollover_pass`,
+    `a_crossed_unnameable_account_does_not_hide_saturation`,
+    `unnameable_accounts_take_no_place_in_the_rollover_queue`,
+    `a_crossed_unnameable_account_leaves_its_room_to_the_rollover_queue` and
     `an_unnameable_refused_account_takes_no_place_in_the_report`.
 
 20. **Every admission outcome is counted, exactly once, under its own reason.**

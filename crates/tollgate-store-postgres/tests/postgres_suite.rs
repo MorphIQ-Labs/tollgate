@@ -10362,6 +10362,85 @@ async fn unnameable_leases_take_no_place_in_the_reclaim_queue() {
     assert!(batch.deferred_accounts().is_empty());
 }
 
+/// Account 1, the oldest boundary, is renamed beyond naming: crossing it fills a
+/// row of the page but no place in the batch, which therefore still says that
+/// accounts are left.
+#[tokio::test]
+async fn a_crossed_unnameable_account_does_not_hide_saturation() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 4).await;
+    rename_to_short_id(&pool, AccountId(1)).await;
+
+    let first = bounded_pass(&store, 2).await;
+
+    assert_eq!(crossed(&first), [AccountId(2), AccountId(3)]);
+    assert!(first.is_saturated());
+    let rest = bounded_pass(&store, 2).await;
+    assert_eq!(crossed(&rest), [AccountId(4)]);
+    assert!(!rest.is_saturated());
+}
+
+/// The accounts to queue for are those a report can name: an older held one that
+/// cannot be named takes no place among them.
+#[tokio::test]
+async fn unnameable_accounts_take_no_place_in_the_rollover_queue() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(mut store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    wait_patiently(&mut store);
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 2).await;
+    rename_to_short_id(&pool, AccountId(1)).await;
+    let mut unnameable = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE")
+        .bind(SHORT_ID)
+        .fetch_one(&mut *unnameable)
+        .await
+        .unwrap();
+    let (blocker, blocker_pid) = hold(&pool, &[2]).await;
+    let pass = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { bounded_pass(&store, 1).await })
+    };
+    wait_for_blocked_operations(&pool, blocker_pid, 1).await;
+    blocker.commit().await.unwrap();
+
+    let batch = pass.await.unwrap();
+    assert_eq!(crossed(&batch), [AccountId(2)]);
+    assert_eq!(batch.deferred(), 0);
+    unnameable.rollback().await.unwrap();
+}
+
+/// A crossed account that cannot be named uses none of the room the page leaves
+/// for the held accounts.
+#[tokio::test]
+async fn a_crossed_unnameable_account_leaves_its_room_to_the_rollover_queue() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(mut store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    wait_patiently(&mut store);
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 4).await;
+    rename_to_short_id(&pool, AccountId(1)).await;
+    let (blocker, blocker_pid) = hold(&pool, &[2, 4]).await;
+    let pass = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { bounded_pass(&store, 3).await })
+    };
+    wait_for_blocked_operations(&pool, blocker_pid, 1).await;
+    blocker.commit().await.unwrap();
+
+    let batch = pass.await.unwrap();
+    assert_eq!(crossed(&batch), [AccountId(2), AccountId(3), AccountId(4)]);
+    assert!(batch.is_saturated());
+}
+
 /// A refused account that cannot be named leaves the pass intact and takes no
 /// place in the bounded list of refusals.
 #[tokio::test]

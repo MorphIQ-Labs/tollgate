@@ -9378,15 +9378,21 @@ where a pass covers many. Failing reclaim on one bad lease would select the
 same oldest lease on every sweep, so a selection that meets such a row logs it
 and selects again with it excluded in SQL, which also keeps it from filling the
 page. The page, the accounts a partial page queues for and one queued account's
-leases all do this (GH-109), as does the list of refused crossings (GH-125),
-whose rows stay at the head of the due index. The exclusion is not in the
+leases all do this (GH-109), as do the accounts a rollover queues for and its
+list of refused crossings (GH-125), whose rows stay at the head of the due
+index. The exclusion is not in the
 ordinary selection: the planner assumes the length predicates match almost
 nothing and replaces the ordered index walk (GH-65) with a scan and sort, which
 the plan witness caught. A healthy sweep runs the same query as before.
 
 Rollover's set-wise page has already crossed the row it returns, so it omits it
-from the report; a held one is not queued for, since the queued statement names
-an account by its identifier.
+from the report. The row takes no place in the batch: a full page is followed by
+another until one comes back short or the batch is full, so the rows left due
+still show as saturation, and the accounts a short page leaves keep their room
+in the queue. Each further page follows only a crossing that committed, so the
+repetition ends. A held one is not queued for, since the queued statement names
+an account by its identifier; the selection of accounts to queue for is taken
+again without it, like the others.
 
 A `CHECK (octet_length(...) = 16)` migration was not added. Validated, it would
 stop startup on a database that already holds such a row; `NOT VALID`, it would
