@@ -1404,6 +1404,81 @@ async fn a_tick_reports_the_accounts_it_had_to_defer() {
     );
 }
 
+/// A pass that fails after deferring accounts reports every one it deferred:
+/// those of the batches before the failure and those the failed call counted.
+#[tokio::test]
+async fn a_failed_tick_counts_the_deferrals_before_and_in_the_failed_call() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&calls);
+    let store = Arc::new(
+        DelegatingStore::wrapping(store_with_expired_lease()).on_roll_due_periods(
+            move |_, _, limit| {
+                // A saturated batch, then a failure; later ticks find nothing.
+                let call = counted.fetch_add(1, Ordering::AcqRel);
+                async move {
+                    let full = (0..limit.get())
+                        .map(|account| tollgate_store::RolledAccount {
+                            account_id: AccountId(account as u128 + 100),
+                            deposited: CostUnits(1),
+                            expired: CostUnits::ZERO,
+                        })
+                        .collect();
+                    let batch = |rolled, deferred| {
+                        tollgate_store::RolloverBatch::try_new(rolled, limit)
+                            .map(|batch| batch.deferring(deferred))
+                            .map_err(|e| RolloverError::nothing_committed(limit, e))
+                    };
+                    match call {
+                        0 => batch(full, 2),
+                        1 => Err(RolloverError {
+                            committed: batch(Vec::new(), 3)?,
+                            source: StoreError("injected rollover failure".into()),
+                        }),
+                        _ => batch(Vec::new(), 0),
+                    }
+                }
+            },
+        ),
+    );
+    let (captor, guard) = capture();
+    let (server, stop) = spawn_server(
+        store,
+        Arc::new(SystemClock),
+        std::time::Duration::from_millis(10),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while calls.load(Ordering::Acquire) < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the sweep keeps running");
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+    drop(guard);
+
+    let events = captor.0.lock().unwrap();
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event
+                .fields
+                .iter()
+                .any(|(key, _)| key == "deferred_accounts")
+        })
+        .collect();
+    assert_eq!(reports.len(), 1, "only the failed tick deferred");
+    assert_eq!(reports[0].level, Level::WARN);
+    assert!(
+        reports[0]
+            .fields
+            .contains(&("deferred_accounts".to_string(), "5".to_string())),
+        "{:?}",
+        reports[0].fields
+    );
+}
+
 /// A sweep that leaves expired leases behind held accounts names each account
 /// once, across every batch it drained.
 #[tokio::test]
