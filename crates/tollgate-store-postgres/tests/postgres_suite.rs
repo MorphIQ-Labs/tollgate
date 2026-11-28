@@ -2737,7 +2737,8 @@ async fn reclaim_refuses_a_negative_remainder() {
         .unwrap();
 
     let err = store.reclaim_expired(t(120)).await.unwrap_err();
-    assert!(err.0.contains("reclaim remainder"), "got: {err}");
+    assert!(err.source.0.contains("reclaim remainder"), "got: {err}");
+    assert!(err.committed.is_empty());
     // The transaction rolled back: the lease is unsettled and no loss landed.
     assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(500));
     sqlx::query("UPDATE tollgate_leases SET used = 0 WHERE lease_id = $1")
@@ -5384,6 +5385,185 @@ async fn a_configured_lock_timeout_defers_the_account_too() {
     blocker.commit().await.unwrap();
 }
 
+/// The accounts a report names as crossed.
+fn crossed(batch: &tollgate_store::RolloverBatch) -> Vec<AccountId> {
+    batch
+        .rolled()
+        .iter()
+        .map(|rolled| rolled.account_id)
+        .collect()
+}
+
+/// A call that fails after crossings committed reports them, because no later
+/// call will: here the page's, before a queued crossing that overflows.
+#[tokio::test]
+async fn a_failed_pass_reports_exactly_the_crossings_it_committed() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(mut store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    wait_patiently(&mut store);
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 3).await;
+    corrupt_expiry(&pool, 2).await;
+    let (blocker, blocker_pid) = hold(&pool, &[2]).await;
+    let pass = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(10).unwrap()).await
+        })
+    };
+    wait_for_blocked_operations(&pool, blocker_pid, 1).await;
+    blocker.commit().await.unwrap();
+
+    let error = pass.await.unwrap().expect_err("an overflow fails the call");
+
+    assert_eq!(crossed(&error.committed), [AccountId(1), AccountId(3)]);
+    for rolled in error.committed.rolled() {
+        assert_eq!(rolled.deposited, CostUnits(500));
+        assert_eq!(rolled.expired, CostUnits::ZERO);
+        assert_eq!(
+            store.balance(rolled.account_id).await.unwrap(),
+            CostUnits(500)
+        );
+    }
+    assert!(!error.committed.is_saturated());
+    assert_eq!(store.balance(AccountId(2)).await.unwrap(), CostUnits(1));
+    // The next call finds the reported accounts current.
+    AdminStore::set_budget_schedule(&*store, AccountId(2), None)
+        .await
+        .unwrap();
+    assert!(bounded_pass(&store, 10).await.is_empty());
+}
+
+/// The advisory lock [`fail_the_read_after_crossing`] parks a crossing on.
+const CROSSING_GATE: i64 = 0x0113;
+
+/// A crossing held open until a table lock is queued behind it, so that the
+/// pass's next read waits for that lock, where [`fail_next_read`] ends it.
+struct CrossingGate {
+    gate: sqlx::Transaction<'static, sqlx::Postgres>,
+    pid: i32,
+}
+
+/// Park the transaction that crosses `account` just before it commits.
+async fn gate_crossing(pool: &sqlx::PgPool, account: u128) -> CrossingGate {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION tollgate_test_gate_crossing() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN
+             PERFORM pg_advisory_xact_lock({CROSSING_GATE});
+             RETURN NULL;
+         END $$;
+         DROP TRIGGER IF EXISTS tollgate_test_gate_crossing ON tollgate_accounts;
+         CREATE TRIGGER tollgate_test_gate_crossing AFTER UPDATE ON tollgate_accounts
+             FOR EACH ROW
+             WHEN (NEW.account_id = decode('{account:032x}', 'hex')
+                   AND NEW.period_start_us > OLD.period_start_us)
+             EXECUTE FUNCTION tollgate_test_gate_crossing()"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(CROSSING_GATE)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    CrossingGate { gate, pid }
+}
+
+/// Once the gated crossing is parked, let it commit and end the session that
+/// runs the pass's next read of the accounts table.
+async fn fail_next_read(pool: &sqlx::PgPool, CrossingGate { gate, pid }: CrossingGate) {
+    wait_for_blocked_operations(pool, pid, 1).await;
+    let mut locker = pool.begin().await.unwrap();
+    let locker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *locker)
+        .await
+        .unwrap();
+    let locking = tokio::spawn(async move {
+        sqlx::raw_sql("LOCK TABLE tollgate_accounts IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locker)
+            .await
+            .unwrap();
+        locker
+    });
+    // The table lock is queued behind the crossing, ahead of any later read.
+    wait_for_blocked_operations(pool, pid, 2).await;
+    gate.commit().await.unwrap();
+    let locker = locking.await.unwrap();
+    terminate_waiter(pool, locker_pid).await;
+    locker.rollback().await.unwrap();
+    sqlx::raw_sql("DROP TRIGGER tollgate_test_gate_crossing ON tollgate_accounts")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The read of the accounts a page left behind runs after the page committed.
+#[tokio::test]
+async fn a_failed_overdue_read_reports_the_page_it_followed() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 2).await;
+    let gate = gate_crossing(&pool, 1).await;
+    let pass = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(10).unwrap()).await
+        })
+    };
+    fail_next_read(&pool, gate).await;
+
+    let error = pass.await.unwrap().expect_err("the read's session ended");
+
+    assert_eq!(crossed(&error.committed), [AccountId(1), AccountId(2)]);
+    for id in 1..=2 {
+        assert_eq!(store.balance(AccountId(id)).await.unwrap(), CostUnits(500));
+    }
+}
+
+/// The read of the refused accounts runs after every crossing of the call, the
+/// queued ones included.
+#[tokio::test]
+async fn a_failed_refusal_read_reports_every_crossing_before_it() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(mut store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    wait_patiently(&mut store);
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 2).await;
+    let (blocker, blocker_pid) = hold(&pool, &[1]).await;
+    let gate = gate_crossing(&pool, 1).await;
+    let pass = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(10).unwrap()).await
+        })
+    };
+    // Account 2 crosses in the page; account 1 is queued for, then gated.
+    wait_for_blocked_operations(&pool, blocker_pid, 1).await;
+    blocker.commit().await.unwrap();
+    fail_next_read(&pool, gate).await;
+
+    let error = pass.await.unwrap().expect_err("the read's session ended");
+
+    assert_eq!(crossed(&error.committed), [AccountId(1), AccountId(2)]);
+    assert!(error.committed.refused().is_empty());
+    for id in 1..=2 {
+        assert_eq!(store.balance(AccountId(id)).await.unwrap(), CostUnits(500));
+    }
+}
+
 /// A crossing that fails for any other reason is a failed pass, not an account
 /// quietly left for later.
 #[tokio::test]
@@ -5406,9 +5586,12 @@ async fn a_failed_queued_crossing_is_an_error() {
     wait_for_blocked_operations(&pool, blocker_pid, 1).await;
     blocker.commit().await.unwrap();
 
-    pass.await
+    let error = pass
+        .await
         .unwrap()
         .expect_err("an overflow is not a held row");
+    assert!(error.committed.is_empty());
+    assert_eq!(error.committed.deferred(), 0);
 }
 
 /// Make an account's next crossing fail for a reason that is not a refusal:
@@ -5437,9 +5620,10 @@ async fn a_page_that_fails_moves_no_account() {
     due_accounts(&store, &pool, 2).await;
     corrupt_expiry(&pool, 2).await;
 
-    AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(10).unwrap())
+    let error = AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(10).unwrap())
         .await
         .expect_err("the page cannot be written");
+    assert!(error.committed.is_empty());
 
     assert_eq!(store.balance(AccountId(1)).await.unwrap(), CostUnits::ZERO);
     // With the offending schedule gone, the other account is still due.
@@ -8292,12 +8476,13 @@ async fn a_failed_queued_reclaim_reports_what_the_call_had_settled() {
         .await
         .unwrap()
         .expect_err("an overflow is not a held row");
-    assert!(
-        error
-            .0
-            .contains("after settling 1 leases forfeiting 10 units"),
-        "{error}"
-    );
+    let reported: Vec<_> = error
+        .committed
+        .reclaimed()
+        .iter()
+        .map(|lease| (lease.account_id, lease.forfeited))
+        .collect();
+    assert_eq!(reported, [(AccountId(2), CostUnits(10))], "{error}");
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM tollgate_leases WHERE account_id = $1 AND state = 0",
     )
@@ -8345,7 +8530,8 @@ async fn a_queued_reclaim_whose_account_lock_fails_otherwise_is_an_error() {
         .await
         .unwrap()
         .expect_err("a serialization failure is not a held row");
-    assert!(error.0.contains("could not serialize"), "{error}");
+    assert!(error.source.0.contains("could not serialize"), "{error}");
+    assert!(error.committed.is_empty());
 }
 
 /// End the session found waiting behind `blocker_pid`.

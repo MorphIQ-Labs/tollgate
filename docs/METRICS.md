@@ -296,8 +296,8 @@ reads its `ready` bit in `/readyz`. Configuration and outage behavior are in
 
 A direct-store service that applies budget schedules runs a `PeriodRoller`.
 `PeriodRollerMonitor::report()` returns a `PeriodRollerReport`. The counters
-are confirmed observations, not a second ledger: an unanswered call may have
-committed more than they report.
+are confirmed observations, not a second ledger: an unanswered or failed call
+may have committed more than they report.
 
 | Field | Kind | Unit | Meaning |
 |---|---|---|---|
@@ -305,11 +305,11 @@ committed more than they report.
 | `last_successful_cutoff` | gauge | timestamp | Cutoff of the last completed pass that left no account deferred or refused. Falling behind wall time means periods are crossed late, or an account stays uncrossed; the warning names which. |
 | `counter_overflow` | flag | — | A total could not be represented; totals are incomplete, never wrapped. |
 | `stats.passes_started`, `passes_completed`, `passes_incomplete` | counter | passes | Passes begun, drained to completion, and interrupted. |
-| `stats.batches` | counter | batches | Rollover batches committed. |
-| `stats.accounts_rolled` | counter | accounts | Account period crossings confirmed. |
+| `stats.batches` | counter | batches | Store calls that returned a batch. |
+| `stats.accounts_rolled` | counter | accounts | Account period crossings confirmed, including those a failed call reported. |
 | `stats.deposited_units` | counter | cost units (`u128`) | Allowance deposited by those crossings. |
 | `stats.expired_units` | counter | cost units (`u128`) | Unspent allowance expired by those crossings. |
-| `stats.failures` | counter | calls | Store calls that failed. Confirmed batches stay committed; affected accounts keep last period's allowance until a later pass succeeds. |
+| `stats.failures` | counter | calls | Store calls that failed. Confirmed crossings stay committed; affected accounts keep last period's allowance until a later pass succeeds. |
 | `stats.call_timeouts`, `stats.pass_timeouts` | counter | calls | Calls abandoned at the per-call or per-pass deadline. |
 | `stats.uncertain_calls` | counter | calls | Calls with unknown effects: store errors, timeouts, interrupted calls. |
 

@@ -38,9 +38,9 @@ use tollgate_store::{
     AccountConfig, AccountView, AdminReceipt, AdminStore, AllocateError, Allocation, BudgetError,
     CreateAccountError, CredentialActivity, IngestError, IngestReport, KeyDirectory, KeyError,
     KeyPage, KeyRecord, KeySnapshotError, KeySource, KeySummary, LeaseAllocator,
-    PublishSnapshotError, ReclaimBatch, ReclaimedLease, Revocation, RolloverBatch, SetStatusError,
-    SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
-    UsageSink, drain_reclaim_expired,
+    PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolloverBatch,
+    RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange,
+    StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
 };
 
 /// A hook's future. Owned and `'static`: nothing borrowed from the wrapper
@@ -82,8 +82,8 @@ type ConsolidateHook<S> = Hook<
     Result<Allocation, AllocateError>,
 >;
 type ReclaimExpiredBatchHook<S> =
-    Hook<S, (Timestamp, NonZeroUsize), Result<ReclaimBatch, StoreError>>;
-type ReclaimExpiredHook<S> = Hook<S, Timestamp, Result<Vec<ReclaimedLease>, StoreError>>;
+    Hook<S, (Timestamp, NonZeroUsize), Result<ReclaimBatch, ReclaimError>>;
+type ReclaimExpiredHook<S> = Hook<S, Timestamp, Result<Vec<ReclaimedLease>, ReclaimError>>;
 type SnapshotHook<S> = Hook<S, Principal, Result<SnapshotResolution, StoreError>>;
 type SubscribeHook<S> = SyncHook<S, broadcast::Receiver<SnapshotPush>>;
 type PrincipalsHook<S> = Hook<S, (), Result<Option<Vec<Principal>>, StoreError>>;
@@ -96,7 +96,8 @@ type SetCapacityClassHook<S> =
     Hook<S, (AccountId, CapacityClass), Result<AdminReceipt<StatusChange>, SetStatusError>>;
 type SetBudgetScheduleHook<S> =
     Hook<S, (AccountId, Option<BudgetSchedule>), Result<AdminReceipt<()>, BudgetError>>;
-type RollDuePeriodsHook<S> = Hook<S, (Timestamp, NonZeroUsize), Result<RolloverBatch, StoreError>>;
+type RollDuePeriodsHook<S> =
+    Hook<S, (Timestamp, NonZeroUsize), Result<RolloverBatch, RolloverError>>;
 type PublishSnapshotHook<S> =
     Hook<S, (Principal, PublishableSnapshot), Result<AdminReceipt<()>, PublishSnapshotError>>;
 type RemoveSnapshotHook<S> = Hook<S, Principal, Result<AdminReceipt<()>, StoreError>>;
@@ -264,7 +265,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     pub fn on_reclaim_expired_batch<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(Arc<S>, Timestamp, NonZeroUsize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<ReclaimBatch, StoreError>> + Send + 'static,
+        Fut: Future<Output = Result<ReclaimBatch, ReclaimError>> + Send + 'static,
     {
         self.reclaim_expired_batch = Some(Arc::new(move |inner, (now, limit)| {
             Box::pin(f(inner, now, limit))
@@ -276,7 +277,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     pub fn on_reclaim_expired<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(Arc<S>, Timestamp) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<ReclaimedLease>, StoreError>> + Send + 'static,
+        Fut: Future<Output = Result<Vec<ReclaimedLease>, ReclaimError>> + Send + 'static,
     {
         self.reclaim_expired = Some(Arc::new(move |inner, now| Box::pin(f(inner, now))));
         self
@@ -387,7 +388,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     pub fn on_roll_due_periods<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(Arc<S>, Timestamp, NonZeroUsize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<RolloverBatch, StoreError>> + Send + 'static,
+        Fut: Future<Output = Result<RolloverBatch, RolloverError>> + Send + 'static,
     {
         self.roll_due_periods = Some(Arc::new(move |inner, (now, limit)| {
             Box::pin(f(inner, now, limit))
@@ -627,7 +628,7 @@ where
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<ReclaimBatch, StoreError> {
+    ) -> Result<ReclaimBatch, ReclaimError> {
         match &self.reclaim_expired_batch {
             Some(hook) => hook(Arc::clone(&self.inner), (now, limit)).await,
             None => LeaseAllocator::reclaim_expired_batch(&*self.inner, now, limit).await,
@@ -640,7 +641,7 @@ where
     // would rebind that `self` and silently discard the hook -- and with
     // it every failure a test injects there. `crates/tollgate-server`'s
     // `/reclaim` route calls this method, so the bypass would be live.
-    async fn reclaim_expired(&self, now: Timestamp) -> Result<Vec<ReclaimedLease>, StoreError> {
+    async fn reclaim_expired(&self, now: Timestamp) -> Result<Vec<ReclaimedLease>, ReclaimError> {
         match &self.reclaim_expired {
             Some(hook) => hook(Arc::clone(&self.inner), now).await,
             None => drain_reclaim_expired(self, now).await,
@@ -775,7 +776,7 @@ where
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<RolloverBatch, StoreError> {
+    ) -> Result<RolloverBatch, RolloverError> {
         match &self.roll_due_periods {
             Some(hook) => hook(Arc::clone(&self.inner), (now, limit)).await,
             None => AdminStore::roll_due_periods(&*self.inner, now, limit).await,
@@ -1013,11 +1014,11 @@ impl LeaseAllocator for RejectingStore {
         &self,
         _now: Timestamp,
         _limit: NonZeroUsize,
-    ) -> Result<ReclaimBatch, StoreError> {
+    ) -> Result<ReclaimBatch, ReclaimError> {
         unreachable!("{}: LeaseAllocator::reclaim_expired_batch", self.reason)
     }
 
-    async fn reclaim_expired(&self, _now: Timestamp) -> Result<Vec<ReclaimedLease>, StoreError> {
+    async fn reclaim_expired(&self, _now: Timestamp) -> Result<Vec<ReclaimedLease>, ReclaimError> {
         unreachable!("{}: LeaseAllocator::reclaim_expired", self.reason)
     }
 }
@@ -1107,7 +1108,7 @@ impl AdminStore for RejectingStore {
         &self,
         _now: Timestamp,
         _limit: NonZeroUsize,
-    ) -> Result<RolloverBatch, StoreError> {
+    ) -> Result<RolloverBatch, RolloverError> {
         unreachable!("{}: AdminStore::roll_due_periods", self.reason)
     }
 

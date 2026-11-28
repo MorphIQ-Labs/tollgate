@@ -1426,8 +1426,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     them within that many calls. An account is therefore reclaimed provided its
     row can be locked within that wait when its turn comes. A row that never can
     be is reported on every call that reaches it. A call may commit several
-    transactions, each settling its leases completely; an error from a later one
-    states what the call had already settled. A lease row held alone, with its
+    transactions, each settling its leases completely; a failure from a later
+    one carries what the call had already settled (28, *A failed call reports
+    what it committed*). A lease row held alone, with its
     account free, is skipped without a wait or a report. Witnesses (PostgreSQL):
     `a_reclaim_defers_a_held_account_and_settles_the_others`,
     `a_reclaim_queues_for_an_account_that_other_work_holds`,
@@ -2331,8 +2332,9 @@ suites, each at its backend's highest storable total),
     publication cannot conceal a dead task. A partial batch means this pass
     completed, not that every account is current: accounts come due, and
     replicas cross them, while it runs. Errors, timeouts, and interrupted calls may have
-    committed unknown work; confirmed totals exclude it and `uncertain_calls`
-    preserves that distinction through recovery and shutdown. Counter overflow
+    committed unknown work; confirmed totals include only what a failed call
+    reports (below), and `uncertain_calls` preserves that distinction through
+    recovery and shutdown. Counter overflow
     is explicit and stops further scheduling. Dropping the owner or cancelling
     shutdown aborts the owned task. Witnesses:
     `startup_drains_saturated_batches_without_waiting_for_a_tick`,
@@ -2439,9 +2441,39 @@ suites, each at its backend's highest storable total),
     `a_pass_with_a_refused_account_does_not_claim_its_cutoff` and
     `a_tick_names_the_accounts_it_cannot_fund`.
 
+    **A failed call reports what it committed.** A rollover or reclaim call may
+    commit several transactions, so any step after the first can fail over work
+    that stands and that no later call selects again. `roll_due_periods` fails
+    with `RolloverError`, and `reclaim_expired_batch` and `reclaim_expired`
+    fail with `ReclaimError`, each carrying that work in `committed` beside the
+    cause: every crossing or settlement the backend had confirmed, and the
+    accounts it had deferred. This covers every later step: a queued crossing or
+    settlement, a page or overdue read, the read of refused accounts, and a
+    later batch of a drain. Neither error converts into `StoreError`, so a
+    caller cannot drop the report with `?`. `committed` is a lower bound,
+    because the transaction that failed may itself have committed before its
+    reply was lost; it is not the result of a pass, and its empty refused list
+    says nothing. `MemoryStore` writes in one critical section after its last
+    fallible step, so its `committed` is empty; so is the HTTP transport's,
+    which does not reclaim. The server and `PeriodRoller` count the committed
+    work and treat the call as failed: server readiness falls, roller health is
+    `Degraded`, `uncertain_calls` rises and `last_successful_cutoff` does not
+    advance. The `/v1/leases/reclaim` route answers the failure and logs the
+    totals. *Tests:* `a_failed_pass_reports_exactly_the_crossings_it_committed`
+    (both backends), `a_failed_overdue_read_reports_the_page_it_followed`,
+    `a_failed_refusal_read_reports_every_crossing_before_it`,
+    `a_page_that_fails_moves_no_account`,
+    `a_failed_queued_reclaim_reports_what_the_call_had_settled` (PostgreSQL),
+    `full_drain_reports_progress_before_a_later_batch_error`,
+    `a_partial_rollover_failure_carries_what_was_crossed`,
+    `a_partial_reclaim_failure_carries_what_was_settled`,
+    `a_failed_call_counts_the_crossings_it_committed`,
+    `a_failed_pass_counts_what_it_committed_and_withdraws_readiness` and
+    `a_failed_requested_reclaim_logs_what_it_had_settled`.
+
     **A page of crossings commits whole or not at all.** The accounts a batch
     crosses together are written together: a failure while crossing them moves
-    none, so a failed page leaves no crossing its caller was never told about.
+    none of them.
     A refused account is not part of the page. `MemoryStore` computes every
     total before it writes one, and PostgreSQL crosses its page in one
     statement. A held account is crossed in a statement of its own (below).

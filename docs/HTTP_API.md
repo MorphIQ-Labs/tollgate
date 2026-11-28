@@ -211,8 +211,9 @@ settlement loss, not credited back.
 [{"lease_id": "…", "account_id": "…", "forfeited": 880}]
 ```
 
-Errors: only the common ones. A `503 storage` after some batches committed
-leaves those batches committed.
+Errors: only the common ones. A `503 storage` after some settlements
+committed leaves them committed. The response does not list them; the server
+logs a warning with `reclaimed_leases` and `forfeited_units`.
 
 ## Snapshots
 
