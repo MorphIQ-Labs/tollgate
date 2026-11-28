@@ -30,6 +30,7 @@
 
 #![deny(missing_docs)]
 
+mod connection;
 pub(crate) mod instant;
 mod migration;
 
@@ -1480,6 +1481,12 @@ impl PostgresStore {
     /// The wait ends with the session's `lock_timeout` or `statement_timeout`
     /// when one is set, and is otherwise unbounded.
     ///
+    /// TLS follows the URL's `sslmode` and `sslrootcert`, or `PGSSLMODE` and
+    /// `PGSSLROOTCERT`, over rustls. The default, `prefer`, neither requires
+    /// TLS nor authenticates the server. A non-loopback database whose mode is
+    /// not `verify-full` is connected to as configured, and reported with a
+    /// warning (INVARIANTS.md 43).
+    ///
     /// Note the limits of what a pool bound can promise: `acquire_timeout`
     /// covers waiting for a connection, including establishing one, but a
     /// query already in flight on a healthy connection is bounded only by a
@@ -1494,12 +1501,13 @@ impl PostgresStore {
             .validate()
             .map_err(|e| StoreError(format!("invalid grant policy: {e}")))?;
         pool_config.validate()?;
+        let options = connection::options(url)?;
         let pool = PgPoolOptions::new()
             .max_connections(pool_config.max_connections)
             .acquire_timeout(pool_config.acquire_timeout)
-            .connect(url)
+            .connect_with(options.clone())
             .await
-            .map_err(storage)?;
+            .map_err(|error| connection::connect_error(error, &options))?;
         migration::run(&pool).await?;
         let (push, _) = broadcast::channel(PUSH_CHANNEL_CAPACITY);
         Ok(Arc::new(PostgresStore {

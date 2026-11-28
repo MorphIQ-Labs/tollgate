@@ -101,6 +101,7 @@ theorem or invariant count stated on this page or in the README goes stale.
 | 40 | Instance-local sharding separates request-serving threads only while affinities outnumber neither the shards nor their holders. | — |
 | 41 | A provisioner can neither fund, close, grant `Assured`, exceed its budget ceiling, extend credit, reach an operator's account, nor undo an operator's status, exhaust snapshot generations through caller-selected jumps, or publish unapproved policy. | [ControlPlane](../formal/lean/Tollgate/ControlPlane.lean) |
 | 42 | Instances starting together all migrate or wait; none is aborted for waiting. | — |
+| 43 | A connection to PostgreSQL is as protected as its settings require, and an exposed one is never silent. | — |
 <!-- invariant-map:end -->
 
 ## What the proofs cover, and what they don't
