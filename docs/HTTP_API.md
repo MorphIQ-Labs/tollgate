@@ -352,8 +352,9 @@ Request `CreateAccountRequest`:
 {"account_id": "…", "initial_balance": 0, "status": "Suspended"}
 ```
 
-`201` with no body. Errors: `409 account-exists`, and for a provisioner
-`403 scope-forbidden`.
+`201` with no body. Errors: `409 account-exists`, `422 units-out-of-range` for
+an `initial_balance` outside the backend's unit domain (nonnegative `BIGINT`
+through `i64::MAX` for PostgreSQL), and for a provisioner `403 scope-forbidden`.
 
 ### `GET /v1/admin/accounts/{account}`
 
@@ -398,7 +399,8 @@ in force; equal values mean the call changed nothing.
 
 Errors: `404 unknown-account`; for a provisioner, `403 scope-forbidden` above
 its ceiling and `403 account-not-provisioned`. An absent `budget` field or an
-unknown field is `422 invalid-json`.
+unknown field is `422 invalid-json`. An allowance outside the backend's unit
+domain is `422 units-out-of-range` and leaves the schedule unchanged.
 
 ### `POST /v1/admin/accounts/{account}/deposit`
 
@@ -532,7 +534,9 @@ capacity-class changes. Exhaustion of the stored counter returns `503 storage`
 without a publication; the generation never wraps or resets.
 
 Errors: `404 unknown-credential`, `409 credential-retired`,
-`422 invalid-credential-binding`, `422 invalid-snapshot-limits`,
+`422 invalid-credential-binding`, `422 invalid-snapshot-limits`, for an operator
+`422 generation-out-of-range` for a generation outside the backend's domain
+(`i64::MAX` on PostgreSQL),
 `409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`; for a
 provisioner, `403 scope-forbidden` for a snapshot outside its approved templates
 (including `Elastic` enforcement),
@@ -559,6 +563,7 @@ Request `PublishSnapshotRequest`. `204` with no body.
 
 Errors: `422 invalid-snapshot-limits`, `422 invalid-credential-binding` when the
 snapshot names a `key_id` that does not bind this principal and account,
+`422 generation-out-of-range` for a generation outside the backend's domain,
 `409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`.
 
 ### `DELETE /v1/admin/snapshots/{principal}`

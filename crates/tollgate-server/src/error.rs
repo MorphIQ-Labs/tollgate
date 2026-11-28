@@ -120,6 +120,19 @@ impl ApiError {
         }
     }
 
+    /// A `422` for a value outside the backend's numeric domain, which the
+    /// unchanged request can never satisfy.
+    fn out_of_range(code: &'static str, title: String) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            title,
+            generation: None,
+            balance_exhaustion: None,
+            balance_shortfall: None,
+        }
+    }
+
     /// A `403` naming why an authenticated identity may not do this (#39):
     /// `scope-forbidden` for an argument its role may not send,
     /// `account-not-provisioned` or `operator-hold` for an account outside a
@@ -299,6 +312,9 @@ impl From<CreateAccountError> for ApiError {
                 balance_exhaustion: None,
                 balance_shortfall: None,
             },
+            CreateAccountError::UnitsOutOfRange => {
+                ApiError::out_of_range("units-out-of-range", e.to_string())
+            }
             CreateAccountError::Storage(inner) => ApiError::from(inner),
         }
     }
@@ -366,6 +382,9 @@ impl From<tollgate_store::BudgetError> for ApiError {
                 balance_exhaustion: None,
                 balance_shortfall: None,
             },
+            tollgate_store::BudgetError::UnitsOutOfRange => {
+                ApiError::out_of_range("units-out-of-range", e.to_string())
+            }
             tollgate_store::BudgetError::Storage(inner) => inner.into(),
         }
     }
@@ -435,6 +454,9 @@ impl From<PublishSnapshotError> for ApiError {
                 balance_exhaustion: None,
                 balance_shortfall: None,
             },
+            PublishSnapshotError::GenerationOutOfRange { .. } => {
+                ApiError::out_of_range("generation-out-of-range", e.to_string())
+            }
             PublishSnapshotError::Storage(inner) => ApiError::from(inner),
         }
     }

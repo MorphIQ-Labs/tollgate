@@ -633,6 +633,21 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    `a_deposit_outside_bigint_is_a_permanent_refusal` (PostgreSQL), and
    `deposit_overflow_is_a_permanent_client_error` (HTTP).
 
+   The same holds for every other caller value outside the backend's numeric
+   domain: it is refused as the request's fault, never as a storage failure, and
+   writes nothing. An opening balance is
+   `CreateAccountError::UnitsOutOfRange`, a budget allowance
+   `BudgetError::UnitsOutOfRange` (both HTTP `422 units-out-of-range`), a
+   submitted snapshot generation
+   `PublishSnapshotError::GenerationOutOfRange` (`422
+   generation-out-of-range`), and a release or consolidation claiming more than
+   any lease can hold is `AllocateError::InvalidRelease`. Memory's domain is
+   `u64`, so only its over-claim case is reachable.
+   Witnesses: `an_over_claim_of_any_size_is_an_invalid_release` (both
+   backends), `account_units_outside_bigint_are_a_permanent_refusal` and
+   `a_generation_outside_bigint_is_a_permanent_refusal` (PostgreSQL), and
+   `out_of_domain_refusals_are_permanent_client_errors` (HTTP mapping).
+
    Credential activity consumes that accepted set too (35); a duplicate's
    changed key ID or timestamp cannot become fresh evidence.
 

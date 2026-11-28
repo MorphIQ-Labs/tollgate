@@ -15,8 +15,9 @@ repository checks keep the two suites driving one contract.
   strictly monotonic per account across any number of servers sharing the
   database.
 - **Arithmetic** is checked in both directions: units are `BIGINT` with
-  checked conversion, a balance beyond `i64::MAX` is refused rather than
-  wrapped, and schema constraints keep every unit column non-negative.
+  checked conversion, a caller's balance, allowance or snapshot generation
+  beyond `i64::MAX` is permanently refused rather than wrapped, and schema
+  constraints keep every unit column non-negative.
 - **Usage ingest** is set-wise; **expiry reclaim** runs in bounded,
   set-wise `SKIP LOCKED` batches, oldest due first, in index order.
 - **Budget rollover** crosses the free accounts of a bounded page set-wise,

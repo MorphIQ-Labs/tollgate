@@ -8860,3 +8860,28 @@ The catalogue is the limit of the claim. Nothing derives the list of mechanisms
 from the code: a new `select!` arm with no entry passes the gate. Counting arms
 or spawns would assert source text and would miss a mechanism that is neither,
 so adding the entry stays a review obligation.
+
+## Values outside the storage domain are refusals (GH-126, 2026-11-28)
+
+The deposit refusal (GH-40) fixed one write. The others that convert a caller's
+`u64` into `BIGINT` still reported the conversion as `StoreError`, which the
+server answers `503 storage`: advice to retry a request that can never succeed.
+They were account creation, the budget schedule, both snapshot publication
+routes' generation, and the unspent claim of a release or consolidation.
+
+Each now has a permanent refusal in the shared error vocabulary. The
+over-claim needed no new one, since a claim beyond any grant is already
+`InvalidRelease`. The domain stays a property of the backend: `MemoryStore`
+keeps its full `u64` range, as ingest and deposit already do, so it never
+returns the three new variants. Narrowing it to `i64::MAX` to make the answers
+identical would refuse values it can represent and has always accepted.
+
+Arithmetic on stored values is not in this group. A counter that cannot advance
+is not the caller's value, and keeps its storage classification. Reclaim and
+rollover batch limits above `i64::MAX` are operator configuration, not request
+data, and are unchanged.
+
+The variants are a breaking change for exhaustive matches on
+`CreateAccountError`, `BudgetError` and `PublishSnapshotError`. There is no
+schema, migration or request-path change.
+

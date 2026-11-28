@@ -390,9 +390,7 @@ impl PostgresStore {
         let generation = if allocate_generation {
             None
         } else {
-            Some(i64::try_from(snapshot.generation.0).map_err(|_| {
-                StoreError("snapshot generation exceeds PostgreSQL BIGINT range".into())
-            })?)
+            Some(submitted_generation(snapshot.generation)?)
         };
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let result = async {
@@ -433,7 +431,10 @@ impl PostgresStore {
              ON CONFLICT (account_id) DO NOTHING",
         )
         .bind(id_bytes(config.account_id.0))
-        .bind(to_i64(config.initial_balance, "balance").map_err(CreateAccountError::Storage)?)
+        .bind(
+            i64::try_from(config.initial_balance.get())
+                .map_err(|_| CreateAccountError::UnitsOutOfRange)?,
+        )
         .bind(config.status.as_str())
         .bind(config.capacity_class.as_str())
         .bind(origin.as_str())
@@ -1156,6 +1157,14 @@ fn to_i64(units: CostUnits, what: &str) -> Result<i64, StoreError> {
     i64::try_from(units.get()).map_err(|_| StoreError(format!("{what} exceeds i64 range")))
 }
 
+/// A caller's snapshot generation in storage form. One that does not fit is
+/// refused for good: it is the request that is wrong, not the backend.
+fn submitted_generation(generation: Generation) -> Result<i64, PublishSnapshotError> {
+    i64::try_from(generation.0).map_err(|_| PublishSnapshotError::GenerationOutOfRange {
+        submitted: generation,
+    })
+}
+
 /// Persisted capabilities are minted from counters seeded at one. Invalid
 /// storage must not become a caller mismatch or mint a zero capability.
 fn stored_fence(value: i64) -> Result<FencingToken, StoreError> {
@@ -1753,7 +1762,9 @@ impl PostgresStore {
         // returned so a consolidation draws its replacement grant from the
         // account this lease named rather than one a caller supplied.
         let account = AccountId(id_from(&account_id));
-        let unspent_i = to_i64(unspent, "unspent").map_err(AllocateError::Storage)?;
+        // No lease holds units outside `BIGINT`, so a larger claim is the
+        // over-claim it would be at any other size.
+        let unspent_i = i64::try_from(unspent.get()).map_err(|_| AllocateError::InvalidRelease)?;
         let loss = granted
             .checked_sub(
                 used.checked_add(unspent_i)
@@ -3072,9 +3083,9 @@ impl AdminStore for PostgresStore {
         // the row's all-or-nothing CHECK enforces: half a schedule satisfies
         // neither branch of the rollover.
         let allowance = schedule
-            .map(|s| to_i64(s.allowance, "budget allowance"))
+            .map(|s| i64::try_from(s.allowance.get()))
             .transpose()
-            .map_err(BudgetError::Storage)?;
+            .map_err(|_| BudgetError::UnitsOutOfRange)?;
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let result = async {
             // A self-join's `previous` alias retains its statement snapshot
@@ -3410,9 +3421,7 @@ impl AdminStore for PostgresStore {
         principal: Principal,
         snapshot: PublishableSnapshot,
     ) -> Result<tollgate_store::AdminReceipt<()>, PublishSnapshotError> {
-        let generation = i64::try_from(snapshot.generation.0).map_err(|_| {
-            StoreError("snapshot generation exceeds PostgreSQL BIGINT range".into())
-        })?;
+        let generation = submitted_generation(snapshot.generation)?;
 
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let result = publish_in_tx(&mut tx, principal, Some(generation), snapshot).await;
