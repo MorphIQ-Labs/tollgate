@@ -5,13 +5,14 @@ must preserve it. This mirrors `Conservation::holds` in
 
 The equation, restated by issue GL-1:
 
-    deposited + overage
+    deposited + overage + restored
       = allowanceBalance + topupBalance + activeGrants + settledUsage + loss + expired
 
 Read it as a funding statement. The left side is everything the account was
-ever funded with -- money in, and credit extended. The right side is where
-those units now sit: unspent balance, capacity out on lease, units consumed,
-units written off at settlement, and units a closed budget period took away.
+ever funded with -- money in, credit extended, and units a compensating credit
+returned (#98). The right side is where those units now sit: unspent balance,
+capacity out on lease, units consumed, units written off at settlement, and
+units a closed budget period took away.
 
 The balance is two buckets, because a periodic allowance expires and a manual
 top-up does not (GL-97). A single balance could only expire both or neither: the
@@ -49,6 +50,9 @@ structure Ledger where
   funding term, and the reason the equation still closes when spend outruns
   what was paid for. -/
   overage : Nat
+  /-- Units a compensating credit returned for a committed leased charge (#98).
+  The third funding term: the charge it offsets stays in `settledUsage`. -/
+  restored : Nat
   /-- Unspent units from the current period's allowance. A rollover takes what
   is left of this and nothing else. -/
   allowanceBalance : Nat
@@ -63,7 +67,7 @@ structure Ledger where
   expired : Nat
   deriving DecidableEq, Repr
 
-def Ledger.funded (l : Ledger) : Nat := l.deposited + l.overage
+def Ledger.funded (l : Ledger) : Nat := l.deposited + l.overage + l.restored
 
 /-- What every reader outside the rollover path means by "balance". -/
 def Ledger.balance (l : Ledger) : Nat := l.allowanceBalance + l.topupBalance
@@ -415,10 +419,72 @@ theorem a_debit_up_to_the_cap_is_accepted (spent cap units : Nat) (fits : spent 
     debit spent cap units = some (spent + units) := by
   simp [debit, fits]
 
-/-- A funding writer's guard (#110): the ledger a deposit, a rollover or an
-overage ingest would produce is written only when its funding total fits the
-store's unit domain. Bounding each column alone is not this guard: both terms
-can fit while their sum does not. -/
+/-- A compensating credit of a leased charge, as the ledger sees it (#98). The
+credited units are split between the top-up bucket and the allowance; the
+allowance share returns to the balance only while the period that funded the
+charge is current, and otherwise rests in `expired`, as settlement does. The
+charge itself stays in `settledUsage` or in its active lease. Which units a
+credit may take, and that it takes them once, are not this file's subject. -/
+def restore (l : Ledger) (toTopup toAllowance : Nat) (samePeriod : Bool) : Ledger :=
+  { l with
+    restored := l.restored + (toTopup + toAllowance),
+    topupBalance := l.topupBalance + toTopup,
+    allowanceBalance := if samePeriod then l.allowanceBalance + toAllowance
+                        else l.allowanceBalance,
+    expired := if samePeriod then l.expired else l.expired + toAllowance }
+
+theorem restore_preserves_conservation
+    (l : Ledger) (toTopup toAllowance : Nat) (samePeriod : Bool) (h : l.holds) :
+    (restore l toTopup toAllowance samePeriod).holds := by
+  cases samePeriod <;>
+    · simp only [Ledger.holds, Ledger.funded, Ledger.held, Ledger.balance, restore,
+        Bool.false_eq_true, if_true, if_false] at *
+      omega
+
+/-- A credit funds exactly the units it returns, and changes neither the money
+deposited nor the charges recorded. -/
+theorem restore_funds_exactly_what_it_returns
+    (l : Ledger) (toTopup toAllowance : Nat) (samePeriod : Bool) :
+    (restore l toTopup toAllowance samePeriod).funded = l.funded + (toTopup + toAllowance) ∧
+      (restore l toTopup toAllowance samePeriod).deposited = l.deposited ∧
+      (restore l toTopup toAllowance samePeriod).settledUsage = l.settledUsage ∧
+      (restore l toTopup toAllowance samePeriod).activeGrants = l.activeGrants ∧
+      (restore l toTopup toAllowance samePeriod).loss = l.loss := by
+  refine ⟨?_, rfl, rfl, rfl, rfl⟩
+  simp only [Ledger.funded, restore]
+  omega
+
+/-- Where each share goes: the top-up share is spendable whatever the period,
+and the allowance share is spendable only in its own. -/
+theorem restore_returns_each_share_to_its_bucket
+    (l : Ledger) (toTopup toAllowance : Nat) :
+    ((restore l toTopup toAllowance true).topupBalance = l.topupBalance + toTopup ∧
+      (restore l toTopup toAllowance true).allowanceBalance =
+        l.allowanceBalance + toAllowance ∧
+      (restore l toTopup toAllowance true).expired = l.expired) ∧
+    ((restore l toTopup toAllowance false).topupBalance = l.topupBalance + toTopup ∧
+      (restore l toTopup toAllowance false).allowanceBalance = l.allowanceBalance ∧
+      (restore l toTopup toAllowance false).expired = l.expired + toAllowance) := by
+  simp [restore]
+
+/-- Returning units to a balance without recording them as funding: the design
+this term exists to rule out. -/
+def restoreUnrecorded (l : Ledger) (units : Nat) : Ledger :=
+  { l with topupBalance := l.topupBalance + units }
+
+/-- On a ledger that held, an unrecorded credit always breaks the equation, by
+exactly the units returned. -/
+theorem unrecorded_restoration_always_breaks_conservation
+    (l : Ledger) (units : Nat) (nonzero : 0 < units) (h : l.holds) :
+    ¬ (restoreUnrecorded l units).holds ∧
+      (restoreUnrecorded l units).held = (restoreUnrecorded l units).funded + units := by
+  simp only [Ledger.holds, Ledger.funded, Ledger.held, Ledger.balance, restoreUnrecorded] at *
+  omega
+
+/-- A funding writer's guard (#110): the ledger a deposit, a rollover, an
+overage ingest or a credit would produce is written only when its funding total
+fits the store's unit domain. Bounding each column alone is not this guard:
+every term can fit while their sum does not. -/
 def boundedWrite (ceiling : Nat) (next : Ledger) : Option Ledger :=
   if next.funded ≤ ceiling then some next else none
 
@@ -465,11 +531,13 @@ theorem every_resting_place_fits
   simp only [Ledger.holds, Ledger.held] at h
   omega
 
-/-- PostgreSQL needs no check of the total: its two funding columns are
-nonnegative `BIGINT`s, whose sum always fits `u64`. -/
-theorem two_bigint_columns_fit_the_unit_domain
-    (deposited overage : Nat) (d : deposited ≤ 2 ^ 63 - 1) (o : overage ≤ 2 ^ 63 - 1) :
-    deposited + overage ≤ 2 ^ 64 - 1 := by
+/-- PostgreSQL needs no check of the total. Its columns are nonnegative
+`BIGINT`s, and recorded usage holds both the overage and every leased unit a
+credit can restore, so the three funding terms fit `u64`. -/
+theorem bigint_ledger_columns_fit_the_unit_domain
+    (deposited overage restored usage : Nat) (d : deposited ≤ 2 ^ 63 - 1)
+    (u : usage ≤ 2 ^ 63 - 1) (within : overage + restored ≤ usage) :
+    deposited + overage + restored ≤ 2 ^ 64 - 1 := by
   omega
 
 /-- A refused quote the restored balance funds grows the grant to exactly it. -/

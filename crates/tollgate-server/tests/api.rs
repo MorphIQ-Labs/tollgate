@@ -1417,7 +1417,7 @@ async fn the_documented_provisioning_sequence_is_repeatable() {
     // The funding equation the document invites a caller to check.
     let total = |k: &str| view[k].as_u64().unwrap();
     assert_eq!(
-        total("deposited") + total("overage_recorded"),
+        total("deposited") + total("overage_recorded") + total("restored"),
         total("balance")
             + total("outstanding_lease_grants")
             + total("settled_usage")
@@ -1429,6 +1429,40 @@ async fn the_documented_provisioning_sequence_is_repeatable() {
 
 #[path = "../../tollgate-store/tests/support/delegating.rs"]
 mod delegating;
+
+/// #98: the account read reports the restored funding term and the forgiven
+/// overage exactly as the store holds them. No operation in this release moves
+/// either, so the store double states a credited account.
+#[tokio::test]
+async fn the_account_read_reports_restored_and_forgiven_units() {
+    let inner = MemoryStore::new(GrantPolicy::default()).unwrap();
+    make_account(&inner, 1).await;
+    let store =
+        delegating::DelegatingStore::wrapping(inner).on_account_view(|inner, account| async move {
+            let view = tollgate_store::AdminStore::account_view(&*inner, account).await?;
+            Ok(view.map(|mut view| {
+                view.conservation.restored = CostUnits(7);
+                view.overage_forgiven = CostUnits(3);
+                view
+            }))
+        });
+    let app = router(ServerState {
+        security: common::security(),
+        issuer: None,
+        store: Arc::new(store),
+        clock: Arc::new(ManualClock::new(t(0))),
+    });
+    let (status, view) = call(
+        &app,
+        "GET",
+        &api(&format!("/admin/accounts/{}", id(1))),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["restored"], 7);
+    assert_eq!(view["overage_forgiven"], 3);
+}
 
 #[tokio::test]
 async fn an_omitted_budget_is_rejected_without_clearing_the_schedule() {

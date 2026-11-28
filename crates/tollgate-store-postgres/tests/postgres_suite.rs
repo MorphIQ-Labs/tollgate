@@ -2750,6 +2750,8 @@ async fn checked_ledger_columns_reject_negative_writes() {
         "allowance_balance",
         "expired",
         "budget_allowance",
+        "restored",
+        "overage_forgiven",
     ]
     .map(|c| ("tollgate_accounts", c, "account_id", account_bytes()));
     let lease_columns = [
@@ -2758,6 +2760,8 @@ async fn checked_ledger_columns_reject_negative_writes() {
         "used",
         "credited",
         "from_allowance",
+        "restored",
+        "restored_topup",
     ]
     .map(|c| {
         (
@@ -8523,4 +8527,173 @@ async fn funding_at_the_unit_ceiling_stays_readable_and_refuses_more() {
         .acquire(ACCOUNT, CostUnits(10), TTL, t(JAN + 4))
         .await
         .unwrap();
+}
+
+/// State what a compensating credit of `units` to the top-up bucket writes on
+/// the account row. No operation in this release credits anything, and every
+/// read has to be right on a ledger a later release has.
+async fn credit_account(pool: &sqlx::PgPool, units: u64) {
+    sqlx::query(
+        "UPDATE tollgate_accounts SET restored = restored + $2, balance = balance + $2
+         WHERE account_id = $1",
+    )
+    .bind(account_bytes())
+    .bind(i64::try_from(units).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// #98, mirrored: restored units are funding on every path that derives one —
+/// the reconciliation view, the operator read, a snapshot read, a publication,
+/// a made grant's evidence and a refused one's.
+#[tokio::test]
+async fn restored_units_are_funding_on_every_read() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let principal = publish_budget_reader(&store).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    store
+        .ingest(&[usage(&lease, 1, 100, 1)], t(1))
+        .await
+        .unwrap();
+    store
+        .release(lease.lease_id, lease.fencing_token, CostUnits::ZERO, t(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.acquire(ACCOUNT, CostUnits(1), TTL, t(3)).await,
+        Err(AllocateError::BalanceExhausted(_))
+    ));
+
+    credit_account(&corruption_pool().await, 30).await;
+
+    let ledger = store.conservation(ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(ledger.restored, CostUnits(30));
+    assert_eq!(ledger.settled_usage, CostUnits(100));
+    assert!(ledger.holds(), "{ledger:?}");
+    let view = AdminStore::account_view(&*store, ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.conservation, ledger);
+    assert_eq!(view.overage_forgiven, CostUnits::ZERO);
+    let budget = read_budget(&store, principal).await;
+    assert_eq!(budget.balance, CostUnits(30));
+    assert_eq!(budget.consumed, Some(CostUnits(100)));
+
+    // A publication stamps the same view.
+    let mut updates = SnapshotSource::subscribe(&*store);
+    AdminStore::publish_snapshot(
+        &*store,
+        principal,
+        publishable(Arc::new(account_snapshot(
+            ACCOUNT,
+            2,
+            AccountStatus::Active,
+        ))),
+    )
+    .await
+    .unwrap();
+    let SnapshotResolution::Present(pushed) = updates.recv().await.unwrap().resolution else {
+        panic!("a publication pushes the snapshot");
+    };
+    assert_eq!(pushed.budget, Some(budget));
+
+    // Evidence from the grant's own debit, and from a refusal's own read.
+    let allocation = store
+        .acquire(ACCOUNT, CostUnits(30), TTL, t(4))
+        .await
+        .unwrap();
+    assert_eq!(allocation.funding.unwrap().remaining, CostUnits(30));
+    let refused = store.acquire(ACCOUNT, CostUnits(1), TTL, t(5)).await;
+    assert!(
+        matches!(
+            refused,
+            Err(AllocateError::BalanceInsufficient(evidence))
+                if evidence.remaining == CostUnits(30)
+        ),
+        "{refused:?}"
+    );
+}
+
+/// Mirrors `forgiven_overage_is_reported_outside_the_funding_equation`.
+#[tokio::test]
+async fn forgiven_overage_is_reported_outside_the_funding_equation() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    store
+        .ingest(&[overage_usage(ACCOUNT, 1, 40, 1)], t(1))
+        .await
+        .unwrap();
+    let before = store.conservation(ACCOUNT).await.unwrap().unwrap();
+    sqlx::query("UPDATE tollgate_accounts SET overage_forgiven = 15 WHERE account_id = $1")
+        .bind(account_bytes())
+        .execute(&corruption_pool().await)
+        .await
+        .unwrap();
+
+    let view = AdminStore::account_view(&*store, ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.overage_forgiven, CostUnits(15));
+    assert_eq!(view.conservation, before);
+    assert!(view.conservation.holds());
+}
+
+/// #98 and #110. The restored term cannot take the total past the unit domain
+/// here: recorded usage holds both the overage and every unit a credit can
+/// restore, so the highest ledger this backend stores still reads as a budget,
+/// and the schema refuses a restored unit usage cannot account for.
+#[tokio::test]
+async fn restored_units_at_the_ceiling_stay_readable() {
+    let _guard = DB_LOCK.lock().await;
+    let column_max = u64::try_from(i64::MAX).unwrap();
+    let Some(store) = store_with_balance(full_grant_policy(), column_max).await else {
+        return;
+    };
+    let principal = publish_budget_reader(&store).await;
+    store
+        .ingest(&[overage_usage(ACCOUNT, 1, 10, 1)], t(1))
+        .await
+        .unwrap();
+    let pool = corruption_pool().await;
+    // The whole deposit consumed through leases, on top of the overage: recorded
+    // usage at its ceiling.
+    sqlx::query(
+        "UPDATE tollgate_accounts
+         SET usage_recorded = $2, balance = balance - ($2 - 10)
+         WHERE account_id = $1",
+    )
+    .bind(account_bytes())
+    .bind(i64::MAX)
+    .execute(&pool)
+    .await
+    .unwrap();
+    credit_account(&pool, column_max - 10).await;
+
+    let full = store.conservation(ACCOUNT).await.unwrap().unwrap();
+    assert!(full.holds(), "{full:?}");
+    assert_eq!(full.restored, CostUnits(column_max - 10));
+    let budget = read_budget(&store, principal).await;
+    assert_eq!(budget.balance, full.balance);
+
+    let beyond = sqlx::query("UPDATE tollgate_accounts SET restored = restored + 1")
+        .execute(&pool)
+        .await
+        .expect_err("no usage accounts for another restored unit");
+    assert_eq!(
+        beyond.as_database_error().unwrap().constraint(),
+        Some("tollgate_accounts_restored_within_leased_usage")
+    );
+    assert_eq!(store.conservation(ACCOUNT).await.unwrap().unwrap(), full);
 }

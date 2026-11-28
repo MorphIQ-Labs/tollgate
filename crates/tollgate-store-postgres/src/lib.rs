@@ -1462,7 +1462,7 @@ impl PostgresStore {
                 .map_err(storage)?;
             let account_row = sqlx::query(
                 "SELECT deposited, balance, usage_recorded, settlement_loss, overage_recorded,
-                        expired
+                        expired, restored
                  FROM tollgate_accounts WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
@@ -1488,6 +1488,7 @@ impl PostgresStore {
         Ok(Some(Conservation {
             deposited: to_units(row.get::<i64, _>(0), "deposited")?,
             overage_recorded: to_units(row.get::<i64, _>(4), "overage_recorded")?,
+            restored: to_units(row.get::<i64, _>(6), "restored")?,
             balance: to_units(row.get::<i64, _>(1), "balance")?,
             active_lease_grants: active_grants,
             // Surfaced, never panicked on. These are two stored columns read
@@ -2696,23 +2697,23 @@ fn decode_schedule(
 /// the grant's own transaction.
 const BUDGET_VIEW_SQL: &str = "SELECT account_id, deposited, overage_recorded, usage_recorded,
             settlement_loss, expired, budget_allowance, budget_period,
-            budget_rollover, period_start_us
+            budget_rollover, period_start_us, restored
      FROM tollgate_accounts WHERE account_id = $1";
 
 /// A principal's stored snapshot joined to its account's ledger row, the
-/// latter in [`BUDGET_VIEW_SQL`]'s column order and all `NULL` when the ledger
-/// does not hold the account.
+/// latter under [`BUDGET_VIEW_SQL`]'s column names and all `NULL` when the
+/// ledger does not hold the account.
 const SNAPSHOT_READ_SQL: &str =
     "SELECT a.account_id, a.deposited, a.overage_recorded, a.usage_recorded,
             a.settlement_loss, a.expired, a.budget_allowance, a.budget_period,
-            a.budget_rollover, a.period_start_us,
+            a.budget_rollover, a.period_start_us, a.restored,
             s.generation, s.snapshot, s.deleted
      FROM tollgate_snapshots s
      LEFT JOIN tollgate_accounts a ON a.account_id = s.account_id
      WHERE s.principal = $1";
 
 /// Debit a grant and return the committed-to-be row [`budget_view`] decodes,
-/// in the same column order as [`BUDGET_VIEW_SQL`].
+/// under the same column names as [`BUDGET_VIEW_SQL`].
 const GRANT_DEBIT_SQL: &str = "UPDATE tollgate_accounts
      SET balance = balance - $2,
          allowance_balance = allowance_balance - $3,
@@ -2720,7 +2721,7 @@ const GRANT_DEBIT_SQL: &str = "UPDATE tollgate_accounts
      WHERE account_id = $1
      RETURNING account_id, deposited, overage_recorded, usage_recorded,
                settlement_loss, expired, budget_allowance, budget_period,
-               budget_rollover, period_start_us";
+               budget_rollover, period_start_us, restored";
 
 /// What the account could still spend, for a snapshot's budget view (GL-97).
 ///
@@ -2731,22 +2732,29 @@ const GRANT_DEBIT_SQL: &str = "UPDATE tollgate_accounts
 /// `tollgate_leases` is needed at every publication to answer the same
 /// number.
 ///
-/// Reads the columns of the `FOR SHARE` row in `publish_snapshot`, positions 1
-/// through 9. Corruption is reported rather than saturated: unlike
+/// Reads columns by name, so every query that feeds it names the same ones.
+/// Corruption is reported rather than saturated: unlike
 /// `MemoryStore`, this backend does not exclusively own the ledger it reads,
 /// so an underflow here is the same class of event as a negative unit column
 /// (INVARIANTS.md GL-11) — see the note in `PostgresStore::conservation`.
 fn budget_view(row: &sqlx::postgres::PgRow) -> Result<BudgetView, StoreError> {
-    let deposited = to_units(row.get::<i64, _>(1), "deposited")?;
-    let overage = to_units(row.get::<i64, _>(2), "overage_recorded")?;
-    let usage = to_units(row.get::<i64, _>(3), "usage_recorded")?;
-    let loss = to_units(row.get::<i64, _>(4), "settlement_loss")?;
-    let expired = to_units(row.get::<i64, _>(5), "expired")?;
-    let schedule = decode_schedule(row.get(6), row.get(7), row.get(8))?;
-    let period_start = micros_ts(row.get::<i64, _>(9), "period_start_us")?;
+    let units = |column: &'static str| to_units(row.get::<i64, _>(column), column);
+    let deposited = units("deposited")?;
+    let overage = units("overage_recorded")?;
+    let restored = units("restored")?;
+    let usage = units("usage_recorded")?;
+    let loss = units("settlement_loss")?;
+    let expired = units("expired")?;
+    let schedule = decode_schedule(
+        row.get("budget_allowance"),
+        row.get("budget_period"),
+        row.get("budget_rollover"),
+    )?;
+    let period_start = micros_ts(row.get::<i64, _>("period_start_us"), "period_start_us")?;
 
     let funded = deposited
         .checked_add(overage)
+        .and_then(|funded| funded.checked_add(restored))
         .ok_or_else(|| StoreError("account funding total overflows".into()))?;
     let consumed = usage
         .checked_add(loss)
@@ -2829,7 +2837,7 @@ impl SnapshotSource for PostgresStore {
         // One statement, so one round trip and one MVCC snapshot: the stored
         // authorization together with the ledger as it is now (GL-77). The
         // view stamped at publication is stale after any spend, and spend
-        // publishes nothing. Positions 0 through 9 are `BUDGET_VIEW_SQL`'s.
+        // publishes nothing. The ledger columns are `BUDGET_VIEW_SQL`'s.
         let row = sqlx::query(SNAPSHOT_READ_SQL)
             .bind(id_bytes(principal.0))
             .fetch_optional(&self.pool)
@@ -2839,14 +2847,14 @@ impl SnapshotSource for PostgresStore {
             return Ok(SnapshotResolution::Unknown);
         };
         // Both branches resolve the generation from the same column (GL-54).
-        let generation = row.get::<i64, _>(10);
-        if row.get::<bool, _>(12) {
+        let generation = row.get::<i64, _>("generation");
+        if row.get::<bool, _>("deleted") {
             return Ok(SnapshotResolution::Revoked {
                 generation: generation_from(generation)?,
             });
         }
-        let snapshot = decode_publishable(principal, generation, row.get(11))?;
-        let view = match row.get::<Option<Vec<u8>>, _>(0) {
+        let snapshot = decode_publishable(principal, generation, row.get("snapshot"))?;
+        let view = match row.get::<Option<Vec<u8>>, _>("account_id") {
             None => None,
             // An unreadable ledger row costs the observation, never the
             // authorization: failing the read would let a reporting value
@@ -3130,7 +3138,8 @@ impl AdminStore for PostgresStore {
             let account_row = sqlx::query(
                 "SELECT deposited, balance, usage_recorded, settlement_loss, overage_recorded,
                         expired, status, capacity_class, budget_allowance, budget_period,
-                        budget_rollover, period_start_us, origin, status_set_by
+                        budget_rollover, period_start_us, origin, status_set_by, restored,
+                        overage_forgiven
                  FROM tollgate_accounts WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
@@ -3172,6 +3181,7 @@ impl AdminStore for PostgresStore {
             conservation: Conservation {
                 deposited: to_units(row.get::<i64, _>(0), "deposited")?,
                 overage_recorded: to_units(row.get::<i64, _>(4), "overage_recorded")?,
+                restored: to_units(row.get::<i64, _>(14), "restored")?,
                 balance: to_units(row.get::<i64, _>(1), "balance")?,
                 active_lease_grants: active_grants,
                 // Surfaced rather than panicked on, as `conservation` does:
@@ -3187,6 +3197,7 @@ impl AdminStore for PostgresStore {
                 settlement_loss: to_units(row.get::<i64, _>(3), "settlement_loss")?,
                 expired: to_units(row.get::<i64, _>(5), "expired")?,
             },
+            overage_forgiven: to_units(row.get::<i64, _>(15), "overage_forgiven")?,
         }))
     }
 
@@ -3526,7 +3537,7 @@ async fn publish_in_tx(
     let ledger = sqlx::query(
         "SELECT status, deposited, overage_recorded, usage_recorded, settlement_loss,
                     expired, budget_allowance, budget_period, budget_rollover, period_start_us,
-                    capacity_class
+                    capacity_class, restored
              FROM tollgate_accounts WHERE account_id = $1 FOR SHARE",
     )
     .bind(id_bytes(snapshot.account_id.0))

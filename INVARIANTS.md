@@ -1879,14 +1879,22 @@ the billing record; reconciliation compares the two and steady-state drift is
 zero. Per account, exactly:
 
 ```
-deposited + overage_recorded
+deposited + overage_recorded + restored
     == balance + active lease grants + settled usage + settlement loss + expired
 ```
 
 Read it as a funding statement: the left side is everything the account was
-ever funded with — money in, and credit extended under `Elastic` (1) — and the
-right side is where those units now sit. `overage_recorded` is a *funding*
-term, not a bucket: overage usage also lands in settled usage, so without it
+ever funded with — money in, credit extended under `Elastic` (1), and units a
+compensating credit returned — and the right side is where those units now sit.
+`restored` is the third funding term: a credit against a committed leased
+charge leaves that charge in recorded usage, so the units it returns to a
+balance, or to expiry, are funding of their own. `overage_forgiven`, the part of
+recorded overage a credit has cancelled, is not a term: overage was never funded
+by money, so forgiving it moves nothing in the equation. It never exceeds
+`overage_recorded`, and `restored` never exceeds the leased part of recorded
+usage, `usage_recorded - overage_recorded`. A release that only accounts for credits holds both at zero in its own
+writes and must read a ledger on which they are not.
+`overage_recorded` is a *funding* term, not a bucket: overage usage also lands in settled usage, so without it
 the equation would fail by exactly the overage and reconciliation would report
 corruption on a correctly working ledger. `expired` is the mirror of that on
 the sink side: units a closed budget period took away (28) are neither
@@ -1898,34 +1906,50 @@ exists to detect corrupt state and must not be able to launder it.
 `overage_funds_the_usage_it_bills`,
 `expiry_accounts_for_an_allowance_that_was_never_spent`,
 `overflowing_the_funding_sum_is_a_violation_not_a_wrap`,
-`overage_usage_is_billed_and_funds_itself` and
-`settlement_is_unaffected_by_an_account_carrying_overage` (both store suites);
+`restored_units_fund_what_a_credit_returned`,
+`overage_usage_is_billed_and_funds_itself`,
+`settlement_is_unaffected_by_an_account_carrying_overage`,
+`restored_units_are_funding_on_every_read` and
+`forgiven_overage_is_reported_outside_the_funding_equation` (both backends; the
+memory pair are its unit tests);
+`an_account_response_without_credit_fields_reads_as_zero` and
+`the_account_read_reports_restored_and_forgiven_units` (wire and HTTP);
+`credit_schema_upgrade_preserves_the_ledger_and_refuses_an_old_catalogue` and
+`credit_schema_refuses_what_no_credit_may_record` (PostgreSQL);
 `Tollgate.Conservation.overage_preserves_conservation`,
 `unfunded_overage_always_breaks_conservation`,
+`restore_preserves_conservation`,
+`restore_funds_exactly_what_it_returns`,
+`restore_returns_each_share_to_its_bucket`,
+`unrecorded_restoration_always_breaks_conservation`,
 `rollover_preserves_conservation` and
 `unrecorded_expiry_always_breaks_conservation`.
 
 **The funding total fits the unit type.** For every account,
-`deposited + overage_recorded <= u64::MAX`, the range of `CostUnits`. Units are
-nonnegative integers, so on a ledger that holds, every bucket and every sum of
-buckets then fits too, and no budget read can overflow. Bounding each counter
-alone does not give this. Account creation starts within the bound, and the
-three writers that raise a funding term refuse a result outside it, or outside
-the backend's per-counter domain, moving nothing: a deposit with
+`deposited + overage_recorded + restored <= u64::MAX`, the range of
+`CostUnits`. Units are nonnegative integers, so on a ledger that holds, every
+bucket and every sum of buckets then fits too, and no budget read can overflow.
+Bounding each counter alone does not give this. Account creation starts within
+the bound, and the writers that raise a funding term refuse a result outside it,
+or outside the backend's per-counter domain, moving nothing: a deposit with
 `BalanceOverflow` (7), an overage ingest by refusing its batch (7), and a
-rollover by failing the call (28). No other transition raises either term. In
-`MemoryStore` the two terms are private to a type whose only mutators check the
-total. `PostgresStore` stores each as a nonnegative `BIGINT`, so their sum is
-at most `u64::MAX - 1` and only the column bounds can refuse.
+rollover by failing the call (28). No other transition raises a funding term. In
+`MemoryStore` the three terms are private to a type whose only mutators check the
+total. `PostgresStore` stores each as a nonnegative `BIGINT`, and the schema
+keeps `overage_recorded + restored` within `usage_recorded`
+(`tollgate_accounts_restored_within_leased_usage`), so their sum is at most
+`u64::MAX - 1` and only the column bounds can refuse.
 *Proof:* `Tollgate.Conservation.a_write_up_to_the_ceiling_is_admitted`,
 `a_write_past_the_ceiling_is_refused`,
 `an_admitted_write_stays_within_the_ceiling`,
 `other_transitions_leave_funding_unchanged`, `every_resting_place_fits` and
-`two_bigint_columns_fit_the_unit_domain`.
+`bigint_ledger_columns_fit_the_unit_domain`.
 *Tests:* `no_funding_writer_takes_the_total_past_the_unit_domain`,
-`overage_in_one_batch_is_bounded_together`, and
+`overage_in_one_batch_is_bounded_together`,
 `funding_at_the_unit_ceiling_stays_readable_and_refuses_more` (both store
-suites, each at its backend's highest storable total).
+suites, each at its backend's highest storable total),
+`restored_units_count_toward_the_funding_ceiling` (memory) and
+`restored_units_at_the_ceiling_stay_readable` (PostgreSQL).
 
 27. **A credential is durable before it is disclosed, and its digest table is
     a projection.** Credential lifecycle is control-plane state like every
@@ -2151,7 +2175,9 @@ suites, each at its backend's highest storable total).
     (`Tollgate.BudgetObservation.latest_reading_wins`) and that equal totals
     report one balance
     (`Tollgate.BudgetObservation.equal_totals_equal_balance`), assuming the
-    ledger's totals only grow, which the store suites witness.
+    ledger's totals only grow, which the store suites witness. Restored units
+    are part of funding in every view, so a credit moves the funding total up
+    and neither total down.
 
     `estimate_remaining` is that observation's balance with nothing subtracted
     locally: not pending, cancelled or committed admissions, and no other

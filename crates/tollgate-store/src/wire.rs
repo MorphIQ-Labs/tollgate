@@ -403,6 +403,47 @@ mod tests {
         assert_eq!(parsed.needed, CostUnits(51));
     }
 
+    fn account_response() -> AccountResponse {
+        AccountResponse {
+            account_id: tollgate_core::AccountId(1),
+            as_of: Timestamp::UNIX_EPOCH,
+            status: tollgate_core::AccountStatus::Active,
+            capacity_class: tollgate_core::CapacityClass::BestEffort,
+            origin: crate::AdminAuthority::Operator,
+            status_set_by: crate::AdminAuthority::Operator,
+            budget: None,
+            period_start: Timestamp::UNIX_EPOCH,
+            balance: CostUnits(1),
+            outstanding_lease_grants: CostUnits(2),
+            settled_usage: CostUnits(3),
+            expired_allowance: CostUnits(4),
+            settlement_loss: CostUnits(5),
+            deposited: CostUnits(6),
+            overage_recorded: CostUnits(7),
+            restored: CostUnits(8),
+            overage_forgiven: CostUnits(9),
+        }
+    }
+
+    /// #98: the two credit fields travel, and a response from a server that
+    /// predates them reads as an account no credit has touched.
+    #[test]
+    fn an_account_response_without_credit_fields_reads_as_zero() {
+        let mut wire = serde_json::to_value(account_response()).unwrap();
+        assert_eq!(wire["restored"], 8);
+        assert_eq!(wire["overage_forgiven"], 9);
+        let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.restored, CostUnits(8));
+        assert_eq!(parsed.overage_forgiven, CostUnits(9));
+
+        let fields = wire.as_object_mut().unwrap();
+        fields.remove("restored");
+        fields.remove("overage_forgiven");
+        let older: AccountResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.restored, CostUnits::ZERO);
+        assert_eq!(older.overage_forgiven, CostUnits::ZERO);
+    }
+
     fn event(seq: u128) -> UsageEvent {
         UsageEvent::new(
             RequestId(seq),
@@ -551,12 +592,22 @@ pub struct AccountResponse {
     /// reported rather than absorbed, because silence would make loss look
     /// like unspent capacity.
     pub settlement_loss: tollgate_core::CostUnits,
-    /// Everything ever deposited, and unfunded units admitted under
-    /// `Elastic`. Together these are the left side of the funding equation
-    /// whose right side is the four figures above.
+    /// Everything ever deposited. With `overage_recorded` and `restored`, the
+    /// left side of the funding equation whose right side is the five figures
+    /// above.
     pub deposited: tollgate_core::CostUnits,
     /// Unfunded units admitted under `Elastic` enforcement; see [`Conservation::overage_recorded`](crate::Conservation::overage_recorded).
     pub overage_recorded: tollgate_core::CostUnits,
+    /// Units compensating credits returned to the account; see
+    /// [`Conservation::restored`](crate::Conservation::restored). Zero when
+    /// absent, which is the only value a server predating the field holds.
+    #[serde(default)]
+    pub restored: tollgate_core::CostUnits,
+    /// Overage no longer owed because a credit forgave it; see
+    /// [`AccountView::overage_forgiven`](crate::AccountView::overage_forgiven).
+    /// Outside the funding equation. Zero when absent, as `restored` is.
+    #[serde(default)]
+    pub overage_forgiven: tollgate_core::CostUnits,
 }
 
 /// Set or clear an account's periodic allowance (GL-121).

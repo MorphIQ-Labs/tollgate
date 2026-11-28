@@ -60,8 +60,8 @@ pub enum AllocateError {
     InvalidRelease,
     /// A deposit exceeds the backend's unit domain, or would overflow the
     /// account's top-up balance, lifetime deposited total or funding total
-    /// ([`Conservation::deposited`] plus [`Conservation::overage_recorded`]).
-    /// Nothing changes; do not retry.
+    /// ([`Conservation::deposited`], [`Conservation::overage_recorded`] and
+    /// [`Conservation::restored`] together). Nothing changes; do not retry.
     BalanceOverflow,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
@@ -187,10 +187,11 @@ pub struct AccountConfig {
 ///
 /// Read the equation as a funding statement: the left side is everything the
 /// account was ever funded with, the right side is where those units now sit.
-/// The two sources of funding are money in ([`deposited`](Self::deposited))
-/// and credit extended ([`overage_recorded`](Self::overage_recorded)); the
-/// three resting places are unspent balance, capacity currently out on lease,
-/// and units already consumed or written off.
+/// The three sources of funding are money in ([`deposited`](Self::deposited)),
+/// credit extended ([`overage_recorded`](Self::overage_recorded)) and units a
+/// compensating credit returned ([`restored`](Self::restored)); the resting
+/// places are unspent balance, capacity currently out on lease, and units
+/// already consumed or written off.
 ///
 /// A store keeps the left side within [`CostUnits`]: every writer of a funding
 /// term refuses a total that does not fit, so on a ledger that holds, every
@@ -211,6 +212,18 @@ pub struct Conservation {
     ///
     /// [`EnforcementMode::Elastic`]: tollgate_core::EnforcementMode::Elastic
     pub overage_recorded: CostUnits,
+    /// Units returned to the account by compensating credits against committed
+    /// leased charges.
+    ///
+    /// A funding term. A credit leaves the charge it offsets in
+    /// [`settled_usage`](Self::settled_usage), or inside its active lease, so
+    /// the returned units also sit on the right side, as balance or as expired
+    /// allowance, and this term counts them on the left. A credit against
+    /// overage grants nothing and does not appear here; see
+    /// [`AccountView::overage_forgiven`].
+    ///
+    /// Monotonic, like the other funding terms.
+    pub restored: CostUnits,
     /// Spendable units not out on lease: allowance plus top-up.
     pub balance: CostUnits,
     /// Units granted to leases that have not settled, including usage already
@@ -241,8 +254,8 @@ pub struct Conservation {
 }
 
 impl Conservation {
-    /// `deposited + overage == balance + active grants + settled usage + loss
-    /// + expired`, exactly.
+    /// `deposited + overage + restored == balance + active grants + settled
+    /// usage + loss + expired`, exactly.
     ///
     /// Both sides accumulate with checked arithmetic and an overflow answers
     /// `false`, never a wrap or a panic: this function exists to *detect*
@@ -251,7 +264,11 @@ impl Conservation {
     /// happens to match (INVARIANTS.md GL-11).
     #[must_use]
     pub fn holds(&self) -> bool {
-        let Some(funded) = self.deposited.checked_add(self.overage_recorded) else {
+        let Some(funded) = self
+            .deposited
+            .checked_add(self.overage_recorded)
+            .and_then(|funded| funded.checked_add(self.restored))
+        else {
             return false;
         };
         let mut sum = self.balance;
@@ -1137,6 +1154,11 @@ pub struct AccountView {
     /// Every term of the funding equation, so a caller can distinguish
     /// remaining funding from outstanding grants from settled usage.
     pub conservation: Conservation,
+    /// Overage the account no longer owes, because a compensating credit
+    /// forgave it. Never more than [`Conservation::overage_recorded`], which
+    /// keeps the gross figure. Outside the funding equation: forgiving overage
+    /// grants nothing spendable.
+    pub overage_forgiven: CostUnits,
 }
 
 /// Administrative writes: the control plane's mutation surface. Kept apart
@@ -2124,6 +2146,7 @@ mod tests {
         let balanced = Conservation {
             deposited: CostUnits(10),
             overage_recorded: CostUnits::ZERO,
+            restored: CostUnits::ZERO,
             balance: CostUnits(1),
             active_lease_grants: CostUnits(2),
             settled_usage: CostUnits(3),
@@ -2141,6 +2164,7 @@ mod tests {
         let overflowing = Conservation {
             deposited: CostUnits(u64::MAX),
             overage_recorded: CostUnits::ZERO,
+            restored: CostUnits::ZERO,
             balance: CostUnits(u64::MAX),
             active_lease_grants: CostUnits(1),
             settled_usage: CostUnits::ZERO,
@@ -2158,6 +2182,7 @@ mod tests {
         let elastic = Conservation {
             deposited: CostUnits(10),
             overage_recorded: CostUnits(5),
+            restored: CostUnits::ZERO,
             balance: CostUnits(1),
             active_lease_grants: CostUnits(2),
             settled_usage: CostUnits(8),
@@ -2183,6 +2208,7 @@ mod tests {
         let overflowing = Conservation {
             deposited: CostUnits(u64::MAX),
             overage_recorded: CostUnits(1),
+            restored: CostUnits::ZERO,
             balance: CostUnits::ZERO,
             active_lease_grants: CostUnits::ZERO,
             settled_usage: CostUnits::ZERO,
@@ -2190,6 +2216,41 @@ mod tests {
             expired: CostUnits::ZERO,
         };
         assert!(!overflowing.holds());
+    }
+
+    /// A credit returns units that settled usage still counts, so the equation
+    /// only closes if `restored` is on the funding side — and the same ledger
+    /// without the term must fail by exactly the returned units (#98).
+    #[test]
+    fn restored_units_fund_what_a_credit_returned() {
+        let credited = Conservation {
+            deposited: CostUnits(10),
+            overage_recorded: CostUnits(2),
+            restored: CostUnits(5),
+            balance: CostUnits(4),
+            active_lease_grants: CostUnits(2),
+            settled_usage: CostUnits(8),
+            settlement_loss: CostUnits(1),
+            expired: CostUnits(2),
+        };
+        assert!(credited.holds());
+        assert!(
+            !Conservation {
+                restored: CostUnits::ZERO,
+                ..credited
+            }
+            .holds(),
+            "the same ledger without the restored term must fail by exactly the returned units"
+        );
+        // The third funding term is checked like the other two.
+        assert!(
+            !Conservation {
+                deposited: CostUnits(u64::MAX - 2),
+                balance: CostUnits(u64::MAX),
+                ..credited
+            }
+            .holds()
+        );
     }
 
     /// An allowance that expired at a period boundary left the balance without
@@ -2201,6 +2262,7 @@ mod tests {
         let rolled = Conservation {
             deposited: CostUnits(10),
             overage_recorded: CostUnits::ZERO,
+            restored: CostUnits::ZERO,
             balance: CostUnits(1),
             active_lease_grants: CostUnits(2),
             settled_usage: CostUnits(3),

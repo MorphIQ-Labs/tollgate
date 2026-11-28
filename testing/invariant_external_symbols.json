@@ -3,6 +3,7 @@
   "clippy::let_underscore_must_use": "Clippy lint for discarding a must-use result",
   "error_id_unavailable": "Static diagnostic event name, not a Rust declaration; diagnostic middleware reports failed entropy acquisition",
   "tollgate_accounts.status": "SQL account-status column; enforced by migrations and backend scenario tests",
+  "tollgate_accounts_restored_within_leased_usage": "SQL CHECK constraint from migration 0021; witnessed by the credit schema migration test and the PostgreSQL ceiling test",
   "try_lock": "parking_lot::Mutex::try_lock, the non-blocking acquisition moka's housekeeper uses to drain its read log inline",
   "unused_must_use": "Rust compiler lint for discarding a must-use value"
 }
