@@ -359,6 +359,11 @@ seconds, three across all such accounts in a call, then warns with
 `operation=budget-rollover` and `deferred_accounts` and leaves them, still on
 last period's allowance, to a later tick. A count that persists means a session
 is holding those rows; find it in `pg_stat_activity` with `pg_blocking_pids`.
+A warning with `refused_accounts` and `accounts` names accounts whose next
+allowance would take their lifetime funding past what the ledger can store. No
+retry crosses them: lower or clear each one's
+[budget schedule](ACCOUNT_ADMINISTRATION.md). `more_refused=true` says there are
+more than the warning names. Readiness is unaffected.
 Backend
 futures must yield to the executor for task supervision and cancellation to run.
 

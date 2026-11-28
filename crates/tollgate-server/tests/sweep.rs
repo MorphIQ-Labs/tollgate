@@ -1438,3 +1438,80 @@ async fn cancelling_the_server_releases_its_owned_maintenance_task() {
     .await
     .expect("a detached sweeper would keep holding the backend");
 }
+
+/// A pass that cannot fund an account's allowance names it, so an operator can
+/// change the schedule. The ticks keep running.
+#[tokio::test]
+async fn a_tick_names_the_accounts_it_cannot_fund() {
+    let inner = store_with_expired_lease();
+    AdminStore::deposit(&*inner, ACCOUNT, CostUnits(u64::MAX - 1_000))
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*inner,
+        ACCOUNT,
+        Some(tollgate_core::BudgetSchedule::monthly(CostUnits(500))),
+    )
+    .await
+    .unwrap();
+    let calls = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&calls);
+    let rolling = Arc::clone(&inner);
+    let store = Arc::new(
+        DelegatingStore::wrapping(Arc::clone(&inner)).on_roll_due_periods(move |_, now, limit| {
+            counted.fetch_add(1, Ordering::AcqRel);
+            let rolling = Arc::clone(&rolling);
+            async move { AdminStore::roll_due_periods(&*rolling, now, limit).await }
+        }),
+    );
+    let (captor, guard) = capture();
+    let (server, stop) = spawn_server(
+        store,
+        Arc::new(tollgate_store::ManualClock::new(t(1_771_027_200))),
+        std::time::Duration::from_millis(10),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while calls.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the sweep keeps running");
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+    drop(guard);
+
+    let events = captor.0.lock().unwrap();
+    let refusal = events
+        .iter()
+        .find(|event| {
+            event
+                .fields
+                .iter()
+                .any(|(key, _)| key == "refused_accounts")
+        })
+        .expect("the refusal is reported");
+    assert_eq!(refusal.level, Level::WARN);
+    assert!(
+        refusal
+            .fields
+            .contains(&("refused_accounts".to_string(), "1".to_string())),
+        "{:?}",
+        refusal.fields
+    );
+    assert!(
+        refusal
+            .fields
+            .contains(&("accounts".to_string(), format!("{:?}", [ACCOUNT]))),
+        "{:?}",
+        refusal.fields
+    );
+    assert!(
+        refusal
+            .fields
+            .contains(&("more_refused".to_string(), "false".to_string())),
+        "{:?}",
+        refusal.fields
+    );
+}

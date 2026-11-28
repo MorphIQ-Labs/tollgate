@@ -3514,51 +3514,153 @@ async fn the_rollover_pass_is_bounded_and_saturation_says_there_is_more() {
     );
 }
 
-/// A batch crosses every account it selected or none of them: one whose totals
-/// cannot absorb its allowance fails the call before an earlier account has
-/// moved, so no crossing happens that the caller was never told about.
+/// An allowance the ledger cannot absorb is refused for its account alone. The
+/// refused accounts have the oldest boundaries and outnumber a batch, and still
+/// take no place in one: every other account crosses, at this boundary and the
+/// next. The batch that ends a drain names them, and an account crosses once its
+/// schedule fits.
 #[tokio::test]
-async fn a_rollover_that_cannot_complete_moves_no_account() {
-    let store = MemoryStore::new(full_grant_policy()).unwrap();
-    for (id, balance) in [(1u128, 0), (2, u64::MAX - 5)] {
+async fn an_allowance_the_ledger_cannot_absorb_is_refused_without_stopping_the_pass() {
+    let ceiling = u64::MAX;
+    let store = store_with_balance(full_grant_policy(), ceiling - 100).await;
+    let refused = [AccountId(1), AccountId(2), AccountId(3)];
+    let healthy = [AccountId(4), AccountId(5), AccountId(6)];
+    for account in refused.into_iter().chain(healthy).skip(1) {
         AdminStore::create_account(
             &*store,
             AccountConfig {
-                account_id: AccountId(id),
-                initial_balance: CostUnits(balance),
+                account_id: account,
+                initial_balance: if refused.contains(&account) {
+                    CostUnits(ceiling - 100)
+                } else {
+                    CostUnits::ZERO
+                },
                 status: AccountStatus::Active,
                 capacity_class: CapacityClass::Assured,
             },
         )
         .await
         .unwrap();
-        AdminStore::set_budget_schedule(&*store, AccountId(id), Some(monthly(100)))
+    }
+    for account in refused.into_iter().chain(healthy) {
+        AdminStore::set_budget_schedule(&*store, account, Some(monthly(500)))
             .await
             .unwrap();
     }
-    let limit = NonZeroUsize::new(10).unwrap();
+    let mut untouched = Vec::new();
+    for account in refused {
+        untouched.push(store.conservation(account).unwrap());
+    }
+    let limit = NonZeroUsize::new(2).unwrap();
 
-    assert!(
-        AdminStore::roll_due_periods(&*store, t(FEB), limit)
-            .await
-            .is_err()
-    );
+    for boundary in [t(JAN + 1), t(FEB)] {
+        let mut crossed = Vec::new();
+        let mut batches = 0;
+        let last = loop {
+            let batch = AdminStore::roll_due_periods(&*store, boundary, limit)
+                .await
+                .unwrap();
+            batches += 1;
+            assert!(batches <= 2, "the drain must terminate");
+            assert_eq!(batch.deferred(), 0);
+            crossed.extend(batch.rolled().iter().map(|rolled| rolled.account_id));
+            if !batch.is_saturated() {
+                break batch;
+            }
+            assert!(batch.refused().is_empty(), "the drain's last batch reports");
+            assert!(!batch.refused_truncated());
+        };
+        assert_eq!(crossed, healthy);
+        // Bounded by the batch limit, oldest boundary first, and says so.
+        assert_eq!(last.refused(), &refused[..2]);
+        assert!(last.refused_truncated());
+        for (account, before) in refused.into_iter().zip(&untouched) {
+            assert_eq!(&store.conservation(account).unwrap(), before);
+        }
+    }
 
-    // With the offending schedule gone, the other account is still due.
+    let wide = NonZeroUsize::new(64).unwrap();
+    let report = AdminStore::roll_due_periods(&*store, t(FEB), wide)
+        .await
+        .unwrap();
+    assert!(report.rolled().is_empty());
+    assert_eq!(report.refused(), &refused);
+    assert!(!report.refused_truncated());
+
+    // An allowance that exactly fits is the operator's way out, and so is no
+    // schedule at all.
+    AdminStore::set_budget_schedule(&*store, AccountId(1), Some(monthly(100)))
+        .await
+        .unwrap();
     AdminStore::set_budget_schedule(&*store, AccountId(2), None)
         .await
         .unwrap();
-    let batch = AdminStore::roll_due_periods(&*store, t(FEB), limit)
+    let repaired = AdminStore::roll_due_periods(&*store, t(FEB), wide)
         .await
         .unwrap();
     assert_eq!(
-        batch.rolled(),
+        repaired.rolled(),
         [RolledAccount {
             account_id: AccountId(1),
             deposited: CostUnits(100),
             expired: CostUnits::ZERO,
         }]
     );
+    assert_eq!(repaired.refused(), &[AccountId(3)]);
+    assert_conserved(&store);
+}
+
+/// A call that selects accounts from two boundaries reports its refused oldest
+/// boundary first, whatever the account ids.
+#[tokio::test]
+async fn refused_accounts_are_reported_oldest_boundary_first() {
+    let ceiling = u64::MAX;
+    let store = store_with_balance(full_grant_policy(), ceiling - 100).await;
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: AccountId(2),
+            initial_balance: CostUnits(ceiling - 100),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    // Account 2 crosses January while its allowance fits, so its boundary is
+    // later than that of account 1, which never crossed.
+    AdminStore::set_budget_schedule(&*store, AccountId(2), Some(monthly(1)))
+        .await
+        .unwrap();
+    let january = AdminStore::roll_due_periods(&*store, t(JAN + 1), NonZeroUsize::new(64).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(january.len(), 1);
+    for account in [AccountId(1), AccountId(2)] {
+        AdminStore::set_budget_schedule(&*store, account, Some(monthly(500)))
+            .await
+            .unwrap();
+    }
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: AccountId(3),
+            initial_balance: CostUnits(ceiling - 100),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    AdminStore::set_budget_schedule(&*store, AccountId(3), Some(monthly(500)))
+        .await
+        .unwrap();
+
+    let batch = AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(64).unwrap())
+        .await
+        .unwrap();
+    assert!(batch.rolled().is_empty());
+    assert_eq!(batch.refused(), &[AccountId(1), AccountId(3), AccountId(2)]);
 }
 
 /// An unscheduled account is never selected, however many scheduled ones sit
@@ -5578,12 +5680,12 @@ async fn funding_at_the_unit_ceiling_stays_readable_and_refuses_more() {
         matches!(refused, Err(tollgate_store::IngestError::Refused(_))),
         "{refused:?}"
     );
-    assert!(
-        store
-            .roll_due_periods(t(FEB), NonZeroUsize::new(64).unwrap())
-            .await
-            .is_err()
-    );
+    let pass = store
+        .roll_due_periods(t(FEB), NonZeroUsize::new(64).unwrap())
+        .await
+        .unwrap();
+    assert!(pass.rolled().is_empty());
+    assert_eq!(pass.refused(), &[ACCOUNT]);
     assert_eq!(store.conservation(ACCOUNT).unwrap(), full);
 
     let view = read_budget(&store, principal).await;

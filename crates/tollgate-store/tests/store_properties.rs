@@ -244,18 +244,15 @@ proptest! {
                         )
                         .await
                         .unwrap();
-                        let pass = AdminStore::roll_due_periods(
+                        let batch = AdminStore::roll_due_periods(
                             &*store,
                             month,
                             NonZeroUsize::new(8).unwrap(),
                         )
-                        .await;
-                        prop_assert_eq!(
-                            pass.map(|batch| batch.len()).ok(),
-                            accepted.then_some(1),
-                            "{:?}",
-                            write
-                        );
+                        .await
+                        .unwrap();
+                        prop_assert_eq!(batch.len(), usize::from(accepted), "{:?}", write);
+                        prop_assert_eq!(batch.refused().len(), usize::from(!accepted));
                         if accepted {
                             deposited += u128::from(units);
                             expired += allowance;

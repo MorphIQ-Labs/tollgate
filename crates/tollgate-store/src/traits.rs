@@ -938,6 +938,9 @@ pub struct RolloverBatch {
     rolled: Vec<RolledAccount>,
     saturated: bool,
     deferred: usize,
+    limit: NonZeroUsize,
+    refused: Vec<AccountId>,
+    refused_truncated: bool,
 }
 
 impl RolloverBatch {
@@ -954,6 +957,9 @@ impl RolloverBatch {
             saturated: rolled.len() == limit.get(),
             rolled,
             deferred: 0,
+            limit,
+            refused: Vec::new(),
+            refused_truncated: false,
         })
     }
 
@@ -971,6 +977,37 @@ impl RolloverBatch {
     #[must_use]
     pub fn deferred(&self) -> usize {
         self.deferred
+    }
+
+    /// Record that `accounts`, oldest boundary first, are due and cannot be
+    /// funded. At most the batch limit are kept, and
+    /// [`refused_truncated`](Self::refused_truncated) says whether any were
+    /// left out, so a backend that has more passes at least one past the limit.
+    #[must_use]
+    pub fn refusing(mut self, mut accounts: Vec<AccountId>) -> Self {
+        self.refused_truncated = accounts.len() > self.limit.get();
+        accounts.truncate(self.limit.get());
+        self.refused = accounts;
+        self
+    }
+
+    /// Due accounts whose allowance the ledger cannot absorb, oldest boundary
+    /// first, at most the batch limit. Unlike [`deferred`](Self::deferred)
+    /// accounts, no later call crosses them while their ledger totals and
+    /// schedules stay as they are.
+    ///
+    /// Reported by a batch that is not saturated, so a drain sees each once;
+    /// a saturated batch's list is empty and says nothing.
+    #[must_use]
+    pub fn refused(&self) -> &[AccountId] {
+        &self.refused
+    }
+
+    /// Whether more accounts were refused than [`refused`](Self::refused)
+    /// names.
+    #[must_use]
+    pub fn refused_truncated(&self) -> bool {
+        self.refused_truncated
     }
 
     /// The accounts this batch rolled.
@@ -1399,10 +1436,14 @@ pub trait AdminStore: Send + Sync {
     /// caller; what it could not cross is reported as
     /// [`RolloverBatch::deferred`].
     ///
-    /// An allowance that would take an account's deposited counter or funding
-    /// total outside the backend's unit domain fails the call, and every call
-    /// that selects that account, before any account selected with it has
-    /// moved. Retrying cannot help; lowering or removing its schedule does.
+    /// An account whose allowance the ledger cannot absorb, because its
+    /// deposited counter or funding total would leave the backend's unit
+    /// domain, is refused alone: nothing is deposited or expired, its period
+    /// marker does not move, it does not count against `limit`, and it does not
+    /// fail the call for any other account. The batch that ends a drain names
+    /// it in [`RolloverBatch::refused`] and the call succeeds, so a caller has
+    /// to read that list. Retrying cannot help; lowering or removing its
+    /// schedule does.
     async fn roll_due_periods(
         &self,
         now: Timestamp,
@@ -2307,6 +2348,16 @@ mod tests {
         let partial = RolloverBatch::try_new(vec![rolled(1)], limit).unwrap();
         assert_eq!(partial.deferred(), 0);
         assert_eq!(partial.clone().deferring(3).deferred(), 3);
+        assert!(partial.refused().is_empty());
+        assert!(!partial.refused_truncated());
+        let named = partial.clone().refusing(vec![AccountId(2), AccountId(3)]);
+        assert_eq!(named.refused(), &[AccountId(2), AccountId(3)]);
+        assert!(!named.refused_truncated());
+        let cut = partial
+            .clone()
+            .refusing(vec![AccountId(2), AccountId(3), AccountId(4)]);
+        assert_eq!(cut.refused(), &[AccountId(2), AccountId(3)]);
+        assert!(cut.refused_truncated());
         assert!(!partial.is_empty());
         assert_eq!(partial.len(), 1);
         assert!(

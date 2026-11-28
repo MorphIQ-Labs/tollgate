@@ -2098,9 +2098,9 @@ alone does not give this. Account creation starts within the bound, and the
 three writers that raise a funding term refuse a result outside it, or outside
 the backend's per-counter domain, moving nothing: a deposit with
 `BalanceOverflow` (7), an overage ingest by refusing its batch (7), and a
-rollover by failing the call (28). No other transition raises either term. In
-`MemoryStore` the two terms are private to a type whose only mutators check the
-total. `PostgresStore` stores each as a nonnegative `BIGINT`, so their sum is
+rollover by leaving that one account uncrossed (28). No other transition raises
+either term. In `MemoryStore` the two terms are private to a type whose only
+mutators check the total. `PostgresStore` stores each as a nonnegative `BIGINT`, so their sum is
 at most `u64::MAX - 1` and only the column bounds can refuse.
 *Proof:* `Tollgate.Conservation.a_write_up_to_the_ceiling_is_admitted`,
 `a_write_past_the_ceiling_is_refused`,
@@ -2255,8 +2255,8 @@ suites, each at its backend's highest storable total).
     account further along than the last, so while the set of up to `batch_limit`
     oldest accounts still due is unchanged, a replica queues first, for the full
     two seconds, for each of them within that many calls. An account is
-    therefore crossed provided its row can be locked within that wait when its
-    turn comes. A row that never can be is not crossed, and is reported on every
+    therefore crossed provided its allowance fits (above) and its row can be
+    locked within that wait when its turn comes. A row that never can be is not crossed, and is reported on every
     pass; so is one behind more than `batch_limit` older accounts that are all
     held. *Tests:*
     `a_rollover_pass_queues_for_an_account_that_other_work_holds`,
@@ -2360,12 +2360,39 @@ suites, each at its backend's highest storable total).
     `refusals_after_input_carry_the_observation`, and
     `a_failure_after_commit_reports_the_observation_execution_received`.
 
-    **Accounts crossed together move together or not at all.** An account whose
-    totals, including its funding total (*Ledger roles*), cannot absorb its
-    allowance fails the call before any account selected with it has moved:
-    `MemoryStore` computes every total before it writes one, and PostgreSQL
-    crosses its page in one statement. *Tests:*
-    `a_rollover_that_cannot_complete_moves_no_account` (both store suites).
+    **An allowance the ledger cannot absorb is refused for its account
+    alone.** When one more allowance would take the account's deposited counter
+    or funding total outside the backend's domain (*Ledger roles*), the account
+    is not crossed: nothing is deposited or expired and its period marker does
+    not move. It takes no place in a bounded batch or in the queue for held
+    rows, is neither waited for nor counted as deferred, and does not fail the
+    pass, so every other due account still crosses, however many are refused
+    and however old their boundaries are. A deposit that lands while a crossing
+    waits for the row is seen by that crossing. The batch that ends a drain
+    names the refused accounts in `RolloverBatch::refused`, oldest boundary
+    first and at most the batch limit, and `RolloverBatch::refused_truncated`
+    says when there are more. The server and `PeriodRoller` warn with them, and
+    `PeriodRoller` does not advance `last_successful_cutoff` past such a pass;
+    server readiness and roller health are unaffected. A refused account keeps
+    spending what it holds until an operator lowers the allowance to one that
+    fits, or removes the schedule. *Tests:*
+    `an_allowance_the_ledger_cannot_absorb_is_refused_without_stopping_the_pass`
+    and `refused_accounts_are_reported_oldest_boundary_first` (both store
+    suites), `no_funding_writer_takes_the_total_past_the_unit_domain`,
+    `a_held_account_that_cannot_be_funded_is_refused_rather_than_deferred`,
+    `refused_accounts_take_no_place_in_the_queue_for_held_rows` and
+    `an_account_filled_while_a_pass_waits_for_it_is_refused` (PostgreSQL),
+    `a_pass_with_a_refused_account_does_not_claim_its_cutoff` and
+    `a_tick_names_the_accounts_it_cannot_fund`.
+
+    **A page of crossings commits whole or not at all.** The accounts a batch
+    crosses together are written together: a failure while crossing them moves
+    none, so a failed page leaves no crossing its caller was never told about.
+    A refused account is not part of the page. `MemoryStore` computes every
+    total before it writes one, and PostgreSQL crosses its page in one
+    statement. A held account is crossed in a statement of its own (below).
+    *Tests:* `a_page_that_fails_moves_no_account` (PostgreSQL; no operation can
+    put a `MemoryStore` ledger into a state whose page fails).
 
     This is rung 2 of the enforcement ladder: the store owns the crossing, the
     settlement decision, and the published view, and none is expressible by a

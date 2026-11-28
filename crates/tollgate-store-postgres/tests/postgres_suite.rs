@@ -5391,13 +5391,7 @@ async fn a_failed_queued_crossing_is_an_error() {
     wait_patiently(&mut store);
     let pool = corruption_pool().await;
     due_accounts(&store, &pool, 1).await;
-    // One more allowance overflows the column.
-    sqlx::query("UPDATE tollgate_accounts SET deposited = $2 WHERE account_id = $1")
-        .bind(account_bytes())
-        .bind(i64::MAX)
-        .execute(&pool)
-        .await
-        .unwrap();
+    corrupt_expiry(&pool, 1).await;
     let (blocker, blocker_pid) = hold(&pool, &[1]).await;
     let pass = {
         let store = Arc::clone(&store);
@@ -5411,6 +5405,148 @@ async fn a_failed_queued_crossing_is_an_error() {
     pass.await
         .unwrap()
         .expect_err("an overflow is not a held row");
+}
+
+/// Make an account's next crossing fail for a reason that is not a refusal:
+/// expiring its unspent unit overflows a column, which only a corrupt row can.
+async fn corrupt_expiry(pool: &sqlx::PgPool, account: u128) {
+    sqlx::query(
+        "UPDATE tollgate_accounts SET balance = 1, allowance_balance = 1, expired = $2
+         WHERE account_id = $1",
+    )
+    .bind(account.to_be_bytes().as_slice())
+    .bind(i64::MAX)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The accounts a page selects cross in one statement: when it fails, none of
+/// them has moved, so no crossing happens that the caller was never told about.
+#[tokio::test]
+async fn a_page_that_fails_moves_no_account() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 2).await;
+    corrupt_expiry(&pool, 2).await;
+
+    AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(10).unwrap())
+        .await
+        .expect_err("the page cannot be written");
+
+    assert_eq!(store.balance(AccountId(1)).await.unwrap(), CostUnits::ZERO);
+    // With the offending schedule gone, the other account is still due.
+    AdminStore::set_budget_schedule(&*store, AccountId(2), None)
+        .await
+        .unwrap();
+    let batch = bounded_pass(&store, 10).await;
+    assert_eq!(
+        batch
+            .rolled()
+            .iter()
+            .map(|rolled| rolled.account_id)
+            .collect::<Vec<_>>(),
+        [AccountId(1)]
+    );
+}
+
+/// Deposit all the lifetime column can still take, so no allowance fits.
+async fn fill_deposited(store: &PostgresStore, account: u128) {
+    AdminStore::deposit(
+        store,
+        AccountId(account),
+        CostUnits(u64::try_from(i64::MAX).unwrap()),
+    )
+    .await
+    .unwrap();
+}
+
+/// A held row that could not be funded anyway is refused, not waited for and
+/// reported as deferred.
+#[tokio::test]
+async fn a_held_account_that_cannot_be_funded_is_refused_rather_than_deferred() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 2).await;
+    fill_deposited(&store, 1).await;
+    let (blocker, _) = hold(&pool, &[1]).await;
+
+    let batch = bounded_pass(&store, 64).await;
+
+    assert_eq!(batch.deferred(), 0);
+    assert_eq!(batch.refused(), &[AccountId(1)]);
+    assert_eq!(batch.rolled().len(), 1);
+    blocker.rollback().await.unwrap();
+}
+
+/// The queue for held rows is bounded by the batch limit, oldest first. Refused
+/// accounts take no place in it, however many are older than the held one.
+#[tokio::test]
+async fn refused_accounts_take_no_place_in_the_queue_for_held_rows() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 3).await;
+    fill_deposited(&store, 1).await;
+    fill_deposited(&store, 2).await;
+    let (blocker, blocker_pid) = hold(&pool, &[3]).await;
+    let pass = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { bounded_pass(&store, 2).await })
+    };
+    wait_for_blocked_operations(&pool, blocker_pid, 1).await;
+    blocker.commit().await.unwrap();
+
+    let batch = pass.await.unwrap();
+    assert_eq!(
+        batch
+            .rolled()
+            .iter()
+            .map(|rolled| rolled.account_id)
+            .collect::<Vec<_>>(),
+        [AccountId(3)]
+    );
+    assert_eq!(batch.refused(), &[AccountId(1), AccountId(2)]);
+    assert_eq!(batch.deferred(), 0);
+}
+
+/// A deposit that lands while a crossing waits for the row is seen by it: the
+/// account is refused by that same call, not failed and not left unmentioned.
+#[tokio::test]
+async fn an_account_filled_while_a_pass_waits_for_it_is_refused() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 1).await;
+    let (mut blocker, blocker_pid) = hold(&pool, &[1]).await;
+    let pass = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { bounded_pass(&store, 64).await })
+    };
+    wait_for_blocked_operations(&pool, blocker_pid, 1).await;
+    sqlx::query("UPDATE tollgate_accounts SET deposited = $2, balance = $2 WHERE account_id = $1")
+        .bind(account_bytes())
+        .bind(i64::MAX)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+
+    let batch = pass.await.unwrap();
+    assert!(batch.is_empty());
+    assert_eq!(batch.deferred(), 0);
+    assert_eq!(batch.refused(), &[AccountId(1)]);
+    assert_conserved(&store).await;
 }
 
 /// The queued statement's timeout ends with its own transaction: the one pooled
@@ -5773,55 +5909,161 @@ async fn clearing_a_schedule_leaves_the_balance_alone() {
     assert_conserved(&store).await;
 }
 
-/// A batch crosses every account it selected or none of them: one whose totals
-/// cannot absorb its allowance fails the call before an earlier account has
-/// moved, so no crossing happens that the caller was never told about.
+/// An allowance the ledger cannot absorb is refused for its account alone. The
+/// refused accounts have the oldest boundaries and outnumber a batch, and still
+/// take no place in one: every other account crosses, at this boundary and the
+/// next. The batch that ends a drain names them, and an account crosses once its
+/// schedule fits.
 #[tokio::test]
-async fn a_rollover_that_cannot_complete_moves_no_account() {
+async fn an_allowance_the_ledger_cannot_absorb_is_refused_without_stopping_the_pass() {
     let _guard = DB_LOCK.lock().await;
-    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+    // The ledger columns are `BIGINT`, so this backend's ceiling is `i64`.
+    let ceiling = u64::try_from(i64::MAX).unwrap();
+    let Some(store) = store_with_balance(full_grant_policy(), ceiling - 100).await else {
         return;
     };
-    // The ledger columns are `BIGINT`, so this backend's ceiling is `i64`.
-    AdminStore::create_account(
-        &*store,
-        AccountConfig {
-            account_id: AccountId(2),
-            initial_balance: CostUnits(i64::MAX.unsigned_abs() - 5),
-            status: AccountStatus::Active,
-            capacity_class: CapacityClass::Assured,
-        },
-    )
-    .await
-    .unwrap();
-    for id in 1..=2u128 {
-        AdminStore::set_budget_schedule(&*store, AccountId(id), Some(monthly(100)))
+    let refused = [AccountId(1), AccountId(2), AccountId(3)];
+    let healthy = [AccountId(4), AccountId(5), AccountId(6)];
+    for account in refused.into_iter().chain(healthy).skip(1) {
+        AdminStore::create_account(
+            &*store,
+            AccountConfig {
+                account_id: account,
+                initial_balance: if refused.contains(&account) {
+                    CostUnits(ceiling - 100)
+                } else {
+                    CostUnits::ZERO
+                },
+                status: AccountStatus::Active,
+                capacity_class: CapacityClass::Assured,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for account in refused.into_iter().chain(healthy) {
+        AdminStore::set_budget_schedule(&*store, account, Some(monthly(500)))
             .await
             .unwrap();
     }
-    let limit = NonZeroUsize::new(10).unwrap();
+    let mut untouched = Vec::new();
+    for account in refused {
+        untouched.push(store.conservation(account).await.unwrap().unwrap());
+    }
+    let limit = NonZeroUsize::new(2).unwrap();
 
-    assert!(
-        AdminStore::roll_due_periods(&*store, t(FEB), limit)
-            .await
-            .is_err()
-    );
+    for boundary in [t(JAN + 1), t(FEB)] {
+        let mut crossed = Vec::new();
+        let mut batches = 0;
+        let last = loop {
+            let batch = AdminStore::roll_due_periods(&*store, boundary, limit)
+                .await
+                .unwrap();
+            batches += 1;
+            assert!(batches <= 2, "the drain must terminate");
+            assert_eq!(batch.deferred(), 0);
+            crossed.extend(batch.rolled().iter().map(|rolled| rolled.account_id));
+            if !batch.is_saturated() {
+                break batch;
+            }
+            assert!(batch.refused().is_empty(), "the drain's last batch reports");
+            assert!(!batch.refused_truncated());
+        };
+        assert_eq!(crossed, healthy);
+        // Bounded by the batch limit, oldest boundary first, and says so.
+        assert_eq!(last.refused(), &refused[..2]);
+        assert!(last.refused_truncated());
+        for (account, before) in refused.into_iter().zip(&untouched) {
+            assert_eq!(&store.conservation(account).await.unwrap().unwrap(), before);
+        }
+    }
 
-    // With the offending schedule gone, the other account is still due.
+    let wide = NonZeroUsize::new(64).unwrap();
+    let report = AdminStore::roll_due_periods(&*store, t(FEB), wide)
+        .await
+        .unwrap();
+    assert!(report.rolled().is_empty());
+    assert_eq!(report.refused(), &refused);
+    assert!(!report.refused_truncated());
+
+    // An allowance that exactly fits is the operator's way out, and so is no
+    // schedule at all.
+    AdminStore::set_budget_schedule(&*store, AccountId(1), Some(monthly(100)))
+        .await
+        .unwrap();
     AdminStore::set_budget_schedule(&*store, AccountId(2), None)
         .await
         .unwrap();
-    let batch = AdminStore::roll_due_periods(&*store, t(FEB), limit)
+    let repaired = AdminStore::roll_due_periods(&*store, t(FEB), wide)
         .await
         .unwrap();
     assert_eq!(
-        batch.rolled(),
+        repaired.rolled(),
         [RolledAccount {
             account_id: AccountId(1),
             deposited: CostUnits(100),
             expired: CostUnits::ZERO,
         }]
     );
+    assert_eq!(repaired.refused(), &[AccountId(3)]);
+    assert_conserved(&store).await;
+}
+
+/// A call that selects accounts from two boundaries reports its refused oldest
+/// boundary first, whatever the account ids.
+#[tokio::test]
+async fn refused_accounts_are_reported_oldest_boundary_first() {
+    let _guard = DB_LOCK.lock().await;
+    // The ledger columns are `BIGINT`, so this backend's ceiling is `i64`.
+    let ceiling = u64::try_from(i64::MAX).unwrap();
+    let Some(store) = store_with_balance(full_grant_policy(), ceiling - 100).await else {
+        return;
+    };
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: AccountId(2),
+            initial_balance: CostUnits(ceiling - 100),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    // Account 2 crosses January while its allowance fits, so its boundary is
+    // later than that of account 1, which never crossed.
+    AdminStore::set_budget_schedule(&*store, AccountId(2), Some(monthly(1)))
+        .await
+        .unwrap();
+    let january = AdminStore::roll_due_periods(&*store, t(JAN + 1), NonZeroUsize::new(64).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(january.len(), 1);
+    for account in [AccountId(1), AccountId(2)] {
+        AdminStore::set_budget_schedule(&*store, account, Some(monthly(500)))
+            .await
+            .unwrap();
+    }
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: AccountId(3),
+            initial_balance: CostUnits(ceiling - 100),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    AdminStore::set_budget_schedule(&*store, AccountId(3), Some(monthly(500)))
+        .await
+        .unwrap();
+
+    let batch = AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(64).unwrap())
+        .await
+        .unwrap();
+    assert!(batch.rolled().is_empty());
+    assert_eq!(batch.refused(), &[AccountId(1), AccountId(3), AccountId(2)]);
 }
 
 #[tokio::test]
@@ -9311,11 +9553,11 @@ async fn funding_at_the_unit_ceiling_stays_readable_and_refuses_more() {
         matches!(refused, Err(tollgate_store::IngestError::Refused(_))),
         "{refused:?}"
     );
-    assert!(
-        AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(64).unwrap())
-            .await
-            .is_err()
-    );
+    let pass = AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(64).unwrap())
+        .await
+        .unwrap();
+    assert!(pass.rolled().is_empty());
+    assert_eq!(pass.refused(), &[ACCOUNT]);
     assert_eq!(store.conservation(ACCOUNT).await.unwrap().unwrap(), full);
 
     let view = read_budget(&store, principal).await;

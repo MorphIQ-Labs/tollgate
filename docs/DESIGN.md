@@ -3469,10 +3469,10 @@ stuck rollover stranding quota would be strictly worse than a late allowance.
 
 A batch is planned before it is applied. `MemoryStore` computes every selected
 account's new totals, and only then writes any of them, as its ingest and
-reclaim do (GL-57): PostgreSQL's single statement moves every selected account or
-none, and a reference backend that stopped partway would cross some accounts and
-report none of them. The backend suites witness an unrepresentable total on one
-account leaving the others due.
+reclaim do (GL-57): PostgreSQL's single statement moves every account of its
+page or none, and a reference backend that stopped partway would cross some
+accounts and report none of them. An account whose allowance the ledger cannot
+absorb is left out of the selection and reported (GH-125).
 
 Idempotency is the store's, not the caller's. The pass runs on every replica,
 so two of them race the boundary; the crossing is done under a row lock guarded
@@ -9290,3 +9290,49 @@ data, and are unchanged.
 The variants are a breaking change for exhaustive matches on
 `CreateAccountError`, `BudgetError` and `PublishSnapshotError`. There is no
 schema, migration or request-path change.
+
+A rollover that meets the bound refuses that account, as one whose allowance
+overflows a column does (GH-125). There is no wire, schema or request-path
+change. A ledger already past the bound could exist only inside a running
+`MemoryStore`, which persists nothing.
+
+## An unfundable allowance is refused for its account alone (GH-125)
+
+A rollover pass funds many accounts. One whose allowance the ledger could not
+absorb failed the whole call: PostgreSQL crosses a page in one statement, so
+one `BIGINT` overflow moved nothing, and `MemoryStore` matched it (GH-91). The
+selection is oldest first, so the same account headed every later page and the
+accounts selected with it never crossed until an operator changed its
+schedule. The error did not name it.
+
+Both backends now leave such an account out of the selection, before the batch
+limit, and name it in `RolloverBatch::refused`. Excluding it before the limit
+is what stops any number of refused accounts, all with the oldest boundaries,
+from filling every batch or every place in the queue for held rows.
+
+Rejected alternatives:
+
+- Failing the call atomically, with the id in the error, tells the operator
+  which account to fix and still withholds every other allowance until then.
+- Crossing the account without a deposit expires its allowance and funds
+  nothing. That is a budget decision for its operator, not the sweep's.
+
+The batch that ends a drain carries the list, so a drain reports each account
+once. A saturated batch carries none. PostgreSQL reads the list after its
+crossings, so an account that a deposit filled while the call waited for its
+row is named by that call. The list is bounded by the batch limit and flagged
+when cut.
+
+What still commits whole is the page: a failure while writing it moves none of
+its accounts. A refused account is no failure, so the call succeeds and a
+caller has to read the list. The server and `PeriodRoller` warn with it, and
+the roller does not claim the pass's cutoff. Readiness does not fall: one
+account's configuration is no reason to withdraw the control plane.
+
+PostgreSQL states the column condition in its selections and adds one read per
+period kind on the batch that ends a drain. Refused rows stay at the head of the
+due index, so each page walks past them; their number is bounded by how many
+schedules operators have left unfundable. There is no schema migration, wire
+change or request-path work. `RolloverBatch` gains accessors, which is
+additive. A caller that treated a failed `roll_due_periods` as the only sign of
+an unfundable account has to read `refused` instead.

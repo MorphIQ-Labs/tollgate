@@ -43,6 +43,7 @@ use jiff::Timestamp;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tollgate_core::AccountId;
 use tollgate_store::{AdminStore, Clock, DEFAULT_ROLLOVER_BATCH_LIMIT, RolloverBatch};
 
 /// Cadence is measured from the end of a pass, so a slow pass or outage cannot
@@ -210,8 +211,9 @@ pub struct PeriodRollerReport {
     /// Confirmed progress since the task started.
     pub stats: PeriodRollerStats,
     /// Cutoff of the last pass that completed with no account deferred
-    /// ([`RolloverBatch::deferred`]). `None` until there is one. A stale value
-    /// is maintenance falling behind, or an account that stays held.
+    /// ([`RolloverBatch::deferred`]) or refused ([`RolloverBatch::refused`]).
+    /// `None` until there is one. A stale value is maintenance falling behind,
+    /// an account that stays held, or one whose allowance cannot be funded.
     pub last_successful_cutoff: Option<Timestamp>,
     /// Totals are incomplete after overflow, never silently wrapped.
     pub counter_overflow: bool,
@@ -423,9 +425,12 @@ impl Progress {
 
 enum PassEnd {
     /// Reached a partial batch. `deferrals` counts the due accounts the store
-    /// reported it could not cross.
+    /// reported it could not cross in time, and `refused` names those it
+    /// reported it cannot fund.
     Complete {
         deferrals: u128,
+        refused: Vec<AccountId>,
+        refused_truncated: bool,
     },
     Failed,
     Stop,
@@ -476,7 +481,11 @@ async fn pass(
                 // `usize` terms cannot fill a `u128`.
                 deferrals += batch.deferred() as u128;
                 if !batch.is_saturated() {
-                    return PassEnd::Complete { deferrals };
+                    return PassEnd::Complete {
+                        deferrals,
+                        refused: batch.refused().to_vec(),
+                        refused_truncated: batch.refused_truncated(),
+                    };
                 }
                 progress.publish();
                 tokio::task::yield_now().await;
@@ -526,18 +535,28 @@ async fn run(
         .await
         {
             PassEnd::Stop => break,
-            PassEnd::Complete { deferrals } => {
+            PassEnd::Complete {
+                deferrals,
+                refused,
+                refused_truncated,
+            } => {
                 progress.state.in_pass = false;
                 if progress.state.add(PeriodRollerStats {
                     passes_completed: 1,
                     ..PeriodRollerStats::default()
                 }) {
                     progress.state.report.health = PeriodRollerHealth::Healthy;
-                    if deferrals == 0 {
+                    if deferrals == 0 && refused.is_empty() {
                         progress.state.report.last_successful_cutoff = Some(cutoff);
-                    } else {
+                    }
+                    if deferrals != 0 {
                         tracing::warn!(%cutoff, deferred_accounts = %deferrals,
                             "accounts held by other work were not rolled; a later pass will try again");
+                    }
+                    if !refused.is_empty() {
+                        tracing::warn!(%cutoff, refused_accounts = refused.len(), accounts = ?refused,
+                            more_refused = refused_truncated,
+                            "allowances that do not fit the ledger were not deposited; lower or remove those accounts' schedules");
                     }
                 }
             }
