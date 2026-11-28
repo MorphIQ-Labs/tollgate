@@ -206,3 +206,193 @@ async fn invalid_history_blocks_validation_but_leaves_write_guards_and_can_be_re
         cleanup(connection, &schema).await;
     }
 }
+
+/// #98: migrations 0021-0024 add the credit counters at zero beside a populated
+/// ledger, change no existing figure, leave every new guard validated, and are
+/// refused by a binary whose catalogue ends before them.
+#[tokio::test]
+async fn credit_schema_upgrade_preserves_the_ledger_and_refuses_an_old_catalogue() {
+    let _guard = DB_LOCK.lock().await;
+    let Some((mut connection, schema)) = legacy_fixture().await else {
+        return;
+    };
+    catalogue(20).run(&mut connection).await.unwrap();
+    const LEDGER: &str = "SELECT balance, deposited, usage_recorded, settlement_loss,
+            overage_recorded, expired FROM tollgate_accounts";
+    type Ledger = (i64, i64, i64, i64, i64, i64);
+    let before: Ledger = sqlx::query_as(LEDGER)
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+
+    sqlx::migrate!("./migrations")
+        .run(&mut connection)
+        .await
+        .unwrap();
+
+    let after: Ledger = sqlx::query_as(LEDGER)
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    let counters: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT a.restored, a.overage_forgiven, l.restored, l.restored_topup,
+                (SELECT COUNT(*) FROM tollgate_usage_credits)
+         FROM tollgate_accounts a JOIN tollgate_leases l USING (account_id)",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    assert_eq!(counters, (0, 0, 0, 0, 0));
+    let unvalidated: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_constraint
+         WHERE connamespace = current_schema()::regnamespace AND NOT convalidated",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    assert_eq!(unvalidated, 0);
+    // A release already running writes the shapes it always has.
+    sqlx::query("UPDATE tollgate_leases SET used = used + 1")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalogue(20).run(&mut connection).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(21))
+    ));
+    cleanup(connection, &schema).await;
+}
+
+/// The statement and the guard that must refuse it.
+async fn refuses(connection: &mut PgConnection, statement: &'static str, constraint: &str) {
+    let error = sqlx::query(statement)
+        .execute(connection)
+        .await
+        .expect_err(statement);
+    assert_eq!(
+        error.as_database_error().unwrap().constraint(),
+        Some(constraint),
+        "{statement}: {error}"
+    );
+}
+
+/// #98: the schema refuses every ledger state no credit may produce. The
+/// fixture's lease drew 10 units, 6 from the allowance, and recorded 8 as
+/// used: 2 are proven spent from the top-up and 6 from the allowance.
+#[tokio::test]
+async fn credit_schema_refuses_what_no_credit_may_record() {
+    let _guard = DB_LOCK.lock().await;
+    let Some((mut connection, schema)) = legacy_fixture().await else {
+        return;
+    };
+    sqlx::migrate!("./migrations")
+        .run(&mut connection)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE tollgate_leases SET from_allowance = 6, used = 8;
+         UPDATE tollgate_accounts SET usage_recorded = 12, overage_recorded = 4",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+
+    for (statement, constraint) in [
+        (
+            "UPDATE tollgate_leases SET restored = 3, restored_topup = 3",
+            "tollgate_leases_restored_topup_within_proven_spend",
+        ),
+        (
+            "UPDATE tollgate_leases SET restored = 7",
+            "tollgate_leases_restored_allowance_within_spend",
+        ),
+        (
+            "UPDATE tollgate_leases SET restored = 1, restored_topup = 2",
+            "tollgate_leases_restored_allowance_within_spend",
+        ),
+        (
+            "UPDATE tollgate_accounts SET overage_forgiven = 5",
+            "tollgate_accounts_forgiven_within_overage",
+        ),
+        (
+            "UPDATE tollgate_accounts SET restored = 9",
+            "tollgate_accounts_restored_within_leased_usage",
+        ),
+    ] {
+        refuses(&mut connection, statement, constraint).await;
+    }
+    // The most each bound admits.
+    sqlx::raw_sql(
+        "UPDATE tollgate_leases SET restored = 8, restored_topup = 2;
+         UPDATE tollgate_accounts SET overage_forgiven = 4, restored = 8",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    const CREDIT: &str = "INSERT INTO tollgate_usage_credits
+        (request_id, account_id, units, to_topup, to_allowance, expired, forgiven,
+         authority, actor, reason, credited_at_floor_us, credited_at_submicro_ns)
+        VALUES (decode(repeat('01', 16), 'hex'), decode(repeat('01', 16), 'hex'),
+                5, 2, 2, 1, 0, 'Operator', 'ops', 'failed after commit', 0, 0)";
+    for (find, replace, constraint) in [
+        (
+            "5, 2, 2, 1, 0",
+            "5, 2, 2, 0, 0",
+            "tollgate_usage_credits_amounts_add_up",
+        ),
+        (
+            "5, 2, 2, 1, 0",
+            "5, 6, -1, 0, 0",
+            "tollgate_usage_credits_amounts_nonneg",
+        ),
+        (
+            "5, 2, 2, 1, 0",
+            "5, 2, 0, 0, 3",
+            "tollgate_usage_credits_one_funding_source",
+        ),
+        (
+            "'Operator'",
+            "'Instance'",
+            "tollgate_usage_credits_authority_known",
+        ),
+        ("'ops'", "''", "tollgate_usage_credits_actor_bounded"),
+        (
+            "'ops'",
+            "repeat('a', 129)",
+            "tollgate_usage_credits_actor_bounded",
+        ),
+        (
+            "'failed after commit'",
+            "''",
+            "tollgate_usage_credits_reason_bounded",
+        ),
+        (
+            "'failed after commit'",
+            "repeat('a', 513)",
+            "tollgate_usage_credits_reason_bounded",
+        ),
+        ("0, 0)", "0, 1000)", "tollgate_usage_credits_instant_domain"),
+        (
+            "VALUES (decode(repeat('01', 16)",
+            "VALUES (decode(repeat('09', 16)",
+            "tollgate_usage_credits_request_id_fkey",
+        ),
+    ] {
+        let statement = CREDIT.replacen(find, replace, 1);
+        assert_ne!(statement, CREDIT, "{find}");
+        let error = sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&mut connection)
+            .await
+            .expect_err(replace);
+        assert_eq!(
+            error.as_database_error().unwrap().constraint(),
+            Some(constraint),
+            "{replace}: {error}"
+        );
+    }
+    sqlx::query(CREDIT).execute(&mut connection).await.unwrap();
+    // At most one credit per event, whatever the writer does.
+    refuses(&mut connection, CREDIT, "tollgate_usage_credits_pkey").await;
+    cleanup(connection, &schema).await;
+}

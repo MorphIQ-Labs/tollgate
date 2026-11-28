@@ -122,8 +122,8 @@ fn plan_text(rows: &[sqlx::postgres::PgRow]) -> String {
 /// against a production store or a database another test process is using.
 pub async fn truncate_all(store: &PostgresStore) -> Result<(), StoreError> {
     sqlx::raw_sql(
-        "TRUNCATE tollgate_credential_keys, tollgate_usage_events, tollgate_leases, \
-         tollgate_snapshots, tollgate_accounts CASCADE",
+        "TRUNCATE tollgate_credential_keys, tollgate_usage_credits, tollgate_usage_events, \
+         tollgate_leases, tollgate_snapshots, tollgate_accounts CASCADE",
     )
     .execute(&store.pool)
     .await

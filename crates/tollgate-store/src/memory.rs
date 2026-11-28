@@ -124,8 +124,8 @@ pub(crate) struct Drawn {
 mod funding {
     use tollgate_core::CostUnits;
 
-    /// The two funding terms of an account, whose sum always fits [`CostUnits`]
-    /// (INVARIANTS.md "Ledger roles").
+    /// The three funding terms of an account, whose sum always fits
+    /// [`CostUnits`] (INVARIANTS.md "Ledger roles").
     ///
     /// The fields are private to this module, so every writer of a funding
     /// term obtains the new value from a method here, and each refuses a total
@@ -139,6 +139,9 @@ mod funding {
         /// `usage_recorded`; only a deposit settles it, and settling it does
         /// not reduce it.
         overage_recorded: CostUnits,
+        /// Units compensating credits returned to the account: the third
+        /// funding term (#98). Monotonic.
+        restored: CostUnits,
     }
 
     impl Funding {
@@ -146,27 +149,44 @@ mod funding {
             Funding {
                 deposited,
                 overage_recorded: CostUnits::ZERO,
+                restored: CostUnits::ZERO,
             }
         }
 
         /// These terms after `units` more money in, or `None` if the counter
         /// or the total would not fit.
         pub(super) fn deposit(self, units: CostUnits) -> Option<Self> {
-            Self::bounded(self.deposited.checked_add(units)?, self.overage_recorded)
+            Self::bounded(Funding {
+                deposited: self.deposited.checked_add(units)?,
+                ..self
+            })
         }
 
         /// These terms after `units` more overage, or `None` if the counter
         /// or the total would not fit.
         pub(super) fn overage(self, units: CostUnits) -> Option<Self> {
-            Self::bounded(self.deposited, self.overage_recorded.checked_add(units)?)
+            Self::bounded(Funding {
+                overage_recorded: self.overage_recorded.checked_add(units)?,
+                ..self
+            })
         }
 
-        fn bounded(deposited: CostUnits, overage_recorded: CostUnits) -> Option<Self> {
-            deposited.checked_add(overage_recorded)?;
-            Some(Funding {
-                deposited,
-                overage_recorded,
+        /// These terms after `units` more returned by a credit, or `None` if
+        /// the counter or the total would not fit. No operation in this
+        /// release writes the term; tests use this to state a credited ledger.
+        #[cfg(test)]
+        pub(super) fn restore(self, units: CostUnits) -> Option<Self> {
+            Self::bounded(Funding {
+                restored: self.restored.checked_add(units)?,
+                ..self
             })
+        }
+
+        fn bounded(next: Funding) -> Option<Self> {
+            next.deposited
+                .checked_add(next.overage_recorded)?
+                .checked_add(next.restored)?;
+            Some(next)
         }
 
         pub(super) fn deposited(self) -> CostUnits {
@@ -177,10 +197,15 @@ mod funding {
             self.overage_recorded
         }
 
+        pub(super) fn restored(self) -> CostUnits {
+            self.restored
+        }
+
         /// Everything the account was ever funded with.
         pub(super) fn total(self) -> CostUnits {
             self.deposited
                 .checked_add(self.overage_recorded)
+                .and_then(|funded| funded.checked_add(self.restored))
                 .expect("every constructor bounds the funding total")
         }
     }
@@ -238,6 +263,9 @@ struct AccountRecord {
     /// was released/reclaimed. Bounded by construction; reconciliation
     /// watches it.
     settlement_loss: CostUnits,
+    /// Overage a compensating credit forgave (#98). Outside the funding
+    /// equation; never more than the recorded overage.
+    overage_forgiven: CostUnits,
 }
 
 impl AccountRecord {
@@ -573,6 +601,7 @@ impl MemoryStore {
                 next_fence: 1,
                 usage_recorded: CostUnits::ZERO,
                 settlement_loss: CostUnits::ZERO,
+                overage_forgiven: CostUnits::ZERO,
             },
         );
         Ok(AdminReceipt::new(
@@ -821,6 +850,7 @@ impl MemoryStore {
         Some(Conservation {
             deposited: record.funding.deposited(),
             overage_recorded: record.funding.overage_recorded(),
+            restored: record.funding.restored(),
             balance: record.balance.total(),
             active_lease_grants: active_grants,
             settled_usage: record
@@ -1792,6 +1822,7 @@ impl AdminStore for MemoryStore {
             conservation: Conservation {
                 deposited: record.funding.deposited(),
                 overage_recorded: record.funding.overage_recorded(),
+                restored: record.funding.restored(),
                 balance: record.balance.total(),
                 active_lease_grants: active_grants,
                 settled_usage: record
@@ -1803,6 +1834,7 @@ impl AdminStore for MemoryStore {
                 settlement_loss: record.settlement_loss,
                 expired: record.expired,
             },
+            overage_forgiven: record.overage_forgiven,
         }))
     }
 
@@ -2484,6 +2516,159 @@ mod tests {
             capacity_class: CapacityClass::Assured,
         });
         store
+    }
+
+    /// Move `account`'s ledger as a compensating credit of `units` to its
+    /// top-up bucket would: no operation in this release does, and every read
+    /// has to be right on a ledger one has.
+    fn credit_ledger(store: &MemoryStore, units: u64) {
+        let mut inner = store.lock();
+        let record = inner.accounts.get_mut(&ACCOUNT).expect("the account");
+        record.funding = record
+            .funding
+            .restore(CostUnits(units))
+            .expect("the credit fits");
+        record.balance.topup = record
+            .balance
+            .topup
+            .checked_add(CostUnits(units))
+            .expect("the balance fits");
+    }
+
+    fn overage(request: u128, units: u64) -> UsageEvent {
+        UsageEvent::new(
+            tollgate_core::RequestId(request),
+            ACCOUNT,
+            UsageSource::Overage,
+            CostUnits(units),
+            t(1),
+            tollgate_core::PolicyRevision::UNSTATED,
+            None,
+        )
+    }
+
+    /// #98: restored units are funding on every path that derives one — the
+    /// reconciliation view, the operator read, the budget an instance is told
+    /// and the evidence a grant carries.
+    #[tokio::test]
+    async fn restored_units_are_funding_on_every_read() {
+        let store = store_with(100);
+        let lease = store
+            .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+            .await
+            .expect("funded")
+            .grant;
+        let event = UsageEvent::new(
+            tollgate_core::RequestId(1),
+            ACCOUNT,
+            UsageSource::Leased {
+                lease_id: lease.lease_id,
+                fencing_token: lease.fencing_token,
+            },
+            CostUnits(100),
+            t(1),
+            tollgate_core::PolicyRevision::UNSTATED,
+            None,
+        );
+        store.ingest(&[event], t(1)).await.expect("accepted");
+        store
+            .release(lease.lease_id, lease.fencing_token, CostUnits::ZERO, t(2))
+            .await
+            .expect("released");
+        assert!(matches!(
+            store.acquire(ACCOUNT, CostUnits(1), TTL, t(3)).await,
+            Err(AllocateError::BalanceExhausted(_))
+        ));
+
+        credit_ledger(&store, 30);
+
+        let ledger = store.conservation(ACCOUNT).expect("the account");
+        assert_eq!(ledger.restored, CostUnits(30));
+        assert_eq!(ledger.settled_usage, CostUnits(100));
+        assert!(ledger.holds(), "{ledger:?}");
+        let view = AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .expect("readable")
+            .expect("the account");
+        assert_eq!(view.conservation, ledger);
+        assert_eq!(view.overage_forgiven, CostUnits::ZERO);
+        let budget = store.lock().accounts[&ACCOUNT].budget_view();
+        assert_eq!(budget.balance, CostUnits(30));
+        assert_eq!(budget.consumed, Some(CostUnits(100)));
+        let allocation = store
+            .acquire(ACCOUNT, CostUnits(10), TTL, t(4))
+            .await
+            .expect("the restored units fund a grant");
+        assert_eq!(
+            allocation.funding.expect("evidence").remaining,
+            CostUnits(30)
+        );
+    }
+
+    /// The operator read reports forgiven overage as the ledger holds it, and
+    /// forgiveness takes no part in the funding equation.
+    #[tokio::test]
+    async fn forgiven_overage_is_reported_outside_the_funding_equation() {
+        let store = store_with(100);
+        store
+            .ingest(&[overage(1, 40)], t(1))
+            .await
+            .expect("accepted");
+        let before = store.conservation(ACCOUNT).expect("the account");
+        store
+            .lock()
+            .accounts
+            .get_mut(&ACCOUNT)
+            .expect("the account")
+            .overage_forgiven = CostUnits(15);
+
+        let view = AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .expect("readable")
+            .expect("the account");
+        assert_eq!(view.overage_forgiven, CostUnits(15));
+        assert_eq!(view.conservation, before);
+        assert!(view.conservation.holds());
+    }
+
+    /// #98 and #110: the restored term counts toward the funding ceiling, so
+    /// every writer of the other two refuses what would not fit beside it.
+    #[tokio::test]
+    async fn restored_units_count_toward_the_funding_ceiling() {
+        let store = store_with(u64::MAX - 100);
+        credit_ledger(&store, 90);
+        AdminStore::set_budget_schedule(
+            &*store,
+            ACCOUNT,
+            Some(BudgetSchedule::monthly(CostUnits(11))),
+        )
+        .await
+        .expect("scheduled");
+        let before = store.conservation(ACCOUNT).expect("the account");
+
+        assert_eq!(
+            store.deposit(ACCOUNT, CostUnits(11)),
+            Err(AllocateError::BalanceOverflow)
+        );
+        assert!(matches!(
+            store.ingest(&[overage(1, 11)], t(1)).await,
+            Err(IngestError::Refused(_))
+        ));
+        assert!(
+            store
+                .roll_due_periods(t(40 * 86_400), NonZeroUsize::new(8).unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.conservation(ACCOUNT).expect("the account"), before);
+
+        // What fits beside the restored units is still accepted, to the unit.
+        store.deposit(ACCOUNT, CostUnits(10)).expect("fits exactly");
+        assert!(store.conservation(ACCOUNT).expect("the account").holds());
+        assert_eq!(
+            store.deposit(ACCOUNT, CostUnits(1)),
+            Err(AllocateError::BalanceOverflow)
+        );
     }
 
     /// Build a store holding `settled` long-settled leases plus one that is

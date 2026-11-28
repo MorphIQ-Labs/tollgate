@@ -382,13 +382,17 @@ consistent backend snapshot as of `as_of`.
  "budget": null, "period_start": "…",
  "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
  "expired_allowance": 0, "settlement_loss": 0, "deposited": 1000,
- "overage_recorded": 0}
+ "overage_recorded": 0, "restored": 0, "overage_forgiven": 0}
 ```
 
 `origin` is the authority that created the account, `Operator` or
 `Provisioner`, and never changes. `status_set_by` is the authority that set
 the current status. A client reading a server that predates them sees
 `Operator` for both.
+
+`restored` is the third funding term and `overage_forgiven` is overage no
+longer owed ([reading an account](ACCOUNT_ADMINISTRATION.md#reading-an-account)).
+A client reading a server that predates them sees zero for both.
 
 Errors: `404 unknown-account`; for a provisioner, `403 account-not-provisioned`.
 
@@ -424,7 +428,7 @@ Request `DepositRequest`: `{"units": 1000}`. `204` with no body.
 
 Errors: `400 zero-deposit`, `404 unknown-account`. A deposit that would
 overflow the account's balance, deposited total or funding total
-(`deposited + overage_recorded`, at most `u64::MAX`) is refused as
+(`deposited + overage_recorded + restored`, at most `u64::MAX`) is refused as
 `422 balance-overflow` and changes nothing. An amount outside the backend's
 unit domain is refused the same way (`u64` for memory, nonnegative `BIGINT`
 through `i64::MAX` for PostgreSQL). Never retry the unchanged request.

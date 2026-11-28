@@ -9336,3 +9336,33 @@ schedules operators have left unfundable. There is no schema migration, wire
 change or request-path work. `RolloverBatch` gains accessors, which is
 additive. A caller that treated a failed `roll_due_periods` as the only sign of
 an unfundable account has to read `refused` instead.
+
+## Credits are accounted for a release before they exist (GH-98)
+
+A compensating credit against a committed charge leaves the charge where it is
+and adds a term to the funding side, `restored`. Reducing `usage_recorded`
+instead would make a billing total move backwards, and the idempotency index and
+the lease's `used` would disagree with it. Forgiving overage grants nothing, so
+it is recorded outside the equation rather than as funding.
+
+**Readers ship before the writer.** A server that does not know the term sees a
+credited ledger as corrupt and can refuse that account a lease, so the schema,
+every read and every funding bound ship in a release that cannot write a credit.
+The credit table ships with them: a writer release that added a migration could
+not be rolled back to this one, because sqlx refuses a catalogue that ends before
+the applied history.
+
+**The schema carries the bounds a credit must respect.** The lease's two counters
+hold what recorded usage proves was drawn from each bucket: a lease spends its
+allowance first, so at most `used - from_allowance` is proven top-up spend and at
+most `min(used, from_allowance)` allowance spend. `used` never falls, so a bound
+true at the credit stays true. The account's counters cannot exceed the overage
+and usage they offset, and one credit per event is the credit table's primary key.
+
+**The third term needs no check of the total in PostgreSQL.** Three nonnegative
+`BIGINT` columns could pass `u64` together, but recorded usage holds both the
+overage and every leased unit a credit can restore, so a constraint keeping
+`overage_recorded + restored` within `usage_recorded` leaves the total where two
+columns left it (GH-110). The bound is the stronger statement as well: no write
+can restore a unit no charge consumed. `MemoryStore`'s domain is the whole of
+`u64`, so its funding type checks all three terms.

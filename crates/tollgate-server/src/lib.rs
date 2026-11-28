@@ -965,6 +965,8 @@ async fn account<S: Backend>(
         settlement_loss: funding.settlement_loss,
         deposited: funding.deposited,
         overage_recorded: funding.overage_recorded,
+        restored: funding.restored,
+        overage_forgiven: view.overage_forgiven,
     }))
 }
 

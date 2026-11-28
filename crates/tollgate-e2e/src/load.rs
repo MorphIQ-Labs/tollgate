@@ -276,7 +276,7 @@ pub async fn estimates_reach_ledger(
 ) {
     eventually("the estimates to reach the ledger", DEADLINE, || async {
         let view = plane.ledger(customer.account).await;
-        let truth = (view.deposited.get() + view.overage_recorded.get())
+        let truth = (view.deposited.get() + view.overage_recorded.get() + view.restored.get())
             .checked_sub(executed + view.expired_allowance.get() + view.settlement_loss.get());
         let mut seen = Vec::with_capacity(apps.len());
         for app in apps {

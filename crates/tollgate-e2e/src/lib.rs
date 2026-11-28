@@ -1318,7 +1318,10 @@ impl ControlPlane {
             .await,
         )
         .expect("an account response");
-        let funded = u128::from(view.deposited.get()) + u128::from(view.overage_recorded.get());
+        let funded: u128 = [view.deposited, view.overage_recorded, view.restored]
+            .iter()
+            .map(|units| u128::from(units.get()))
+            .sum();
         let held: u128 = [
             view.balance,
             view.outstanding_lease_grants,

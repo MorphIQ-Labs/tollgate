@@ -89,17 +89,21 @@ This Lean package contains exact models for critical contracts:
   is neither returned nor cached; and that sessions are isolated.
   Constant-time comparison and wiping on drop are the tollgate-auth tests'.
 - [`Conservation`](Tollgate/Conservation.lean) models the per-account ledger equation
-  `deposited + overage = balance + activeGrants + settledUsage + loss + expired`,
+  `deposited + overage + restored = balance + activeGrants + settledUsage + loss + expired`,
   where `balance = allowanceBalance + topupBalance`, and
   proves each transition preserves it: deposit, acquire, release, reclaim, a
   straggler on a settled lease, overage ingest, and budget rollover. It also
   proves that billing overage without funding it, or discarding an allowance
   without recording its expiry, breaks the equation by exactly the omitted
-  units. An accepted overage debit never carries the counter past its cap.
+  units. A credit of restored units preserves the equation, funds exactly what
+  it returns, expires an allowance share whose period has closed, and returning
+  units without recording them breaks it by exactly those units. An accepted
+  overage debit never carries the counter past its cap.
   A funding write is admitted exactly when the funding total fits the unit
   domain, no other modeled transition moves that total, and on a ledger that
-  holds, a bounded total bounds the balance, grants and consumed sums; two
-  nonnegative `BIGINT` funding columns always satisfy the `u64` bound.
+  holds, a bounded total bounds the balance, grants and consumed sums;
+  nonnegative `BIGINT` columns whose overage and restored units fit within
+  recorded usage always satisfy the `u64` bound.
 - `OveragePublication` models the observer-visible split between pending and
   committed overage and the publication marker around the reservation phase
   CAS. It proves an in-flight commit is never reported as refundable, stable

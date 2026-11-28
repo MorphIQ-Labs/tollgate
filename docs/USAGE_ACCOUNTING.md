@@ -99,3 +99,53 @@ continue to describe accepted transitions. These changes do not add a ledger
 term or change those equations. The finite-width limits, rejection partition and
 transaction rollback are implementation obligations covered by these tests and
 the mutation gate; the exact model does not prove SQL locking or overflow behavior.
+
+## Credit accounting schema (0021-0024)
+
+A compensating credit returns the units of one committed charge. These
+migrations and the readers of them ship first, in a release that records no
+credit; the operation that writes follows in a later release.
+
+| Migration | Adds |
+| --- | --- |
+| 0021 | `tollgate_accounts.restored` and `overage_forgiven`, bounded by the usage they offset |
+| 0022 | `tollgate_leases.restored` and `restored_topup`, with guards installed `NOT VALID` |
+| 0023 | validation of the lease guards |
+| 0024 | `tollgate_usage_credits`, one row per credited event |
+
+Every column defaults to zero and no existing figure changes. 0021 and 0022 take
+brief exclusive locks; 0021 validates against the account table, which holds one
+row per account. 0023 scans lease history under `SHARE UPDATE EXCLUSIVE`, so
+its time scales with that table. 0024's foreign key briefly takes `SHARE ROW
+EXCLUSIVE` on `tollgate_usage_events`, delaying ingest while it does. Plan
+deployment around long-running transactions that could delay any of them.
+
+### Rollout
+
+While no credit is recorded, servers on this release and on the previous one
+read the same ledger and may run together. A server already running keeps
+working after the migrations, but a binary whose embedded catalogue ends at 0020
+refuses a cold start against them, so prepare rollback binaries that carry
+0021-0024.
+
+Upgrade every instance to this release before deploying a release that records
+credits. An older server does not read `restored`: after the first credit it
+reports a conservation violation for that account and can fail to grant it a
+lease. **Never roll back past this release once a credit has been recorded.**
+
+### Recovery
+
+Each migration is one transaction. If 0023 finds a lease whose credit counters
+its recorded usage cannot support, startup fails with 0022 committed and its
+guards still checking new writes; reconcile the row from usage evidence and
+retry. To remove the schema, provided no credit has ever been recorded (verify
+first, because dropping these destroys billing evidence):
+
+```sql
+SELECT count(*) FROM tollgate_usage_credits;
+SELECT count(*) FROM tollgate_accounts WHERE restored <> 0 OR overage_forgiven <> 0;
+DROP TABLE tollgate_usage_credits;
+ALTER TABLE tollgate_leases DROP COLUMN restored, DROP COLUMN restored_topup;
+ALTER TABLE tollgate_accounts DROP COLUMN restored, DROP COLUMN overage_forgiven;
+DELETE FROM _sqlx_migrations WHERE version BETWEEN 21 AND 24;
+```

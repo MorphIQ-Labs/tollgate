@@ -58,7 +58,7 @@ cap is one unsharded per-instance counter.
 ## MQL-INV-032 — Funding-conservation ledger with overage and expiry terms
 
 Every account ledger satisfies, with checked arithmetic,
-`deposited + overage_recorded == balance + active lease grants + settled usage + settlement loss + expired`.
+`deposited + overage_recorded + restored == balance + active lease grants + settled usage + settlement loss + expired`.
 Leases bound spend and usage events are the billing record; overage is a
 funding term recorded in the same transaction as its usage, and expired
 allowance and settlement loss are sinks. One equation therefore spans

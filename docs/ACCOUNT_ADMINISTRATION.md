@@ -73,8 +73,8 @@ The response reports both states, so a repeat is visibly a no-op:
 { "previous": null, "current": { "allowance": 500, … } }
 ```
 
-An account's lifetime funding (`deposited + overage_recorded`) is bounded: at
-most `u64::MAX`, and on PostgreSQL each of the two counters is also at most
+An account's lifetime funding (`deposited + overage_recorded + restored`) is bounded: at
+most `u64::MAX`, and on PostgreSQL each of the three counters is also at most
 `i64::MAX`. A schedule whose next allowance would pass that bound is accepted
 but never funded: every rollover pass leaves that account on last period's
 allowance, crosses every other account, and warns with its id. The warning
@@ -253,7 +253,8 @@ generation and whether it is withdrawn, and never a principal.
   "budget": { … }, "period_start": "…",
   "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
   "expired_allowance": 0, "settlement_loss": 0,
-  "deposited": 1000, "overage_recorded": 0 }
+  "deposited": 1000, "overage_recorded": 0,
+  "restored": 0, "overage_forgiven": 0 }
 ```
 
 `origin` names the authority that created the account and `status_set_by` the
@@ -285,9 +286,17 @@ A dashboard that shows depletion as usage will overstate what a customer owes,
 by exactly the capacity they are currently holding. `settled_usage` is the
 usage number.
 
-`deposited` and `overage_recorded` are the left side of the funding equation
-whose right side is `balance + outstanding_lease_grants + settled_usage +
-settlement_loss + expired_allowance`. It holds exactly; a caller may check it.
+`deposited`, `overage_recorded` and `restored` are the left side of the funding
+equation whose right side is `balance + outstanding_lease_grants +
+settled_usage + settlement_loss + expired_allowance`. It holds exactly; a caller
+may check it.
+
+`restored` is units returned by compensating credits against committed charges,
+and `overage_forgiven` is overage such a credit has cancelled, which is not part
+of the equation. `settled_usage` and `overage_recorded` stay gross: net of
+credits, an account owes for `settled_usage - restored - overage_forgiven`.
+This release has no operation that records a credit, so both read zero unless a
+newer release wrote them.
 
 **Unobserved activity.** Work admitted against a live lease is inside
 `outstanding_lease_grants` until that lease settles — it is neither in
