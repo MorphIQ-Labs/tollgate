@@ -19,6 +19,8 @@ Workspace crates live in `crates/`. `tollgate-auth` owns the credential step: `C
 
 ## Build, Test, and Development Commands
 
+**Do not duplicate CI locally.** Run the focused tests for the code you change, then push: CI runs the full test suites and the mutation, witness-mutant and formal gates on the pull request. Only what CI does not run, such as the timed performance and load gates, is run locally. This applies to delegated agents too. The commands below are for running one check when you need it, not a checklist to complete before pushing.
+
 ```sh
 git config core.hooksPath .githooks
 cargo fmt --check
