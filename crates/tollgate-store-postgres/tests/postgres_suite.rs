@@ -10532,3 +10532,92 @@ async fn a_principal_its_digest_does_not_name_is_refused_at_issuance() {
         .await
         .unwrap();
 }
+
+/// The `rows` field of each error event this thread logs while `capture` lives.
+/// One global subscriber with a per-thread sink: a subscriber scoped to one
+/// test would let another test cache a callsite as disabled first.
+mod logged_rows {
+    use std::cell::RefCell;
+    use std::sync::Once;
+
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+
+    thread_local! {
+        static ROWS: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    }
+
+    struct Rows;
+
+    impl Visit for Rows {
+        fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            if field.name() == "rows" {
+                ROWS.with_borrow_mut(|rows| {
+                    if let Some(rows) = rows {
+                        rows.push(value);
+                    }
+                });
+            }
+        }
+    }
+
+    struct Router;
+
+    impl<S: tracing::Subscriber> Layer<S> for Router {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                event.record(&mut Rows);
+            }
+        }
+    }
+
+    pub fn capture() {
+        static INSTALLED: Once = Once::new();
+        INSTALLED.call_once(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Router))
+                .expect("this binary installs the global subscriber exactly once");
+        });
+        ROWS.set(Some(Vec::new()));
+    }
+
+    pub fn take() -> Vec<u64> {
+        ROWS.take().expect("capture() was called")
+    }
+}
+
+/// An enumeration says how many rows it left out, and says nothing when it
+/// left out none.
+#[tokio::test]
+async fn an_enumeration_reports_how_many_principals_it_could_not_name() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    for principal in 1..=3 {
+        publish(
+            &store,
+            Principal(principal),
+            account_snapshot(ACCOUNT, 1, AccountStatus::Active),
+        )
+        .await;
+    }
+    logged_rows::capture();
+    store.principals().await.unwrap();
+    assert_eq!(logged_rows::take(), Vec::<u64>::new());
+
+    let pool = corruption_pool().await;
+    for (damaged, short) in [(2_u128, SHORT_ID), (3, &[0x7e])] {
+        sqlx::query("UPDATE tollgate_snapshots SET principal = $1 WHERE principal = $2")
+            .bind(short)
+            .bind(damaged.to_be_bytes().to_vec())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    logged_rows::capture();
+    assert_eq!(store.principals().await.unwrap(), Some(vec![Principal(1)]));
+    assert_eq!(logged_rows::take(), vec![2]);
+}
