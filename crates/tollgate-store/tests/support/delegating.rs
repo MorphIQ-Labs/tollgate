@@ -35,12 +35,12 @@ use tollgate_core::{
     LeaseId, Principal, PublishableSnapshot, UsageEvent,
 };
 use tollgate_store::{
-    AccountConfig, AccountView, AdminReceipt, AdminStore, AllocateError, Allocation, BudgetError,
-    CreateAccountError, CredentialActivity, IngestError, IngestReport, KeyDirectory, KeyError,
-    KeyPage, KeyRecord, KeySnapshotError, KeySource, KeySummary, LeaseAllocator,
-    PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolloverBatch,
-    RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange,
-    StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
+    AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminReceipt, AdminStore,
+    AllocateError, Allocation, BudgetError, CreateAccountError, CredentialActivity, IngestError,
+    IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyPage, KeyRecord, KeySnapshotError,
+    KeySource, LeaseAllocator, PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease,
+    Revocation, RolloverBatch, RolloverError, SetStatusError, SnapshotPush, SnapshotResolution,
+    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
 };
 
 /// A hook's future. Owned and `'static`: nothing borrowed from the wrapper
@@ -88,6 +88,8 @@ type SnapshotHook<S> = Hook<S, Principal, Result<SnapshotResolution, StoreError>
 type SubscribeHook<S> = SyncHook<S, broadcast::Receiver<SnapshotPush>>;
 type PrincipalsHook<S> = Hook<S, (), Result<Option<Vec<Principal>>, StoreError>>;
 type IngestHook<S> = Hook<S, (Vec<UsageEvent>, Timestamp), Result<IngestReport, IngestError>>;
+type IngestDeferringHook<S> =
+    Hook<S, (Vec<UsageEvent>, Timestamp), Result<IngestOutcome, IngestError>>;
 type CreateAccountHook<S> = Hook<S, AccountConfig, Result<AdminReceipt<()>, CreateAccountError>>;
 type DepositHook<S> = Hook<S, (AccountId, CostUnits), Result<AdminReceipt<()>, AllocateError>>;
 type SetAccountStatusHook<S> =
@@ -109,9 +111,9 @@ type InsertKeyHook<S> = Hook<S, KeyRecord, Result<(), KeyError>>;
 type RevokeKeyHook<S> = Hook<S, (KeyId, Timestamp), Result<Revocation, KeyError>>;
 type RevokeKeyAuditedHook<S> =
     Hook<S, (KeyId, Timestamp), Result<AdminReceipt<Revocation>, KeyError>>;
-type ActiveKeysHook<S> = Hook<S, Timestamp, Result<Vec<KeyRecord>, StoreError>>;
+type ActiveKeysHook<S> = Hook<S, Timestamp, Result<ActiveKeys, StoreError>>;
 type AccountKeysHook<S> =
-    Hook<S, (AccountId, Option<KeyId>, NonZeroUsize), Result<Vec<KeySummary>, KeyError>>;
+    Hook<S, (AccountId, Option<KeyId>, NonZeroUsize), Result<AccountKeyPage, KeyError>>;
 type InsertKeyWithinHook<S> = Hook<S, (KeyRecord, NonZeroUsize, Timestamp), Result<(), KeyError>>;
 type InsertKeyWithinAuditedHook<S> =
     Hook<S, (KeyRecord, NonZeroUsize, Timestamp), Result<AdminReceipt<()>, KeyError>>;
@@ -131,6 +133,7 @@ pub struct DelegatingStore<S> {
     principals: Option<PrincipalsHook<S>>,
     // UsageSink
     ingest: Option<IngestHook<S>>,
+    ingest_deferring: Option<IngestDeferringHook<S>>,
     // AdminStore
     create_account: Option<CreateAccountHook<S>>,
     deposit: Option<DepositHook<S>>,
@@ -170,6 +173,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
             subscribe: None,
             principals: None,
             ingest: None,
+            ingest_deferring: None,
             create_account: None,
             deposit: None,
             set_account_status: None,
@@ -321,6 +325,18 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
         Fut: Future<Output = Result<IngestReport, IngestError>> + Send + 'static,
     {
         self.ingest = Some(Arc::new(move |inner, (events, now)| {
+            Box::pin(f(inner, events, now))
+        }));
+        self
+    }
+
+    /// Replace [`UsageSink::ingest_deferring`].
+    pub fn on_ingest_deferring<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Arc<S>, Vec<UsageEvent>, Timestamp) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<IngestOutcome, IngestError>> + Send + 'static,
+    {
+        self.ingest_deferring = Some(Arc::new(move |inner, (events, now)| {
             Box::pin(f(inner, events, now))
         }));
         self
@@ -490,7 +506,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     pub fn on_active_keys<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(Arc<S>, Timestamp) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<KeyRecord>, StoreError>> + Send + 'static,
+        Fut: Future<Output = Result<ActiveKeys, StoreError>> + Send + 'static,
     {
         self.active_keys = Some(Arc::new(move |inner, now| Box::pin(f(inner, now))));
         self
@@ -500,7 +516,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     pub fn on_account_keys<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(Arc<S>, AccountId, Option<KeyId>, NonZeroUsize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<KeySummary>, KeyError>> + Send + 'static,
+        Fut: Future<Output = Result<AccountKeyPage, KeyError>> + Send + 'static,
     {
         self.account_keys = Some(Arc::new(move |inner, (account, after, limit)| {
             Box::pin(f(inner, account, after, limit))
@@ -695,6 +711,22 @@ where
         match &self.ingest {
             Some(hook) => hook(Arc::clone(&self.inner), (events.to_vec(), now)).await,
             None => UsageSink::ingest(&*self.inner, events, now).await,
+        }
+    }
+
+    // A replaced `ingest` also answers a deferring caller, deferring nothing,
+    // as the trait default would. Otherwise the inner store's own answer.
+    async fn ingest_deferring(
+        &self,
+        events: &[UsageEvent],
+        now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        match (&self.ingest_deferring, &self.ingest) {
+            (Some(hook), _) => hook(Arc::clone(&self.inner), (events.to_vec(), now)).await,
+            (None, Some(hook)) => hook(Arc::clone(&self.inner), (events.to_vec(), now))
+                .await
+                .map(IngestOutcome::complete),
+            (None, None) => UsageSink::ingest_deferring(&*self.inner, events, now).await,
         }
     }
 }
@@ -893,7 +925,7 @@ where
         KeyDirectory::remove_key_snapshot(&*self.inner, account, key).await
     }
 
-    async fn active_keys(&self, now: Timestamp) -> Result<Vec<KeyRecord>, StoreError> {
+    async fn active_keys(&self, now: Timestamp) -> Result<ActiveKeys, StoreError> {
         match &self.active_keys {
             Some(hook) => hook(Arc::clone(&self.inner), now).await,
             None => KeyDirectory::active_keys(&*self.inner, now).await,
@@ -905,7 +937,7 @@ where
         account: AccountId,
         after: Option<KeyId>,
         limit: NonZeroUsize,
-    ) -> Result<Vec<KeySummary>, KeyError> {
+    ) -> Result<AccountKeyPage, KeyError> {
         match &self.account_keys {
             Some(hook) => hook(Arc::clone(&self.inner), (account, after, limit)).await,
             None => KeyDirectory::account_keys(&*self.inner, account, after, limit).await,
@@ -1046,6 +1078,14 @@ impl UsageSink for RejectingStore {
         _now: Timestamp,
     ) -> Result<IngestReport, IngestError> {
         unreachable!("{}: UsageSink::ingest", self.reason)
+    }
+
+    async fn ingest_deferring(
+        &self,
+        _events: &[UsageEvent],
+        _now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        unreachable!("{}: UsageSink::ingest_deferring", self.reason)
     }
 }
 
@@ -1192,7 +1232,7 @@ impl KeyDirectory for RejectingStore {
         unreachable!("{}: KeyDirectory::remove_key_snapshot", self.reason)
     }
 
-    async fn active_keys(&self, _now: Timestamp) -> Result<Vec<KeyRecord>, StoreError> {
+    async fn active_keys(&self, _now: Timestamp) -> Result<ActiveKeys, StoreError> {
         unreachable!("{}: KeyDirectory::active_keys", self.reason)
     }
 
@@ -1201,7 +1241,7 @@ impl KeyDirectory for RejectingStore {
         _account: AccountId,
         _after: Option<KeyId>,
         _limit: NonZeroUsize,
-    ) -> Result<Vec<KeySummary>, KeyError> {
+    ) -> Result<AccountKeyPage, KeyError> {
         unreachable!("{}: KeyDirectory::account_keys", self.reason)
     }
 

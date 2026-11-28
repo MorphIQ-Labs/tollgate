@@ -116,7 +116,9 @@ fn plan_text(rows: &[sqlx::postgres::PgRow]) -> String {
 }
 
 /// Delete all account, lease, snapshot, credential and usage rows, including
-/// dependent rows removed by CASCADE. Preserve the schema and migration history.
+/// dependent rows removed by CASCADE. Preserve the schema and migration history,
+/// restoring what [`allow_shared_principals`] and
+/// [`damage_credential_listing`] removed.
 ///
 /// Destructive: use only on an isolated disposable test database. Never call
 /// against a production store or a database another test process is using.
@@ -124,6 +126,21 @@ pub async fn truncate_all(store: &PostgresStore) -> Result<(), StoreError> {
     sqlx::raw_sql(
         "TRUNCATE tollgate_credential_keys, tollgate_usage_credits, tollgate_usage_events, \
          tollgate_leases, tollgate_snapshots, tollgate_accounts CASCADE",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(storage)?;
+    sqlx::raw_sql(
+        "ALTER TABLE tollgate_credential_keys
+             ALTER COLUMN not_after_is_lower_bound SET NOT NULL;
+         DO $$ BEGIN
+             IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conrelid = 'tollgate_credential_keys'::regclass
+                   AND conname = 'tollgate_credential_keys_principal_key') THEN
+                 ALTER TABLE tollgate_credential_keys
+                     ADD CONSTRAINT tollgate_credential_keys_principal_key UNIQUE (principal);
+             END IF;
+         END $$",
     )
     .execute(&store.pool)
     .await
@@ -179,6 +196,69 @@ pub mod issuance_sql {
 #[must_use]
 pub fn pool(store: &PostgresStore) -> sqlx::PgPool {
     store.pool.clone()
+}
+
+/// Let two credentials state one principal, which only a database that has lost
+/// its unique constraint allows. [`truncate_all`] restores it.
+pub async fn allow_shared_principals(store: &PostgresStore) -> Result<(), StoreError> {
+    sqlx::query(
+        "ALTER TABLE tollgate_credential_keys
+         DROP CONSTRAINT IF EXISTS tollgate_credential_keys_principal_key",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// Overwrite a stored credential's digest and principal with those of `from`,
+/// as a copied row would. Needs [`allow_shared_principals`].
+pub async fn copy_credential_identity(
+    store: &PostgresStore,
+    key: tollgate_core::KeyId,
+    from: tollgate_core::KeyId,
+) -> Result<(), StoreError> {
+    let changed = sqlx::query(
+        "UPDATE tollgate_credential_keys AS target
+         SET principal = source.principal, digest = source.digest
+         FROM tollgate_credential_keys AS source
+         WHERE target.key_id = $1 AND source.key_id = $2",
+    )
+    .bind(id_bytes(key.0))
+    .bind(id_bytes(from.0))
+    .execute(&store.pool)
+    .await
+    .map_err(storage)?;
+    if changed.rows_affected() != 1 {
+        return Err(StoreError("no credential to damage".into()));
+    }
+    Ok(())
+}
+
+/// Leave a credential's metadata unreadable, with a NULL only a database that
+/// has lost the column's constraint holds. [`truncate_all`] restores it.
+pub async fn damage_credential_listing(
+    store: &PostgresStore,
+    key: tollgate_core::KeyId,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "ALTER TABLE tollgate_credential_keys
+         ALTER COLUMN not_after_is_lower_bound DROP NOT NULL",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(storage)?;
+    let changed = sqlx::query(
+        "UPDATE tollgate_credential_keys SET not_after_is_lower_bound = NULL WHERE key_id = $1",
+    )
+    .bind(id_bytes(key.0))
+    .execute(&store.pool)
+    .await
+    .map_err(storage)?;
+    if changed.rows_affected() != 1 {
+        return Err(StoreError("no credential to damage".into()));
+    }
+    Ok(())
 }
 
 /// Rewrite a stored credential's principal, as damage to its row would. No API

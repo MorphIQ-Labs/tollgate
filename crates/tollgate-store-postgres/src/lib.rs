@@ -38,6 +38,7 @@ mod migration;
 pub mod test_support;
 
 use instant::StoredInstant;
+use std::collections::BTreeSet;
 use std::num::{NonZeroI64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,13 +59,14 @@ use tollgate_core::{
     Rollover, UsageEvent,
 };
 use tollgate_store::{
-    AccountConfig, AccountView, AdminAuthority, AdminReceipt, AdminState, AdminStore,
-    AllocateError, Allocation, BudgetError, Conservation, CreateAccountError, GrantPolicy,
-    IngestError, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError, KeySummary,
-    LeaseAllocator, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimError,
-    ReclaimedLease, Revocation, RolledAccount, RolloverBatch, RolloverError, SetStatusError,
-    SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
-    UsageSink, pushes_exceed_capacity, validate_key_page_limit,
+    AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt,
+    AdminState, AdminStore, AllocateError, Allocation, BudgetError, Conservation,
+    CreateAccountError, GrantPolicy, IngestError, IngestOutcome, IngestReport, KeyDirectory,
+    KeyError, KeyRecord, KeySnapshotError, KeySummary, LeaseAllocator, PUSH_CHANNEL_CAPACITY,
+    PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolledAccount,
+    RolloverBatch, RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource,
+    StatusChange, StoreError, StoreHealth, UsageSink, pushes_exceed_capacity,
+    validate_key_page_limit,
 };
 
 const STATE_ACTIVE: i16 = 0;
@@ -172,8 +174,14 @@ impl KeyDirectory for PostgresStore {
                 let state = if !row.get::<bool, _>(0) {
                     CredentialActivityState::Unknown
                 } else if let Some(at) = row.get::<Option<i64>, _>(1) {
-                    CredentialActivityState::Committed {
-                        last_committed_at: micros_ts(at, "credential activity")?,
+                    match micros_ts(at, "credential activity") {
+                        Ok(last_committed_at) => {
+                            CredentialActivityState::Committed { last_committed_at }
+                        }
+                        Err(error) => {
+                            tracing::error!(%key_id, %error, "stored credential activity cannot be read");
+                            CredentialActivityState::Unreadable
+                        }
                     }
                 } else {
                     CredentialActivityState::Unobserved
@@ -215,7 +223,7 @@ impl KeyDirectory for PostgresStore {
             .await
             .map_err(storage)?
             .ok_or(KeyError::UnknownKey)?;
-            let account_bytes: Vec<u8> = row.get(0);
+            let account_bytes: Vec<u8> = column(&row, 0)?;
             let account_id = AccountId(stored_id(&account_bytes, "credential account identifier")?);
             let revoked: bool = row.get(1);
             let before = AdminState::Credential {
@@ -286,15 +294,18 @@ impl KeyDirectory for PostgresStore {
         Ok(receipt)
     }
 
-    async fn active_keys(&self, now: Timestamp) -> Result<Vec<KeyRecord>, StoreError> {
+    async fn active_keys(&self, now: Timestamp) -> Result<ActiveKeys, StoreError> {
         let cutoff = StoredInstant::from(now);
         // Expiry is applied here, beside revocation, so this backend answers
         // "active" exactly as `MemoryStore` does and a projection built from
         // either sees the same live set. Ordering is explicit for the same
         // reason: two instances must not build tables that differ by row
         // order alone.
+        // The window counts the rows the filter selected, so a principal is
+        // shared exactly when two active credentials state it.
         let rows = sqlx::query(
-            "SELECT key_id, account_id, principal, digest, not_after_floor_us, not_after_submicro_ns, not_after_is_lower_bound
+            "SELECT key_id, account_id, principal, digest, not_after_floor_us, not_after_submicro_ns, not_after_is_lower_bound,
+                    count(*) OVER (PARTITION BY principal) > 1
              FROM tollgate_credential_keys
              WHERE revoked_at_us IS NULL
                AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
@@ -307,7 +318,23 @@ impl KeyDirectory for PostgresStore {
         .await
         .map_err(storage)?;
 
-        rows.into_iter().map(credential_from_row).collect()
+        let mut active = ActiveKeys::default();
+        let mut unnamed = 0_u64;
+        for row in rows {
+            let Ok(key_id) = stored_key_id(&row) else {
+                unnamed += 1;
+                continue;
+            };
+            let record = if row.get::<bool, _>(7) {
+                Err(tollgate_store::shared_principal_error())
+            } else {
+                credential_from_row(&row)
+            };
+            active.offer(key_id, record);
+        }
+        report_unnamed_credentials(unnamed);
+        active.unreadable.unnamed = unnamed;
+        Ok(active)
     }
 
     async fn account_keys(
@@ -315,29 +342,36 @@ impl KeyDirectory for PostgresStore {
         account: AccountId,
         after: Option<KeyId>,
         limit: NonZeroUsize,
-    ) -> Result<Vec<KeySummary>, KeyError> {
+    ) -> Result<AccountKeyPage, KeyError> {
         validate_key_page_limit(limit)?;
         // The account anchors the result in one statement snapshot: no rows
         // means no account, while a NULL key marks an existing, empty page.
         // LATERAL keeps the bounded credential scan on the account/key index;
         // separate cursor shapes preserve an indexable range in prepared plans.
+        // Rows whose id is not sixteen bytes cannot be named or used as a
+        // cursor, so they are kept out of the page and counted on the first.
         let sql = if after.is_some() {
-            "SELECT page.* FROM tollgate_accounts AS account
+            "SELECT page.*, 0::BIGINT FROM tollgate_accounts AS account
              LEFT JOIN LATERAL (
                  SELECT key_id, not_after_floor_us, not_after_submicro_ns,
                         not_after_is_lower_bound, revoked_at_us
                  FROM tollgate_credential_keys
                  WHERE account_id = account.account_id AND key_id > $3
+                   AND octet_length(key_id) = 16
                  ORDER BY key_id LIMIT $2
              ) AS page ON TRUE
              WHERE account.account_id = $1 ORDER BY page.key_id"
         } else {
-            "SELECT page.* FROM tollgate_accounts AS account
+            "SELECT page.*, (
+                 SELECT count(*) FROM tollgate_credential_keys
+                 WHERE account_id = account.account_id AND octet_length(key_id) <> 16
+             ) FROM tollgate_accounts AS account
              LEFT JOIN LATERAL (
                  SELECT key_id, not_after_floor_us, not_after_submicro_ns,
                         not_after_is_lower_bound, revoked_at_us
                  FROM tollgate_credential_keys
                  WHERE account_id = account.account_id
+                   AND octet_length(key_id) = 16
                  ORDER BY key_id LIMIT $2
              ) AS page ON TRUE
              WHERE account.account_id = $1 ORDER BY page.key_id"
@@ -349,13 +383,22 @@ impl KeyDirectory for PostgresStore {
             query = query.bind(id_bytes(cursor.0));
         }
         let rows = query.fetch_all(&self.pool).await.map_err(storage)?;
-        if rows.is_empty() {
+        let Some(first) = rows.first() else {
             return Err(KeyError::UnknownAccount);
+        };
+        let unnamed = u64::try_from(first.get::<i64, _>(5))
+            .map_err(|_| StoreError("credential row count is negative".into()))?;
+        report_unnamed_credentials(unnamed);
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            // The account's own row, with no credential in range.
+            if row.get::<Option<&[u8]>, _>(0).is_none() {
+                continue;
+            }
+            let key_id = stored_key_id(&row)?;
+            entries.push((key_id, summary_from_row(&row, key_id)));
         }
-        rows.into_iter()
-            .filter(|row| row.get::<Option<&[u8]>, _>(0).is_some())
-            .map(|row| summary_from_row(row).map_err(KeyError::Storage))
-            .collect()
+        Ok(AccountKeyPage::from_rows(limit, entries, unnamed))
     }
 
     async fn insert_key_within(
@@ -675,10 +718,33 @@ impl PostgresStore {
     }
 }
 
-fn summary_from_row(row: sqlx::postgres::PgRow) -> Result<KeySummary, StoreError> {
-    let key_id = stored_id(&row.get::<Vec<u8>, _>(0), "credential identifier")?;
-    let not_after = match (row.get::<Option<i64>, _>(1), row.get::<Option<i16>, _>(2)) {
-        (None, None) if !row.get::<bool, _>(3) => None,
+/// The credential id every credential selection returns first.
+fn stored_key_id(row: &sqlx::postgres::PgRow) -> Result<KeyId, StoreError> {
+    stored_id(&column::<Vec<u8>>(row, 0)?, "credential identifier").map(KeyId)
+}
+
+/// One column of a stored credential. A value the schema forbids, a NULL in
+/// particular, is an unreadable row rather than a panic that would take every
+/// other row's read with it.
+fn column<'r, T>(row: &'r sqlx::postgres::PgRow, index: usize) -> Result<T, StoreError>
+where
+    T: sqlx::Decode<'r, Postgres> + sqlx::Type<Postgres>,
+{
+    row.try_get(index).map_err(storage)
+}
+
+fn report_unnamed_credentials(unnamed: u64) {
+    if let Some(rows) = std::num::NonZeroU64::new(unnamed) {
+        tracing::error!(
+            rows = rows.get(),
+            "stored credentials have identifiers that are not 16 bytes; they are withheld"
+        );
+    }
+}
+
+fn summary_from_row(row: &sqlx::postgres::PgRow, key_id: KeyId) -> Result<KeySummary, StoreError> {
+    let not_after = match (column(row, 1)?, column(row, 2)?) {
+        (None, None) if !column::<bool>(row, 3)? => None,
         (Some(micros), Some(submicro_nanos)) => Some(
             StoredInstant {
                 micros,
@@ -689,10 +755,9 @@ fn summary_from_row(row: sqlx::postgres::PgRow) -> Result<KeySummary, StoreError
         _ => return Err(StoreError("incomplete stored credential expiry".into())),
     };
     Ok(KeySummary {
-        key_id: KeyId(key_id),
+        key_id,
         not_after,
-        revoked_at: row
-            .get::<Option<i64>, _>(4)
+        revoked_at: column::<Option<i64>>(row, 4)?
             .map(|micros| {
                 StoredInstant {
                     micros,
@@ -704,11 +769,11 @@ fn summary_from_row(row: sqlx::postgres::PgRow) -> Result<KeySummary, StoreError
     })
 }
 
-fn credential_from_row(row: sqlx::postgres::PgRow) -> Result<KeyRecord, StoreError> {
-    let id = |index| stored_id(&row.get::<Vec<u8>, _>(index), "credential identifier");
-    let key_id = KeyId(id(0)?);
-    let not_after = match (row.get::<Option<i64>, _>(4), row.get::<Option<i16>, _>(5)) {
-        (None, None) if !row.get::<bool, _>(6) => None,
+fn credential_from_row(row: &sqlx::postgres::PgRow) -> Result<KeyRecord, StoreError> {
+    let id = |index| stored_id(&column::<Vec<u8>>(row, index)?, "credential identifier");
+    let key_id = stored_key_id(row)?;
+    let not_after = match (column(row, 4)?, column(row, 5)?) {
+        (None, None) if !column::<bool>(row, 6)? => None,
         (Some(micros), Some(submicro_nanos)) => Some(
             StoredInstant {
                 micros,
@@ -722,9 +787,41 @@ fn credential_from_row(row: sqlx::postgres::PgRow) -> Result<KeyRecord, StoreErr
         key_id,
         account_id: AccountId(id(1)?),
         principal: Principal(id(2)?),
-        digest: digest_from(row.get::<Vec<u8>, _>(3).as_slice(), key_id)?,
+        digest: digest_from(column::<Vec<u8>>(row, 3)?.as_slice(), key_id)?,
         not_after,
     })
+}
+
+/// One page of the feed in key-id order, each row marked when another active
+/// credential states its principal, on this page or any other. The page is
+/// joined to the principals it shares, so the check is one index probe per row,
+/// and one scan of the table if the unique constraint that forbids sharing has
+/// been removed.
+macro_rules! credential_page_sql {
+    ($from_cursor:literal) => {
+        concat!(
+            "WITH page AS MATERIALIZED (
+                 SELECT key_id, account_id, principal, digest, not_after_floor_us,
+                        not_after_submicro_ns, not_after_is_lower_bound
+                 FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
+                 AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
+                      OR (not_after_floor_us, not_after_submicro_ns) > ($1, $2))
+                 AND key_id ",
+            $from_cursor,
+            " $3
+                 AND octet_length(key_id) = 16 ORDER BY key_id LIMIT $4
+             ), shared AS (
+                 SELECT principal FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
+                 AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
+                      OR (not_after_floor_us, not_after_submicro_ns) > ($1, $2))
+                 AND principal IN (SELECT principal FROM page)
+                 GROUP BY principal HAVING count(*) > 1
+             )
+             SELECT page.*, shared.principal IS NOT NULL
+             FROM page LEFT JOIN shared ON shared.principal = page.principal
+             ORDER BY page.key_id"
+        )
+    };
 }
 
 #[async_trait]
@@ -770,12 +867,7 @@ impl tollgate_store::KeySource for PostgresStore {
         };
         let unnamed = u64::try_from(unnamed)
             .map_err(|_| StoreError("credential row count is negative".into()))?;
-        if let Some(rows) = std::num::NonZeroU64::new(unnamed) {
-            tracing::error!(
-                rows = rows.get(),
-                "stored credentials have identifiers that are not 16 bytes; they are withheld from the feed"
-            );
-        }
+        report_unnamed_credentials(unnamed);
         let mut page = tollgate_store::KeyPageBuilder::new(after, limit);
         let mut cursor = after;
         // Lookahead of one past the limit. Only a page withholding rows reads a
@@ -783,17 +875,9 @@ impl tollgate_store::KeySource for PostgresStore {
         'read: loop {
             // Separate SQL shapes preserve an indexable range in prepared plans.
             let sql = if cursor.is_some() {
-                "SELECT key_id, account_id, principal, digest, not_after_floor_us, not_after_submicro_ns, not_after_is_lower_bound
-                 FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
-                 AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
-                      OR (not_after_floor_us, not_after_submicro_ns) > ($1, $2)) AND key_id > $3
-                 AND octet_length(key_id) = 16 ORDER BY key_id LIMIT $4"
+                credential_page_sql!(">")
             } else {
-                "SELECT key_id, account_id, principal, digest, not_after_floor_us, not_after_submicro_ns, not_after_is_lower_bound
-                 FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
-                 AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
-                      OR (not_after_floor_us, not_after_submicro_ns) > ($1, $2)) AND key_id >= $3
-                 AND octet_length(key_id) = 16 ORDER BY key_id LIMIT $4"
+                credential_page_sql!(">=")
             };
             let rows = sqlx::query(sql)
                 .bind(cutoff.micros)
@@ -805,11 +889,12 @@ impl tollgate_store::KeySource for PostgresStore {
                 .map_err(storage)?;
             let exhausted = rows.len() <= limit.get();
             for row in rows {
-                let key_id = KeyId(stored_id(
-                    &row.get::<Vec<u8>, _>(0),
-                    "credential identifier",
-                )?);
-                let record = credential_from_row(row).map(tollgate_store::CredentialRecord::from);
+                let key_id = stored_key_id(&row)?;
+                let record = if row.get::<bool, _>(7) {
+                    Err(tollgate_store::shared_principal_error())
+                } else {
+                    credential_from_row(&row).map(tollgate_store::CredentialRecord::from)
+                };
                 cursor = Some(key_id);
                 if !page.offer(key_id, record) {
                     break 'read;
@@ -1084,6 +1169,22 @@ const ACCOUNT_DUE_LEASES: NameableSelection = due_selection!(
      LIMIT $3 FOR UPDATE SKIP LOCKED"
 );
 
+/// The leases a batch names, in the one order every ingest locks them in.
+macro_rules! ingest_leases {
+    ($lock:literal) => {
+        concat!(
+            "SELECT lease_id, account_id, fencing_token, granted, used, credited, state
+                 FROM tollgate_leases
+                 WHERE lease_id = ANY($1)
+                 ORDER BY account_id, lease_id FOR UPDATE",
+            $lock
+        )
+    };
+}
+
+const INGEST_LEASES_SQL: &str = ingest_leases!("");
+const INGEST_FREE_LEASES_SQL: &str = ingest_leases!(" SKIP LOCKED");
+
 /// Which of the given accounts another session holds. Free rows are locked only
 /// for the length of this statement.
 const HELD_ACCOUNTS_SQL: &str = "WITH free AS MATERIALIZED (
@@ -1093,6 +1194,45 @@ const HELD_ACCOUNTS_SQL: &str = "WITH free AS MATERIALIZED (
  SELECT account_id FROM tollgate_accounts
  WHERE account_id = ANY($1) AND account_id NOT IN (SELECT account_id FROM free)
  ORDER BY account_id";
+
+/// Which of the given leases exist, with the account each belongs to. A plain
+/// read: it names the leases a skipping selection left out because another
+/// session holds them.
+const LEASE_ACCOUNTS_SQL: &str =
+    "SELECT lease_id, account_id FROM tollgate_leases WHERE lease_id = ANY($1)";
+
+/// The accounts among `$1` whose rows exist and could not be locked now. The
+/// free ones stay locked until the transaction ends.
+const LOCK_FREE_ACCOUNTS_SQL: &str = "WITH free AS MATERIALIZED (
+     SELECT account_id FROM tollgate_accounts
+     WHERE account_id = ANY($1) ORDER BY account_id FOR UPDATE SKIP LOCKED
+ )
+ SELECT account_id FROM tollgate_accounts
+ WHERE account_id = ANY($1) AND account_id NOT IN (SELECT account_id FROM free)";
+
+/// The accounts, among the `(key_id, account_id)` pairs `($1, $2)`, whose
+/// activity insert would wait: the credential row it references or the activity
+/// row it updates cannot be locked now. The free rows stay locked, in the modes
+/// the insert itself takes, until the transaction ends.
+const LOCK_FREE_CREDENTIALS_SQL: &str = "WITH wanted AS (
+     SELECT DISTINCT key_id, account_id
+     FROM UNNEST($1::bytea[], $2::bytea[]) AS batch(key_id, account_id)
+     WHERE key_id IS NOT NULL
+ ), keys AS MATERIALIZED (
+     SELECT key.key_id FROM tollgate_credential_keys AS key
+     JOIN wanted USING (key_id, account_id)
+     FOR KEY SHARE OF key SKIP LOCKED
+ ), activity AS MATERIALIZED (
+     SELECT activity.key_id FROM tollgate_credential_activity AS activity
+     JOIN keys USING (key_id)
+     FOR NO KEY UPDATE OF activity SKIP LOCKED
+ )
+ SELECT DISTINCT wanted.account_id FROM wanted
+ JOIN tollgate_credential_keys AS key USING (key_id, account_id)
+ WHERE wanted.key_id NOT IN (SELECT key_id FROM keys)
+    OR (wanted.key_id NOT IN (SELECT key_id FROM activity)
+        AND EXISTS (SELECT 1 FROM tollgate_credential_activity AS existing
+                    WHERE existing.key_id = wanted.key_id))";
 
 /// Set a timeout for the rest of the transaction to `$2` milliseconds, or keep
 /// the one already in force when that is shorter. `$1` names the setting; zero,
@@ -2739,13 +2879,31 @@ impl PostgresStore {
     }
 }
 
-#[async_trait]
-impl UsageSink for PostgresStore {
-    async fn ingest(
+/// What an ingest transaction does with a row another session holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldRows {
+    /// Wait for it, within the held-row bound.
+    Wait,
+    /// Take only free rows, and leave the events of a held account unrecorded.
+    Skip,
+}
+
+/// Why an ingest transaction changed nothing.
+struct IngestFailure {
+    error: IngestError,
+    /// The database ended one of the transaction's waits.
+    gave_up: bool,
+}
+
+impl PostgresStore {
+    /// One ingest transaction over `events`: the report of what it recorded,
+    /// and the accounts whose events it left out because a row of theirs was
+    /// held, which is none under [`HeldRows::Wait`].
+    async fn record_batch(
         &self,
         events: &[UsageEvent],
-        _now: Timestamp,
-    ) -> Result<IngestReport, IngestError> {
+        held_rows: HeldRows,
+    ) -> Result<(IngestReport, BTreeSet<AccountId>), IngestFailure> {
         // One transaction per *batch* (review finding GL-8): leases are locked
         // in a single sorted ANY() query (sorted to keep concurrent batches
         // deadlock-free), duplicates are detected with one lookup, events are
@@ -2757,8 +2915,9 @@ impl UsageSink for PostgresStore {
             unattributed: Some(0),
             ..IngestReport::default()
         };
+        let mut held: BTreeSet<AccountId> = BTreeSet::new();
         if events.is_empty() {
-            return Ok(report);
+            return Ok((report, held));
         }
 
         // Encode each ID and timestamp exactly once before opening the
@@ -2777,7 +2936,7 @@ impl UsageSink for PostgresStore {
             lease_id: Option<Vec<u8>>,
             occurred_at_us: i64,
         }
-        let prepared: Vec<PreparedEvent<'_>> = events
+        let mut prepared: Vec<PreparedEvent<'_>> = events
             .iter()
             .map(|event| {
                 Ok(PreparedEvent {
@@ -2789,9 +2948,14 @@ impl UsageSink for PostgresStore {
                     occurred_at_us: ts_micros(event.occurred_at),
                 })
             })
-            .collect::<Result<_, StoreError>>()?;
+            .collect::<Result<_, StoreError>>()
+            .map_err(IngestFailure::from)?;
 
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| IngestFailure::from(storage(error)))?;
         // Set when the database ends one of this transaction's waits.
         let mut gave_up = false;
         let result: Result<_, IngestError> = async {
@@ -2825,12 +2989,13 @@ impl UsageSink for PostgresStore {
                 credited: i64,
                 settled: bool,
             }
-            let selection = sqlx::query(
-                "SELECT lease_id, account_id, fencing_token, granted, used, credited, state
-                 FROM tollgate_leases
-                 WHERE lease_id = ANY($1)
-                 ORDER BY account_id, lease_id FOR UPDATE",
-            )
+            // A skipping selection leaves a held lease out, so below it reads
+            // as unknown: its account's events are removed first, and what is
+            // left naming it claims another account and is a mismatch anyway.
+            let selection = sqlx::query(match held_rows {
+                HeldRows::Wait => INGEST_LEASES_SQL,
+                HeldRows::Skip => INGEST_FREE_LEASES_SQL,
+            })
             .bind(&lease_ids);
             let rows = lock_rows_bounded(&mut tx, selection, self.waits.row)
                 .await
@@ -2855,6 +3020,62 @@ impl UsageSink for PostgresStore {
                         settled: row.get::<i16, _>(6) != STATE_ACTIVE,
                     },
                 );
+            }
+
+            if held_rows == HeldRows::Skip {
+                let mut accounts: BTreeSet<Vec<u8>> = BTreeSet::new();
+                // The leases the selection left out that exist are held.
+                let missing: Vec<&Vec<u8>> = lease_ids
+                    .iter()
+                    .filter(|id| !leases.contains_key(*id))
+                    .collect();
+                if !missing.is_empty() {
+                    let owners: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+                        sqlx::query(LEASE_ACCOUNTS_SQL)
+                            .bind(&missing)
+                            .fetch_all(&mut *tx)
+                            .await
+                            .map_err(storage)?
+                            .into_iter()
+                            .map(|row| (row.get(0), row.get(1)))
+                            .collect();
+                    accounts.extend(
+                        prepared
+                            .iter()
+                            .filter(|event| {
+                                event.lease_id.as_ref().and_then(|id| owners.get(id))
+                                    == Some(&event.account_id)
+                            })
+                            .map(|event| event.account_id.clone()),
+                    );
+                }
+                let named: Vec<&Vec<u8>> = prepared.iter().map(|event| &event.account_id).collect();
+                let rows = sqlx::query(LOCK_FREE_ACCOUNTS_SQL)
+                    .bind(&named)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(noting_waits(&mut gave_up))?;
+                accounts.extend(rows.iter().map(|row| row.get::<Vec<u8>, _>(0)));
+                if prepared.iter().any(|event| event.key_id.is_some()) {
+                    let keys: Vec<&Option<Vec<u8>>> =
+                        prepared.iter().map(|event| &event.key_id).collect();
+                    let rows = sqlx::query(LOCK_FREE_CREDENTIALS_SQL)
+                        .bind(&keys)
+                        .bind(&named)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(noting_waits(&mut gave_up))?;
+                    accounts.extend(rows.iter().map(|row| row.get::<Vec<u8>, _>(0)));
+                }
+                // A deferred event takes no further part: it is not looked up,
+                // classified or written, and its request id stays unclaimed.
+                prepared.retain(|event| {
+                    let defer = accounts.contains(&event.account_id);
+                    if defer {
+                        held.insert(event.event.account_id);
+                    }
+                    !defer
+                });
             }
 
             // Existing request ids in one lookup.
@@ -3307,16 +3528,81 @@ impl UsageSink for PostgresStore {
         // and stored-corruption errors remain retryable, and rollback must
         // complete before either outcome becomes observable.
         match finish_transaction(tx, result).await {
-            Err(error) if gave_up => {
-                let accounts: Vec<Vec<u8>> = prepared
-                    .iter()
-                    .map(|event| event.account_id.clone())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                Err(self.gave_up_ingest(error, &accounts).await)
+            Ok(report) => Ok((report, held)),
+            Err(error) => Err(IngestFailure { error, gave_up }),
+        }
+    }
+
+    /// The error a caller sees for `failure`, naming the held accounts when it
+    /// was a wait that ran out.
+    async fn ingest_error(&self, failure: IngestFailure, events: &[UsageEvent]) -> IngestError {
+        if !failure.gave_up {
+            return failure.error;
+        }
+        let accounts: Vec<Vec<u8>> = events
+            .iter()
+            .map(|event| id_bytes(event.account_id.0))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.gave_up_ingest(failure.error, &accounts).await
+    }
+}
+
+impl From<StoreError> for IngestFailure {
+    fn from(error: StoreError) -> Self {
+        IngestFailure {
+            error: error.into(),
+            gave_up: false,
+        }
+    }
+}
+
+#[async_trait]
+impl UsageSink for PostgresStore {
+    async fn ingest(
+        &self,
+        events: &[UsageEvent],
+        _now: Timestamp,
+    ) -> Result<IngestReport, IngestError> {
+        match self.record_batch(events, HeldRows::Wait).await {
+            Ok((report, _)) => Ok(report),
+            Err(failure) => Err(self.ingest_error(failure, events).await),
+        }
+    }
+
+    /// Waits first, exactly as [`ingest`](UsageSink::ingest) does, so ordinary
+    /// contention defers nothing. A batch whose wait runs out is recorded a
+    /// second time without the accounts whose rows are held at that moment.
+    async fn ingest_deferring(
+        &self,
+        events: &[UsageEvent],
+        _now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        match self.record_batch(events, HeldRows::Wait).await {
+            Ok((report, _)) => return Ok(IngestOutcome::complete(report)),
+            Err(failure) if !failure.gave_up => return Err(failure.error),
+            Err(_) => {}
+        }
+        match self.record_batch(events, HeldRows::Skip).await {
+            Ok((report, held)) => {
+                if !held.is_empty() {
+                    let held_accounts = held.len();
+                    let account_ids = held
+                        .iter()
+                        .map(AccountId::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    tracing::warn!(
+                        operation = "ingest",
+                        held_accounts,
+                        %account_ids,
+                        "ingest deferred the events of accounts whose rows another session holds"
+                    );
+                }
+                Ok(IngestOutcome::deferring(report, held))
             }
-            outcome => outcome,
+            Err(failure) => Err(self.ingest_error(failure, events).await),
         }
     }
 }
@@ -4159,7 +4445,7 @@ async fn lock_account_key(
     .await
     .map_err(storage)?
     .ok_or(KeySnapshotError::UnknownCredential)?;
-    let principal: Vec<u8> = row.get(0);
+    let principal: Vec<u8> = column(&row, 0)?;
     let principal = stored_id(&principal, "credential principal")?;
     Ok((Principal(principal), row.get(1)))
 }

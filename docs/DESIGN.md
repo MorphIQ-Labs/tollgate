@@ -659,6 +659,12 @@ Revenue-neutral by design — a shed request is charged zero — but it is the
 leading indicator of everything worse. Watch `accounting.queue_depth`
 approaching `accounting.queue_capacity`; the shed begins when they meet.
 
+**`accounting.deferred` above zero.** The sink could record other accounts but
+not these: a session is keeping their rows. Their billing waits in this
+instance's memory while everyone else's continues. It becomes everyone's problem
+if it reaches `queue_capacity`, where the writer stops draining the queue. See
+[a row another session holds](USAGE_ACCOUNTING.md#a-row-another-session-holds).
+
 **`accounting.rejected` above zero.** The sink *refused* usage: unknown lease,
 lease-capability mismatch, or no remaining lease capacity. This is bounded billing
 loss that has already happened, and reconciliation is supposed to catch it.
@@ -9031,7 +9037,7 @@ duplicate and rejected, and the writer releases its whole batch on that answer.
 Committing the others and then returning an error would make the replay report
 billed events as duplicates, which the writer counts and an operator reads.
 Per-event deferral changes the sink contract, the wire response and the writer's
-queue, and needs its own design.
+queue; it is [designed separately](#ingest-defers-only-the-held-accounts-gh-131-2026-11-28).
 
 **Compatibility.** No schema or wire change. `ReclaimBatch` adds methods. An
 ingest that previously waited longer than two seconds for a row now returns a
@@ -9470,3 +9476,158 @@ request-path change.
 Not changed: `KeyDirectory::active_keys` and the account listing still fail on
 a row they cannot decode, and duplicate principals still fail the whole drain.
 Both need a decision on what the operator reads and the projection answer.
+
+## Withholding reaches every credential read (GH-120, 2026-11-28)
+
+Two reads still failed whole on one bad row, and the feed itself failed whole on
+one kind of damage.
+
+**Operator reads.** `active_keys` and the account listing collected rows into a
+`Result`, so one undecodable row hid every other credential, including from the
+operator trying to retire it: the revocation route establishes ownership through
+the listing, and answered a storage error. Both now return what reads beside the
+ids withheld. `active_keys` applies the feed's rules, because a caller can build
+a verifier from it. The listing reads no identity evidence and withholds only
+what it cannot describe.
+
+**Listing continuation.** The server inferred "more pages" from a full vector of
+summaries, so a store that merely skipped a bad row would have ended the listing
+early. `AccountKeyPage` carries the continuation, decided from rows of either
+kind. Unlike the feed it does not fill a page past withheld rows: the feed does
+so for instances that accept a continuation only from a full page, and no such
+reader of the listing exists. Its documented contract already ends on a null
+`next_after`.
+
+**Shared principals.** `CredentialSet` refuses a duplicate, and every reader
+handed it whatever arrived, so one copied row failed every page or drain holding
+both. All holders are now withheld. Withholding the newer one, or the one whose
+digest matches, would decide which row is genuine from the damaged table itself.
+The cost is that damage to one row can stop a second, healthy credential; the
+alternative authenticates a secret as whichever account the copy names.
+
+The rule has three owners because no one of them sees everything. A store sees
+the catalogue, including holders on other pages and holders it cannot otherwise
+decode. A page type sees one page, whoever built it. The manager sees one drain,
+which covers an older server that serves holders on separate pages.
+`CredentialSet` keeps refusing duplicates, so a reader that skips the step fails
+closed rather than installing one.
+
+PostgreSQL joins each page to the principals it shares with
+`principal IN (SELECT principal FROM page)`. A correlated `EXISTS` per row was
+rejected: without the unique index, the only state in which sharing exists, it
+scans the table once per row. The join scans once per page then, about 15 ms at
+100,000 credentials, and probes the index otherwise. A new index migration was
+rejected: it would put a write pause and a permanent second index on every
+deployment for a state that needs a constraint removed. `MemoryStore` keeps an
+ordered set of `(principal, key id)`, which its former one-to-one map could not
+express.
+
+**Siblings searched** across the credential components. A bulk activity read
+failed whole on one unrepresentable instant; the key now answers `Unreadable`.
+A NULL in a column the schema forbids it panicked the feed, the listing and
+`active_keys`; the row decoders now report it. The feed's HTTP reader still
+fails a page on a record with no readable key id, which no server of this
+project sends, and it has nothing to name. Revoking, publishing by credential
+and ingest read only the rows they name, so a bad one costs its own operation;
+revocation and publication by credential now answer a NULL account or principal
+with a storage error where they panicked. Verification (`HmacRegistry`,
+`SessionCredential`) installs and checks typed records and has no stored input.
+
+Compatibility: `KeyDirectory::active_keys` returns `ActiveKeys` and
+`account_keys` returns `AccountKeyPage`, which breaks implementors and callers;
+`CredentialActivityState` gains `Unreadable`, which breaks exhaustive matches;
+`AccountKeysResponse` gains two fields omitted when empty, which breaks
+exhaustive construction. No migration, error code or request-path change. A
+PostgreSQL feed page costs one index probe per row more, and the first page of an
+account listing counts that account's rows.
+
+## Ingest defers only the held accounts (GH-131, 2026-11-28)
+
+A bounded wait (GH-109) kept a held row from parking ingest, but the refusal
+covered the whole batch, and the writer retried that batch before anything
+queued behind it. One account's row stopped the billing of every account an
+instance served.
+
+**The caller asks.** `UsageSink::ingest` keeps its contract: a success
+classifies every event. `UsageSink::ingest_deferring` is a second method, whose
+default is `ingest`, so an existing sink or wrapper defers nothing and loses
+nothing. On the wire it is `defer_held` in the request. A flag, not a route: an
+earlier server ignores an unknown field and applies the batch whole, which the
+new client reads correctly with no probe or fallback, while an unknown route
+would need both. A request without the flag is served by `ingest`, so an earlier
+client cannot receive a success that omits events.
+
+**The report comes with the events.** A deferred event is a fourth outcome, and
+`IngestReport` partitions a batch into three. Adding a count beside them would
+leave every caller that reads the report free to release the whole batch.
+`IngestOutcome` instead keeps its report private and gives it out through
+`settle`, which takes the caller's batch and leaves the deferred events in it.
+The wire form, `IngestResponse`, is opaque and converts to and from the outcome.
+The writer settles its unaccounted count by what left the batch, so an event it
+failed to keep would show as unaccounted rather than as billed.
+
+**Accounts, not events.** The row that is held belongs to an account, and an
+account's events wait for the same rows, so deferral names accounts. It keeps
+the response small (at most a batch's worth of identifiers) and keeps an
+account's events together.
+
+**Wait first, skip second.** Account rows are locked briefly by every acquire
+and every other instance's ingest. Skipping locked rows from the start would
+defer busy accounts continually and turn ordinary contention into retries. So
+`ingest_deferring` first runs the all-or-nothing transaction unchanged, which
+adds no statement to the ordinary path, and only when a wait runs out runs a
+second one that locks the free rows with `SKIP LOCKED` and defers the accounts it
+could not lock. Savepoints around per-account work in one transaction were not
+taken: the wait would then hold the other accounts' locks. Several transactions
+per call were not taken either: a failure after the first commit would report
+billed events as failed. The second pass also locks credential and activity
+rows, which an activity insert waits for. One wait it cannot avoid is left, an
+insert behind an uncommitted event with the same request id; ingest locks the
+account before that matters, so only a session outside ingest can keep it.
+
+The cost is at the start of an episode: the batch that first meets a held row
+takes the bounded wait, up to about four seconds on PostgreSQL, before the free
+accounts are recorded. Later batches do not carry the held account's events.
+
+**The writer holds, diverts and retries.** Deferred events leave the queue and
+are held in the writer, and the account's later events join them, so fresh
+batches stay free of the held row and the account's order is kept. Retries use
+`ingest`, one account per call, because only a waiting lock reaches a row that
+ordinary traffic keeps busy; the same starvation was found in rollover (GH-80).
+The retry runs beside the fresh path in the same task, as a future the writer
+keeps and polls wherever it waits: run in line, each attempt on a held row would
+delay every other account by the sink's wait, and a second task would need its
+own shutdown and loss accounting. The account due longest goes first. The
+interval is `retry_backoff`, the pace already used against a failing sink.
+
+**Bounded memory, by backpressure.** Held events are not in the queue, and the
+channel cannot release a slot's contents while keeping the slot. Counting them
+against admission would need a check on the request path. They are bounded on the
+writer's side instead, at `queue_capacity`: at the bound it stops draining, the
+lanes fill and admission sheds as it does in an outage. Dropping or spilling
+events was not considered; neither keeps "no billing event is lost". The choice
+has a limit that is deliberate: a row held long enough under traffic still ends
+in backpressure for every account. A queue capacity now bounds memory twice,
+once queued and once held.
+
+**Shutdown.** Held accounts are retried through the drain and counted lost after
+three consecutive failures or at the deadline, the treatment a fresh batch gets.
+A permanently held row therefore does not spend the whole drain budget.
+Readiness does not change: like a sink outage, a deferral leaves requests
+fundable, and a full queue already withdraws it.
+
+**Compatibility.** No schema or migration. Breaking in Rust: `WriterHealth`
+gains `deferred` and `deferred_accounts`, and the wire types `IngestRequest` and
+`IngestRequestRef` gain `defer_held`. Each side of the HTTP contract may be
+upgraded first. A custom `UsageSink` compiles unchanged; a wrapper must forward
+`ingest_deferring` to keep its inner sink's deferral. `ingest_timeout` and the
+HTTP request timeout must exceed the sink's waits, or the writer abandons the
+call before the deferral is answered and behaves as before. No request-path
+change. The new PostgreSQL statements run only after a wait has run out; their
+latency is not measured.
+
+**Siblings searched.** Every `UsageSink`: `MemoryStore` holds one lock and has
+nothing to defer; `HttpStore` and the server carry the outcome; `PostgresStore`
+implements it. Every writer path that ingests: the steady flush, the retry after
+an outage, the final flush and the held retry. The store's other writes still
+wait without a bound of their own, as recorded under GH-109.

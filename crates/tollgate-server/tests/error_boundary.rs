@@ -172,6 +172,7 @@ async fn router_correlates_backend_failures_without_logging_request_or_error_pay
                 common::INSTANCE,
                 serde_json::to_value(tollgate_store::wire::IngestRequest {
                     events: vec![event(2, 1)],
+                    defer_held: false,
                 })
                 .unwrap(),
                 422,

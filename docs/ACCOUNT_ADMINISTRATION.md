@@ -172,8 +172,12 @@ the only one you need: it is what revocation names and what an audit shows.
 
 Revoked and expired credentials are listed, and distinguishable: `revoked_at`
 says an operator withdrew it, `not_after` says it lapsed on its own. `live` is
-derived against `as_of` so you need not re-implement the rule. Page with
-`next_after`; `null` means this page is the last.
+derived against `as_of` so you need not re-implement the rule; it reflects the
+credential's lifecycle, not the stored identity the
+[credential feed](CREDENTIAL_PROJECTION.md#unreadable-credentials) checks. Page
+with `next_after`; `null` means this page is the last. Do not infer that from the
+number of keys: a damaged row is named in `unreadable` instead of listed, so a
+page can be short, or empty, and continue. Revoke it by that id.
 `limit` must be between 1 and 4096. Malformed cursors or query values return
 `400 invalid-query`; zero or oversized limits return `422 invalid-limit`.
 These are client errors and do not trigger a store read or backend diagnostic.

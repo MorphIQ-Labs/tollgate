@@ -90,6 +90,13 @@ impl CredentialRecord {
     }
 }
 
+/// Why a source withholds a record that decodes: another active credential
+/// states the same principal, and neither is evidently right (INVARIANTS.md
+/// 34). A source offers this for each of them.
+pub fn shared_principal_error() -> StoreError {
+    StoreError("another active credential states the same principal".into())
+}
+
 /// Validated identity evidence. Completeness across pages additionally requires
 /// the source revision and terminal cursor, checked by the owning drain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +123,35 @@ impl CredentialSet {
         Ok(Self(records))
     }
 
+    /// Validate `records` after setting aside every one that shares a
+    /// principal with another. Neither of two such records is evidently right,
+    /// so none of them enters the set; their key ids are returned in the order
+    /// given.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`try_new`](Self::try_new) refuses in the records that
+    /// remain.
+    pub fn withholding_shared(
+        mut records: Vec<CredentialRecord>,
+    ) -> Result<(Self, Vec<KeyId>), StoreError> {
+        let mut seen = HashSet::with_capacity(records.len());
+        let shared: HashSet<Principal> = records
+            .iter()
+            .filter(|record| !seen.insert(record.principal))
+            .map(|record| record.principal)
+            .collect();
+        let mut withheld = Vec::new();
+        records.retain(|record| {
+            let keep = !shared.contains(&record.principal);
+            if !keep {
+                withheld.push(record.key_id);
+            }
+            keep
+        });
+        Ok((Self::try_new(records)?, withheld))
+    }
+
     /// The validated records, in the order given.
     pub fn records(&self) -> &[CredentialRecord] {
         &self.0
@@ -126,10 +162,11 @@ impl CredentialSet {
     }
 }
 
-/// Active credentials a source holds but cannot project: a row that does not
-/// decode, or one whose digest does not identify its principal (INVARIANTS.md
-/// 34). They are withheld from the page's records, so a projection built from
-/// it does not verify them, and named so that the damage is reported.
+/// Credentials a source holds but withholds from what it returns: a row that
+/// does not decode, one whose digest does not identify its principal, or one
+/// sharing its principal with another active credential (INVARIANTS.md 34). A
+/// projection built without them does not verify them, and they are named so
+/// that the damage is reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnreadableCredentials {
     /// The withheld credentials in the range this page covers, in strictly
@@ -329,8 +366,8 @@ impl KeyPageBuilder {
         }
     }
 
-    /// Offer the next active credential: its record, or why its row did not
-    /// decode. Returns `false` when the page has no room for it, which
+    /// Offer the next active credential: its record, or why it cannot be
+    /// projected, such as [`shared_principal_error`]. Returns `false` when the page has no room for it, which
     /// makes the page continue after the last one taken.
     pub fn offer(&mut self, key_id: KeyId, record: Result<CredentialRecord, StoreError>) -> bool {
         if self.records.len() == self.limit.get() {
@@ -344,11 +381,7 @@ impl KeyPageBuilder {
                     self.more = true;
                     return false;
                 }
-                tracing::error!(
-                    %key_id,
-                    %error,
-                    "stored credential cannot be projected; it is withheld from the feed"
-                );
+                withheld_from_feed(key_id, &error);
                 self.unreadable.push(key_id);
             }
         }
@@ -357,7 +390,9 @@ impl KeyPageBuilder {
     }
 
     /// The finished page, read at `revision` and `as_of`. `unnamed` counts
-    /// withheld rows with no decodable key id.
+    /// withheld rows with no decodable key id. Records on this page that share
+    /// a principal are withheld here; a source that can also see sharing
+    /// across pages offers [`shared_principal_error`] for those.
     ///
     /// # Errors
     ///
@@ -368,19 +403,31 @@ impl KeyPageBuilder {
         as_of: Timestamp,
         unnamed: u64,
     ) -> Result<KeyPage, StoreError> {
+        let (records, shared) = CredentialSet::withholding_shared(self.records)?;
+        for &key_id in &shared {
+            withheld_from_feed(key_id, &shared_principal_error());
+        }
+        let mut key_ids = self.unreadable;
+        key_ids.extend(shared);
+        key_ids.sort_unstable();
         KeyPage::try_with_unreadable(
             revision,
             as_of,
             self.after,
             self.limit,
-            self.records,
+            records.into_records(),
             self.last.filter(|_| self.more),
-            UnreadableCredentials {
-                key_ids: self.unreadable,
-                unnamed,
-            },
+            UnreadableCredentials { key_ids, unnamed },
         )
     }
+}
+
+fn withheld_from_feed(key_id: KeyId, error: &StoreError) {
+    tracing::error!(
+        %key_id,
+        %error,
+        "stored credential cannot be projected; it is withheld from the feed"
+    );
 }
 
 /// A read-only source of revisioned, paginated active-credential pages: what
@@ -394,8 +441,9 @@ pub trait KeySource: Send + Sync {
     /// Reads must be coherent with the returned revision, including for an
     /// empty result. Never return a partial successful page after a failure.
     ///
-    /// A credential the source holds but cannot decode is not a failure of the
-    /// read: withhold it and name it in the page's
+    /// A credential the source holds but cannot project is not a failure of the
+    /// read: one that does not decode, or that shares its principal with
+    /// another active credential on any page. Withhold it and name it in the page's
     /// [`unreadable`](KeyPage::unreadable), so that revocations and issuance
     /// behind it still reach readers.
     async fn active_keys_page(

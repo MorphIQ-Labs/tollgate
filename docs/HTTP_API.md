@@ -267,10 +267,11 @@ verifiers. Query: `after`, an exclusive key-ID cursor, and `limit`, 1–4096
 ```
 
 Two further fields appear only when there is damage to report. `unreadable` lists
-the ids of active credentials in the page's range that the server cannot decode,
-in increasing order and at most `limit` of them. `unnamed_unreadable`, on the
-first page, counts those whose id does not decode either. Neither kind is in
-`keys`.
+the ids of active credentials in the page's range that the server withholds,
+because it cannot decode them, their digest does not name their principal, or
+another active credential states the same principal. They are in increasing
+order and at most `limit` of them. `unnamed_unreadable`, on the first page,
+counts those whose id does not decode either. Neither kind is in `keys`.
 
 Errors: `400 invalid-query`, `422 invalid-limit`,
 `503 credential-source-unavailable` in place of `storage`. The
@@ -298,13 +299,26 @@ Request `IngestRequest`:
 units admitted under elastic enforcement without one. `policy_revision` and
 `key_id` may be omitted.
 
-`200` with an `IngestReport`. `accepted + duplicate + rejected` equals the
-number of events sent. `unattributed` counts newly accepted events whose key
+`defer_held`, a boolean beside `events`, may be omitted and is then `false`.
+`true` says the caller accepts a response that
+[defers accounts](USAGE_ACCOUNTING.md#a-row-another-session-holds) and will send
+their events again. Without it every `200` classifies every event. A server that
+predates the field ignores it.
+
+`200` with an `IngestResponse`: the fields of an `IngestReport` and, only when
+the request set `defer_held` and something was deferred, `deferred_accounts`.
+None of a deferred account's events was recorded. `accepted + duplicate +
+rejected` equals the number of events sent for every other account. `unattributed` counts newly accepted events whose key
 attribution was absent, unknown or for another account; it is `null` from a
 sink that does not report attribution.
 
 ```json
 {"accepted": 63, "duplicate": 1, "rejected": 0, "unattributed": 0}
+```
+
+```json
+{"accepted": 60, "duplicate": 0, "rejected": 0, "unattributed": 0,
+ "deferred_accounts": ["…32 hex…"]}
 ```
 
 Errors: `422 usage-refused` when the store examined the batch and will refuse
@@ -507,7 +521,15 @@ with no matching credentials answers an empty page. An unknown account returns
 `404 unknown-account`; existence and the page are read in one store operation.
 
 `200` with `AccountKeysResponse`, whose entries are `AccountKeyResponse`.
-`next_after` is `null` on the last page.
+`next_after` is `null` on the last page, and only that says a page is the last:
+a page can list fewer than `limit` credentials, or none, and continue.
+
+Two further fields appear only when there is damage to report. `unreadable` lists
+the account's credentials in the page's range whose metadata the server cannot
+read, in increasing order; they count towards `limit`, and the `DELETE` below
+accepts their ids. `unnamed_unreadable`, on the first page, counts the account's
+rows whose id cannot be read either. See
+[unreadable credentials](CREDENTIAL_PROJECTION.md#unreadable-credentials).
 
 ```json
 {"as_of": "…", "keys": [{"key_id": "…", "not_after": null,

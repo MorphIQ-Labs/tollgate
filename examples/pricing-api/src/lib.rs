@@ -1076,6 +1076,10 @@ pub struct Accounting {
     pub lost: u64,
     /// Charges queued with no billing outcome yet.
     pub unaccounted: u64,
+    /// Of those, events held for accounts the sink deferred.
+    pub deferred: u64,
+    /// The accounts those events belong to.
+    pub deferred_accounts: u64,
     /// Requests refused for want of queue capacity (INVARIANTS.md GL-8).
     pub shed: u64,
     /// Queue occupancy against its shed point: backpressure is visible here
@@ -1161,6 +1165,8 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
                 rejected: health.stats.rejected,
                 lost: health.stats.lost,
                 unaccounted: health.unaccounted,
+                deferred: health.deferred,
+                deferred_accounts: health.deferred_accounts,
                 shed: health.shed,
                 queue_depth: health.queue_depth,
                 queue_capacity: health.queue_capacity,

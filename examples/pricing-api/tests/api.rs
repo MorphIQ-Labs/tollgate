@@ -807,6 +807,8 @@ async fn metrics_report_accounting_health_while_running() {
     );
     assert_eq!(accounting["rejected"], 0);
     assert_eq!(accounting["unaccounted"], 0, "all three have an outcome");
+    assert_eq!(accounting["deferred"], 0);
+    assert_eq!(accounting["deferred_accounts"], 0);
     assert!(
         accounting["last_ingest_at"].is_string(),
         "the sink has answered, so there is a time to age from"
@@ -1220,7 +1222,7 @@ async fn demo_credentials_are_durable_and_revocation_reaches_new_verification() 
     use tollgate_store::KeyDirectory;
     let (router, runtime) = build_test_app(100_000, true).await;
     let now = jiff::Timestamp::now();
-    let keys = runtime.store.active_keys(now).await.unwrap();
+    let keys = runtime.store.active_keys(now).await.unwrap().keys;
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].account_id, DEMO_ACCOUNT);
     wait_ready(&router).await;

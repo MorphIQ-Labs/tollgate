@@ -33,8 +33,13 @@ retain their identity and can receive delayed committed events.
 The read is an operator-side direct-store capability on KeyDirectory; there is
 no activity HTTP endpoint and HttpStore gains no lifecycle authority. Input
 order and repeated IDs are preserved. Output memory grows with the explicitly
-requested list. PostgreSQL bounds each query internally and fails the whole
-read on error; successive chunks need not describe one instant.
+requested list. A key whose stored activity cannot be read answers
+`Unreadable`, and the others keep their answers; the store logs
+`stored credential activity cannot be read` with the `key_id`. Remove the row
+from `tollgate_credential_activity`, or restore its instant, and the next
+accepted event records activity again. PostgreSQL bounds each query internally
+and fails the whole read on a database error; successive chunks need not
+describe one instant.
 
 ## Attribution coverage
 

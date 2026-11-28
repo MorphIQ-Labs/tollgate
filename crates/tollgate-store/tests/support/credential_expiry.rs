@@ -78,6 +78,7 @@ pub async fn exact_expiry(store: &impl KeyDirectory, account: AccountId) {
             .active_keys(now)
             .await
             .unwrap()
+            .keys
             .into_iter()
             .map(|key| (key.key_id, key.not_after))
             .collect();

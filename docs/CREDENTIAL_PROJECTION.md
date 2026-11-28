@@ -33,7 +33,7 @@ record. An exactly full final page is terminal. Success carries
 The derived body limit admits every maximal legitimate page, including widest
 IDs and timestamps. Do not log the digest catalogue.
 
-A credential the server cannot decode is not in `keys`. The page names it in
+A credential the server withholds is not in `keys`. The page names it in
 `unreadable`, or counts it in `unnamed_unreadable`; see
 [unreadable credentials](#unreadable-credentials). Both fields are omitted when
 empty. A page continues after its last entry of either kind.
@@ -56,7 +56,8 @@ upgrade below. Old expiry readers and issuers are incompatible with that schema.
 
 `KeyDirectory` has the `KeySource` supertrait, and `Backend` requires its read
 bound; custom backends implement the paged contract. `KeyDirectory::active_keys`
-remains an unbounded operator read. Allocator/authentication APIs, HTTP page
+is an unbounded operator read answering `ActiveKeys`: the readable records and
+the withheld ids. Allocator/authentication APIs, HTTP page
 fields and error codes retain their contracts in this precision correction.
 Pin server/client consumers to the same tested Git tag.
 
@@ -145,9 +146,9 @@ fleet-wide operator execution.
 ## Unreadable credentials
 
 A stored credential can be unusable: a row damaged or hand-edited, a digest that
-no longer identifies its principal, an incomplete expiry, or a record written by
-a faulty embedder issuer. One such row delays nothing else. It is withheld from
-the feed, so the next pass of every instance stops verifying it while
+no longer identifies its principal, an incomplete expiry, a record written by
+a faulty embedder issuer, or a principal that another active credential states
+too. One such row delays nothing else. It is withheld from the feed, so the next pass of every instance stops verifying it while
 revocations, issuance and expiry of other credentials arrive as usual. A session
 that already proved it keeps that proof until its original deadline.
 
@@ -156,8 +157,10 @@ that already proved it keeps that proof until its original deadline.
 | Direct store, on a page read | error `stored credential cannot be projected; it is withheld from the feed`, with `key_id` and the reason |
 | PostgreSQL store, identifiers that are not 16 bytes | error naming the number of rows |
 | HTTP instance, when the served record is what does not decode | error `served credential does not decode; it is withheld from the projection`, with `key_id` |
-| Instance | warning `credentials cannot be decoded and do not authenticate; repair or revoke them`, naming up to 16 ids; counter `unreadable_credentials` |
-| Control plane HTTP | `unreadable` and `unnamed_unreadable` on `GET /v1/keys` |
+| HTTP instance, when served records share a principal | error `served credentials share a principal; this one is withheld from the projection`, with `key_id` |
+| Instance | warning `credentials cannot be projected and do not authenticate; repair or revoke them`, naming up to 16 ids; counter `unreadable_credentials` |
+| Control plane HTTP | `unreadable` and `unnamed_unreadable` on `GET /v1/keys` and on the account's credential listing |
+| Operator reads | error `stored credential cannot be read; it is withheld from the active keys` or `... from the account listing`, with `key_id` |
 
 Alert on any rise of `unreadable_credentials`. Readiness does not report it, so
 a catalogue withheld whole leaves a ready instance authenticating nobody. A row
@@ -175,17 +178,62 @@ SELECT encode(key_id, 'hex'), revoked_at_us IS NOT NULL AS revoked
 FROM tollgate_credential_keys WHERE octet_length(key_id) <> 16;
 ```
 
-The operator reads, `KeyDirectory::active_keys` and the account's credential
-listing, still fail on a row they cannot decode. Duplicate principals, which
-need the table's unique constraint removed, still fail the whole drain.
+### Shared principals
 
-Rolling upgrades: upgrade the control plane first. An older one fails the whole
-page on such a row, so instances keep their previous table until `max_age`. An
-older instance ignores the two fields and installs the rest. It cannot count
-what was withheld, and it fails the pass, as before, if a page that continues
-carries fewer than `limit` records. That takes more than `limit` withheld rows
-before the page reaches `limit` readable ones, or a served record that only that
-instance cannot read. There is no database migration.
+Issuance refuses a principal that is already stored, and PostgreSQL enforces it
+with a unique constraint, so a shared principal means the constraint was removed
+and rows were copied or edited. Neither holder is evidently right: every active
+row stating the principal is withheld, including one whose own digest does not
+name it, and nobody authenticates as that principal until one holder is left.
+Revoked and expired rows do not count. List the holders:
+
+```sql
+SELECT encode(principal, 'hex') AS principal,
+       array_agg(encode(key_id, 'hex') ORDER BY key_id) AS key_ids
+FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
+GROUP BY principal HAVING count(*) > 1;
+```
+
+Retire every holder you cannot attribute from authoritative evidence. If the rows
+carry the same digest, the same secret authenticates through whichever one
+remains, as that row's account; retire all of them and issue replacements unless
+the evidence names the legitimate one. Then restore the constraint, which
+requires no two rows, retired ones included, to share a principal.
+
+While the constraint is missing, each feed page checks sharing with one scan of
+the credential table instead of index probes: on a local PostgreSQL 16 with
+100,000 active credentials and 256-record pages, about 15 ms a page against under
+1 ms, or about six seconds more per drain. Make sure `pass_timeout` covers it, or
+give the check an index until the constraint is back:
+
+```sql
+CREATE INDEX CONCURRENTLY tollgate_credential_keys_principal_repair
+    ON tollgate_credential_keys (principal);
+```
+
+### Operator reads
+
+`KeyDirectory::active_keys` withholds what the feed withholds and names it in
+`unreadable`. The account's credential listing reads only lifecycle metadata, so
+it lists a credential whose digest or principal is damaged, with `live` set from
+its lifecycle. A row whose metadata cannot be read is named in the listing's
+`unreadable` instead, and revocation accepts its id. Rows whose id is not 16
+bytes are counted in `unnamed_unreadable` on the first page.
+
+Rolling upgrades: upgrade the control plane first. A server that predates
+withholding fails the whole page on a damaged row, so instances keep their
+previous table until `max_age`. A server that withholds damaged rows but
+predates the shared principal rule fails a page holding two holders, with the
+same result, and serves holders on different pages, which an upgraded instance
+withholds. An older instance ignores the two feed fields and installs the rest.
+It cannot count what was withheld, and it fails the pass, as before, if a page
+that continues carries fewer than `limit` records. That takes more than `limit`
+withheld rows before the page reaches `limit` readable ones, or a served record
+that only that instance cannot read. A client of the account listing that
+predates its two fields ignores them; it still reads every listed credential by
+following `next_after`. A newer client of an older server reads no withheld ids,
+and that server fails the listing on a damaged row. There is no database
+migration.
 
 ## Instance lifecycle
 

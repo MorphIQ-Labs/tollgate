@@ -125,8 +125,10 @@ From `WriterHealth`, the usage writer's live health.
 | `accepted` | counter | events | Events the sink recorded. | Normal billing flow. |
 | `duplicate` | counter | events | Events whose request id the sink had already recorded. | Idempotent replay after a lost acknowledgement, not loss. |
 | `rejected` | counter | events | Events the sink refused: unknown lease, lease-capability mismatch, or no remaining lease capacity. | Bounded billing loss that has already happened. Normal is zero. Readiness drops while it is non-zero. |
-| `lost` | counter | events | Events the sink refused outright as a batch, plus events a final flush could not deliver. | Committed charges that never reached the ledger. A running writer retries an unavailable sink forever, so while running it moves only when the sink refuses a batch it would refuse again; investigate that at once. |
+| `lost` | counter | events | Events the sink refused outright as a batch, plus events a final flush could not deliver, held ones included. | Committed charges that never reached the ledger. A running writer retries an unavailable sink, and a deferred account, forever, so while running it moves only when the sink refuses events it would refuse again; investigate that at once. |
 | `unaccounted` | gauge | events | Charges queued with no billing outcome yet. | Work in flight to the sink. Growing with `ingest_age_seconds` means the sink is not answering. |
+| `deferred` | gauge | events | Of `unaccounted`, events held for accounts the sink deferred. They hold no queue slot. | A session is keeping those accounts' rows; see [a row another session holds](USAGE_ACCOUNTING.md#a-row-another-session-holds). At `queue_capacity` the writer stops draining the queue and `queue_depth` rises toward shedding. Alarm while it stays non-zero. |
+| `deferred_accounts` | gauge | accounts | The accounts those events belong to. | One account points at one held row; many at a session holding many, such as a migration or bulk edit. |
 | `shed` | counter | requests | Requests refused for want of queue capacity. `pricing-api` also counts each refused reservation under `denials.accounting_backpressure`. | The sink is behind and admission is protecting the queue. Charged zero. |
 | `queue_depth` | gauge | slots | Slots held by queued events and outstanding permits. | Backpressure before it sheds. |
 | `queue_capacity` | gauge | slots | The shed point: `queue_depth` reaching it denies the next request. | Fixed by configuration. |
@@ -289,7 +291,7 @@ reads its `ready` bit in `/readyz`. Configuration and outage behavior are in
 | `stats.pages` | counter | pages | Pages received and validated. |
 | `stats.revision_conflicts` | counter | restarts | Passes restarted because the source revision changed between pages. Rising means the catalogue changes faster than a pass completes. |
 | `stats.page_budget_exceeded` | counter | passes | Passes that hit `max_pages`. Rising means the catalogue has outgrown the page budget. |
-| `stats.unreadable_credentials` | counter | credentials | Credentials withheld because they cannot be decoded, counted on every page read. Any rise means those customers cannot authenticate: [repair or retire them](CREDENTIAL_PROJECTION.md#unreadable-credentials). Readiness does not move. |
+| `stats.unreadable_credentials` | counter | credentials | Credentials withheld because they cannot be decoded or share a principal, counted on every page read and, where only the whole drain shows the sharing, when it completes. Any rise means those customers cannot authenticate: [repair or retire them](CREDENTIAL_PROJECTION.md#unreadable-credentials). Readiness does not move. |
 | `stats.counter_overflow` | flag | — | A stats counter could not be incremented. |
 
 ## Budget rollover

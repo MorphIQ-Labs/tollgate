@@ -54,7 +54,7 @@ fn a_full_batch_of_the_widest_events_fits_the_declared_body_limit() {
     // What the server must accept: the largest batch a conforming client can
     // send, with every event at its widest. Envelope plus one comma per event
     // after the first.
-    let envelope = r#"{"events":[]}"#.len();
+    let envelope = r#"{"events":[],"defer_held":true}"#.len();
     let worst = envelope + MAX_INGEST_BATCH * (MAX_USAGE_EVENT_BYTES + 1);
     assert!(
         worst <= MAX_INGEST_BODY_BYTES,
@@ -63,8 +63,11 @@ fn a_full_batch_of_the_widest_events_fits_the_declared_body_limit() {
          is entitled to send"
     );
     let events = vec![widest_event(); MAX_INGEST_BATCH];
-    let body =
-        serde_json::to_vec(&tollgate_store::wire::IngestRequestRef { events: &events }).unwrap();
+    let body = serde_json::to_vec(&tollgate_store::wire::IngestRequestRef {
+        events: &events,
+        defer_held: true,
+    })
+    .unwrap();
     assert!(body.len() <= MAX_INGEST_BODY_BYTES);
 }
 
@@ -124,6 +127,68 @@ fn maximal_usage_acknowledgement_fits_its_declared_limit() {
         "{}",
         encoded.len()
     );
+}
+
+/// The largest deferring answer: maximal counters and a full batch's worth of
+/// accounts. The limit is derived from the batch cap, so it is met exactly but
+/// for the report's own slack.
+#[test]
+fn a_maximal_deferring_acknowledgement_fits_its_declared_limit() {
+    use tollgate_store::wire::{
+        IngestResponse, MAX_INGEST_REPORT_BYTES, MAX_INGEST_RESPONSE_BYTES,
+    };
+    let report = tollgate_store::IngestReport {
+        accepted: u64::MAX,
+        duplicate: u64::MAX,
+        rejected: u64::MAX,
+        unattributed: Some(u64::MAX),
+    };
+    let accounts = (0..MAX_INGEST_BATCH).map(|n| AccountId(u128::MAX - n as u128));
+    let response = IngestResponse::from(tollgate_store::IngestOutcome::deferring(report, accounts));
+    let encoded = serde_json::to_vec(&response).unwrap();
+    let slack = MAX_INGEST_REPORT_BYTES - serde_json::to_vec(&report).unwrap().len();
+    assert!(
+        encoded.len() <= MAX_INGEST_RESPONSE_BYTES
+            && MAX_INGEST_RESPONSE_BYTES - encoded.len() <= slack + 1,
+        "{} against {MAX_INGEST_RESPONSE_BYTES}",
+        encoded.len()
+    );
+}
+
+/// Both directions of version skew on the answer. A deferral nobody asked for
+/// is never written, and a report alone, as every earlier server sends, reads
+/// as nothing deferred.
+#[test]
+fn an_acknowledgement_without_deferral_is_the_report_alone() {
+    use tollgate_store::wire::IngestResponse;
+    use tollgate_store::{IngestOutcome, IngestReport};
+    let report = IngestReport {
+        accepted: 1,
+        unattributed: Some(0),
+        ..IngestReport::default()
+    };
+    let complete = IngestResponse::from(IngestOutcome::complete(report));
+    assert_eq!(
+        serde_json::to_value(&complete).unwrap(),
+        serde_json::to_value(report).unwrap()
+    );
+    let legacy: IngestResponse =
+        serde_json::from_str(r#"{"accepted":1,"duplicate":0,"rejected":0}"#).unwrap();
+    assert_eq!(
+        IngestOutcome::from(legacy),
+        IngestOutcome::complete(IngestReport {
+            unattributed: None,
+            ..report
+        })
+    );
+    let deferring = IngestOutcome::deferring(report, [AccountId(u128::MAX), AccountId(1)]);
+    let encoded = serde_json::to_string(&IngestResponse::from(deferring.clone())).unwrap();
+    // An earlier client reads this as a report short of its batch, which it
+    // refuses; it is never sent one, having not asked.
+    let as_report: IngestReport = serde_json::from_str(&encoded).unwrap();
+    assert!(as_report.validate(2).is_err());
+    let decoded: IngestResponse = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(IngestOutcome::from(decoded), deferring);
 }
 
 /// The snapshot limit admits the catalogue its doc claims it does.

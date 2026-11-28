@@ -23,12 +23,13 @@ use tollgate_core::{
     PublishableSnapshot, UsageEvent,
 };
 use tollgate_store::wire::{
-    API_PREFIX, AcquireRequest, ConsolidateRequest, IngestRequestRef, LeaseTtl, PrincipalsResponse,
-    Problem, ReleaseRequest,
+    API_PREFIX, AcquireRequest, ConsolidateRequest, IngestRequestRef, IngestResponse, LeaseTtl,
+    PrincipalsResponse, Problem, ReleaseRequest,
 };
 use tollgate_store::{
-    AllocateError, Allocation, IngestError, IngestReport, LeaseAllocator, ReclaimBatch,
-    ReclaimError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError, UsageSink,
+    AllocateError, Allocation, IngestError, IngestOutcome, IngestReport, LeaseAllocator,
+    ReclaimBatch, ReclaimError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError,
+    UsageSink,
 };
 
 /// A `tollgate-server` client implementing [`LeaseAllocator`],
@@ -433,9 +434,48 @@ impl UsageSink for HttpStore {
         events: &[UsageEvent],
         _now: Timestamp,
     ) -> Result<IngestReport, IngestError> {
+        let bytes = self
+            .post_usage(events, false, tollgate_store::wire::MAX_INGEST_REPORT_BYTES)
+            .await?;
+        let report: IngestReport = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError("invalid usage acknowledgement JSON".into()))?;
+        report.validate(events.len())?;
+        Ok(report)
+    }
+
+    /// Asks the server to defer. One that predates deferral ignores the
+    /// request and answers with a report alone, which reads as nothing
+    /// deferred.
+    async fn ingest_deferring(
+        &self,
+        events: &[UsageEvent],
+        _now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        let bytes = self
+            .post_usage(
+                events,
+                true,
+                tollgate_store::wire::MAX_INGEST_RESPONSE_BYTES,
+            )
+            .await?;
+        let response: IngestResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError("invalid usage acknowledgement JSON".into()))?;
+        Ok(response.into())
+    }
+}
+
+impl HttpStore {
+    /// Send one usage batch and return the body of a successful answer, read up
+    /// to `limit` bytes.
+    async fn post_usage(
+        &self,
+        events: &[UsageEvent],
+        defer_held: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>, IngestError> {
         let response = self
             .request(reqwest::Method::POST, "/usage/ingest")
-            .json(&IngestRequestRef { events })
+            .json(&IngestRequestRef { events, defer_held })
             .send()
             .await?;
         let status = response.status();
@@ -461,15 +501,7 @@ impl UsageSink for HttpStore {
                 IngestError::Unavailable(error)
             });
         }
-        let bytes = bounded_body(
-            require_complete(response)?,
-            tollgate_store::wire::MAX_INGEST_REPORT_BYTES,
-        )
-        .await?;
-        let report: IngestReport = serde_json::from_slice(&bytes)
-            .map_err(|_| StoreError("invalid usage acknowledgement JSON".into()))?;
-        report.validate(events.len())?;
-        Ok(report)
+        Ok(bounded_body(require_complete(response)?, limit).await?)
     }
 }
 
@@ -613,7 +645,8 @@ struct KeyIdentity {
 
 /// Decode one complete credential page. A record that states a key id and
 /// either does not decode or does not identify its principal is withheld, as a
-/// direct store withholds such a row. A body or a record without that much
+/// direct store withholds such a row, and so are records of the page that share
+/// a principal. A body or a record without that much
 /// remains a failed read.
 fn credential_page(
     bytes: &[u8],
@@ -657,13 +690,21 @@ fn credential_page(
             }
         }
     }
+    let (keys, shared) = tollgate_store::CredentialSet::withholding_shared(keys)?;
+    for key_id in &shared {
+        tracing::error!(
+            %key_id,
+            "served credentials share a principal; this one is withheld from the projection"
+        );
+    }
+    unreadable.extend(shared);
     unreadable.sort_unstable();
     tollgate_store::KeyPage::try_with_unreadable(
         body.revision,
         body.as_of,
         after,
         limit,
-        keys,
+        keys.into_records(),
         body.next_after,
         tollgate_store::UnreadableCredentials {
             key_ids: unreadable,
@@ -716,6 +757,20 @@ mod credential_page_tests {
             page.records().iter().map(|key| key.key_id.0).collect(),
             page.unreadable().key_ids.iter().map(|id| id.0).collect(),
         )
+    }
+
+    /// A server that serves two records of one principal, which one that
+    /// predates the shared-principal check can: neither is installed, and the
+    /// page stays full.
+    #[test]
+    fn served_records_sharing_a_principal_are_withheld() {
+        let mut copy = record(1);
+        copy["key_id"] = key_id(2);
+        let mut served = body(vec![record(1), copy], key_id(2));
+        served["unreadable"] = json!([key_id(0)]);
+        let read = page(served).unwrap();
+        assert_eq!(ids(&read), (vec![], vec![0, 1, 2]));
+        assert_eq!(read.next_after(), Some(KeyId(2)));
     }
 
     /// A server that predates withheld ids sends neither field.

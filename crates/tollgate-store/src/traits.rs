@@ -1,5 +1,6 @@
 //! The storage traits and their shared vocabulary.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
 use async_trait::async_trait;
@@ -1679,6 +1680,74 @@ impl IngestReport {
     }
 }
 
+/// The answer of [`UsageSink::ingest_deferring`]: the report of the events the
+/// sink classified, and the accounts whose events it left unrecorded.
+///
+/// A deferred event is none of accepted, duplicate or rejected: nothing was
+/// recorded for it, its request id is unclaimed, and the caller still owes it
+/// to the ledger (INVARIANTS.md 7). The report is therefore reachable only
+/// through [`settle`](Self::settle), which takes the submitted events and
+/// leaves the deferred ones in the caller's hands.
+#[must_use = "a deferred event stays unbilled until the caller sends it again"]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestOutcome {
+    report: IngestReport,
+    deferred: BTreeSet<AccountId>,
+}
+
+impl IngestOutcome {
+    /// Every submitted event was classified.
+    pub fn complete(report: IngestReport) -> Self {
+        Self::deferring(report, [])
+    }
+
+    /// `report` classifies every submitted event except those of `accounts`,
+    /// none of which was recorded. A sink defers whole accounts: when it defers
+    /// one event of an account, it defers all of that account's events in the
+    /// call.
+    pub fn deferring(report: IngestReport, accounts: impl IntoIterator<Item = AccountId>) -> Self {
+        IngestOutcome {
+            report,
+            deferred: accounts.into_iter().collect(),
+        }
+    }
+
+    /// Resolve the answer against the events that were submitted: remove the
+    /// classified ones from `batch`, which leaves exactly the deferred ones in
+    /// their original order, and return the report of those removed.
+    ///
+    /// # Errors
+    ///
+    /// An acknowledgement that does not describe this batch: a deferred account
+    /// with no event in it, or counts that do not partition the events that
+    /// were not deferred (see [`IngestReport::validate`]). `batch` is then
+    /// unchanged, so every event is still the caller's to send again.
+    pub fn settle(self, batch: &mut Vec<UsageEvent>) -> Result<IngestReport, StoreError> {
+        let mut named = BTreeSet::new();
+        let mut deferred = 0;
+        for event in batch.iter() {
+            if self.deferred.contains(&event.account_id) {
+                named.insert(event.account_id);
+                deferred += 1;
+            }
+        }
+        if named != self.deferred {
+            return Err(StoreError(
+                "usage acknowledgement defers an account the batch does not name".into(),
+            ));
+        }
+        self.report.validate(batch.len() - deferred)?;
+        batch.retain(|event| self.deferred.contains(&event.account_id));
+        Ok(self.report)
+    }
+
+    /// The two halves, for the wire form that carries them.
+    #[cfg(feature = "wire")]
+    pub(crate) fn into_parts(self) -> (IngestReport, BTreeSet<AccountId>) {
+        (self.report, self.deferred)
+    }
+}
+
 /// The billing ledger's write side.
 #[async_trait]
 pub trait UsageSink: Send + Sync {
@@ -1693,11 +1762,37 @@ pub trait UsageSink: Send + Sync {
     /// MemoryStore supports `u64` units; PostgreSQL supports nonnegative
     /// `BIGINT` units (`0..=i64::MAX`). A representable event that overflows an
     /// accumulated accounting total refuses the entire batch atomically.
+    ///
+    /// All or nothing: a success classifies every event of the batch and a
+    /// failure records none of it. A sink that has to wait for something
+    /// another party holds waits within a bound of its own, then fails.
     async fn ingest(
         &self,
         events: &[UsageEvent],
         now: Timestamp,
     ) -> Result<IngestReport, IngestError>;
+
+    /// [`ingest`](Self::ingest) for a caller that accepts a partial answer: a
+    /// sink that cannot reach some accounts' records within its bound records
+    /// the other accounts' events and defers those, instead of failing the
+    /// whole batch. A failure still records nothing, and a refusal still
+    /// refuses everything the call would have recorded.
+    ///
+    /// The caller owns the deferred events and must send them again. A record
+    /// that ordinary traffic keeps busy is reached by waiting for it, so a
+    /// caller retries deferred events through [`ingest`](Self::ingest), one
+    /// account at a time.
+    ///
+    /// The default defers nothing: it is [`ingest`](Self::ingest). A wrapper
+    /// around another sink forwards this method; one that does not loses its
+    /// deferral, never an event.
+    async fn ingest_deferring(
+        &self,
+        events: &[UsageEvent],
+        now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        self.ingest(events, now).await.map(IngestOutcome::complete)
+    }
 }
 
 /// One credential's durable record.
@@ -1758,6 +1853,8 @@ pub enum CredentialActivityState {
     /// The credential exists, but no accepted, attributable usage has been
     /// recorded for it. Not proof that it was never used.
     Unobserved,
+    /// The credential exists and has recorded activity that cannot be read.
+    Unreadable,
     /// Maximum accepted, attributable execution-start time, at microsecond
     /// precision. Never an authorization or independent server-clock fact.
     Committed {
@@ -1977,13 +2074,100 @@ pub struct KeySummary {
 }
 
 impl KeySummary {
-    /// Whether this credential can still authenticate at `now`.
+    /// Whether this credential's lifecycle lets it authenticate at `now`:
+    /// neither revoked nor expired. It says nothing about the stored identity,
+    /// which the feed reports (INVARIANTS.md 34).
     ///
     /// The predicate the issuance bound counts with, written once so a listing
     /// and a limit cannot disagree about what "live" means.
     #[must_use]
     pub fn is_live(&self, now: Timestamp) -> bool {
         self.revoked_at.is_none() && self.not_after.is_none_or(|until| now < until)
+    }
+}
+
+/// Every credential active at an instant, as
+/// [`KeyDirectory::active_keys`] answers it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveKeys {
+    /// The active credentials that can be read, in increasing key-id order.
+    pub keys: Vec<KeyRecord>,
+    /// The active credentials withheld from `keys`. They are stored, but must
+    /// not authenticate anybody; revoke or repair them.
+    pub unreadable: crate::UnreadableCredentials,
+}
+
+impl ActiveKeys {
+    /// Add the next active credential in key-id order: its record, or why it
+    /// cannot be given. A record whose principal its digest does not name is
+    /// withheld too. A source passes
+    /// [`shared_principal_error`](crate::shared_principal_error) for each
+    /// record sharing its principal with another active one.
+    pub fn offer(&mut self, key_id: KeyId, record: Result<KeyRecord, StoreError>) {
+        let record = record.and_then(|record| {
+            crate::CredentialRecord::from(record.clone())
+                .validate()
+                .map(|()| record)
+        });
+        match record {
+            Ok(record) => self.keys.push(record),
+            Err(error) => {
+                tracing::error!(
+                    %key_id,
+                    %error,
+                    "stored credential cannot be read; it is withheld from the active keys"
+                );
+                self.unreadable.key_ids.push(key_id);
+            }
+        }
+    }
+}
+
+/// One page of an account's credentials, from
+/// [`KeyDirectory::account_keys`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountKeyPage {
+    /// The listed credentials, in increasing key-id order.
+    pub keys: Vec<KeySummary>,
+    /// The account's credentials in this page's range whose metadata cannot be
+    /// read, and, on the first page, how many have no readable key id.
+    pub unreadable: crate::UnreadableCredentials,
+    /// The cursor for the next page, or `None` when this page is the last. A
+    /// page can hold fewer than `limit` records, or none, and still continue:
+    /// only this field says whether it does.
+    pub next_after: Option<KeyId>,
+}
+
+impl AccountKeyPage {
+    /// A page of at most `limit` rows, each a summary or why it cannot be read,
+    /// in increasing key-id order. Both kinds count towards `limit`, and a page
+    /// holding that many continues after its last. Rows beyond `limit` are
+    /// ignored. `unnamed` counts the account's rows with no readable key id.
+    pub fn from_rows(
+        limit: NonZeroUsize,
+        rows: impl IntoIterator<Item = (KeyId, Result<KeySummary, StoreError>)>,
+        unnamed: u64,
+    ) -> Self {
+        let mut page = Self::default();
+        page.unreadable.unnamed = unnamed;
+        let mut last = None;
+        for (key_id, row) in rows.into_iter().take(limit.get()) {
+            match row {
+                Ok(summary) => page.keys.push(summary),
+                Err(error) => {
+                    tracing::error!(
+                        %key_id,
+                        %error,
+                        "stored credential cannot be read; it is withheld from the account listing"
+                    );
+                    page.unreadable.key_ids.push(key_id);
+                }
+            }
+            last = Some(key_id);
+        }
+        let entries = page.keys.len() + page.unreadable.key_ids.len();
+        page.next_after = last.filter(|_| entries == limit.get());
+        page
     }
 }
 
@@ -2004,13 +2188,19 @@ impl KeySummary {
 /// reconciliation can repair: the digest is unrecoverable from the record,
 /// which is the point of storing digests.
 ///
-/// The verifier's projection is rebuilt from [`active_keys`](Self::active_keys),
-/// so a backend decides what "active" means once, here, rather than in each
-/// reader.
+/// A verifier's projection is built from this directory's active credentials,
+/// through [`KeySource`](crate::KeySource) pages or
+/// [`active_keys`](Self::active_keys), so a backend decides what "active" means
+/// once, here, rather than in each reader.
+///
+/// One stored row that cannot be read does not fail a read of the others: it is
+/// withheld from the result and named in it (INVARIANTS.md 34, 35).
 #[async_trait]
 pub trait KeyDirectory: crate::KeySource {
     /// Inspect requested keys in input order, including repeated IDs and
-    /// retired keys. Every input has one explicit result or the read fails.
+    /// retired keys. Every input has one explicit result or the read fails; a
+    /// key whose recorded activity cannot be read answers
+    /// [`CredentialActivityState::Unreadable`].
     /// This operator read uses O(keys.len()) output memory; backends bound
     /// individual queries internally. Multiple chunks need not share an instant.
     async fn credential_activity(
@@ -2034,7 +2224,11 @@ pub trait KeyDirectory: crate::KeySource {
     /// Unbounded operator read of every credential valid at `now`. Serving
     /// instances use `KeySource` pages and an owned, bounded drain instead.
     /// Retained for existing direct-store lifecycle tooling; no hidden page cap.
-    async fn active_keys(&self, now: Timestamp) -> Result<Vec<KeyRecord>, StoreError>;
+    ///
+    /// A credential that cannot be read, whose digest does not identify its
+    /// principal, or that shares its principal with another active one is
+    /// withheld and named in the answer, as the feed withholds it.
+    async fn active_keys(&self, now: Timestamp) -> Result<ActiveKeys, StoreError>;
 
     /// One account's credentials, ordered by `key_id`, for an operator
     /// listing (GL-121).
@@ -2044,7 +2238,11 @@ pub trait KeyDirectory: crate::KeySource {
     /// account-scoped, bounded, and carries no digest material, because it
     /// answers a different question for a different caller.
     ///
-    /// Paginate with `after` — the greatest `key_id` already seen, exclusive.
+    /// Paginate with `after`, the previous page's
+    /// [`next_after`](AccountKeyPage::next_after), exclusive. A row whose
+    /// metadata cannot be read is named in the page instead of failing it. The
+    /// listing reads no identity evidence, so a credential the feed withholds
+    /// for its digest or principal is still listed.
     /// Revoked and expired credentials are included, because an administrator
     /// deciding whether to issue a replacement needs to see what became of the
     /// last one; [`KeySummary::is_live`] separates them.
@@ -2057,7 +2255,7 @@ pub trait KeyDirectory: crate::KeySource {
         account: AccountId,
         after: Option<KeyId>,
         limit: NonZeroUsize,
-    ) -> Result<Vec<KeySummary>, KeyError>;
+    ) -> Result<AccountKeyPage, KeyError>;
 
     /// Record a credential only if the account holds fewer than `max_active`
     /// live ones, counting and inserting indivisibly (GL-121).

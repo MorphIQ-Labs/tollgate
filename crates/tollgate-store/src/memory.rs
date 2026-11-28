@@ -37,9 +37,9 @@
 //! [`MemoryStore::stored_records`] reports the numbers, and the server logs
 //! them once per sweep.
 
-use crate::{AccountView, AdminAuthority, AdminReceipt, AdminState};
+use crate::{AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt, AdminState};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -420,7 +420,9 @@ struct Inner {
     /// Ordered unrevoked ids avoid scanning retired history on every page.
     unrevoked_keys: std::collections::BTreeSet<KeyId>,
     /// Retained through retirement, like the durable principal UNIQUE index.
-    key_principals: HashMap<Principal, KeyId>,
+    /// Every stored credential under its principal, revoked ones included.
+    /// Issuance keeps a principal to one credential; only damage makes two.
+    key_principals: BTreeSet<(Principal, KeyId)>,
     credential_revision: u64,
     next_lease_id: u128,
 }
@@ -561,9 +563,33 @@ impl MemoryStore {
             .get_mut(&key_id)
             .expect("the credential to damage is stored");
         let previous = std::mem::replace(&mut stored.record.principal, principal);
-        inner.key_principals.remove(&previous);
-        inner.key_principals.insert(principal, key_id);
+        inner.key_principals.remove(&(previous, key_id));
+        inner.key_principals.insert((principal, key_id));
         inner.credential_revision += 1;
+    }
+
+    /// Overwrite a stored credential's digest and principal with those of
+    /// `from`, as a copied row would: both then state one principal, and each
+    /// record is self-consistent. No API stores that; this plants it for tests
+    /// of the readers.
+    ///
+    /// # Panics
+    ///
+    /// When either credential is not stored.
+    #[cfg(feature = "test-support")]
+    pub fn copy_credential_identity(&self, key_id: KeyId, from: KeyId) {
+        let (principal, digest) = {
+            let inner = self.lock();
+            let source = &inner.keys[&from].record;
+            (source.principal, source.digest)
+        };
+        self.damage_credential_principal(key_id, principal);
+        self.lock()
+            .keys
+            .get_mut(&key_id)
+            .expect("the credential to damage is stored")
+            .record
+            .digest = digest;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -2258,28 +2284,27 @@ impl KeyDirectory for MemoryStore {
         ))
     }
 
-    async fn active_keys(&self, now: Timestamp) -> Result<Vec<KeyRecord>, StoreError> {
+    async fn active_keys(&self, now: Timestamp) -> Result<ActiveKeys, StoreError> {
         let inner = self.lock();
-        let active: Vec<KeyRecord> = inner
+        let mut active = ActiveKeys::default();
+        // Key-id order is deterministic: the projection is rebuilt from this,
+        // and a backend whose output order wanders makes two instances' tables
+        // differ in a way no test would reproduce.
+        for record in inner
             .unrevoked_keys
             .iter()
-            .map(|id| &inner.keys[id])
-            // Expiry is decided here rather than by each reader, so every
-            // backend answers "active" the same way and a projection cannot
-            // disagree with the ledger about which credentials are live.
-            // Compare the full Timestamp: truncating either side can change
-            // an exclusive expiry boundary or the proof sent to a verifier.
-            .filter(|stored| {
-                stored
-                    .record
-                    .not_after
-                    .is_none_or(|not_after| now < not_after)
-            })
-            .map(|stored| stored.record.clone())
-            .collect();
-        // Deterministic order: the projection is rebuilt from this, and a
-        // backend whose output order wanders makes two instances' tables
-        // differ in a way no test would reproduce.
+            .map(|id| &inner.keys[id].record)
+            .filter(|record| active_at(record, now))
+        {
+            active.offer(
+                record.key_id,
+                if principal_shared(&inner, record, now) {
+                    Err(crate::shared_principal_error())
+                } else {
+                    Ok(record.clone())
+                },
+            );
+        }
         Ok(active)
     }
 
@@ -2288,7 +2313,7 @@ impl KeyDirectory for MemoryStore {
         account: AccountId,
         after: Option<KeyId>,
         limit: NonZeroUsize,
-    ) -> Result<Vec<KeySummary>, KeyError> {
+    ) -> Result<AccountKeyPage, KeyError> {
         crate::validate_key_page_limit(limit)?;
         let inner = self.lock();
         if !inner.accounts.contains_key(&account) {
@@ -2315,8 +2340,14 @@ impl KeyDirectory for MemoryStore {
             })
             .collect();
         summaries.sort_unstable_by_key(|summary| summary.key_id);
-        summaries.truncate(limit.get());
-        Ok(summaries)
+        // The records are typed, so every one of them reads.
+        Ok(AccountKeyPage::from_rows(
+            limit,
+            summaries
+                .into_iter()
+                .map(|summary| (summary.key_id, Ok(summary))),
+            0,
+        ))
     }
 
     async fn insert_key_within(
@@ -2350,7 +2381,7 @@ impl KeyDirectory for MemoryStore {
             return Err(KeyError::UnknownAccount);
         }
         if inner.keys.contains_key(&record.key_id)
-            || inner.key_principals.contains_key(&record.principal)
+            || credentials_of(&inner, record.principal).next().is_some()
         {
             return Err(KeyError::AlreadyExists);
         }
@@ -2407,11 +2438,13 @@ fn insert_key_locked(
     // it means secret reuse or corruption rather than chance, and the
     // stored backend enforces it with a UNIQUE index — this is the
     // reference implementation of the same rule.
-    if inner.key_principals.contains_key(&record.principal) {
+    if credentials_of(inner, record.principal).next().is_some() {
         return Err(KeyError::AlreadyExists);
     }
     let revision = next_credential_revision(inner.credential_revision)?;
-    inner.key_principals.insert(record.principal, record.key_id);
+    inner
+        .key_principals
+        .insert((record.principal, record.key_id));
     inner.unrevoked_keys.insert(record.key_id);
     let after = AdminState::Credential {
         account_id: record.account_id,
@@ -2427,6 +2460,32 @@ fn insert_key_locked(
     );
     inner.credential_revision = revision;
     Ok(crate::AdminReceipt::new((), AdminState::Absent, after))
+}
+
+/// Expiry is decided by the store rather than by each reader, so every backend
+/// answers "active" the same way and a projection cannot disagree with the
+/// ledger about which credentials are live. The full `Timestamp` is compared:
+/// truncating either side can change an exclusive expiry boundary or the proof
+/// sent to a verifier.
+fn active_at(record: &KeyRecord, now: Timestamp) -> bool {
+    record.not_after.is_none_or(|not_after| now < not_after)
+}
+
+/// The stored credentials stating `principal`.
+fn credentials_of(inner: &Inner, principal: Principal) -> impl Iterator<Item = KeyId> {
+    inner
+        .key_principals
+        .range((principal, KeyId(0))..=(principal, KeyId(u128::MAX)))
+        .map(|&(_, key_id)| key_id)
+}
+
+/// Whether another credential active at `now` states `record`'s principal.
+fn principal_shared(inner: &Inner, record: &KeyRecord, now: Timestamp) -> bool {
+    credentials_of(inner, record.principal)
+        .filter(|&other| other != record.key_id)
+        .any(|other| {
+            inner.unrevoked_keys.contains(&other) && active_at(&inner.keys[&other].record, now)
+        })
 }
 
 fn next_credential_revision(revision: u64) -> Result<u64, KeyError> {
@@ -2453,9 +2512,14 @@ impl crate::KeySource for MemoryStore {
             .unrevoked_keys
             .range((lower, Unbounded))
             .map(|id| &inner.keys[id].record)
-            .filter(|record| record.not_after.is_none_or(|end| now < end))
+            .filter(|record| active_at(record, now))
         {
-            if !page.offer(record.key_id, Ok(record.clone().into())) {
+            let offered = if principal_shared(&inner, record, now) {
+                Err(crate::shared_principal_error())
+            } else {
+                Ok(record.clone().into())
+            };
+            if !page.offer(record.key_id, offered) {
                 break;
             }
         }
