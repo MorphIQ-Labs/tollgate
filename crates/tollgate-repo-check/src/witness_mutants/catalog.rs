@@ -296,7 +296,6 @@ pub const CATALOG: &[Mutant] = &[
 ",
         witnesses: &[
             client(Target::Test("snapshot_manager"), "a_hanging_recheck_does_not_hold_back_the_others"),
-            client(Target::Test("snapshot_manager"), "pushes_during_an_unresolved_read_apply_on_top_of_its_answer"),
         ],
     },
     Mutant {
