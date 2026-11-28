@@ -6,7 +6,7 @@ and the ledger always balances. This page explains how each kind of claim is
 checked, maps the whole contract to its proofs, and states what is *not*
 established.
 
-The contract itself is [the invariants](../INVARIANTS.md): 42 numbered
+The contract itself is [the invariants](../INVARIANTS.md): 43 numbered
 statements, each naming how it is enforced and the tests that witness it.
 Violating one is a defect even if every test passes.
 
