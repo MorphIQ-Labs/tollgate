@@ -5,7 +5,8 @@
 //! `tollgate-store/tests/store_suite.rs` by name) is the proof. Concurrency
 //! control is row-level: `SELECT ... FOR UPDATE` on the account funds
 //! acquire; on the lease it serializes release/ingest/reclaim against each
-//! other. Fencing tokens come from the account row's `next_fence` counter,
+//! other. Rollover, reclaim and ingest bound how long they wait for a row
+//! another session holds (INVARIANTS.md GL-18). Fencing tokens come from the account row's `next_fence` counter,
 //! so allocation is strictly monotonic per account across any number of
 //! servers sharing the database. Each token remains a capability for its own
 //! lease record; the sequence is not an account-wide validity epoch.
@@ -29,7 +30,9 @@
 
 #![deny(missing_docs)]
 
+mod connection;
 pub(crate) mod instant;
+mod migration;
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -43,8 +46,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{AssertSqlSafe, PgPool, Postgres, Row, Transaction};
+use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
+use sqlx::query::Query;
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Row, Transaction};
 use tokio::sync::broadcast;
 
 use tollgate_core::{
@@ -57,10 +61,10 @@ use tollgate_store::{
     AccountConfig, AccountView, AdminAuthority, AdminReceipt, AdminState, AdminStore,
     AllocateError, Allocation, BudgetError, Conservation, CreateAccountError, GrantPolicy,
     IngestError, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError, KeySummary,
-    LeaseAllocator, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimedLease,
-    Revocation, RolledAccount, RolloverBatch, SetStatusError, SnapshotPush, SnapshotResolution,
-    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageSink, pushes_exceed_capacity,
-    validate_key_page_limit,
+    LeaseAllocator, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimError,
+    ReclaimedLease, Revocation, RolledAccount, RolloverBatch, RolloverError, SetStatusError,
+    SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
+    UsageSink, pushes_exceed_capacity, validate_key_page_limit,
 };
 
 const STATE_ACTIVE: i16 = 0;
@@ -212,10 +216,7 @@ impl KeyDirectory for PostgresStore {
             .map_err(storage)?
             .ok_or(KeyError::UnknownKey)?;
             let account_bytes: Vec<u8> = row.get(0);
-            let account_bytes: [u8; 16] = account_bytes
-                .try_into()
-                .map_err(|_| StoreError("credential account identifier is not 16 bytes".into()))?;
-            let account_id = AccountId(u128::from_be_bytes(account_bytes));
+            let account_id = AccountId(stored_id(&account_bytes, "credential account identifier")?);
             let revoked: bool = row.get(1);
             let before = AdminState::Credential {
                 account_id,
@@ -390,9 +391,7 @@ impl PostgresStore {
         let generation = if allocate_generation {
             None
         } else {
-            Some(i64::try_from(snapshot.generation.0).map_err(|_| {
-                StoreError("snapshot generation exceeds PostgreSQL BIGINT range".into())
-            })?)
+            Some(submitted_generation(snapshot.generation)?)
         };
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let result = async {
@@ -433,7 +432,10 @@ impl PostgresStore {
              ON CONFLICT (account_id) DO NOTHING",
         )
         .bind(id_bytes(config.account_id.0))
-        .bind(to_i64(config.initial_balance, "balance").map_err(CreateAccountError::Storage)?)
+        .bind(
+            i64::try_from(config.initial_balance.get())
+                .map_err(|_| CreateAccountError::UnitsOutOfRange)?,
+        )
         .bind(config.status.as_str())
         .bind(config.capacity_class.as_str())
         .bind(origin.as_str())
@@ -515,35 +517,38 @@ impl PostgresStore {
                 .await
                 .map_err(storage)?;
 
-            let (republished, unreadable) =
+            let restamped =
                 republish_patched_snapshots(&mut tx, account, "{status}", status.as_str()).await?;
-            Ok(((before, before_set_by, set_by), republished, unreadable))
+            Ok(((before, before_set_by, set_by), restamped))
         }
         .await;
 
-        let ((before, before_set_by, set_by), republished, unreadable) =
-            finish_transaction(tx, result).await?;
+        let (
+            (before, before_set_by, set_by),
+            Restamped {
+                pushes,
+                republished,
+                unreadable,
+            },
+        ) = finish_transaction(tx, result).await?;
         // Publish only after commit, as with snapshot publication itself.
-        if pushes_exceed_capacity(republished.len()) {
+        if pushes_exceed_capacity(pushes.len()) {
             tracing::warn!(
                 %account,
-                principals = republished.len(),
+                principals = pushes.len(),
                 capacity = PUSH_CHANNEL_CAPACITY,
                 "status change emitted more pushes than the channel holds; subscribers will resync"
             );
         }
-        let count = republished.len();
-        for (principal, snapshot) in republished {
-            self.push_to_subscribers(SnapshotPush {
-                principal,
-                resolution: SnapshotResolution::Present(snapshot),
-            });
+        for push in pushes {
+            self.push_to_subscribers(push);
         }
         Ok(AdminReceipt::new(
             StatusChange {
-                // Rows that changed durably: the ones pushed, plus any that could
-                // not be decoded to push. The caller is told both numbers.
-                republished: count + unreadable,
+                // Every row that changed durably, `unreadable` of them pushed as
+                // unreadable or, with no nameable principal, not at all. The
+                // caller is told both numbers.
+                republished,
                 unreadable,
             },
             AdminState::Status {
@@ -563,6 +568,9 @@ impl PostgresStore {
         record: KeyRecord,
         bound: Option<(NonZeroUsize, Timestamp)>,
     ) -> Result<AdminReceipt<()>, KeyError> {
+        tollgate_store::CredentialRecord::from(record.clone())
+            .validate()
+            .map_err(|_| KeyError::PrincipalMismatch)?;
         let mut tx = self
             .pool
             .begin()
@@ -668,11 +676,7 @@ impl PostgresStore {
 }
 
 fn summary_from_row(row: sqlx::postgres::PgRow) -> Result<KeySummary, StoreError> {
-    let bytes: Vec<u8> = row.get(0);
-    let fixed: [u8; 16] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| StoreError("credential identifier is not 16 bytes".into()))?;
+    let key_id = stored_id(&row.get::<Vec<u8>, _>(0), "credential identifier")?;
     let not_after = match (row.get::<Option<i64>, _>(1), row.get::<Option<i16>, _>(2)) {
         (None, None) if !row.get::<bool, _>(3) => None,
         (Some(micros), Some(submicro_nanos)) => Some(
@@ -685,7 +689,7 @@ fn summary_from_row(row: sqlx::postgres::PgRow) -> Result<KeySummary, StoreError
         _ => return Err(StoreError("incomplete stored credential expiry".into())),
     };
     Ok(KeySummary {
-        key_id: KeyId(u128::from_be_bytes(fixed)),
+        key_id: KeyId(key_id),
         not_after,
         revoked_at: row
             .get::<Option<i64>, _>(4)
@@ -701,14 +705,7 @@ fn summary_from_row(row: sqlx::postgres::PgRow) -> Result<KeySummary, StoreError
 }
 
 fn credential_from_row(row: sqlx::postgres::PgRow) -> Result<KeyRecord, StoreError> {
-    let id = |index| -> Result<u128, StoreError> {
-        let bytes: Vec<u8> = row.get(index);
-        let fixed: [u8; 16] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| StoreError("credential identifier is not 16 bytes".into()))?;
-        Ok(u128::from_be_bytes(fixed))
-    };
+    let id = |index| stored_id(&row.get::<Vec<u8>, _>(index), "credential identifier");
     let key_id = KeyId(id(0)?);
     let not_after = match (row.get::<Option<i64>, _>(4), row.get::<Option<i16>, _>(5)) {
         (None, None) if !row.get::<bool, _>(6) => None,
@@ -754,43 +751,76 @@ impl tollgate_store::KeySource for PostgresStore {
                 .map_err(storage)?;
         let revision = u64::try_from(revision)
             .map_err(|_| StoreError("credential revision is negative".into()))?;
-        // Separate SQL shapes preserve an indexable range in prepared plans.
-        let sql = if after.is_some() {
-            "SELECT key_id, account_id, principal, digest, not_after_floor_us, not_after_submicro_ns, not_after_is_lower_bound
-             FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
-             AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
-                  OR (not_after_floor_us, not_after_submicro_ns) > ($1, $2)) AND key_id > $3
-             ORDER BY key_id LIMIT $4"
-        } else {
-            "SELECT key_id, account_id, principal, digest, not_after_floor_us, not_after_submicro_ns, not_after_is_lower_bound
-             FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
-             AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
-                  OR (not_after_floor_us, not_after_submicro_ns) > ($1, $2)) AND key_id >= $3
-             ORDER BY key_id LIMIT $4"
-        };
-        let rows = sqlx::query(sql)
+        // Rows whose id is not sixteen bytes cannot be named or used as a
+        // cursor, so they are counted instead, once per drain.
+        let unnamed: i64 = if after.is_none() {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
+                 AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
+                      OR (not_after_floor_us, not_after_submicro_ns) > ($1, $2))
+                 AND octet_length(key_id) <> 16",
+            )
             .bind(cutoff.micros)
             .bind(cutoff.submicro_nanos)
-            .bind(id_bytes(after.unwrap_or(KeyId(0)).0))
-            .bind((limit.get() + 1) as i64)
-            .fetch_all(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
-            .map_err(storage)?;
-        tx.commit().await.map_err(storage)?;
-        // Decode lookahead too: corrupt data cannot masquerade as a normal
-        // continuation and silently defer a failure to another request.
-        let mut records = rows
-            .into_iter()
-            .map(credential_from_row)
-            .map(|row| row.map(tollgate_store::CredentialRecord::from))
-            .collect::<Result<Vec<_>, _>>()?;
-        let next_after = if records.len() > limit.get() {
-            records.pop();
-            records.last().map(|record| record.key_id)
+            .map_err(storage)?
         } else {
-            None
+            0
         };
-        tollgate_store::KeyPage::try_new(revision, now, after, limit, records, next_after)
+        let unnamed = u64::try_from(unnamed)
+            .map_err(|_| StoreError("credential row count is negative".into()))?;
+        if let Some(rows) = std::num::NonZeroU64::new(unnamed) {
+            tracing::error!(
+                rows = rows.get(),
+                "stored credentials have identifiers that are not 16 bytes; they are withheld from the feed"
+            );
+        }
+        let mut page = tollgate_store::KeyPageBuilder::new(after, limit);
+        let mut cursor = after;
+        // Lookahead of one past the limit. Only a page withholding rows reads a
+        // second time, and the builder refuses a row after at most twice that.
+        'read: loop {
+            // Separate SQL shapes preserve an indexable range in prepared plans.
+            let sql = if cursor.is_some() {
+                "SELECT key_id, account_id, principal, digest, not_after_floor_us, not_after_submicro_ns, not_after_is_lower_bound
+                 FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
+                 AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
+                      OR (not_after_floor_us, not_after_submicro_ns) > ($1, $2)) AND key_id > $3
+                 AND octet_length(key_id) = 16 ORDER BY key_id LIMIT $4"
+            } else {
+                "SELECT key_id, account_id, principal, digest, not_after_floor_us, not_after_submicro_ns, not_after_is_lower_bound
+                 FROM tollgate_credential_keys WHERE revoked_at_us IS NULL
+                 AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
+                      OR (not_after_floor_us, not_after_submicro_ns) > ($1, $2)) AND key_id >= $3
+                 AND octet_length(key_id) = 16 ORDER BY key_id LIMIT $4"
+            };
+            let rows = sqlx::query(sql)
+                .bind(cutoff.micros)
+                .bind(cutoff.submicro_nanos)
+                .bind(id_bytes(cursor.unwrap_or(KeyId(0)).0))
+                .bind((limit.get() + 1) as i64)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage)?;
+            let exhausted = rows.len() <= limit.get();
+            for row in rows {
+                let key_id = KeyId(stored_id(
+                    &row.get::<Vec<u8>, _>(0),
+                    "credential identifier",
+                )?);
+                let record = credential_from_row(row).map(tollgate_store::CredentialRecord::from);
+                cursor = Some(key_id);
+                if !page.offer(key_id, record) {
+                    break 'read;
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        tx.commit().await.map_err(storage)?;
+        page.finish(revision, now, unnamed)
     }
 }
 
@@ -961,6 +991,47 @@ const ACTIVE_LEASE_SUM_SQL: &str =
     "SELECT COALESCE(SUM(granted), 0)::BIGINT, COALESCE(SUM(used), 0)::BIGINT
      FROM tollgate_leases WHERE account_id = $1 AND state = 0";
 
+/// Takes the account row before an issuance counts against its bound.
+///
+/// Hoisted so the test that demonstrates the race can drive the *same*
+/// statements this method does, rather than a copy that could drift from them
+/// — the convention [`RECLAIM_DUE_LEASES`] established.
+pub(crate) const ACCOUNT_LOCK_SQL: &str =
+    "SELECT 1 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE";
+
+/// Credentials that can still authenticate at the given instant: not revoked,
+/// and not past `not_after`. The predicate the bound counts with.
+pub(crate) const LIVE_KEY_COUNT_SQL: &str = "SELECT count(*) FROM tollgate_credential_keys
+     WHERE account_id = $1
+       AND revoked_at_us IS NULL
+       AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
+            OR (not_after_floor_us, not_after_submicro_ns) > ($2, $3))";
+
+/// A bounded selection as written, and again without the rows a report could not
+/// name: excluded by the selection, they cannot fill its `LIMIT` and hold back
+/// the rows behind them. [`nameable_rows`] runs the second only when the first
+/// met such a row.
+struct NameableSelection {
+    all: &'static str,
+    nameable: &'static str,
+}
+
+/// Both texts of one selection, differing only by the length predicates between
+/// `$head`'s filter and `$tail`'s ordering.
+macro_rules! due_selection {
+    ($head:literal, $tail:literal) => {
+        NameableSelection {
+            all: concat!($head, $tail),
+            nameable: concat!(
+                $head,
+                "
+       AND octet_length(lease_id) = 16 AND octet_length(account_id) = 16",
+                $tail
+            ),
+        }
+    };
+}
+
 /// The expiry sweep's selection, named for the same reason as the sum above:
 /// `reclaim_expired_batch` runs it and `explain_reclaim_due_leases` asks the
 /// planner what it does with it. A test that copied the text would keep
@@ -974,27 +1045,80 @@ const ACTIVE_LEASE_SUM_SQL: &str =
 /// the backlog it exists to clear (GL-65). Ordering by the expiry pair makes
 /// the `LIMIT` a range stop, and settles oldest-due-first like the reference
 /// backend does.
-/// Takes the account row before an issuance counts against its bound.
 ///
-/// Hoisted so the test that demonstrates the race can drive the *same*
-/// statements this method does, rather than a copy that could drift from them
-/// — the convention `RECLAIM_DUE_LEASES_SQL` established.
-pub(crate) const ACCOUNT_LOCK_SQL: &str =
-    "SELECT 1 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE";
+/// The join takes each lease's account row in the same statement, so that a
+/// lease behind a held account is passed over before the `LIMIT` counts it.
+///
+/// The length predicates are not in the text a healthy sweep runs: the planner
+/// estimates them as selective enough to give up the ordered index walk.
+const RECLAIM_DUE_LEASES: NameableSelection = due_selection!(
+    "SELECT lease.lease_id, lease.account_id, lease.granted, lease.used
+     FROM tollgate_leases AS lease
+     JOIN tollgate_accounts AS account USING (account_id)
+     WHERE lease.state = 0
+       AND (lease.expires_at_floor_us, lease.expires_at_submicro_ns) <= ($1, $2)",
+    "
+     ORDER BY lease.expires_at_floor_us, lease.expires_at_submicro_ns
+     LIMIT $3 FOR UPDATE SKIP LOCKED"
+);
 
-/// Credentials that can still authenticate at the given instant: not revoked,
-/// and not past `not_after`. The predicate the bound counts with.
-pub(crate) const LIVE_KEY_COUNT_SQL: &str = "SELECT count(*) FROM tollgate_credential_keys
-     WHERE account_id = $1
-       AND revoked_at_us IS NULL
-       AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
-            OR (not_after_floor_us, not_after_submicro_ns) > ($2, $3))";
+/// The leases still due, oldest first, for the accounts to queue for: what the
+/// page above left because something held a row.
+const OVERDUE_LEASES: NameableSelection = due_selection!(
+    "SELECT lease_id, account_id FROM tollgate_leases
+     WHERE state = 0 AND (expires_at_floor_us, expires_at_submicro_ns) <= ($1, $2)",
+    "
+     ORDER BY expires_at_floor_us, expires_at_submicro_ns
+     LIMIT $3"
+);
 
-const RECLAIM_DUE_LEASES_SQL: &str = "SELECT lease_id, account_id, granted, used
+/// One account's due leases, selected once its row is already locked. Skipping
+/// locked leases means this never waits while the account row is held.
+const ACCOUNT_DUE_LEASES: NameableSelection = due_selection!(
+    "SELECT lease_id, account_id, granted, used
      FROM tollgate_leases
      WHERE state = 0 AND (expires_at_floor_us, expires_at_submicro_ns) <= ($1, $2)
+       AND account_id = $4",
+    "
      ORDER BY expires_at_floor_us, expires_at_submicro_ns
-     LIMIT $3 FOR UPDATE SKIP LOCKED";
+     LIMIT $3 FOR UPDATE SKIP LOCKED"
+);
+
+/// Which of the given accounts another session holds. Free rows are locked only
+/// for the length of this statement.
+const HELD_ACCOUNTS_SQL: &str = "WITH free AS MATERIALIZED (
+     SELECT account_id FROM tollgate_accounts
+     WHERE account_id = ANY($1) FOR UPDATE SKIP LOCKED
+ )
+ SELECT account_id FROM tollgate_accounts
+ WHERE account_id = ANY($1) AND account_id NOT IN (SELECT account_id FROM free)
+ ORDER BY account_id";
+
+/// Set a timeout for the rest of the transaction to `$2` milliseconds, or keep
+/// the one already in force when that is shorter. `$1` names the setting; zero,
+/// which PostgreSQL reads as disabled, counts as longer than any bound.
+const TIGHTEN_TIMEOUT_SQL: &str = "SELECT set_config($1, LEAST(
+     NULLIF(EXTRACT(EPOCH FROM current_setting($1)::interval) * 1000, 0),
+     $2)::bigint::text, true)";
+
+/// Put the statement timeout back to what the session started with.
+const RESTORE_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout TO DEFAULT";
+
+/// Whether the lifetime `deposited` column can take another allowance, on a row
+/// whose schedule is set.
+///
+/// Asked in the rollover's own selections, because one statement crosses many
+/// accounts: an arithmetic error from one of them would fail every other
+/// account's crossing, on every pass. A selection that locks re-applies it to
+/// the row version it locks, so a deposit that lands first is seen. The funding
+/// total needs no check of its own: each funding column is a nonnegative
+/// `BIGINT` and the schema keeps `overage_recorded + restored` within recorded
+/// usage, so the three terms total at most `u64::MAX - 1`.
+macro_rules! allowance_fits {
+    () => {
+        "deposited <= 9223372036854775807 - budget_allowance"
+    };
+}
 
 /// Cross the boundary for the due accounts that `$selection` picks and locks.
 /// `$period` and `$boundary` are how the statement spells its two values:
@@ -1011,6 +1135,9 @@ macro_rules! cross_periods {
             $period,
             " AND period_start_us < ",
             $boundary,
+            "
+           AND ",
+            allowance_fits!(),
             "
          ",
             $selection,
@@ -1032,15 +1159,73 @@ macro_rules! cross_periods {
 }
 
 /// A crossing's result row, with the boundary it crossed from.
-fn rolled_account(row: &sqlx::postgres::PgRow) -> Result<(i64, RolledAccount), StoreError> {
-    Ok((
-        row.get::<i64, _>(3),
-        RolledAccount {
-            account_id: AccountId(id_from(&row.get::<Vec<u8>, _>(0))),
-            deposited: to_units(row.get::<i64, _>(1), "budget allowance")?,
-            expired: to_units(row.get::<i64, _>(2), "expiring allowance")?,
-        },
-    ))
+///
+/// `None` for a row whose account identifier does not decode: the crossing is
+/// already part of its statement and cannot be named, which is no reason to fail
+/// the call for the accounts crossed beside it. It is logged instead.
+fn rolled_account(row: &sqlx::postgres::PgRow) -> Result<Option<(i64, RolledAccount)>, StoreError> {
+    let deposited = to_units(row.get::<i64, _>(1), "budget allowance")?;
+    let expired = to_units(row.get::<i64, _>(2), "expiring allowance")?;
+    match stored_id(&row.get::<Vec<u8>, _>(0), "account identifier") {
+        Ok(account) => Ok(Some((
+            row.get::<i64, _>(3),
+            RolledAccount {
+                account_id: AccountId(account),
+                deposited,
+                expired,
+            },
+        ))),
+        Err(error) => {
+            tracing::error!(
+                %error,
+                deposited = deposited.get(),
+                expired = expired.get(),
+                "an account crossed its budget boundary but cannot be named in the report"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// What one rollover call has committed so far, and how many accounts it left.
+#[derive(Default)]
+struct Crossings {
+    /// Each committed crossing, with the boundary it crossed from.
+    rolled: Vec<(i64, RolledAccount)>,
+    deferred: usize,
+}
+
+impl Crossings {
+    /// Record the result rows of a crossing statement that has committed.
+    /// Every row that decodes is kept even when another does not, because the
+    /// statement crossed them all. A row that cannot be named is logged by
+    /// [`rolled_account`] and left out.
+    fn record(&mut self, rows: &[PgRow]) -> Result<(), StoreError> {
+        let mut outcome = Ok(());
+        for row in rows {
+            match rolled_account(row) {
+                Ok(crossing) => self.rolled.extend(crossing),
+                Err(error) => outcome = Err(error),
+            }
+        }
+        outcome
+    }
+
+    /// The report of a call limited to `limit`.
+    fn into_batch(mut self, limit: NonZeroUsize) -> RolloverBatch {
+        // Oldest boundary first, account id breaking ties, which is the order
+        // `MemoryStore` reports and therefore the one this backend owes. The
+        // rows arrive unordered from `RETURNING` and, across more than one
+        // period kind, in per-period groups; sorting the assembled page is
+        // what makes the report a function of the stored state rather than of
+        // the planner. Bounded by `limit`, not by how many accounts are due.
+        self.rolled
+            .sort_unstable_by_key(|(crossed_from, account)| (*crossed_from, account.account_id.0));
+        let rolled = self.rolled.into_iter().map(|(_, account)| account);
+        RolloverBatch::try_new(rolled.collect(), limit)
+            .expect("the page's LIMIT and each queued crossing's room bound the batch")
+            .deferring(self.deferred)
+    }
 }
 
 /// The rollover sweep's selection, hoisted and fixed for the same reason
@@ -1077,22 +1262,124 @@ const DUE_PERIODS_SQL: &str = cross_periods!(
     "ORDER BY period_start_us LIMIT $3 FOR UPDATE SKIP LOCKED"
 );
 
-/// Accounts still behind their boundary, oldest first: what the page above left
-/// because something held the row.
-const OVERDUE_ACCOUNTS_SQL: &str = "SELECT account_id FROM tollgate_accounts
+macro_rules! overdue_accounts {
+    ($filter:literal) => {
+        concat!(
+            "SELECT account_id FROM tollgate_accounts
      WHERE budget_allowance IS NOT NULL
        AND budget_period = $1 AND period_start_us < $2
-     ORDER BY period_start_us LIMIT $3";
+       AND ",
+            allowance_fits!(),
+            $filter,
+            "
+     ORDER BY period_start_us LIMIT $3"
+        )
+    };
+}
 
-/// The longest one queued crossing may take, waiting included.
-const ROLLOVER_ROW_WAIT: Duration = Duration::from_secs(2);
+/// Accounts still behind their boundary, oldest first: what the page above left
+/// because something held the row.
+const OVERDUE_ACCOUNTS: NameableSelection = NameableSelection {
+    all: overdue_accounts!(""),
+    nameable: overdue_accounts!(" AND octet_length(account_id) = 16"),
+};
 
-/// The longest one `roll_due_periods` call spends on queued crossings, however
-/// many accounts are held. Below [`PeriodRollerConfig`]'s default call timeout,
-/// and more than one row's wait so that a held account does not take it all.
+macro_rules! refused_crossings {
+    ($filter:literal) => {
+        concat!(
+            "SELECT period_start_us, account_id FROM tollgate_accounts
+     WHERE budget_allowance IS NOT NULL
+       AND budget_period = $1 AND period_start_us < $2
+       AND NOT (",
+            allowance_fits!(),
+            ")",
+            $filter,
+            "
+     ORDER BY period_start_us, account_id LIMIT $3"
+        )
+    };
+}
+
+/// Due accounts whose allowance the ledger cannot absorb, in the order the
+/// batch reports them, with the boundary each is still behind.
+const REFUSED_CROSSINGS: NameableSelection = NameableSelection {
+    all: refused_crossings!(""),
+    nameable: refused_crossings!(" AND octet_length(account_id) = 16"),
+};
+
+/// The longest a background pass waits for a row another session holds: one
+/// queued rollover crossing, waiting included; one queued reclaim's account
+/// lock; and each wait ingest makes (INVARIANTS.md GL-18).
+const HELD_ROW_WAIT: Duration = Duration::from_secs(2);
+
+/// The longest one `roll_due_periods` or `reclaim_expired_batch` call spends
+/// queueing for held accounts, however many are held. Below
+/// [`PeriodRollerConfig`]'s default call timeout, and more than one row's wait
+/// so that a held account does not take it all.
 ///
 /// [`PeriodRollerConfig`]: https://docs.rs/tollgate-client/latest/tollgate_client/struct.PeriodRollerConfig.html
-const ROLLOVER_QUEUE_BUDGET: Duration = Duration::from_secs(3);
+const QUEUE_BUDGET: Duration = Duration::from_secs(3);
+
+/// How long a store's background passes wait for held rows. Every store has
+/// [`HeldRowWaits::STANDARD`]; only `test_support` sets another, so that a test
+/// which releases a row mid-wait does not race the bound.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeldRowWaits {
+    /// [`HELD_ROW_WAIT`].
+    pub(crate) row: Duration,
+    /// [`QUEUE_BUDGET`].
+    pub(crate) queue: Duration,
+}
+
+impl HeldRowWaits {
+    const STANDARD: Self = HeldRowWaits {
+        row: HELD_ROW_WAIT,
+        queue: QUEUE_BUDGET,
+    };
+
+    /// How long the next queued row may be waited for: whole milliseconds, and
+    /// `None` once the call's budget is spent, because PostgreSQL reads zero as
+    /// no timeout at all.
+    fn queued(self, deadline: Instant) -> Option<u128> {
+        let wait = self
+            .row
+            .min(deadline.saturating_duration_since(Instant::now()))
+            .as_millis();
+        (wait > 0).then_some(wait)
+    }
+}
+
+/// Bound `setting` for the rest of the transaction by [`TIGHTEN_TIMEOUT_SQL`]'s
+/// rule.
+async fn tighten_timeout(
+    tx: &mut Transaction<'_, Postgres>,
+    setting: &'static str,
+    millis: u128,
+) -> Result<(), sqlx::Error> {
+    let millis = i64::try_from(millis).unwrap_or(i64::MAX);
+    sqlx::query(TIGHTEN_TIMEOUT_SQL)
+        .bind(setting)
+        .bind(millis)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Run a row-locking selection under a statement timeout of at most `wait`,
+/// which bounds all of its waiting together: `lock_timeout`
+/// restarts each time a waiter follows an updated row to its next version.
+async fn lock_rows_bounded(
+    tx: &mut Transaction<'_, Postgres>,
+    selection: Query<'_, Postgres, PgArguments>,
+    wait: Duration,
+) -> Result<Vec<PgRow>, sqlx::Error> {
+    tighten_timeout(tx, "statement_timeout", wait.as_millis()).await?;
+    let rows = selection.fetch_all(&mut **tx).await?;
+    sqlx::query(RESTORE_STATEMENT_TIMEOUT_SQL)
+        .execute(&mut **tx)
+        .await?;
+    Ok(rows)
+}
 
 /// One held account's crossing, queued behind whatever holds its row for at most
 /// `timeout_ms`.
@@ -1142,18 +1429,39 @@ fn gave_up_waiting(error: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "57014" || code == "55P03")
 }
 
+/// [`storage`], remembering in `gave_up` whether the error is a wait the
+/// database ended.
+fn noting_waits(gave_up: &mut bool) -> impl FnOnce(sqlx::Error) -> StoreError {
+    |error| {
+        *gave_up |= gave_up_waiting(&error);
+        storage(error)
+    }
+}
+
 fn id_bytes(id: u128) -> Vec<u8> {
     id.to_be_bytes().to_vec()
 }
 
-fn id_from(bytes: &[u8]) -> u128 {
-    let mut buf = [0u8; 16];
-    buf.copy_from_slice(bytes);
-    u128::from_be_bytes(buf)
+/// Decode one stored identifier. No identifier column but a credential's
+/// principal carries a length constraint, so any other width is corruption a
+/// caller cannot rule out: reported, never padded, truncated or panicked on
+/// (INVARIANTS.md 19).
+fn stored_id(bytes: &[u8], what: &str) -> Result<u128, StoreError> {
+    <[u8; 16]>::try_from(bytes)
+        .map(u128::from_be_bytes)
+        .map_err(|_| StoreError(format!("{what} is not 16 bytes")))
 }
 
 fn to_i64(units: CostUnits, what: &str) -> Result<i64, StoreError> {
     i64::try_from(units.get()).map_err(|_| StoreError(format!("{what} exceeds i64 range")))
+}
+
+/// A caller's snapshot generation in storage form. One that does not fit is
+/// refused for good: it is the request that is wrong, not the backend.
+fn submitted_generation(generation: Generation) -> Result<i64, PublishSnapshotError> {
+    i64::try_from(generation.0).map_err(|_| PublishSnapshotError::GenerationOutOfRange {
+        submitted: generation,
+    })
 }
 
 /// Persisted capabilities are minted from counters seeded at one. Invalid
@@ -1275,6 +1583,9 @@ pub struct PostgresStore {
     push: broadcast::Sender<SnapshotPush>,
     /// Which held account the next rollover pass queues for first.
     rollover_turn: AtomicUsize,
+    /// Which held account the next reclaim call queues for first.
+    reclaim_turn: AtomicUsize,
+    waits: HeldRowWaits,
 }
 
 /// Connection-pool bounds. Callers that hold background tasks open against
@@ -1326,6 +1637,18 @@ impl PostgresStore {
     /// Connect and run pending migrations (versioned under ./migrations,
     /// tracked by sqlx's _sqlx_migrations table — review finding GL-11).
     ///
+    /// Instances starting together against one database take turns: one
+    /// migrates while the others wait without holding a snapshot, so an index
+    /// built concurrently never deadlocks against them (INVARIANTS.md 42).
+    /// The wait ends with the session's `lock_timeout` or `statement_timeout`
+    /// when one is set, and is otherwise unbounded.
+    ///
+    /// TLS follows the URL's `sslmode` and `sslrootcert`, or `PGSSLMODE` and
+    /// `PGSSLROOTCERT`, over rustls. The default, `prefer`, neither requires
+    /// TLS nor authenticates the server. A non-loopback database whose mode is
+    /// not `verify-full` is connected to as configured, and reported with a
+    /// warning (INVARIANTS.md 43).
+    ///
     /// Note the limits of what a pool bound can promise: `acquire_timeout`
     /// covers waiting for a connection, including establishing one, but a
     /// query already in flight on a healthy connection is bounded only by a
@@ -1340,22 +1663,22 @@ impl PostgresStore {
             .validate()
             .map_err(|e| StoreError(format!("invalid grant policy: {e}")))?;
         pool_config.validate()?;
+        let options = connection::options(url)?;
         let pool = PgPoolOptions::new()
             .max_connections(pool_config.max_connections)
             .acquire_timeout(pool_config.acquire_timeout)
-            .connect(url)
+            .connect_with(options.clone())
             .await
-            .map_err(storage)?;
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .map_err(|e| StoreError(format!("migrate: {e}")))?;
+            .map_err(|error| connection::connect_error(error, &options))?;
+        migration::run(&pool).await?;
         let (push, _) = broadcast::channel(PUSH_CHANNEL_CAPACITY);
         Ok(Arc::new(PostgresStore {
             pool,
             policy,
             push,
             rollover_turn: AtomicUsize::new(0),
+            reclaim_turn: AtomicUsize::new(0),
+            waits: HeldRowWaits::STANDARD,
         }))
     }
 
@@ -1462,7 +1785,7 @@ impl PostgresStore {
                 .map_err(storage)?;
             let account_row = sqlx::query(
                 "SELECT deposited, balance, usage_recorded, settlement_loss, overage_recorded,
-                        expired
+                        expired, restored
                  FROM tollgate_accounts WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
@@ -1488,6 +1811,7 @@ impl PostgresStore {
         Ok(Some(Conservation {
             deposited: to_units(row.get::<i64, _>(0), "deposited")?,
             overage_recorded: to_units(row.get::<i64, _>(4), "overage_recorded")?,
+            restored: to_units(row.get::<i64, _>(6), "restored")?,
             balance: to_units(row.get::<i64, _>(1), "balance")?,
             active_lease_grants: active_grants,
             // Surfaced, never panicked on. These are two stored columns read
@@ -1752,8 +2076,12 @@ impl PostgresStore {
         // Decoded before the byte form is consumed by the credit below, and
         // returned so a consolidation draws its replacement grant from the
         // account this lease named rather than one a caller supplied.
-        let account = AccountId(id_from(&account_id));
-        let unspent_i = to_i64(unspent, "unspent").map_err(AllocateError::Storage)?;
+        let account = AccountId(
+            stored_id(&account_id, "lease account identifier").map_err(AllocateError::Storage)?,
+        );
+        // No lease holds units outside `BIGINT`, so a larger claim is the
+        // over-claim it would be at any other size.
+        let unspent_i = i64::try_from(unspent.get()).map_err(|_| AllocateError::InvalidRelease)?;
         let loss = granted
             .checked_sub(
                 used.checked_add(unspent_i)
@@ -1911,136 +2239,503 @@ impl LeaseAllocator for PostgresStore {
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<ReclaimBatch, StoreError> {
-        let limit_i = i64::try_from(limit.get())
-            .map_err(|_| StoreError(format!("reclaim batch limit exceeds i64 range: {limit}")))?;
+    ) -> Result<ReclaimBatch, ReclaimError> {
         let Some(cutoff) = self.policy.reclaim_cutoff(now) else {
-            return ReclaimBatch::try_new(Vec::new(), limit);
+            return ReclaimBatch::try_new(Vec::new(), limit)
+                .map_err(ReclaimError::nothing_committed);
         };
         let cutoff = StoredInstant::from(cutoff);
+        let queue_deadline = Instant::now() + self.waits.queue;
+        // The first transaction: a failure in it leaves this call nothing
+        // confirmed to report.
+        let mut reclaimed = self
+            .reclaim_page(cutoff, limit)
+            .await
+            .map_err(ReclaimError::nothing_committed)?;
+        let mut held = Vec::new();
+        let queued = self
+            .reclaim_queued(cutoff, limit, queue_deadline, &mut reclaimed, &mut held)
+            .await;
+        // The transactions that committed stand whatever failed after them, so
+        // both outcomes carry the same record (GH-113).
+        let batch = ReclaimBatch::try_new(reclaimed, limit)
+            .expect("the page's LIMIT and each queued account's room bound the batch")
+            .deferring(held);
+        match queued {
+            Ok(()) => Ok(batch),
+            Err(source) => Err(ReclaimError {
+                committed: batch,
+                source,
+            }),
+        }
+    }
+}
+
+/// Run `selection` and return only rows whose `identifiers` columns can all be
+/// named. A selection that met one that cannot logs `unnameable_message` with
+/// the count and is taken again without any, so they are neither acted on nor
+/// counted against its `LIMIT`. `bind` supplies the parameters, which both
+/// texts share.
+async fn nameable_rows<F>(
+    connection: &mut PgConnection,
+    selection: &NameableSelection,
+    identifiers: &[usize],
+    unnameable_message: &'static str,
+    bind: F,
+) -> Result<Vec<PgRow>, StoreError>
+where
+    F: Fn(&'static str) -> Query<'static, Postgres, PgArguments>,
+{
+    let rows = bind(selection.all)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(storage)?;
+    let unnameable = rows
+        .iter()
+        .filter(|row| {
+            identifiers.iter().any(|&column| {
+                stored_id(&row.get::<Vec<u8>, _>(column), "stored identifier").is_err()
+            })
+        })
+        .count();
+    if unnameable == 0 {
+        return Ok(rows);
+    }
+    tracing::error!(rows = unnameable, "{unnameable_message}");
+    bind(selection.nameable)
+        .fetch_all(connection)
+        .await
+        .map_err(storage)
+}
+
+/// [`nameable_rows`] over a selection whose first two columns are a lease's
+/// identifier and its account's.
+async fn due_leases<F>(
+    connection: &mut PgConnection,
+    selection: &NameableSelection,
+    bind: F,
+) -> Result<Vec<PgRow>, StoreError>
+where
+    F: Fn(&'static str) -> Query<'static, Postgres, PgArguments>,
+{
+    nameable_rows(
+        connection,
+        selection,
+        &[0, 1],
+        "expired leases have identifiers that are not 16 bytes; they are not reclaimed",
+        bind,
+    )
+    .await
+}
+
+/// Settle the expired leases `rows` selected, in the transaction that holds
+/// each of those lease rows and their account rows.
+///
+/// A holder that never released cannot prove any unit unspent, so nothing is
+/// credited: each remainder becomes provisional settlement loss, which later
+/// usage for the lease converts into billed usage (GL-136). `credited` stays
+/// zero so that usage fits.
+async fn settle_expired(
+    tx: &mut Transaction<'_, Postgres>,
+    rows: Vec<PgRow>,
+) -> Result<Vec<ReclaimedLease>, StoreError> {
+    let mut reclaimed = Vec::with_capacity(rows.len());
+    let mut lease_ids = Vec::with_capacity(rows.len());
+    let mut forfeits: std::collections::BTreeMap<Vec<u8>, i64> = std::collections::BTreeMap::new();
+    for row in rows {
+        let lease_bytes: Vec<u8> = row.get(0);
+        let account_bytes: Vec<u8> = row.get(1);
+        let granted = row.get::<i64, _>(2);
+        let used = row.get::<i64, _>(3);
+        // Validate the whole batch before either set-wise UPDATE: a negative
+        // remainder is corruption, and recording it would shrink the
+        // account's loss rather than account for a lease.
+        let forfeited = granted.checked_sub(used).ok_or_else(|| {
+            StoreError(format!(
+                "reclaim remainder overflow: granted {granted}, used {used}"
+            ))
+        })?;
+        let forfeited_units = to_units(forfeited, "reclaim remainder")?;
+        let total = forfeits.entry(account_bytes.clone()).or_default();
+        *total = total
+            .checked_add(forfeited)
+            .ok_or_else(|| StoreError("reclaim loss sum overflow".into()))?;
+        lease_ids.push(lease_bytes.clone());
+        reclaimed.push(ReclaimedLease {
+            lease_id: LeaseId(stored_id(&lease_bytes, "lease identifier")?),
+            account_id: AccountId(stored_id(&account_bytes, "lease account identifier")?),
+            forfeited: forfeited_units,
+        });
+    }
+
+    if reclaimed.is_empty() {
+        return Ok(reclaimed);
+    }
+
+    let (account_ids, account_forfeits): (Vec<_>, Vec<_>) = forfeits.into_iter().unzip();
+    let expected_lease_rows = u64::try_from(lease_ids.len())
+        .map_err(|_| StoreError("reclaim lease row count exceeds u64 range".into()))?;
+    let expected_account_rows = u64::try_from(account_ids.len())
+        .map_err(|_| StoreError("reclaim account row count exceeds u64 range".into()))?;
+
+    let updated_leases = sqlx::query(
+        "UPDATE tollgate_leases
+         SET state = $2, credited = 0
+         WHERE lease_id = ANY($1) AND state = $3",
+    )
+    .bind(&lease_ids)
+    .bind(STATE_EXPIRED)
+    .bind(STATE_ACTIVE)
+    .execute(&mut **tx)
+    .await
+    .map_err(storage)?;
+    if updated_leases.rows_affected() != expected_lease_rows {
+        return Err(StoreError(format!(
+            "reclaim updated {} of {} locked lease rows",
+            updated_leases.rows_affected(),
+            lease_ids.len()
+        )));
+    }
+
+    let updated_accounts = sqlx::query(
+        "UPDATE tollgate_accounts AS account
+         SET settlement_loss = account.settlement_loss + delta.forfeited
+         FROM UNNEST($1::bytea[], $2::bigint[]) AS delta(account_id, forfeited)
+         WHERE account.account_id = delta.account_id",
+    )
+    .bind(&account_ids)
+    .bind(&account_forfeits)
+    .execute(&mut **tx)
+    .await
+    .map_err(storage)?;
+    if updated_accounts.rows_affected() != expected_account_rows {
+        return Err(StoreError(format!(
+            "reclaim updated {} of {} locked account rows",
+            updated_accounts.rows_affected(),
+            account_ids.len()
+        )));
+    }
+
+    Ok(reclaimed)
+}
+
+impl PostgresStore {
+    /// Cross up to `limit` due accounts, adding each committed crossing to
+    /// `crossings`, then name the accounts that cannot be funded. A batch that
+    /// fills its limit names none.
+    async fn cross_due_periods(
+        &self,
+        now: Timestamp,
+        limit: NonZeroUsize,
+        crossings: &mut Crossings,
+    ) -> Result<Vec<AccountId>, StoreError> {
+        let limit_i = i64::try_from(limit.get())
+            .map_err(|_| StoreError(format!("rollover batch limit exceeds i64 range: {limit}")))?;
+        let queue_deadline = Instant::now() + self.waits.queue;
+        // One statement per period kind, because the boundary is a property of
+        // the period: a weekly schedule and a monthly one are due at different
+        // instants, and a single comparison could only be right for one of
+        // them. The exhaustive match in `every_period_is_swept` is what makes
+        // a new variant a compile error here rather than a silently unswept
+        // schedule.
+        'periods: for period in Period::ALL {
+            let boundary_us = ts_micros(period.start_of(now));
+            loop {
+                let room = limit.get() - crossings.rolled.len();
+                if room == 0 {
+                    break 'periods;
+                }
+                // One statement, so the selection and the crossing cannot be
+                // separated: once it commits, `period_start_us < boundary` is
+                // false for every row it took, so a boundary is crossed exactly
+                // once however many passes race it. The page skips locked rows
+                // so that one of them does not hold up the rest.
+                //
+                // The prior `allowance_balance` is read in the CTE because the
+                // UPDATE cannot return it: PostgreSQL's RETURNING sees the new
+                // row only, and `expired` has to be reported as the delta it
+                // is.
+                let rows = sqlx::query(DUE_PERIODS_SQL)
+                    .bind(period.as_str())
+                    .bind(boundary_us)
+                    .bind(i64::try_from(room).map_err(|_| {
+                        StoreError("rollover batch row count exceeds i64 range".into())
+                    })?)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(storage)?;
+                crossings.record(&rows)?;
+                // A short page took every due row that was free. A full one is
+                // followed by another: a row it crossed but could not name took
+                // no place in the batch, and is no longer due.
+                if rows.len() < room {
+                    break;
+                }
+            }
+
+            // A skipped row may be held by ordinary traffic rather than by
+            // another pass: every acquire locks its account, and instances
+            // asking for an exhausted account's next lease keep its row held
+            // almost continuously. Skipping it again on every tick would
+            // withhold the allowance from exactly the account waiting for it,
+            // so what is left is crossed one row at a time, queueing for each
+            // within this call's budget.
+            let mut connection = self.pool.acquire().await.map_err(storage)?;
+            let rows = nameable_rows(
+                &mut connection,
+                &OVERDUE_ACCOUNTS,
+                &[0],
+                "accounts due to cross their budget boundary are held and cannot be named",
+                |sql| {
+                    sqlx::query(sql)
+                        .bind(period.as_str())
+                        .bind(boundary_us)
+                        .bind(limit_i)
+                },
+            )
+            .await?;
+            // The queue below takes connections of its own.
+            drop(connection);
+            if rows.is_empty() {
+                continue;
+            }
+            let mut overdue: Vec<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
+            // Each pass starts one further along, so that a row held for good
+            // cannot always be the one the budget is spent on.
+            let turn = self.rollover_turn.fetch_add(1, Ordering::Relaxed) % overdue.len();
+            overdue.rotate_left(turn);
+            for account in overdue {
+                if crossings.rolled.len() == limit.get() {
+                    break;
+                }
+                let account = stored_id(&account, "account identifier")?;
+                let Some(wait) = self.waits.queued(queue_deadline) else {
+                    crossings.deferred += 1;
+                    continue;
+                };
+                let statement = queued_crossing_sql(*period, boundary_us, account, wait);
+                // Every result is read, so success is reported only after the
+                // implicit transaction has committed.
+                // Safe to send as text: see `queued_crossing_sql`.
+                match sqlx::raw_sql(AssertSqlSafe(statement))
+                    .fetch_all(&self.pool)
+                    .await
+                {
+                    // No row: another pass crossed it while this one waited.
+                    Ok(rows) => crossings.record(&rows)?,
+                    Err(error) if gave_up_waiting(&error) => crossings.deferred += 1,
+                    Err(error) => return Err(storage(error)),
+                }
+            }
+        }
+        // The batch that ends a drain names the refused, so a drain sees each
+        // once.
+        if crossings.rolled.len() == limit.get() {
+            return Ok(Vec::new());
+        }
+        // Read after the crossings, so an account that became unfundable while
+        // this call waited for its row is named by this batch. One past the
+        // limit from each period is enough to tell that the list was cut.
+        let mut refused = Vec::new();
+        for period in Period::ALL {
+            let mut connection = self.pool.acquire().await.map_err(storage)?;
+            // Refused rows stay at the head of the due index, so unnameable
+            // ones are excluded rather than left to take the places of others.
+            let rows = nameable_rows(
+                &mut connection,
+                &REFUSED_CROSSINGS,
+                &[1],
+                "accounts with an unfundable allowance cannot be named in the report",
+                |sql| {
+                    sqlx::query(sql)
+                        .bind(period.as_str())
+                        .bind(ts_micros(period.start_of(now)))
+                        .bind(limit_i.saturating_add(1))
+                },
+            )
+            .await?;
+            for row in &rows {
+                let account = stored_id(&row.get::<Vec<u8>, _>(1), "account identifier")?;
+                refused.push((row.get::<i64, _>(0), account));
+            }
+        }
+        refused.sort_unstable();
+        Ok(refused
+            .into_iter()
+            .map(|(_, account)| AccountId(account))
+            .collect())
+    }
+
+    /// Settle, in one transaction, the due leases whose lease and account rows
+    /// are both free.
+    async fn reclaim_page(
+        &self,
+        cutoff: StoredInstant,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<ReclaimedLease>, StoreError> {
+        let limit_i = i64::try_from(limit.get())
+            .map_err(|_| StoreError(format!("reclaim batch limit exceeds i64 range: {limit}")))?;
+        // Reclaim only once the grace window past expiry has fully lapsed:
+        // expires_at + grace <= now  iff  expires_at <= now - grace.
+        // Both tuple components preserve the exact timestamp ordering.
+        // The page takes only leases whose own row and account row are both
+        // free, so it never waits and a held account does not fill it. SKIP
+        // LOCKED also lets concurrent sweepers cooperate, and the limit keeps
+        // both the locks and the transaction's row work bounded.
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let result = async {
-            // Reclaim only once the grace window past expiry has fully lapsed:
-            // expires_at + grace <= now  iff  expires_at <= now - grace.
-            // Both tuple components preserve the exact timestamp ordering.
-            // SKIP LOCKED lets concurrent sweepers cooperate; the limit keeps
-            // both the lease locks and the transaction's row work bounded.
-            let rows = sqlx::query(RECLAIM_DUE_LEASES_SQL)
-                .bind(cutoff.micros)
-                .bind(cutoff.submicro_nanos)
-                .bind(limit_i)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage)?;
-
-            // A holder that never released cannot prove any unit unspent, so
-            // nothing is credited: each remainder becomes provisional
-            // settlement loss, which later usage for the lease converts into
-            // billed usage (GL-136). `credited` stays zero so that usage fits.
-            let mut reclaimed = Vec::with_capacity(rows.len());
-            let mut lease_ids = Vec::with_capacity(rows.len());
-            let mut forfeits: std::collections::BTreeMap<Vec<u8>, i64> =
-                std::collections::BTreeMap::new();
-            for row in rows {
-                let lease_bytes: Vec<u8> = row.get(0);
-                let account_bytes: Vec<u8> = row.get(1);
-                let granted = row.get::<i64, _>(2);
-                let used = row.get::<i64, _>(3);
-                // Validate the whole batch before either set-wise UPDATE: a
-                // negative remainder is corruption, and recording it would
-                // shrink the account's loss rather than account for a lease.
-                let forfeited = granted.checked_sub(used).ok_or_else(|| {
-                    StoreError(format!(
-                        "reclaim remainder overflow: granted {granted}, used {used}"
-                    ))
-                })?;
-                let forfeited_units = to_units(forfeited, "reclaim remainder")?;
-                let total = forfeits.entry(account_bytes.clone()).or_default();
-                *total = total
-                    .checked_add(forfeited)
-                    .ok_or_else(|| StoreError("reclaim loss sum overflow".into()))?;
-                lease_ids.push(lease_bytes.clone());
-                reclaimed.push(ReclaimedLease {
-                    lease_id: LeaseId(id_from(&lease_bytes)),
-                    account_id: AccountId(id_from(&account_bytes)),
-                    forfeited: forfeited_units,
-                });
-            }
-
-            let batch = ReclaimBatch::try_new(reclaimed, limit)?;
-            if batch.is_empty() {
-                return Ok(batch);
-            }
-
-            let (account_ids, account_forfeits): (Vec<_>, Vec<_>) = forfeits.into_iter().unzip();
-            let expected_lease_rows = u64::try_from(lease_ids.len())
-                .map_err(|_| StoreError("reclaim lease row count exceeds u64 range".into()))?;
-            let expected_account_rows = u64::try_from(account_ids.len())
-                .map_err(|_| StoreError("reclaim account row count exceeds u64 range".into()))?;
-
-            // A set-wise UPDATE does not promise row-lock order. Lock every
-            // affected account explicitly in byte-sorted order first (the
-            // BTreeMap above), matching release and ingest's lease-then-account
-            // order and preventing concurrent multi-account sweeps from
-            // forming a deadlock cycle.
-            let locked_accounts = sqlx::query(
-                "SELECT account_id FROM tollgate_accounts
-                 WHERE account_id = ANY($1) ORDER BY account_id FOR UPDATE",
-            )
-            .bind(&account_ids)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(storage)?;
-            if locked_accounts.len() != account_ids.len() {
-                return Err(StoreError(format!(
-                    "reclaim locked {} of {} referenced account rows",
-                    locked_accounts.len(),
-                    account_ids.len()
-                )));
-            }
-
-            let updated_leases = sqlx::query(
-                "UPDATE tollgate_leases
-                 SET state = $2, credited = 0
-                 WHERE lease_id = ANY($1) AND state = $3",
-            )
-            .bind(&lease_ids)
-            .bind(STATE_EXPIRED)
-            .bind(STATE_ACTIVE)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
-            if updated_leases.rows_affected() != expected_lease_rows {
-                return Err(StoreError(format!(
-                    "reclaim updated {} of {} locked lease rows",
-                    updated_leases.rows_affected(),
-                    lease_ids.len()
-                )));
-            }
-
-            let updated_accounts = sqlx::query(
-                "UPDATE tollgate_accounts AS account
-                 SET settlement_loss = account.settlement_loss + delta.forfeited
-                 FROM UNNEST($1::bytea[], $2::bigint[]) AS delta(account_id, forfeited)
-                 WHERE account.account_id = delta.account_id",
-            )
-            .bind(&account_ids)
-            .bind(&account_forfeits)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
-            if updated_accounts.rows_affected() != expected_account_rows {
-                return Err(StoreError(format!(
-                    "reclaim updated {} of {} locked account rows",
-                    updated_accounts.rows_affected(),
-                    account_ids.len()
-                )));
-            }
-
-            Ok(batch)
+            let rows = due_leases(&mut tx, &RECLAIM_DUE_LEASES, |sql| {
+                sqlx::query(sql)
+                    .bind(cutoff.micros)
+                    .bind(cutoff.submicro_nanos)
+                    .bind(limit_i)
+            })
+            .await?;
+            settle_expired(&mut tx, rows).await
         }
         .await;
         finish_transaction(tx, result).await
+    }
+
+    /// Queue for the accounts whose due leases a partial page left, one
+    /// transaction per account, adding what settles to `reclaimed` and the
+    /// accounts that could not be locked in time to `held`.
+    async fn reclaim_queued(
+        &self,
+        cutoff: StoredInstant,
+        limit: NonZeroUsize,
+        queue_deadline: Instant,
+        reclaimed: &mut Vec<ReclaimedLease>,
+        held: &mut Vec<AccountId>,
+    ) -> Result<(), StoreError> {
+        // A full batch has no room for the queue; its caller runs another.
+        if reclaimed.len() == limit.get() {
+            return Ok(());
+        }
+        let limit_i = i64::try_from(limit.get())
+            .map_err(|_| StoreError(format!("reclaim batch limit exceeds i64 range: {limit}")))?;
+        let mut connection = self.pool.acquire().await.map_err(storage)?;
+        let rows = due_leases(&mut connection, &OVERDUE_LEASES, |sql| {
+            sqlx::query(sql)
+                .bind(cutoff.micros)
+                .bind(cutoff.submicro_nanos)
+                .bind(limit_i)
+        })
+        .await?;
+        // The queue below takes connections of its own.
+        drop(connection);
+        // Each account once, oldest due lease first.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut overdue: Vec<Vec<u8>> = rows.iter().map(|row| row.get(1)).collect();
+        overdue.retain(|account| seen.insert(account.clone()));
+        if overdue.is_empty() {
+            return Ok(());
+        }
+        // Each call starts one further along, so that a row held for good
+        // cannot always be the one the budget is spent on.
+        let turn = self.reclaim_turn.fetch_add(1, Ordering::Relaxed) % overdue.len();
+        overdue.rotate_left(turn);
+        for account in overdue {
+            let room = limit.get() - reclaimed.len();
+            if room == 0 {
+                break;
+            }
+            let account_id = AccountId(stored_id(&account, "lease account identifier")?);
+            let Some(wait) = self.waits.queued(queue_deadline) else {
+                held.push(account_id);
+                continue;
+            };
+            match self.reclaim_account(cutoff, &account, room, wait).await? {
+                Some(settled) => reclaimed.extend(settled),
+                None => held.push(account_id),
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait up to `wait_ms` for one account's row, then settle up to `room` of
+    /// its due leases. `None` when the row stayed held, with nothing changed.
+    ///
+    /// The account row is the only one waited for, and nothing is held during
+    /// the wait: the leases are selected afterwards, skipping any that are
+    /// locked. So this takes the two in the opposite order from release and
+    /// ingest and still cannot be part of a deadlock.
+    async fn reclaim_account(
+        &self,
+        cutoff: StoredInstant,
+        account: &[u8],
+        room: usize,
+        wait_ms: u128,
+    ) -> Result<Option<Vec<ReclaimedLease>>, StoreError> {
+        let room = i64::try_from(room)
+            .map_err(|_| StoreError("reclaim batch room exceeds i64 range".into()))?;
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let locked = async {
+            tighten_timeout(&mut tx, "statement_timeout", wait_ms).await?;
+            sqlx::query(ACCOUNT_LOCK_SQL)
+                .bind(account)
+                .fetch_one(&mut *tx)
+                .await?;
+            sqlx::query(RESTORE_STATEMENT_TIMEOUT_SQL)
+                .execute(&mut *tx)
+                .await
+        }
+        .await;
+        match locked {
+            Ok(_) => {}
+            Err(error) if gave_up_waiting(&error) => {
+                tx.rollback().await.map_err(storage)?;
+                return Ok(None);
+            }
+            Err(error) => return finish_transaction(tx, Err(storage(error))).await,
+        }
+        let result = async {
+            let account = account.to_vec();
+            let rows = due_leases(&mut tx, &ACCOUNT_DUE_LEASES, |sql| {
+                sqlx::query(sql)
+                    .bind(cutoff.micros)
+                    .bind(cutoff.submicro_nanos)
+                    .bind(room)
+                    .bind(account.clone())
+            })
+            .await?;
+            settle_expired(&mut tx, rows).await
+        }
+        .await;
+        finish_transaction(tx, result).await.map(Some)
+    }
+
+    /// What ingest reports when a wait ran out: which of the batch's accounts
+    /// are held at this moment. The probe skips locked rows, so it never waits,
+    /// and its failure only costs the names.
+    async fn gave_up_ingest(&self, error: IngestError, accounts: &[Vec<u8>]) -> IngestError {
+        let held = sqlx::query_scalar::<_, Vec<u8>>(HELD_ACCOUNTS_SQL)
+            .bind(accounts)
+            .fetch_all(&self.pool)
+            .await
+            .map(|rows| {
+                rows.iter()
+                    .map(|account| match stored_id(account, "account identifier") {
+                        Ok(account) => AccountId(account).to_string(),
+                        Err(error) => error.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+        let held = match held {
+            Ok(held) if held.is_empty() => "none of its account rows is held now".to_owned(),
+            Ok(held) => format!("held accounts: {held}"),
+            Err(probe) => format!("held accounts unknown: {probe}"),
+        };
+        tracing::warn!(
+            operation = "ingest",
+            %held,
+            "ingest gave up waiting for a row another session holds; nothing was recorded"
+        );
+        IngestError::Unavailable(StoreError(format!(
+            "ingest gave up waiting for a row another session holds, and recorded nothing \
+             ({held}): {error}"
+        )))
     }
 }
 
@@ -2097,15 +2792,24 @@ impl UsageSink for PostgresStore {
             .collect::<Result<_, StoreError>>()?;
 
         let mut tx = self.pool.begin().await.map_err(storage)?;
+        // Set when the database ends one of this transaction's waits.
+        let mut gave_up = false;
         let result: Result<_, IngestError> = async {
+            // No wait in this transaction outlasts `HELD_ROW_WAIT`: for a
+            // lease or account row, a conflicting insert, or the credential
+            // row an activity insert references. While it waits it holds
+            // locks other accounts' work needs, and a pooled connection.
+            tighten_timeout(&mut tx, "lock_timeout", self.waits.row.as_millis())
+                .await
+                .map_err(storage)?;
+
             // Lock every referenced lease in one global account/lease order.
-            // A cycle needs two waiters, and this is the path that waits:
-            // release touches a single lease, and reclaim takes its leases
-            // with SKIP LOCKED, so it abandons a contended row instead of
-            // queueing behind it. Concurrent ingests are therefore what this
-            // order is for -- reclaim selects in expiry order (GL-65) and is
-            // still safe, because the lease-then-account phase order below is
-            // what keeps the two from crossing.
+            // A cycle needs two waiters that each hold a row: release touches
+            // a single lease, and reclaim never waits for a row while holding
+            // one -- its page skips locked rows (GL-65) and its queue takes
+            // an account while holding nothing, then skips locked leases.
+            // Concurrent ingests are therefore what this order is for, with
+            // the lease-then-account phase order below shared with release.
             let lease_ids: Vec<Vec<u8>> = prepared
                 .iter()
                 .filter_map(|event| event.lease_id.clone())
@@ -2121,16 +2825,16 @@ impl UsageSink for PostgresStore {
                 credited: i64,
                 settled: bool,
             }
-            let rows = sqlx::query(
+            let selection = sqlx::query(
                 "SELECT lease_id, account_id, fencing_token, granted, used, credited, state
                  FROM tollgate_leases
                  WHERE lease_id = ANY($1)
                  ORDER BY account_id, lease_id FOR UPDATE",
             )
-            .bind(&lease_ids)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(storage)?;
+            .bind(&lease_ids);
+            let rows = lock_rows_bounded(&mut tx, selection, self.waits.row)
+                .await
+                .map_err(noting_waits(&mut gave_up))?;
             let mut leases: std::collections::BTreeMap<Vec<u8>, LeaseRow> =
                 std::collections::BTreeMap::new();
             for row in rows {
@@ -2281,6 +2985,7 @@ impl UsageSink for PostgresStore {
                     report.rejected += 1;
                     continue;
                 };
+                let lease_number = stored_id(lease_key, "lease identifier")?;
                 let committed = lease
                     .used
                     .checked_add(lease.used_delta.map_or(0, NonZeroI64::get))
@@ -2288,13 +2993,13 @@ impl UsageSink for PostgresStore {
                     .ok_or_else(|| {
                         StoreError(format!(
                             "lease accounting overflow for {:#034x}",
-                            id_from(lease_key)
+                            lease_number
                         ))
                     })?;
                 let remaining = lease.granted.checked_sub(committed).ok_or_else(|| {
                     StoreError(format!(
                         "lease accounting exceeds grant for {:#034x}: granted {}, committed {committed}",
-                        id_from(lease_key), lease.granted
+                        lease_number, lease.granted
                     ))
                 })?;
                 if units > remaining {
@@ -2308,7 +3013,7 @@ impl UsageSink for PostgresStore {
                     .ok_or_else(|| {
                         StoreError(format!(
                             "lease usage delta overflow for {:#034x}",
-                            id_from(lease_key)
+                            lease_number
                         ))
                     })?;
                 lease.used_delta = NonZeroI64::new(used_delta);
@@ -2411,7 +3116,7 @@ impl UsageSink for PostgresStore {
             .bind(&keys)
             .execute(&mut *tx)
             .await
-            .map_err(storage)?;
+            .map_err(noting_waits(&mut gave_up))?;
             let expected_event_rows = u64::try_from(accepted.len())
                 .map_err(|_| StoreError("accepted event count exceeds u64 range".into()))?;
             if inserted.rows_affected() != expected_event_rows {
@@ -2471,16 +3176,16 @@ impl UsageSink for PostgresStore {
             // account_ids sorted, preserving ingest's lease-then-account
             // order and preventing concurrent multi-account batches from
             // forming a deadlock cycle.
-            let locked_accounts = sqlx::query(
+            let selection = sqlx::query(
                 "SELECT account_id, usage_recorded, settlement_loss, overage_recorded
                  FROM tollgate_accounts
                  WHERE account_id = ANY($1)
                  ORDER BY account_id FOR UPDATE",
             )
-            .bind(&account_ids)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(storage)?;
+            .bind(&account_ids);
+            let locked_accounts = lock_rows_bounded(&mut tx, selection, self.waits.row)
+                .await
+                .map_err(noting_waits(&mut gave_up))?;
             if locked_accounts.len() != account_ids.len() {
                 return Err(IngestError::Unavailable(StoreError(format!(
                     "ingest locked {} of {} referenced account rows",
@@ -2501,16 +3206,17 @@ impl UsageSink for PostgresStore {
                 to_units(usage_recorded, "account usage_recorded")?;
                 to_units(settlement_loss, "account settlement_loss")?;
                 to_units(overage_recorded, "account overage_recorded")?;
+                let account_number = stored_id(&account_id, "account identifier")?;
                 let delta = account_deltas.get(&account_id).ok_or_else(|| {
                     StoreError(format!(
                         "ingest locked unexpected account {:#034x}",
-                        id_from(&account_id)
+                        account_number
                     ))
                 })?;
                 usage_recorded.checked_add(delta.usage).ok_or_else(|| {
                     IngestError::Refused(StoreError(format!(
                         "usage_recorded overflow for account {:#034x}",
-                        id_from(&account_id)
+                        account_number
                     )))
                 })?;
                 // The funding half of the same units. Both terms must be
@@ -2519,14 +3225,14 @@ impl UsageSink for PostgresStore {
                 overage_recorded.checked_add(delta.overage).ok_or_else(|| {
                     IngestError::Refused(StoreError(format!(
                         "overage_recorded overflow for account {:#034x}",
-                        id_from(&account_id)
+                        account_number
                     )))
                 })?;
                 if settlement_loss < delta.loss {
                     return Err(IngestError::Unavailable(StoreError(format!(
                         "settlement_loss underflow for account {:#034x}: settled straggler \
                          usage {} exceeds recorded loss",
-                        id_from(&account_id),
+                        account_number,
                         delta.loss
                     ))));
                 }
@@ -2588,7 +3294,8 @@ impl UsageSink for PostgresStore {
                     WHERE activity.last_committed_at_us < EXCLUDED.last_committed_at_us
                     RETURNING key_id
                  ) SELECT COUNT(*) FROM matched"
-            ).bind(&keys).bind(&acct).bind(&at).fetch_one(&mut *tx).await.map_err(storage)?;
+            ).bind(&keys).bind(&acct).bind(&at).fetch_one(&mut *tx).await
+                .map_err(noting_waits(&mut gave_up))?;
             report.unattributed = Some(expected_event_rows.checked_sub(
                 u64::try_from(attributed).map_err(|_| StoreError("negative attribution count".into()))?
             ).ok_or_else(|| StoreError("attribution count exceeds accepted events".into()))?);
@@ -2599,7 +3306,18 @@ impl UsageSink for PostgresStore {
         // Monotonic accounting overflow is a permanent batch refusal. Database
         // and stored-corruption errors remain retryable, and rollback must
         // complete before either outcome becomes observable.
-        finish_transaction(tx, result).await
+        match finish_transaction(tx, result).await {
+            Err(error) if gave_up => {
+                let accounts: Vec<Vec<u8>> = prepared
+                    .iter()
+                    .map(|event| event.account_id.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                Err(self.gave_up_ingest(error, &accounts).await)
+            }
+            outcome => outcome,
+        }
     }
 }
 
@@ -2696,23 +3414,23 @@ fn decode_schedule(
 /// the grant's own transaction.
 const BUDGET_VIEW_SQL: &str = "SELECT account_id, deposited, overage_recorded, usage_recorded,
             settlement_loss, expired, budget_allowance, budget_period,
-            budget_rollover, period_start_us
+            budget_rollover, period_start_us, restored
      FROM tollgate_accounts WHERE account_id = $1";
 
 /// A principal's stored snapshot joined to its account's ledger row, the
-/// latter in [`BUDGET_VIEW_SQL`]'s column order and all `NULL` when the ledger
-/// does not hold the account.
+/// latter under [`BUDGET_VIEW_SQL`]'s column names and all `NULL` when the
+/// ledger does not hold the account.
 const SNAPSHOT_READ_SQL: &str =
     "SELECT a.account_id, a.deposited, a.overage_recorded, a.usage_recorded,
             a.settlement_loss, a.expired, a.budget_allowance, a.budget_period,
-            a.budget_rollover, a.period_start_us,
+            a.budget_rollover, a.period_start_us, a.restored,
             s.generation, s.snapshot, s.deleted
      FROM tollgate_snapshots s
      LEFT JOIN tollgate_accounts a ON a.account_id = s.account_id
      WHERE s.principal = $1";
 
 /// Debit a grant and return the committed-to-be row [`budget_view`] decodes,
-/// in the same column order as [`BUDGET_VIEW_SQL`].
+/// under the same column names as [`BUDGET_VIEW_SQL`].
 const GRANT_DEBIT_SQL: &str = "UPDATE tollgate_accounts
      SET balance = balance - $2,
          allowance_balance = allowance_balance - $3,
@@ -2720,7 +3438,7 @@ const GRANT_DEBIT_SQL: &str = "UPDATE tollgate_accounts
      WHERE account_id = $1
      RETURNING account_id, deposited, overage_recorded, usage_recorded,
                settlement_loss, expired, budget_allowance, budget_period,
-               budget_rollover, period_start_us";
+               budget_rollover, period_start_us, restored";
 
 /// What the account could still spend, for a snapshot's budget view (GL-97).
 ///
@@ -2731,22 +3449,29 @@ const GRANT_DEBIT_SQL: &str = "UPDATE tollgate_accounts
 /// `tollgate_leases` is needed at every publication to answer the same
 /// number.
 ///
-/// Reads the columns of the `FOR SHARE` row in `publish_snapshot`, positions 1
-/// through 9. Corruption is reported rather than saturated: unlike
+/// Reads columns by name, so every query that feeds it names the same ones.
+/// Corruption is reported rather than saturated: unlike
 /// `MemoryStore`, this backend does not exclusively own the ledger it reads,
 /// so an underflow here is the same class of event as a negative unit column
 /// (INVARIANTS.md GL-11) — see the note in `PostgresStore::conservation`.
 fn budget_view(row: &sqlx::postgres::PgRow) -> Result<BudgetView, StoreError> {
-    let deposited = to_units(row.get::<i64, _>(1), "deposited")?;
-    let overage = to_units(row.get::<i64, _>(2), "overage_recorded")?;
-    let usage = to_units(row.get::<i64, _>(3), "usage_recorded")?;
-    let loss = to_units(row.get::<i64, _>(4), "settlement_loss")?;
-    let expired = to_units(row.get::<i64, _>(5), "expired")?;
-    let schedule = decode_schedule(row.get(6), row.get(7), row.get(8))?;
-    let period_start = micros_ts(row.get::<i64, _>(9), "period_start_us")?;
+    let units = |column: &'static str| to_units(row.get::<i64, _>(column), column);
+    let deposited = units("deposited")?;
+    let overage = units("overage_recorded")?;
+    let restored = units("restored")?;
+    let usage = units("usage_recorded")?;
+    let loss = units("settlement_loss")?;
+    let expired = units("expired")?;
+    let schedule = decode_schedule(
+        row.get("budget_allowance"),
+        row.get("budget_period"),
+        row.get("budget_rollover"),
+    )?;
+    let period_start = micros_ts(row.get::<i64, _>("period_start_us"), "period_start_us")?;
 
     let funded = deposited
         .checked_add(overage)
+        .and_then(|funded| funded.checked_add(restored))
         .ok_or_else(|| StoreError("account funding total overflows".into()))?;
     let consumed = usage
         .checked_add(loss)
@@ -2777,15 +3502,14 @@ fn budget_view(row: &sqlx::postgres::PgRow) -> Result<BudgetView, StoreError> {
 /// write time is the point.
 ///
 /// Since GL-54 that is literally true of the generation as well: both callers
-/// hand this the row's `generation` column, so a live read and a republish
-/// resolve it identically. Before, the JSON carried a second copy that only the
-/// live path consulted.
+/// resolve it from the row's `generation` column, so a live read and a republish
+/// agree. Before, the JSON carried a second copy that only the live path
+/// consulted.
 fn decode_publishable(
     principal: Principal,
-    generation: i64,
+    generation: Generation,
     value: serde_json::Value,
 ) -> Result<PublishableSnapshot, StoreError> {
-    let generation = generation_from(generation)?;
     let snapshot: StoredSnapshot =
         serde_json::from_value(value).map_err(|e| StoreError(format!("snapshot decode: {e}")))?;
     // Carried across the rebuild rather than through the builder: the builder
@@ -2808,11 +3532,9 @@ fn decode_publishable(
 
 /// Read a stored generation column.
 ///
-/// Takes the raw `i64` and converts here rather than at each call site, so
-/// every caller shares one refusal. That matters for the republish
-/// specifically: it must not fail an account-wide status change over one
-/// unreadable row, and a caller-side conversion is one `?` away from doing
-/// exactly that.
+/// Takes the raw `i64` and converts here, so every caller shares one refusal.
+/// It stays an error rather than an unreadable answer: such an answer is
+/// ordered by this number, and a corrupt one gives no order.
 ///
 /// A negative value is corruption to surface, never to clamp (INVARIANTS GL-11).
 /// Migration 0007's CHECK is what keeps it from being written in the first
@@ -2829,7 +3551,7 @@ impl SnapshotSource for PostgresStore {
         // One statement, so one round trip and one MVCC snapshot: the stored
         // authorization together with the ledger as it is now (GL-77). The
         // view stamped at publication is stale after any spend, and spend
-        // publishes nothing. Positions 0 through 9 are `BUDGET_VIEW_SQL`'s.
+        // publishes nothing. The ledger columns are `BUDGET_VIEW_SQL`'s.
         let row = sqlx::query(SNAPSHOT_READ_SQL)
             .bind(id_bytes(principal.0))
             .fetch_optional(&self.pool)
@@ -2839,14 +3561,27 @@ impl SnapshotSource for PostgresStore {
             return Ok(SnapshotResolution::Unknown);
         };
         // Both branches resolve the generation from the same column (GL-54).
-        let generation = row.get::<i64, _>(10);
-        if row.get::<bool, _>(12) {
-            return Ok(SnapshotResolution::Revoked {
-                generation: generation_from(generation)?,
-            });
+        let generation = row.get::<i64, _>("generation");
+        let generation = generation_from(generation)?;
+        if row.get::<bool, _>("deleted") {
+            return Ok(SnapshotResolution::Revoked { generation });
         }
-        let snapshot = decode_publishable(principal, generation, row.get(11))?;
-        let view = match row.get::<Option<Vec<u8>>, _>(0) {
+        let snapshot = match decode_publishable(principal, generation, row.get("snapshot")) {
+            Ok(snapshot) => snapshot,
+            // The row is there and live, so this is an answer rather than a
+            // failure to answer: an error would leave instances serving
+            // whatever they held before the row stopped decoding (GH-102).
+            Err(error) => {
+                tracing::error!(
+                    %principal,
+                    generation = generation.0,
+                    %error,
+                    "stored snapshot does not decode; instances withdraw the principal"
+                );
+                return Ok(SnapshotResolution::Unreadable { generation });
+            }
+        };
+        let view = match row.get::<Option<Vec<u8>>, _>("account_id") {
             None => None,
             // An unreadable ledger row costs the observation, never the
             // authorization: failing the read would let a reporting value
@@ -2884,11 +3619,24 @@ impl SnapshotSource for PostgresStore {
             .fetch_all(&self.pool)
             .await
             .map_err(storage)?;
-        Ok(Some(
-            rows.iter()
-                .map(|row| Principal(id_from(row.get::<Vec<u8>, _>(0).as_slice())))
-                .collect(),
-        ))
+        let mut principals = Vec::with_capacity(rows.len());
+        let mut unnameable = 0_usize;
+        for row in &rows {
+            // A row of another width names no principal anyone can ask for, so
+            // leaving it out withdraws nothing; failing here would stop
+            // discovery of every other principal.
+            match stored_id(&row.get::<Vec<u8>, _>(0), "snapshot principal") {
+                Ok(principal) => principals.push(Principal(principal)),
+                Err(_) => unnameable += 1,
+            }
+        }
+        if unnameable > 0 {
+            tracing::error!(
+                rows = unnameable,
+                "stored snapshot principals are not 16 bytes; they are left out of the enumeration"
+            );
+        }
+        Ok(Some(principals))
     }
 }
 
@@ -2903,8 +3651,19 @@ impl StoreHealth for PostgresStore {
     }
 }
 
+/// What a restamp changed.
+struct Restamped {
+    /// The push owed to each principal that can be named, in principal order.
+    pushes: Vec<SnapshotPush>,
+    /// Rows that changed durably.
+    republished: usize,
+    /// Those of them that do not decode, including any with no nameable
+    /// principal.
+    unreadable: usize,
+}
+
 /// Re-stamp every live snapshot of `account`, patching one JSON key, and
-/// report which principals to push and how many rows could not be decoded.
+/// report what changed.
 ///
 /// Shared by the two account-owned facts that republish — status (GL-51) and
 /// execution-capacity class (GL-99). They differ in their precondition and their
@@ -2937,7 +3696,7 @@ async fn republish_patched_snapshots(
     account: AccountId,
     json_path: &'static str,
     value: &str,
-) -> Result<(Vec<(Principal, PublishableSnapshot)>, usize), SetStatusError> {
+) -> Result<Restamped, SetStatusError> {
     let rows = sqlx::query(
         "UPDATE tollgate_snapshots
             SET generation = generation + 1,
@@ -2954,37 +3713,56 @@ async fn republish_patched_snapshots(
     .await
     .map_err(storage)?;
 
-    let mut republished = Vec::with_capacity(rows.len());
+    let republished = rows.len();
+    let mut pushes = Vec::with_capacity(rows.len());
     let mut unreadable = 0usize;
     for row in rows {
-        let principal = Principal(id_from(row.get::<Vec<u8>, _>(0).as_slice()));
-        match decode_publishable(
-            principal,
-            row.get::<i64, _>(1),
-            row.get::<serde_json::Value, _>(2),
-        ) {
-            Ok(snapshot) => republished.push((principal, snapshot)),
-            // Skipped for push, not fatal: this row was already unreadable
-            // before the change touched it, and refusing to suspend or
-            // reclassify an account because one of its credentials is corrupt
-            // is the worse outcome. Reported, never silent (INVARIANTS.md
-            // GL-19). Counted as well as logged: the row changed durably but
-            // will not be pushed, and no pull can read it until it is
-            // published again.
+        // There is nobody to push an unnameable row to, and it must not block
+        // the change to the account's other snapshots.
+        let principal = match stored_id(&row.get::<Vec<u8>, _>(0), "snapshot principal") {
+            Ok(principal) => Principal(principal),
             Err(error) => {
                 unreadable += 1;
-                tracing::warn!(
-                    %principal,
-                    %error,
-                    "restamped snapshot could not be decoded for push"
-                );
+                tracing::warn!(%account, %error, "restamped snapshot names no principal");
+                continue;
             }
-        }
+        };
+        // A negative generation cannot arise here: the CHECK of migration 0007
+        // refuses the update that would write one.
+        let generation = generation_from(row.get::<i64, _>(1))?;
+        let resolution =
+            match decode_publishable(principal, generation, row.get::<serde_json::Value, _>(2)) {
+                Ok(snapshot) => SnapshotResolution::Present(snapshot),
+                // Not fatal: this row was already unreadable before the change
+                // touched it, and refusing to suspend or reclassify an account
+                // because one of its credentials is corrupt is the worse outcome.
+                // Counted and logged, never silent (INVARIANTS.md GL-19), and
+                // pushed as unreadable so that instances stop serving what they
+                // held before the change (GH-102).
+                Err(error) => {
+                    unreadable += 1;
+                    tracing::warn!(
+                        %principal,
+                        generation = generation.0,
+                        %error,
+                        "restamped snapshot does not decode; instances withdraw the principal"
+                    );
+                    SnapshotResolution::Unreadable { generation }
+                }
+            };
+        pushes.push(SnapshotPush {
+            principal,
+            resolution,
+        });
     }
     // Ordered, so both backends emit the same sequence and a mirrored test
     // need not assert on incidental ordering.
-    republished.sort_unstable_by_key(|(principal, _)| *principal);
-    Ok((republished, unreadable))
+    pushes.sort_unstable_by_key(|push| push.principal);
+    Ok(Restamped {
+        pushes,
+        republished,
+        unreadable,
+    })
 }
 #[async_trait]
 impl AdminStore for PostgresStore {
@@ -3072,9 +3850,9 @@ impl AdminStore for PostgresStore {
         // the row's all-or-nothing CHECK enforces: half a schedule satisfies
         // neither branch of the rollover.
         let allowance = schedule
-            .map(|s| to_i64(s.allowance, "budget allowance"))
+            .map(|s| i64::try_from(s.allowance.get()))
             .transpose()
-            .map_err(BudgetError::Storage)?;
+            .map_err(|_| BudgetError::UnitsOutOfRange)?;
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let result = async {
             // A self-join's `previous` alias retains its statement snapshot
@@ -3130,7 +3908,8 @@ impl AdminStore for PostgresStore {
             let account_row = sqlx::query(
                 "SELECT deposited, balance, usage_recorded, settlement_loss, overage_recorded,
                         expired, status, capacity_class, budget_allowance, budget_period,
-                        budget_rollover, period_start_us, origin, status_set_by
+                        budget_rollover, period_start_us, origin, status_set_by, restored,
+                        overage_forgiven
                  FROM tollgate_accounts WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
@@ -3172,6 +3951,7 @@ impl AdminStore for PostgresStore {
             conservation: Conservation {
                 deposited: to_units(row.get::<i64, _>(0), "deposited")?,
                 overage_recorded: to_units(row.get::<i64, _>(4), "overage_recorded")?,
+                restored: to_units(row.get::<i64, _>(14), "restored")?,
                 balance: to_units(row.get::<i64, _>(1), "balance")?,
                 active_lease_grants: active_grants,
                 // Surfaced rather than panicked on, as `conservation` does:
@@ -3187,6 +3967,7 @@ impl AdminStore for PostgresStore {
                 settlement_loss: to_units(row.get::<i64, _>(3), "settlement_loss")?,
                 expired: to_units(row.get::<i64, _>(5), "expired")?,
             },
+            overage_forgiven: to_units(row.get::<i64, _>(15), "overage_forgiven")?,
         }))
     }
 
@@ -3194,120 +3975,20 @@ impl AdminStore for PostgresStore {
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<RolloverBatch, StoreError> {
-        let limit_i = i64::try_from(limit.get())
-            .map_err(|_| StoreError(format!("rollover batch limit exceeds i64 range: {limit}")))?;
-        let mut rolled = Vec::new();
-        let mut deferred = 0_usize;
-        let queue_deadline = Instant::now() + ROLLOVER_QUEUE_BUDGET;
-        // One statement per period kind, because the boundary is a property of
-        // the period: a weekly schedule and a monthly one are due at different
-        // instants, and a single comparison could only be right for one of
-        // them. The exhaustive match in `every_period_is_swept` is what makes
-        // a new variant a compile error here rather than a silently unswept
-        // schedule.
-        for period in Period::ALL {
-            let boundary_us = ts_micros(period.start_of(now));
-            let remaining = limit_i
-                - i64::try_from(rolled.len())
-                    .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
-            if remaining <= 0 {
-                break;
-            }
-            // One statement, so the selection and the crossing cannot be
-            // separated: once it commits, `period_start_us < boundary` is
-            // false for every row it took, so a boundary is crossed exactly
-            // once however many passes race it. The page skips locked rows so
-            // that one of them does not hold up the rest.
-            //
-            // The prior `allowance_balance` is read in the CTE because the
-            // UPDATE cannot return it: PostgreSQL's RETURNING sees the new row
-            // only, and `expired` has to be reported as the delta it is.
-            let rows = sqlx::query(DUE_PERIODS_SQL)
-                .bind(period.as_str())
-                .bind(boundary_us)
-                .bind(remaining)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage)?;
-
-            let page = i64::try_from(rows.len())
-                .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
-            for row in &rows {
-                rolled.push(rolled_account(row)?);
-            }
-            if page >= remaining {
-                continue;
-            }
-
-            // A skipped row may be held by ordinary traffic rather than by
-            // another pass: every acquire locks its account, and instances
-            // asking for an exhausted account's next lease keep its row held
-            // almost continuously. Skipping it again on every tick would
-            // withhold the allowance from exactly the account waiting for it,
-            // so what is left is crossed one row at a time, queueing for each
-            // within this call's budget.
-            let mut overdue = sqlx::query_scalar::<_, Vec<u8>>(OVERDUE_ACCOUNTS_SQL)
-                .bind(period.as_str())
-                .bind(boundary_us)
-                .bind(limit_i)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage)?;
-            if overdue.is_empty() {
-                continue;
-            }
-            // Each pass starts one further along, so that a row held for good
-            // cannot always be the one the budget is spent on.
-            let turn = self.rollover_turn.fetch_add(1, Ordering::Relaxed) % overdue.len();
-            overdue.rotate_left(turn);
-            let mut room = remaining - page;
-            for account in overdue {
-                if room == 0 {
-                    break;
-                }
-                // Whole milliseconds, and never zero, which PostgreSQL reads
-                // as no timeout at all.
-                let wait = ROLLOVER_ROW_WAIT
-                    .min(queue_deadline.saturating_duration_since(Instant::now()))
-                    .as_millis();
-                if wait == 0 {
-                    deferred += 1;
-                    continue;
-                }
-                let statement = queued_crossing_sql(*period, boundary_us, id_from(&account), wait);
-                // Every result is read, so success is reported only after the
-                // implicit transaction has committed.
-                // Safe to send as text: see `queued_crossing_sql`.
-                match sqlx::raw_sql(AssertSqlSafe(statement))
-                    .fetch_all(&self.pool)
-                    .await
-                {
-                    // No row: another pass crossed it while this one waited.
-                    Ok(rows) => {
-                        for row in &rows {
-                            rolled.push(rolled_account(row)?);
-                            room -= 1;
-                        }
-                    }
-                    Err(error) if gave_up_waiting(&error) => deferred += 1,
-                    Err(error) => return Err(storage(error)),
-                }
-            }
+    ) -> Result<RolloverBatch, RolloverError> {
+        // Every step that can fail runs inside `cross_due_periods`, which
+        // records each crossing as soon as it has committed, so both outcomes
+        // below carry the same record (GH-113).
+        let mut crossings = Crossings::default();
+        let outcome = self.cross_due_periods(now, limit, &mut crossings).await;
+        let batch = crossings.into_batch(limit);
+        match outcome {
+            Ok(refused) => Ok(batch.refusing(refused)),
+            Err(source) => Err(RolloverError {
+                committed: batch,
+                source,
+            }),
         }
-        // Oldest boundary first, account id breaking ties, which is the order
-        // `MemoryStore` reports and therefore the one this backend owes. The
-        // rows arrive unordered from `RETURNING` and, across more than one
-        // period kind, in per-period groups; sorting the assembled page is what
-        // makes the report a function of the stored state rather than of the
-        // planner. Bounded by `limit`, not by how many accounts are due.
-        rolled
-            .sort_unstable_by_key(|(crossed_from, account)| (*crossed_from, account.account_id.0));
-        Ok(RolloverBatch::try_new(
-            rolled.into_iter().map(|(_, account)| account).collect(),
-            limit,
-        )?
-        .deferring(deferred))
     }
 
     async fn set_account_status(
@@ -3366,34 +4047,37 @@ impl AdminStore for PostgresStore {
                 .await
                 .map_err(storage)?;
 
-            let (republished, unreadable) =
+            let restamped =
                 republish_patched_snapshots(&mut tx, account, "{capacity_class}", class.as_str()).await?;
-            Ok((before, republished, unreadable))
+            Ok((before, restamped))
         }
         .await;
 
-        let (before, republished, unreadable) = finish_transaction(tx, result).await?;
-        if pushes_exceed_capacity(republished.len()) {
+        let (
+            before,
+            Restamped {
+                pushes,
+                republished,
+                unreadable,
+            },
+        ) = finish_transaction(tx, result).await?;
+        if pushes_exceed_capacity(pushes.len()) {
             tracing::warn!(
                 %account,
-                principals = republished.len(),
+                principals = pushes.len(),
                 capacity = PUSH_CHANNEL_CAPACITY,
                 "capacity class change emitted more pushes than the channel holds; \
                  subscribers will resync"
             );
         }
-        let count = republished.len();
-        for (principal, snapshot) in republished {
-            self.push_to_subscribers(SnapshotPush {
-                principal,
-                resolution: SnapshotResolution::Present(snapshot),
-            });
+        for push in pushes {
+            self.push_to_subscribers(push);
         }
         Ok(AdminReceipt::new(
             StatusChange {
-                // Rows that changed durably, whether or not they could be decoded
-                // for a push — the same accounting `set_account_status` reports.
-                republished: count + unreadable,
+                // Rows that changed durably, readable or not — the same
+                // accounting `set_account_status` reports.
+                republished,
                 unreadable,
             },
             AdminState::CapacityClass {
@@ -3410,9 +4094,7 @@ impl AdminStore for PostgresStore {
         principal: Principal,
         snapshot: PublishableSnapshot,
     ) -> Result<tollgate_store::AdminReceipt<()>, PublishSnapshotError> {
-        let generation = i64::try_from(snapshot.generation.0).map_err(|_| {
-            StoreError("snapshot generation exceeds PostgreSQL BIGINT range".into())
-        })?;
+        let generation = submitted_generation(snapshot.generation)?;
 
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let result = publish_in_tx(&mut tx, principal, Some(generation), snapshot).await;
@@ -3478,10 +4160,8 @@ async fn lock_account_key(
     .map_err(storage)?
     .ok_or(KeySnapshotError::UnknownCredential)?;
     let principal: Vec<u8> = row.get(0);
-    let principal: [u8; 16] = principal
-        .try_into()
-        .map_err(|_| StoreError("credential principal is not 16 bytes".into()))?;
-    Ok((Principal(u128::from_be_bytes(principal)), row.get(1)))
+    let principal = stored_id(&principal, "credential principal")?;
+    Ok((Principal(principal), row.get(1)))
 }
 
 /// A publication's checks and write inside the caller's transaction: the
@@ -3526,7 +4206,7 @@ async fn publish_in_tx(
     let ledger = sqlx::query(
         "SELECT status, deposited, overage_recorded, usage_recorded, settlement_loss,
                     expired, budget_allowance, budget_period, budget_rollover, period_start_us,
-                    capacity_class
+                    capacity_class, restored
              FROM tollgate_accounts WHERE account_id = $1 FOR SHARE",
     )
     .bind(id_bytes(snapshot.account_id.0))
@@ -3723,6 +4403,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_queued_wait_is_capped_and_ends_with_the_budget() {
+        let waits = HeldRowWaits::STANDARD;
+        assert_eq!(waits.queued(Instant::now()), None);
+        assert_eq!(
+            waits.queued(Instant::now() + Duration::from_secs(3_600)),
+            Some(2_000)
+        );
+        assert_eq!(waits.queue, Duration::from_secs(3));
+    }
+
     /// A readiness probe is evidence that PostgreSQL answered, not merely that
     /// a store object exists (INVARIANTS.md GL-19).
     #[tokio::test]
@@ -3737,6 +4428,8 @@ mod tests {
             policy: GrantPolicy::default(),
             push,
             rollover_turn: AtomicUsize::new(0),
+            reclaim_turn: AtomicUsize::new(0),
+            waits: HeldRowWaits::STANDARD,
         };
 
         assert!(store.ping().await.is_err());

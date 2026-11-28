@@ -35,8 +35,8 @@ pub mod wire;
 pub use audit::{AdminAuthority, AdminReceipt, AdminState};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use credentials::{
-    CredentialRecord, CredentialSet, DEFAULT_KEY_PAGE_LIMIT, KeyPage, KeySource,
-    MAX_KEY_PAGE_LIMIT, MAX_KEY_REVISION, validate_key_page_limit,
+    CredentialRecord, CredentialSet, DEFAULT_KEY_PAGE_LIMIT, KeyPage, KeyPageBuilder, KeySource,
+    MAX_KEY_PAGE_LIMIT, MAX_KEY_REVISION, UnreadableCredentials, validate_key_page_limit,
 };
 pub use memory::{MemoryStore, StoredRecords};
 pub use traits::{
@@ -44,10 +44,10 @@ pub use traits::{
     CreateAccountError, CredentialActivity, CredentialActivityState, DEFAULT_RECLAIM_BATCH_LIMIT,
     DEFAULT_ROLLOVER_BATCH_LIMIT, GrantPolicy, GrantPolicyError, IngestError, IngestReport,
     KeyDirectory, KeyError, KeyRecord, KeySnapshotError, KeySummary, LeaseAllocator,
-    MAX_INGEST_BATCH, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimedLease,
-    Revocation, RolledAccount, RolloverBatch, SetStatusError, SnapshotPush, SnapshotResolution,
-    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
-    pushes_exceed_capacity,
+    MAX_INGEST_BATCH, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimError,
+    ReclaimedLease, Revocation, RolledAccount, RolloverBatch, RolloverError, SetStatusError,
+    SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
+    UsageSink, drain_reclaim_expired, pushes_exceed_capacity,
 };
 
 // Compiles and runs the README's examples as doctests without adding them to

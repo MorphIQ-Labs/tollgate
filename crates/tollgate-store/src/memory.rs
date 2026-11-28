@@ -60,9 +60,9 @@ use crate::traits::{
     AdminStore, AllocateError, Allocation, BudgetError, CreateAccountError, GrantPolicy,
     GrantPolicyError, IngestError, IngestReport, KeyDirectory, KeyError, KeyRecord,
     KeySnapshotError, KeySummary, LeaseAllocator, PUSH_CHANNEL_CAPACITY, PublishSnapshotError,
-    ReclaimBatch, ReclaimedLease, Revocation, RolledAccount, RolloverBatch, SetStatusError,
-    SnapshotPush, SnapshotResolution, SnapshotSource, StoreError, StoreHealth, UsageSink,
-    pushes_exceed_capacity,
+    ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolledAccount, RolloverBatch,
+    RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError,
+    StoreHealth, UsageSink, pushes_exceed_capacity,
 };
 
 /// An account's balance, split by what expires and what does not (GL-97).
@@ -121,10 +121,113 @@ pub(crate) struct Drawn {
     pub(crate) from_topup: CostUnits,
 }
 
+mod funding {
+    use tollgate_core::CostUnits;
+
+    /// The three funding terms of an account, whose sum always fits
+    /// [`CostUnits`] (INVARIANTS.md "Ledger roles").
+    ///
+    /// The fields are private to this module, so every writer of a funding
+    /// term obtains the new value from a method here, and each refuses a total
+    /// that does not fit. Bounding each counter alone is not enough: both can
+    /// fit while their sum does not (#110).
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct Funding {
+        deposited: CostUnits,
+        /// Unfunded units billed under elastic enforcement: the second funding
+        /// term of the conservation equation. Monotonic, like `deposited` and
+        /// `usage_recorded`; only a deposit settles it, and settling it does
+        /// not reduce it.
+        overage_recorded: CostUnits,
+        /// Units compensating credits returned to the account: the third
+        /// funding term (#98). Monotonic.
+        restored: CostUnits,
+    }
+
+    impl Funding {
+        pub(super) fn opening(deposited: CostUnits) -> Self {
+            Funding {
+                deposited,
+                overage_recorded: CostUnits::ZERO,
+                restored: CostUnits::ZERO,
+            }
+        }
+
+        /// These terms after `units` more money in, or `None` if the counter
+        /// or the total would not fit.
+        pub(super) fn deposit(self, units: CostUnits) -> Option<Self> {
+            Self::bounded(Funding {
+                deposited: self.deposited.checked_add(units)?,
+                ..self
+            })
+        }
+
+        /// These terms after `units` more overage, or `None` if the counter
+        /// or the total would not fit.
+        pub(super) fn overage(self, units: CostUnits) -> Option<Self> {
+            Self::bounded(Funding {
+                overage_recorded: self.overage_recorded.checked_add(units)?,
+                ..self
+            })
+        }
+
+        /// These terms after `units` more returned by a credit, or `None` if
+        /// the counter or the total would not fit. No operation in this
+        /// release writes the term; tests use this to state a credited ledger.
+        #[cfg(test)]
+        pub(super) fn restore(self, units: CostUnits) -> Option<Self> {
+            Self::bounded(Funding {
+                restored: self.restored.checked_add(units)?,
+                ..self
+            })
+        }
+
+        fn bounded(next: Funding) -> Option<Self> {
+            next.deposited
+                .checked_add(next.overage_recorded)?
+                .checked_add(next.restored)?;
+            Some(next)
+        }
+
+        pub(super) fn deposited(self) -> CostUnits {
+            self.deposited
+        }
+
+        pub(super) fn overage_recorded(self) -> CostUnits {
+            self.overage_recorded
+        }
+
+        pub(super) fn restored(self) -> CostUnits {
+            self.restored
+        }
+
+        /// Everything the account was ever funded with.
+        pub(super) fn total(self) -> CostUnits {
+            self.deposited
+                .checked_add(self.overage_recorded)
+                .and_then(|funded| funded.checked_add(self.restored))
+                .expect("every constructor bounds the funding total")
+        }
+    }
+}
+
+use funding::Funding;
+
+/// One account a rollover can cross, planned under the guard it is applied
+/// under.
+struct DueAccount {
+    /// Oldest boundary first, the account id breaking ties.
+    order: (Timestamp, AccountId),
+    boundary: Timestamp,
+    allowance: CostUnits,
+    /// The funding terms once the allowance is deposited.
+    funding: Funding,
+}
+
 #[derive(Debug)]
 struct AccountRecord {
     balance: Balance,
-    deposited: CostUnits,
+    funding: Funding,
     /// The account's periodic allowance, if it has one. `None` keeps the
     /// manual-deposit behaviour the ledger has always had, and a rollover pass
     /// skips the account entirely — which is why this is an `Option` rather
@@ -156,15 +259,13 @@ struct AccountRecord {
     next_fence: u64,
     /// Usage accepted into the billing ledger.
     usage_recorded: CostUnits,
-    /// Unfunded units billed under elastic enforcement: the second funding
-    /// term of the conservation equation. Monotonic, like `deposited` and
-    /// `usage_recorded`; only a deposit settles it, and settling it does not
-    /// reduce it.
-    overage_recorded: CostUnits,
     /// Billing lost at settlement: usage that had not arrived when a lease
     /// was released/reclaimed. Bounded by construction; reconciliation
     /// watches it.
     settlement_loss: CostUnits,
+    /// Overage a compensating credit forgave (#98). Outside the funding
+    /// equation; never more than the recorded overage.
+    overage_forgiven: CostUnits,
 }
 
 impl AccountRecord {
@@ -190,10 +291,7 @@ impl AccountRecord {
     /// have caused. The PostgreSQL backend reads a database it does not
     /// exclusively own and reports the same condition as an error.
     fn budget_view(&self) -> BudgetView {
-        let funded = self
-            .deposited
-            .checked_add(self.overage_recorded)
-            .expect("an account cannot be funded past what it was funded with");
+        let funded = self.funding.total();
         let consumed = self
             .usage_recorded
             .checked_add(self.settlement_loss)
@@ -449,6 +547,25 @@ impl MemoryStore {
             .map_err(|e| AllocateError::Storage(StoreError(format!("ttl overflow: {e}"))))
     }
 
+    /// Rewrite a stored credential's principal, as damage to a durable row
+    /// would. No API stores such a record; tests of the readers plant one.
+    ///
+    /// # Panics
+    ///
+    /// When no credential is stored under `key_id`.
+    #[cfg(feature = "test-support")]
+    pub fn damage_credential_principal(&self, key_id: KeyId, principal: Principal) {
+        let mut inner = self.lock();
+        let stored = inner
+            .keys
+            .get_mut(&key_id)
+            .expect("the credential to damage is stored");
+        let previous = std::mem::replace(&mut stored.record.principal, principal);
+        inner.key_principals.remove(&previous);
+        inner.key_principals.insert(principal, key_id);
+        inner.credential_revision += 1;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // Lock poisoning would mean a panic while holding the ledger; the
         // reference backend treats that as unrecoverable.
@@ -492,7 +609,7 @@ impl MemoryStore {
                     allowance: CostUnits::ZERO,
                     topup: config.initial_balance,
                 },
-                deposited: config.initial_balance,
+                funding: Funding::opening(config.initial_balance),
                 schedule: None,
                 period_start: Timestamp::UNIX_EPOCH,
                 expired: CostUnits::ZERO,
@@ -502,8 +619,8 @@ impl MemoryStore {
                 status_set_by: origin,
                 next_fence: 1,
                 usage_recorded: CostUnits::ZERO,
-                overage_recorded: CostUnits::ZERO,
                 settlement_loss: CostUnits::ZERO,
+                overage_forgiven: CostUnits::ZERO,
             },
         );
         Ok(AdminReceipt::new(
@@ -616,6 +733,114 @@ impl MemoryStore {
             .map(|receipt| receipt.outcome)
     }
 
+    /// [`AdminStore::roll_due_periods`] in one critical section: the whole
+    /// page crosses, or none of it.
+    fn roll_page(&self, now: Timestamp, limit: NonZeroUsize) -> Result<RolloverBatch, StoreError> {
+        let mut inner = self.lock();
+        // Choose *which* accounts this bounded batch rolls before rolling any,
+        // oldest period first, exactly as `DUE_PERIODS_SQL` does with
+        // `ORDER BY period_start_us LIMIT $3`.
+        //
+        // Iterating `accounts` directly and breaking at `limit` selected by
+        // hash order, so with more accounts due than one batch can take, two
+        // runs over identical state rolled different accounts — and a different
+        // set again from the backend this one is the reference for (GL-100). The
+        // drain loop means every due account is rolled eventually, so this was
+        // not a ledger defect; it was an unbounded-in-principle wait for any
+        // particular account, and a divergence no test could see.
+        //
+        // The account id breaks ties so the order is total. PostgreSQL leaves
+        // equal `period_start_us` rows in an arbitrary order; being stricter
+        // than the contract is safe, and being unpredictable is what this
+        // avoids.
+        //
+        // The boundary test and the crossing happen under one lock, which is
+        // what makes two passes racing a boundary produce one roll. The
+        // reference backend gets that from the mutex; PostgreSQL gets it from
+        // a row lock over the same comparison.
+        //
+        // An account the ledger cannot fund is set apart here, before the
+        // limit, so it never takes a place in a batch from one that can cross.
+        let mut due: Vec<DueAccount> = Vec::new();
+        let mut refused: Vec<(Timestamp, AccountId)> = Vec::new();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "both lists are sorted below before any limit is applied, so the batch's membership is a function of the stored state"
+        )]
+        for (account_id, record) in &inner.accounts {
+            let Some(schedule) = record.schedule else {
+                continue;
+            };
+            let boundary = schedule.period.start_of(now);
+            if boundary <= record.period_start {
+                continue;
+            }
+            let order = (record.period_start, *account_id);
+            // One allowance, not one per missed boundary: an account left
+            // unrolled for two months is entitled to what it has now, not to a
+            // backlog.
+            match record.funding.deposit(schedule.allowance) {
+                Some(funding) => due.push(DueAccount {
+                    order,
+                    boundary,
+                    allowance: schedule.allowance,
+                    funding,
+                }),
+                None => refused.push(order),
+            }
+        }
+        due.sort_unstable_by_key(|account| account.order);
+        due.truncate(limit.get());
+
+        // Planned, validated, then applied, as `ingest` and
+        // `reclaim_expired_batch` are, so a call that fails moves no account.
+        // `PostgresStore` crosses its page in one statement, so it too moves
+        // the whole page or none of it.
+        let mut rolled = Vec::with_capacity(due.len());
+        let mut planned = Vec::with_capacity(due.len());
+        for account in due {
+            let (_, account_id) = account.order;
+            let record = inner
+                .accounts
+                .get(&account_id)
+                .expect("the due set was taken from this map under the same lock");
+            let expired = record.balance.allowance;
+            // Only deposited allowance expires, and each unit once, so this
+            // refuses only a ledger that is already corrupt.
+            let total_expired = record
+                .expired
+                .checked_add(expired)
+                .ok_or_else(|| StoreError(format!("expiry overflow for account {account_id}")))?;
+            planned.push((account_id, account.boundary, account.funding, total_expired));
+            rolled.push(RolledAccount {
+                account_id,
+                deposited: account.allowance,
+                expired,
+            });
+        }
+        let mut batch = RolloverBatch::try_new(rolled, limit)?;
+        // The batch that ends a drain names the refused, so a drain sees each
+        // once.
+        if !batch.is_saturated() {
+            refused.sort_unstable();
+            batch = batch.refusing(refused.into_iter().map(|(_, account)| account).collect());
+        }
+
+        for (rolled, (account_id, boundary, funding, total_expired)) in
+            batch.rolled().iter().zip(planned)
+        {
+            let record = inner
+                .accounts
+                .get_mut(&account_id)
+                .expect("planned from this map under the same lock");
+            record.funding = funding;
+            record.expired = total_expired;
+            record.balance.allowance = rolled.deposited;
+            record.period_start = boundary;
+        }
+        Ok(batch)
+    }
+
     fn deposit_audited(
         &self,
         account: AccountId,
@@ -626,14 +851,14 @@ impl MemoryStore {
             .accounts
             .get_mut(&account)
             .ok_or(AllocateError::UnknownAccount)?;
-        // Both sums are computed before either lands, the rule `acquire`
-        // states and `set_account_status` splits into plan/apply. Assigning
-        // as they were computed left the ledger permanently short when the
-        // second overflowed: conservation keeps `balance <= deposited`, so
-        // `deposited` reaches the ceiling first, and a refused top-up on a
-        // fully-spent account still credited `balance` (GL-57). `PostgresStore`
-        // moves both columns in one statement, where an overflow aborts it
-        // and nothing moves.
+        // Every sum is computed before any lands, the rule `acquire` states
+        // and `set_account_status` splits into plan/apply. Assigning as they
+        // were computed left the ledger permanently short when a later one
+        // overflowed: the top-up balance never exceeds the funding total, so
+        // the funding side reaches the ceiling first, and a refused top-up on
+        // a fully-spent account still credited `balance` (GL-57).
+        // `PostgresStore` moves both columns in one statement, where an
+        // overflow aborts it and nothing moves.
         // A manual deposit is a top-up: it survives a period boundary, which
         // is the documented default (GL-97). An allowance only ever arrives
         // through `roll_period`.
@@ -642,20 +867,23 @@ impl MemoryStore {
             .topup
             .checked_add(units)
             .ok_or(AllocateError::BalanceOverflow)?;
-        let deposited = record
-            .deposited
-            .checked_add(units)
+        let funding = record
+            .funding
+            .deposit(units)
             .ok_or(AllocateError::BalanceOverflow)?;
         let before = AdminState::Funding {
             topup: record.balance.topup,
-            deposited: record.deposited,
+            deposited: record.funding.deposited(),
         };
         record.balance.topup = topup;
-        record.deposited = deposited;
+        record.funding = funding;
         Ok(AdminReceipt::new(
             (),
             before,
-            AdminState::Funding { topup, deposited },
+            AdminState::Funding {
+                topup,
+                deposited: funding.deposited(),
+            },
         ))
     }
 
@@ -747,8 +975,9 @@ impl MemoryStore {
                 .expect("used sum overflow");
         }
         Some(Conservation {
-            deposited: record.deposited,
-            overage_recorded: record.overage_recorded,
+            deposited: record.funding.deposited(),
+            overage_recorded: record.funding.overage_recorded(),
+            restored: record.funding.restored(),
             balance: record.balance.total(),
             active_lease_grants: active_grants,
             settled_usage: record
@@ -1138,7 +1367,7 @@ impl LeaseAllocator for MemoryStore {
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<ReclaimBatch, StoreError> {
+    ) -> Result<ReclaimBatch, ReclaimError> {
         let mut inner = self.lock();
         // Walks the active index, oldest expiry first, and stops at the first
         // lease that is not yet due — so the cost is what is being reclaimed,
@@ -1173,7 +1402,8 @@ impl LeaseAllocator for MemoryStore {
                 forfeited,
             });
         }
-        let batch = ReclaimBatch::try_new(reclaimed, limit)?;
+        let batch =
+            ReclaimBatch::try_new(reclaimed, limit).map_err(ReclaimError::nothing_committed)?;
 
         for entry in batch.reclaimed() {
             assert!(
@@ -1474,96 +1704,11 @@ impl AdminStore for MemoryStore {
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<RolloverBatch, StoreError> {
-        let mut inner = self.lock();
-        // Choose *which* accounts this bounded batch rolls before rolling any,
-        // oldest period first, exactly as `DUE_PERIODS_SQL` does with
-        // `ORDER BY period_start_us LIMIT $3`.
-        //
-        // Iterating `accounts` directly and breaking at `limit` selected by
-        // hash order, so with more accounts due than one batch can take, two
-        // runs over identical state rolled different accounts — and a different
-        // set again from the backend this one is the reference for (GL-100). The
-        // drain loop means every due account is rolled eventually, so this was
-        // not a ledger defect; it was an unbounded-in-principle wait for any
-        // particular account, and a divergence no test could see.
-        //
-        // The account id breaks ties so the order is total. PostgreSQL leaves
-        // equal `period_start_us` rows in an arbitrary order; being stricter
-        // than the contract is safe, and being unpredictable is what this
-        // avoids.
-        //
-        // The boundary test and the crossing happen under one lock, which is
-        // what makes two passes racing a boundary produce one roll. The
-        // reference backend gets that from the mutex; PostgreSQL gets it from
-        // a row lock over the same comparison.
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "sorted below before the limit is applied, so the batch's membership is a function of the stored state"
-        )]
-        let mut due: Vec<(Timestamp, AccountId, Timestamp, CostUnits)> = inner
-            .accounts
-            .iter()
-            .filter_map(|(account_id, record)| {
-                let schedule = record.schedule?;
-                let boundary = schedule.period.start_of(now);
-                (boundary > record.period_start).then_some((
-                    record.period_start,
-                    *account_id,
-                    boundary,
-                    schedule.allowance,
-                ))
-            })
-            .collect();
-        due.sort_unstable_by_key(|&(period_start, account_id, ..)| (period_start, account_id));
-        due.truncate(limit.get());
-
-        // Planned, validated, then applied, as `ingest` and
-        // `reclaim_expired_batch` are: an account whose totals cannot absorb
-        // its allowance fails the batch before any account has moved.
-        // `PostgresStore` crosses the page in one statement, so it too moves
-        // every account or none.
-        let mut rolled = Vec::with_capacity(due.len());
-        let mut planned = Vec::with_capacity(due.len());
-        for (_, account_id, boundary, allowance) in due {
-            let record = inner
-                .accounts
-                .get(&account_id)
-                .expect("the due set was taken from this map under the same lock");
-            // One allowance, not one per missed boundary: an account left
-            // unrolled for two months is entitled to what it has now, not to a
-            // backlog.
-            let expired = record.balance.allowance;
-            let deposited = record
-                .deposited
-                .checked_add(allowance)
-                .ok_or_else(|| StoreError(format!("deposit overflow for account {account_id}")))?;
-            let total_expired = record
-                .expired
-                .checked_add(expired)
-                .ok_or_else(|| StoreError(format!("expiry overflow for account {account_id}")))?;
-            planned.push((account_id, boundary, deposited, total_expired));
-            rolled.push(RolledAccount {
-                account_id,
-                deposited: allowance,
-                expired,
-            });
-        }
-        let batch = RolloverBatch::try_new(rolled, limit)?;
-
-        for (rolled, (account_id, boundary, deposited, total_expired)) in
-            batch.rolled().iter().zip(planned)
-        {
-            let record = inner
-                .accounts
-                .get_mut(&account_id)
-                .expect("planned from this map under the same lock");
-            record.deposited = deposited;
-            record.expired = total_expired;
-            record.balance.allowance = rolled.deposited;
-            record.period_start = boundary;
-        }
-        Ok(batch)
+    ) -> Result<RolloverBatch, RolloverError> {
+        // One guard, and every write after the last fallible step, so a call
+        // that fails has committed nothing.
+        self.roll_page(now, limit)
+            .map_err(|source| RolloverError::nothing_committed(limit, source))
     }
 
     async fn set_account_status(
@@ -1704,8 +1849,9 @@ impl AdminStore for MemoryStore {
             schedule: record.schedule,
             period_start: record.period_start,
             conservation: Conservation {
-                deposited: record.deposited,
-                overage_recorded: record.overage_recorded,
+                deposited: record.funding.deposited(),
+                overage_recorded: record.funding.overage_recorded(),
+                restored: record.funding.restored(),
                 balance: record.balance.total(),
                 active_lease_grants: active_grants,
                 settled_usage: record
@@ -1717,6 +1863,7 @@ impl AdminStore for MemoryStore {
                 settlement_loss: record.settlement_loss,
                 expired: record.expired,
             },
+            overage_forgiven: record.overage_forgiven,
         }))
     }
 
@@ -1807,7 +1954,7 @@ impl UsageSink for MemoryStore {
         let mut accepted: Vec<UsageEvent> = Vec::new();
         let mut lease_used: HashMap<LeaseId, CostUnits> = HashMap::new();
         let mut usage_recorded: HashMap<AccountId, CostUnits> = HashMap::new();
-        let mut overage_recorded: HashMap<AccountId, CostUnits> = HashMap::new();
+        let mut funding: HashMap<AccountId, Funding> = HashMap::new();
         let mut settlement_loss: HashMap<AccountId, CostUnits> = HashMap::new();
         let mut planned: HashSet<tollgate_core::RequestId> = HashSet::new();
 
@@ -1841,31 +1988,34 @@ impl UsageSink for MemoryStore {
                 let recorded = *usage_recorded
                     .get(&event.account_id)
                     .unwrap_or(&record.usage_recorded);
-                let overage = *overage_recorded
-                    .get(&event.account_id)
-                    .unwrap_or(&record.overage_recorded);
+                let funded = *funding.get(&event.account_id).unwrap_or(&record.funding);
                 // Both terms must move or neither does, or the equation is
-                // left open (INVARIANTS.md GL-11). A total that cannot be
-                // represented is corruption of a monotonic column rather than
-                // a problem with this event, so it is surfaced as a store
-                // error and the whole batch fails — and because nothing has
-                // been applied yet, the batch fails whole.
-                let (Some(next_recorded), Some(next_overage)) = (
+                // left open (INVARIANTS.md GL-11). A counter or funding total
+                // that cannot be represented is a limit of the account's
+                // monotonic columns rather than a problem with this event, so
+                // it is surfaced as a store error and the whole batch fails —
+                // and because nothing has been applied yet, the batch fails
+                // whole.
+                let (Some(next_recorded), Some(next_funded)) = (
                     recorded.checked_add(event.units),
-                    overage.checked_add(event.units),
+                    funded.overage(event.units),
                 ) else {
                     // Refused, not unavailable: a monotonic column that cannot
                     // absorb these units will not absorb them on the next
                     // attempt either, so retrying this batch forever would
                     // wedge the writer behind an arithmetic fact (GL-61).
                     return Err(IngestError::Refused(StoreError(format!(
-                        "overage accounting overflow for account {:#034x}: recorded usage {} \
-                         and overage {} cannot absorb {}",
-                        event.account_id.0, recorded, overage, event.units
+                        "overage accounting overflow for account {:#034x}: recorded usage {}, \
+                         deposited {} and overage {} cannot absorb {}",
+                        event.account_id.0,
+                        recorded,
+                        funded.deposited(),
+                        funded.overage_recorded(),
+                        event.units
                     ))));
                 };
                 usage_recorded.insert(event.account_id, next_recorded);
-                overage_recorded.insert(event.account_id, next_overage);
+                funding.insert(event.account_id, next_funded);
                 planned.insert(event.request_id);
                 accepted.push(*event);
                 report.accepted += 1;
@@ -1974,12 +2124,12 @@ impl UsageSink for MemoryStore {
                 .expect("planned against an account that exists")
                 .usage_recorded = value;
         }
-        for (account_id, value) in overage_recorded {
+        for (account_id, value) in funding {
             inner
                 .accounts
                 .get_mut(&account_id)
                 .expect("planned against an account that exists")
-                .overage_recorded = value;
+                .funding = value;
         }
         for (account_id, value) in settlement_loss {
             inner
@@ -2239,6 +2389,9 @@ fn insert_key_locked(
     inner: &mut Inner,
     record: KeyRecord,
 ) -> Result<crate::AdminReceipt<()>, KeyError> {
+    crate::CredentialRecord::from(record.clone())
+        .validate()
+        .map_err(|_| KeyError::PrincipalMismatch)?;
     if !inner.accounts.contains_key(&record.account_id) {
         return Err(KeyError::UnknownAccount);
     }
@@ -2295,29 +2448,18 @@ impl crate::KeySource for MemoryStore {
         crate::validate_key_page_limit(limit)?;
         let inner = self.lock();
         let lower = after.map_or(Unbounded, Excluded);
-        let mut records: Vec<crate::CredentialRecord> = inner
+        let mut page = crate::KeyPageBuilder::new(after, limit);
+        for record in inner
             .unrevoked_keys
             .range((lower, Unbounded))
             .map(|id| &inner.keys[id].record)
             .filter(|record| record.not_after.is_none_or(|end| now < end))
-            .take(limit.get() + 1)
-            .cloned()
-            .map(Into::into)
-            .collect();
-        let next_after = if records.len() > limit.get() {
-            records.pop();
-            records.last().map(|key| key.key_id)
-        } else {
-            None
-        };
-        crate::KeyPage::try_new(
-            inner.credential_revision,
-            now,
-            after,
-            limit,
-            records,
-            next_after,
-        )
+        {
+            if !page.offer(record.key_id, Ok(record.clone().into())) {
+                break;
+            }
+        }
+        page.finish(inner.credential_revision, now, 0)
     }
 }
 
@@ -2406,6 +2548,207 @@ mod tests {
             capacity_class: CapacityClass::Assured,
         });
         store
+    }
+
+    /// Move `account`'s ledger as a compensating credit of `units` to its
+    /// top-up bucket would: no operation in this release does, and every read
+    /// has to be right on a ledger one has.
+    fn credit_ledger(store: &MemoryStore, units: u64) {
+        let mut inner = store.lock();
+        let record = inner.accounts.get_mut(&ACCOUNT).expect("the account");
+        record.funding = record
+            .funding
+            .restore(CostUnits(units))
+            .expect("the credit fits");
+        record.balance.topup = record
+            .balance
+            .topup
+            .checked_add(CostUnits(units))
+            .expect("the balance fits");
+    }
+
+    fn overage(request: u128, units: u64) -> UsageEvent {
+        UsageEvent::new(
+            tollgate_core::RequestId(request),
+            ACCOUNT,
+            UsageSource::Overage,
+            CostUnits(units),
+            t(1),
+            tollgate_core::PolicyRevision::UNSTATED,
+            None,
+        )
+    }
+
+    /// #98: restored units are funding on every path that derives one — the
+    /// reconciliation view, the operator read, the budget an instance is told
+    /// and the evidence a grant carries.
+    #[tokio::test]
+    async fn restored_units_are_funding_on_every_read() {
+        let store = store_with(100);
+        let lease = store
+            .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+            .await
+            .expect("funded")
+            .grant;
+        let event = UsageEvent::new(
+            tollgate_core::RequestId(1),
+            ACCOUNT,
+            UsageSource::Leased {
+                lease_id: lease.lease_id,
+                fencing_token: lease.fencing_token,
+            },
+            CostUnits(100),
+            t(1),
+            tollgate_core::PolicyRevision::UNSTATED,
+            None,
+        );
+        store.ingest(&[event], t(1)).await.expect("accepted");
+        store
+            .release(lease.lease_id, lease.fencing_token, CostUnits::ZERO, t(2))
+            .await
+            .expect("released");
+        assert!(matches!(
+            store.acquire(ACCOUNT, CostUnits(1), TTL, t(3)).await,
+            Err(AllocateError::BalanceExhausted(_))
+        ));
+
+        credit_ledger(&store, 30);
+
+        let ledger = store.conservation(ACCOUNT).expect("the account");
+        assert_eq!(ledger.restored, CostUnits(30));
+        assert_eq!(ledger.settled_usage, CostUnits(100));
+        assert!(ledger.holds(), "{ledger:?}");
+        let view = AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .expect("readable")
+            .expect("the account");
+        assert_eq!(view.conservation, ledger);
+        assert_eq!(view.overage_forgiven, CostUnits::ZERO);
+        let budget = store.lock().accounts[&ACCOUNT].budget_view();
+        assert_eq!(budget.balance, CostUnits(30));
+        assert_eq!(budget.consumed, Some(CostUnits(100)));
+        let allocation = store
+            .acquire(ACCOUNT, CostUnits(10), TTL, t(4))
+            .await
+            .expect("the restored units fund a grant");
+        assert_eq!(
+            allocation.funding.expect("evidence").remaining,
+            CostUnits(30)
+        );
+    }
+
+    /// The operator read reports forgiven overage as the ledger holds it, and
+    /// forgiveness takes no part in the funding equation.
+    #[tokio::test]
+    async fn forgiven_overage_is_reported_outside_the_funding_equation() {
+        let store = store_with(100);
+        store
+            .ingest(&[overage(1, 40)], t(1))
+            .await
+            .expect("accepted");
+        let before = store.conservation(ACCOUNT).expect("the account");
+        store
+            .lock()
+            .accounts
+            .get_mut(&ACCOUNT)
+            .expect("the account")
+            .overage_forgiven = CostUnits(15);
+
+        let view = AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .expect("readable")
+            .expect("the account");
+        assert_eq!(view.overage_forgiven, CostUnits(15));
+        assert_eq!(view.conservation, before);
+        assert!(view.conservation.holds());
+    }
+
+    /// #98 and #110: the restored term counts toward the funding ceiling, so
+    /// every writer of the other two refuses what would not fit beside it.
+    #[tokio::test]
+    async fn restored_units_count_toward_the_funding_ceiling() {
+        let store = store_with(u64::MAX - 100);
+        credit_ledger(&store, 90);
+        AdminStore::set_budget_schedule(
+            &*store,
+            ACCOUNT,
+            Some(BudgetSchedule::monthly(CostUnits(11))),
+        )
+        .await
+        .expect("scheduled");
+        let before = store.conservation(ACCOUNT).expect("the account");
+
+        assert_eq!(
+            store.deposit(ACCOUNT, CostUnits(11)),
+            Err(AllocateError::BalanceOverflow)
+        );
+        assert!(matches!(
+            store.ingest(&[overage(1, 11)], t(1)).await,
+            Err(IngestError::Refused(_))
+        ));
+        let batch = store
+            .roll_due_periods(t(40 * 86_400), NonZeroUsize::new(8).unwrap())
+            .await
+            .expect("the account alone is refused");
+        assert!(batch.is_empty());
+        assert_eq!(batch.refused(), [ACCOUNT]);
+        assert_eq!(store.conservation(ACCOUNT).expect("the account"), before);
+
+        // What fits beside the restored units is still accepted, to the unit.
+        store.deposit(ACCOUNT, CostUnits(10)).expect("fits exactly");
+        assert!(store.conservation(ACCOUNT).expect("the account").holds());
+        assert_eq!(
+            store.deposit(ACCOUNT, CostUnits(1)),
+            Err(AllocateError::BalanceOverflow)
+        );
+    }
+
+    /// GH-113: a failed call reports exactly the crossings it committed, which
+    /// here is none: the pass writes only after its last fallible step. No
+    /// operation can produce a ledger whose page fails, so this corrupts one.
+    #[tokio::test]
+    async fn a_failed_pass_reports_exactly_the_crossings_it_committed() {
+        const SECOND: AccountId = AccountId(2);
+        let store = store_with(0);
+        store.create_account(AccountConfig {
+            account_id: SECOND,
+            initial_balance: CostUnits::ZERO,
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        });
+        for account in [ACCOUNT, SECOND] {
+            AdminStore::set_budget_schedule(
+                &*store,
+                account,
+                Some(BudgetSchedule::monthly(CostUnits(500))),
+            )
+            .await
+            .expect("scheduled");
+        }
+        let limit = NonZeroUsize::new(8).unwrap();
+        let january = t(40 * 86_400);
+        store
+            .roll_due_periods(january, limit)
+            .await
+            .expect("funded");
+        let expired = |units| {
+            let mut inner = store.lock();
+            let record = inner.accounts.get_mut(&SECOND).expect("the account");
+            std::mem::replace(&mut record.expired, units)
+        };
+        let sound = expired(CostUnits(u64::MAX));
+
+        let next = t(70 * 86_400);
+        let error = store
+            .roll_due_periods(next, limit)
+            .await
+            .expect_err("expiring the second allowance overflows");
+
+        assert!(error.committed.is_empty());
+        // Both accounts are still due.
+        expired(sound);
+        let batch = store.roll_due_periods(next, limit).await.expect("sound");
+        assert_eq!(batch.len(), 2);
     }
 
     /// Build a store holding `settled` long-settled leases plus one that is

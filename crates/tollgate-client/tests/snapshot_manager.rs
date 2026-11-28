@@ -9,7 +9,7 @@
 )]
 
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
@@ -21,8 +21,8 @@ use tollgate_client::{
 };
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, CapacityClass, CostTable, CostUnits, DenyReason,
-    DiscardedUsage, FencingToken, Generation, LeaseGrant, LeaseId, LocalLease, LocalSharding,
-    OpIndex, PermissionBits, Principal, PublishableSnapshot, ResolvedLimits,
+    DiscardedUsage, EnforcementMode, FencingToken, Generation, LeaseGrant, LeaseId, LocalLease,
+    LocalSharding, OpIndex, PermissionBits, Principal, PublishableSnapshot, ResolvedLimits,
 };
 #[path = "../../tollgate-store/tests/support/delegating.rs"]
 mod delegating;
@@ -460,23 +460,22 @@ async fn a_status_change_reaches_every_instance_through_refresh() {
     }
 }
 
-/// The bound on a status change one principal's pull cannot read — a stored row
-/// that changed but does not decode (`StatusChange::unreadable`). The instance
+/// The bound on a status change while one principal's pull fails: the instance
 /// keeps admitting it on the snapshot it holds, reported as a refresh failure,
-/// until that snapshot's `valid_until`; its readable sibling converges at the
-/// next refresh, and so does it once the row reads again (INVARIANTS.md GL-22).
+/// until that snapshot's `valid_until`; its sibling converges at the next
+/// refresh, and so does it once the source answers (INVARIANTS.md GL-22).
 #[tokio::test(start_paused = true)]
-async fn an_unreadable_principal_keeps_its_snapshot_until_expiry_or_repair() {
+async fn a_failed_pull_keeps_the_held_snapshot_until_it_expires() {
     let store = two_account_store();
-    let unreadable = Arc::new(AtomicBool::new(false));
+    let failing = Arc::new(AtomicBool::new(false));
     let source = {
-        let unreadable = Arc::clone(&unreadable);
+        let failing = Arc::clone(&failing);
         pull_only(Arc::new(
             DelegatingStore::wrapping(Arc::clone(&store)).on_snapshot(move |inner, principal| {
-                let fails = principal == PRINCIPAL && unreadable.load(Ordering::Acquire);
+                let fails = principal == PRINCIPAL && failing.load(Ordering::Acquire);
                 async move {
                     if fails {
-                        return Err(StoreError("invalid stored snapshot".into()));
+                        return Err(StoreError("source unreachable".into()));
                     }
                     SnapshotSource::snapshot(&*inner, principal).await
                 }
@@ -499,7 +498,7 @@ async fn an_unreadable_principal_keeps_its_snapshot_until_expiry_or_repair() {
             .map(drop)
     };
 
-    unreadable.store(true, Ordering::Release);
+    failing.store(true, Ordering::Release);
     AdminStore::set_account_status(&*store, ACCOUNT, AccountStatus::Suspended)
         .await
         .unwrap();
@@ -515,11 +514,269 @@ async fn an_unreadable_principal_keeps_its_snapshot_until_expiry_or_repair() {
         Err(DenyReason::SnapshotExpired),
         "and never past its validity"
     );
-    assert!(fixture.manager.counters().snapshot().refresh_failures > 0);
+    let stats = fixture.manager.counters().snapshot();
+    assert!(stats.refresh_failures > 0);
+    assert_eq!(stats.unreadable_snapshots, 0);
 
-    unreadable.store(false, Ordering::Release);
+    failing.store(false, Ordering::Release);
     settle().await;
     assert_eq!(admit_at(PRINCIPAL, t(1)), Err(DenyReason::AccountSuspended));
+    fixture.manager.shutdown().await;
+}
+
+/// A source over `store` that, while `unreadable` is set, answers [`PRINCIPAL`]
+/// as a stored backend answers a row it cannot decode: unreadable, at the
+/// generation the row carries. It sends no pushes.
+fn damaged_source(
+    store: &Arc<MemoryStore>,
+    unreadable: &Arc<AtomicBool>,
+) -> Arc<PullOnly<DelegatingStore<MemoryStore>>> {
+    let unreadable = Arc::clone(unreadable);
+    pull_only(Arc::new(
+        DelegatingStore::wrapping(Arc::clone(store)).on_snapshot(move |inner, principal| {
+            let damaged = principal == PRINCIPAL && unreadable.load(Ordering::Acquire);
+            async move {
+                let stored = SnapshotSource::snapshot(&*inner, principal).await?;
+                Ok(match stored {
+                    SnapshotResolution::Present(snapshot) if damaged => {
+                        SnapshotResolution::Unreadable {
+                            generation: snapshot.generation,
+                        }
+                    }
+                    other => other,
+                })
+            }
+        }),
+    ))
+}
+
+/// A status change that restamps a row no instance can read still reaches every
+/// instance: each withdraws that principal at its next refresh, an elastic one
+/// included, while its sibling converges and another account is untouched. A
+/// valid publication above the row's generation restores service when the
+/// withdrawal's `unknown_ttl` elapses (INVARIANTS.md GL-22).
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_principal_is_withdrawn_from_every_instance_until_repaired() {
+    let store = two_account_store();
+    // Elastic, the one mode that admits past a funding refusal: a withdrawal is
+    // not one.
+    let mut elastic = AccountSnapshot::clone(&snapshot(2, PermissionBits::bit(0)));
+    elastic.enforcement_mode = EnforcementMode::Elastic {
+        overage_cap: CostUnits(1_000_000),
+    };
+    store
+        .publish_snapshot(PRINCIPAL, publishable(Arc::new(elastic)))
+        .expect("snapshot fixture matches its account and credential");
+    let unreadable = Arc::new(AtomicBool::new(false));
+    let clock = Arc::new(ManualClock::new(t(0)));
+    let instances = [(), ()].map(|()| {
+        let fixture = spawn_clocked(
+            damaged_source(&store, &unreadable),
+            &clock,
+            SnapshotManagerConfig {
+                principals: TrackedPrincipals::Fixed(vec![
+                    PRINCIPAL,
+                    LATER_PRINCIPAL,
+                    OTHER_PRINCIPAL,
+                ]),
+                ..discovering_config(20)
+            },
+        );
+        stock_slot(&fixture);
+        stock(&fixture, OTHER_ACCOUNT, LeaseId(2));
+        fixture
+    });
+    settle().await;
+    for instance in &instances {
+        assert_eq!(admit(instance), Ok(()));
+    }
+
+    unreadable.store(true, Ordering::Release);
+    AdminStore::set_account_status(&*store, ACCOUNT, AccountStatus::Suspended)
+        .await
+        .unwrap();
+    settle().await;
+    for instance in &instances {
+        assert_eq!(admit(instance), Err(DenyReason::UnknownPrincipal));
+        assert_eq!(
+            admit_as(instance, LATER_PRINCIPAL),
+            Err(DenyReason::AccountSuspended)
+        );
+        assert_eq!(admit_as(instance, OTHER_PRINCIPAL), Ok(()));
+        assert!(
+            *instance.manager.ready().borrow(),
+            "one unreadable row withdraws its principal, not the instance"
+        );
+        let stats = instance.manager.counters().snapshot();
+        assert!(stats.unreadable_snapshots > 0);
+        assert_eq!((stats.refresh_failures, stats.refused_updates), (0, 0));
+    }
+
+    // Repair: the suspension replaced the row at generation 3, so 4 clears it.
+    let mut repaired = AccountSnapshot::clone(&snapshot(4, PermissionBits::bit(0)));
+    repaired.status = AccountStatus::Suspended;
+    store
+        .publish_snapshot(PRINCIPAL, publishable(Arc::new(repaired)))
+        .expect("the repair carries the ledger's status");
+    unreadable.store(false, Ordering::Release);
+    settle().await;
+    for instance in &instances {
+        assert_eq!(
+            admit(instance),
+            Err(DenyReason::UnknownPrincipal),
+            "the sweep skips a withdrawn principal until its TTL"
+        );
+    }
+    clock.set(t(30));
+    settle().await;
+    for instance in &instances {
+        assert_eq!(admit(instance), Err(DenyReason::AccountSuspended));
+    }
+    AdminStore::set_account_status(&*store, ACCOUNT, AccountStatus::Active)
+        .await
+        .unwrap();
+    settle().await;
+    for instance in instances {
+        assert_eq!(admit(&instance), Ok(()));
+        instance.manager.shutdown().await;
+    }
+}
+
+fn present(generation: u64) -> SnapshotResolution {
+    SnapshotResolution::Present(publishable(snapshot(generation, PermissionBits::bit(0))))
+}
+
+fn unreadable(generation: u64) -> SnapshotResolution {
+    SnapshotResolution::Unreadable {
+        generation: Generation(generation),
+    }
+}
+
+/// A pushed unreadable answer withdraws at once and is ordered by its
+/// generation: older snapshots stay refused, the same generation is accepted
+/// once it reads, an older answer withdraws nothing, and a tombstone is never
+/// weakened by one (INVARIANTS.md GL-15, GL-22).
+#[tokio::test(start_paused = true)]
+async fn a_pushed_unreadable_answer_orders_snapshots_without_being_dead() {
+    let (source, pulls) = DrivenPushSource::new(present(5));
+    let clock = Arc::new(ManualClock::new(t(0)));
+    let fixture = spawn_clocked(pulls, &clock, push_only_config());
+    stock_slot(&fixture);
+    settle().await;
+    assert_eq!(admit(&fixture), Ok(()));
+    let refused = || fixture.manager.counters().snapshot().refused_updates;
+    let push = async |resolution| {
+        source.send(PRINCIPAL, resolution);
+        settle().await;
+    };
+
+    push(unreadable(4)).await;
+    assert_eq!(admit(&fixture), Ok(()), "an older answer withdraws nothing");
+    assert_eq!(refused(), 1);
+
+    push(unreadable(6)).await;
+    assert_eq!(admit(&fixture), Err(DenyReason::UnknownPrincipal));
+    push(present(5)).await;
+    assert_eq!(admit(&fixture), Err(DenyReason::UnknownPrincipal));
+    assert_eq!(refused(), 2, "the pre-change snapshot stays dead");
+
+    // The same generation, once this reader can decode it.
+    push(present(6)).await;
+    assert_eq!(admit(&fixture), Ok(()));
+    push(unreadable(6)).await;
+    assert_eq!(
+        admit(&fixture),
+        Err(DenyReason::UnknownPrincipal),
+        "the generation being served withdraws too"
+    );
+
+    push(SnapshotResolution::Revoked {
+        generation: Generation(7),
+    })
+    .await;
+    push(unreadable(7)).await;
+    assert_eq!(refused(), 3);
+    push(present(7)).await;
+    assert_eq!(
+        refused(),
+        4,
+        "the tombstone still refuses its own generation"
+    );
+    assert_eq!(admit(&fixture), Err(DenyReason::UnknownPrincipal));
+    assert_eq!(
+        fixture.manager.counters().snapshot().unreadable_snapshots,
+        4
+    );
+    fixture.manager.shutdown().await;
+}
+
+/// A pushed withdrawal is rechecked on `unknown_ttl`, not the tombstone's.
+#[tokio::test(start_paused = true)]
+async fn a_pushed_withdrawal_is_rechecked_after_the_unknown_ttl() {
+    let (source, pulls) = DrivenPushSource::new(present(1));
+    let clock = Arc::new(ManualClock::new(t(0)));
+    let fixture = spawn_clocked(pulls, &clock, push_only_config());
+    stock_slot(&fixture);
+    settle().await;
+    source.set_pull(present(2));
+    source.send(PRINCIPAL, unreadable(2));
+    settle().await;
+    clock.set(t(29));
+    // Any push wakes the loop; this one changes nothing.
+    source.send(PRINCIPAL, unreadable(1));
+    settle().await;
+    assert_eq!(admit(&fixture), Err(DenyReason::UnknownPrincipal));
+    clock.set(t(30));
+    source.send(PRINCIPAL, unreadable(1));
+    settle().await;
+    assert_eq!(admit(&fixture), Ok(()));
+    fixture.manager.shutdown().await;
+}
+
+/// A pulled unreadable answer older than the snapshot held, as a lagging
+/// replica gives, withdraws nothing.
+#[tokio::test(start_paused = true)]
+async fn an_older_pulled_unreadable_answer_withdraws_nothing() {
+    let (source, pulls) = DrivenPushSource::new(present(5));
+    let fixture = spawn_with(pulls, discovering_config(20));
+    stock_slot(&fixture);
+    settle().await;
+    source.set_pull(unreadable(4));
+    settle().await;
+    assert_eq!(admit(&fixture), Ok(()));
+    let stats = fixture.manager.counters().snapshot();
+    assert!(stats.unreadable_snapshots > 0);
+    assert!(stats.refused_updates > 0);
+    fixture.manager.shutdown().await;
+}
+
+/// One row unreadable from the start does not hold the instance in its initial
+/// load: readiness arrives and the other principals keep converging.
+#[tokio::test(start_paused = true)]
+async fn a_row_unreadable_from_the_start_does_not_hold_the_initial_load() {
+    let store = two_account_store();
+    let damaged = Arc::new(AtomicBool::new(true));
+    let fixture = spawn_with(
+        damaged_source(&store, &damaged),
+        SnapshotManagerConfig {
+            principals: TrackedPrincipals::Fixed(vec![PRINCIPAL, LATER_PRINCIPAL]),
+            ..discovering_config(20)
+        },
+    );
+    stock_slot(&fixture);
+    settle().await;
+    assert!(*fixture.manager.ready().borrow());
+    assert_eq!(admit(&fixture), Err(DenyReason::UnknownPrincipal));
+    assert_eq!(admit_as(&fixture, LATER_PRINCIPAL), Ok(()));
+
+    AdminStore::set_account_status(&*store, ACCOUNT, AccountStatus::Suspended)
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        admit_as(&fixture, LATER_PRINCIPAL),
+        Err(DenyReason::AccountSuspended)
+    );
     fixture.manager.shutdown().await;
 }
 
@@ -1751,17 +2008,19 @@ async fn an_abandoned_fetch_is_throttled_like_a_refusal() {
 }
 
 fn spawn_with(source: Arc<dyn SnapshotSource>, config: SnapshotManagerConfig) -> Fixture {
+    spawn_clocked(source, &Arc::new(ManualClock::new(t(0))), config)
+}
+
+fn spawn_clocked(
+    source: Arc<dyn SnapshotSource>,
+    clock: &Arc<ManualClock>,
+    config: SnapshotManagerConfig,
+) -> Fixture {
     let map = Arc::new(ArcSwapSnapshotMap::new());
     let engine = AdmissionEngine::new(Arc::clone(&map));
     let slots = SlotRegistry::new();
-    let manager = SnapshotManager::spawn(
-        source,
-        map,
-        Arc::clone(&slots),
-        Arc::new(ManualClock::new(t(0))),
-        config,
-    )
-    .unwrap();
+    let manager =
+        SnapshotManager::spawn(source, map, Arc::clone(&slots), clock.clone(), config).unwrap();
     Fixture {
         engine,
         slots,
@@ -2506,7 +2765,8 @@ async fn same_generation_refresh_repairs_a_visible_cache_eviction() {
     }
 }
 
-/// Records the size of every reservation a refresh pass makes.
+/// Records the size of every reservation a refresh pass makes, and refuses as
+/// many as a test asks.
 ///
 /// Still hand-written after GL-83: `SnapshotMap` belongs to `tollgate-admission`,
 /// so a delegating double for it is a second shared module in a second crate
@@ -2518,6 +2778,8 @@ async fn same_generation_refresh_repairs_a_visible_cache_eviction() {
 struct ReservationSizes {
     inner: ArcSwapSnapshotMap,
     sizes: Mutex<Vec<usize>>,
+    /// Reservations still to refuse.
+    refusals: AtomicUsize,
 }
 
 impl ReservationSizes {
@@ -2529,6 +2791,7 @@ impl ReservationSizes {
                 NonZeroUsize::new(capacity).unwrap(),
             ),
             sizes: Mutex::new(Vec::new()),
+            refusals: AtomicUsize::new(0),
         })
     }
 
@@ -2549,6 +2812,15 @@ impl SnapshotMap for ReservationSizes {
             .lock()
             .expect("reservation sizes poisoned")
             .push(principals.len());
+        if self
+            .refusals
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(tollgate_admission::PublicationError::IdentityExhausted);
+        }
         self.inner.prepare_refreshes(principals)
     }
     fn apply_refreshed_many_at(
@@ -2635,6 +2907,60 @@ async fn a_refresh_pass_reserves_at_the_retention_budget_not_per_principal() {
     manager.shutdown().await;
 }
 
+/// A principal whose reservation the map refused is retried on its own
+/// schedule, long before the next refresh.
+#[tokio::test(start_paused = true)]
+async fn a_refused_reservation_is_retried_on_the_backoff() {
+    let (source, pulls) = MutableNoPushSource::new();
+    source.set(MutableMode::Present(snapshot(1, PermissionBits::bit(0))));
+    let map = ReservationSizes::new(1);
+    map.refusals.store(1, Ordering::Release);
+    let manager = SnapshotManager::spawn(
+        pulls,
+        map.clone(),
+        SlotRegistry::new(),
+        Arc::new(ManualClock::new(t(0))),
+        push_only_config(),
+    )
+    .unwrap();
+    settle().await;
+    assert!(matches!(map.get(&PRINCIPAL), Some(MapEntry::Present(_))));
+    assert_eq!(manager.counters().snapshot().publication_failures, 1);
+    manager.shutdown().await;
+}
+
+/// An answer the map refuses to publish, because another reservation reclaimed
+/// the history it was read for, is read again on its own schedule, long before the next refresh.
+#[tokio::test(start_paused = true)]
+async fn a_refused_publication_is_retried_on_the_backoff() {
+    let scripted = Scripted::new([Step::Gated(present(1)), Step::Answer(present(1))]);
+    let map = Arc::new(ArcSwapSnapshotMap::with_capacities(
+        LocalSharding::SINGLE,
+        1,
+        NonZeroUsize::MIN,
+    ));
+    let manager = SnapshotManager::spawn(
+        scripted.source.clone(),
+        map.clone(),
+        SlotRegistry::new(),
+        Arc::new(ManualClock::new(t(0))),
+        push_only_config(),
+    )
+    .unwrap();
+    settle().await;
+    assert_eq!(scripted.calls(), 1, "the first read is in flight");
+
+    // With room for one history, another reservation reclaims this read's.
+    map.prepare_refreshes(&[LATER_PRINCIPAL])
+        .expect("one principal fits");
+    scripted.release.notify_one();
+    settle().await;
+    assert_eq!(manager.counters().snapshot().publication_failures, 1);
+    assert_eq!(scripted.calls(), 2);
+    assert!(matches!(map.get(&PRINCIPAL), Some(MapEntry::Present(_))));
+    manager.shutdown().await;
+}
+
 /// A push *names* a principal this instance has never resolved; it does not
 /// carry authority for one. Discovery therefore fetches, and the source's
 /// answer is what lands -- so a push that has been superseded, replayed, or
@@ -2665,4 +2991,737 @@ async fn a_push_for_an_unresolved_principal_is_discovery_not_authority() {
         Err(DenyReason::UnknownPrincipal),
         "the authoritative read decides a newly discovered principal, not the push that named it"
     );
+}
+
+const ANSWERS: u8 = 0;
+const FAILS: u8 = 1;
+const HANGS: u8 = 2;
+
+/// What the source does when asked for [`PRINCIPAL`], and how often it was.
+#[derive(Default)]
+struct Fault {
+    mode: AtomicU8,
+    calls: AtomicUsize,
+}
+
+impl Fault {
+    fn new(mode: u8) -> Arc<Self> {
+        let fault = Arc::new(Self::default());
+        fault.set(mode);
+        fault
+    }
+
+    fn set(&self, mode: u8) {
+        self.mode.store(mode, Ordering::Release);
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+
+/// `store`, except that [`PRINCIPAL`] is answered as `fault` says. Every other
+/// principal, and the push stream, are the store's own.
+fn faulty(store: &Arc<MemoryStore>, fault: &Arc<Fault>) -> DelegatingStore<MemoryStore> {
+    let fault = Arc::clone(fault);
+    DelegatingStore::wrapping(Arc::clone(store)).on_snapshot(move |inner, principal| {
+        let mode = if principal == PRINCIPAL {
+            fault.calls.fetch_add(1, Ordering::AcqRel);
+            fault.mode.load(Ordering::Acquire)
+        } else {
+            ANSWERS
+        };
+        async move {
+            match mode {
+                FAILS => Err(StoreError("one principal is unavailable".into())),
+                HANGS => std::future::pending().await,
+                _ => SnapshotSource::snapshot(&*inner, principal).await,
+            }
+        }
+    })
+}
+
+fn three_principals() -> TrackedPrincipals {
+    TrackedPrincipals::Fixed(vec![PRINCIPAL, LATER_PRINCIPAL, OTHER_PRINCIPAL])
+}
+
+/// Longer than the five-second `fetch_timeout` these fixtures configure.
+async fn past_a_fetch_timeout() {
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+}
+
+/// One principal the source cannot answer for, from the first pass on, holds
+/// nothing back from the others: every instance still delivers them a
+/// suspension, a reactivation and a revocation by refresh alone, within one
+/// interval, and the failing principal arrives once the source answers
+/// (INVARIANTS.md GL-10).
+#[tokio::test(start_paused = true)]
+async fn one_unanswered_principal_does_not_hold_back_the_others() {
+    for mode in [FAILS, HANGS] {
+        let store = two_account_store();
+        let fault = Fault::new(mode);
+        let clock = Arc::new(ManualClock::new(t(0)));
+        let instances = [(), ()].map(|()| {
+            let fixture = spawn_clocked(
+                pull_only(Arc::new(faulty(&store, &fault))),
+                &clock,
+                SnapshotManagerConfig {
+                    principals: three_principals(),
+                    ..discovering_config(20)
+                },
+            );
+            stock_slot(&fixture);
+            stock(&fixture, OTHER_ACCOUNT, LeaseId(2));
+            fixture
+        });
+        past_a_fetch_timeout().await;
+        for instance in &instances {
+            assert!(!*instance.manager.ready().borrow(), "fixed: one is missing");
+            assert_eq!(instance.manager.counters().snapshot().unresolved, 1);
+            assert_eq!(admit(instance), Err(DenyReason::UnknownPrincipal));
+            assert_eq!(admit_as(instance, LATER_PRINCIPAL), Ok(()));
+            assert_eq!(admit_as(instance, OTHER_PRINCIPAL), Ok(()));
+        }
+
+        for (status, expected) in [
+            (AccountStatus::Suspended, Err(DenyReason::AccountSuspended)),
+            (AccountStatus::Active, Ok(())),
+            (AccountStatus::Suspended, Err(DenyReason::AccountSuspended)),
+        ] {
+            AdminStore::set_account_status(&*store, ACCOUNT, status)
+                .await
+                .unwrap();
+            settle().await;
+            for instance in &instances {
+                assert_eq!(
+                    admit_as(instance, LATER_PRINCIPAL),
+                    expected,
+                    "mode {mode}, {status:?}"
+                );
+                assert_eq!(admit_as(instance, OTHER_PRINCIPAL), Ok(()));
+            }
+        }
+        store.remove_snapshot(OTHER_PRINCIPAL);
+        settle().await;
+        for instance in &instances {
+            assert_eq!(
+                admit_as(instance, OTHER_PRINCIPAL),
+                Err(DenyReason::UnknownPrincipal)
+            );
+            let stats = instance.manager.counters().snapshot();
+            if mode == HANGS {
+                assert!(stats.refresh_timeouts > 0);
+            } else {
+                assert!(stats.refresh_failures > 0);
+            }
+        }
+
+        fault.set(ANSWERS);
+        past_a_fetch_timeout().await;
+        for instance in instances {
+            assert_eq!(admit(&instance), Err(DenyReason::AccountSuspended));
+            assert!(*instance.manager.ready().borrow());
+            instance.manager.shutdown().await;
+        }
+    }
+}
+
+/// The same holds for the push stream: with every scheduled pull beyond the
+/// test, a publication and a revocation arrive while one principal is still
+/// unanswered.
+#[tokio::test(start_paused = true)]
+async fn pushes_are_applied_while_a_principal_is_unanswered() {
+    for mode in [FAILS, HANGS] {
+        let store = two_account_store();
+        let fixture = spawn_with(
+            Arc::new(faulty(&store, &Fault::new(mode))),
+            SnapshotManagerConfig {
+                principals: three_principals(),
+                ..push_only_config()
+            },
+        );
+        stock_slot(&fixture);
+        stock(&fixture, OTHER_ACCOUNT, LeaseId(2));
+        past_a_fetch_timeout().await;
+        assert_eq!(admit_as(&fixture, LATER_PRINCIPAL), Ok(()));
+
+        store
+            .publish_snapshot(
+                LATER_PRINCIPAL,
+                publishable(snapshot(2, PermissionBits::NONE)),
+            )
+            .expect("snapshot fixture matches its account and credential");
+        store.remove_snapshot(OTHER_PRINCIPAL);
+        settle().await;
+        assert_eq!(
+            admit_as(&fixture, LATER_PRINCIPAL),
+            Err(DenyReason::MissingPermission),
+            "mode {mode}"
+        );
+        assert_eq!(
+            admit_as(&fixture, OTHER_PRINCIPAL),
+            Err(DenyReason::UnknownPrincipal)
+        );
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// Discovery starts as soon as the first pass ends, whatever it left
+/// unanswered.
+#[tokio::test(start_paused = true)]
+async fn discovery_proceeds_while_a_principal_is_unanswered() {
+    let store = base_store();
+    store
+        .publish_snapshot(PRINCIPAL, publishable(snapshot(1, PermissionBits::bit(0))))
+        .expect("snapshot fixture matches its account and credential");
+    let fixture = spawn_with(
+        pull_only(Arc::new(faulty(&store, &Fault::new(HANGS)))),
+        discovering_config(20),
+    );
+    stock_slot(&fixture);
+    past_a_fetch_timeout().await;
+    store
+        .publish_snapshot(
+            LATER_PRINCIPAL,
+            publishable(snapshot(1, PermissionBits::bit(0))),
+        )
+        .expect("snapshot fixture matches its account and credential");
+    settle().await;
+    assert_eq!(admit_as(&fixture, LATER_PRINCIPAL), Ok(()));
+    assert!(*fixture.manager.ready().borrow(), "all: someone is served");
+    fixture.manager.shutdown().await;
+}
+
+/// A principal that stops answering after it was served holds up one sweep, by
+/// at most `fetch_timeout`. After that it is retried beside the refresh, keeps
+/// what it holds, and converges once the source answers.
+#[tokio::test(start_paused = true)]
+async fn a_held_principal_that_stops_answering_leaves_the_sweep() {
+    let store = two_account_store();
+    let fault = Fault::new(ANSWERS);
+    let fixture = spawn_with(
+        pull_only(Arc::new(faulty(&store, &fault))),
+        SnapshotManagerConfig {
+            principals: three_principals(),
+            ..discovering_config(20)
+        },
+    );
+    stock_slot(&fixture);
+    settle().await;
+
+    fault.set(HANGS);
+    past_a_fetch_timeout().await;
+    for (status, expected) in [
+        (AccountStatus::Suspended, Err(DenyReason::AccountSuspended)),
+        (AccountStatus::Active, Ok(())),
+        (AccountStatus::Suspended, Err(DenyReason::AccountSuspended)),
+    ] {
+        AdminStore::set_account_status(&*store, ACCOUNT, status)
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(admit_as(&fixture, LATER_PRINCIPAL), expected, "{status:?}");
+        assert_eq!(admit(&fixture), Ok(()), "still the held snapshot");
+    }
+
+    fault.set(ANSWERS);
+    past_a_fetch_timeout().await;
+    assert_eq!(admit(&fixture), Err(DenyReason::AccountSuspended));
+    // And the sweep covers it again.
+    AdminStore::set_account_status(&*store, ACCOUNT, AccountStatus::Active)
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(admit(&fixture), Ok(()));
+    fixture.manager.shutdown().await;
+}
+
+/// A held principal is retried at the cadence it was refreshed at; one with
+/// nothing is retried after the backoff.
+#[tokio::test(start_paused = true)]
+async fn retries_are_paced_by_whether_a_snapshot_is_held() {
+    for (initial, expected) in [(ANSWERS, 4..=7), (FAILS, 90..=101)] {
+        let store = two_account_store();
+        let fault = Fault::new(initial);
+        let fixture = spawn_with(
+            pull_only(Arc::new(faulty(&store, &fault))),
+            SnapshotManagerConfig {
+                retry_backoff: std::time::Duration::from_millis(100),
+                ..discovering_config(1_700)
+            },
+        );
+        settle().await;
+        fault.set(FAILS);
+        let before = fault.calls();
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        let calls = fault.calls() - before;
+        assert!(expected.contains(&calls), "{initial}: {calls} calls");
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// A push naming a principal that is waiting out its backoff brings its retry
+/// forward.
+#[tokio::test(start_paused = true)]
+async fn a_push_brings_an_unanswered_principals_retry_forward() {
+    let store = two_account_store();
+    let fault = Fault::new(FAILS);
+    let fixture = spawn_with(
+        Arc::new(faulty(&store, &fault)),
+        SnapshotManagerConfig {
+            retry_backoff: std::time::Duration::from_secs(600),
+            ..push_only_config()
+        },
+    );
+    stock_slot(&fixture);
+    settle().await;
+    fault.set(ANSWERS);
+    settle().await;
+    assert_eq!(fault.calls(), 1, "nothing is due yet");
+
+    store
+        .publish_snapshot(PRINCIPAL, publishable(snapshot(2, PermissionBits::bit(0))))
+        .expect("snapshot fixture matches its account and credential");
+    settle().await;
+    assert_eq!(admit(&fixture), Ok(()));
+    assert_eq!(fault.calls(), 2);
+    fixture.manager.shutdown().await;
+}
+
+/// A lagged push stream may have dropped the push that would have brought a
+/// retry forward, so lag recovery retries at once.
+#[tokio::test(start_paused = true)]
+async fn lag_recovery_retries_an_unanswered_principal_at_once() {
+    let store = two_account_store();
+    let fault = Fault::new(FAILS);
+    let (pushes, _) = tokio::sync::broadcast::channel(8);
+    let subscribers = pushes.clone();
+    let fixture = spawn_with(
+        Arc::new(faulty(&store, &fault).on_subscribe(move |_| subscribers.subscribe())),
+        SnapshotManagerConfig {
+            retry_backoff: std::time::Duration::from_secs(600),
+            ..push_only_config()
+        },
+    );
+    stock_slot(&fixture);
+    settle().await;
+    fault.set(ANSWERS);
+    // Sent without yielding, so the eight-slot channel overflows.
+    for _ in 0..9 {
+        pushes
+            .send(SnapshotPush {
+                principal: LATER_PRINCIPAL,
+                resolution: SnapshotResolution::Unknown,
+            })
+            .expect("the manager is subscribed");
+    }
+    settle().await;
+    assert_eq!(admit(&fixture), Ok(()));
+    fixture.manager.shutdown().await;
+}
+
+/// Lag recovery refetches inline only what the loop may wait for, so a
+/// principal that is not being answered does not delay the pushes behind it.
+#[tokio::test(start_paused = true)]
+async fn lag_recovery_does_not_wait_for_an_unanswered_principal() {
+    let store = two_account_store();
+    let (pushes, _) = tokio::sync::broadcast::channel(8);
+    let subscribers = pushes.clone();
+    let fixture = spawn_with(
+        Arc::new(faulty(&store, &Fault::new(HANGS)).on_subscribe(move |_| subscribers.subscribe())),
+        SnapshotManagerConfig {
+            principals: three_principals(),
+            retry_backoff: std::time::Duration::from_secs(600),
+            ..push_only_config()
+        },
+    );
+    stock_slot(&fixture);
+    past_a_fetch_timeout().await;
+    assert_eq!(admit_as(&fixture, LATER_PRINCIPAL), Ok(()));
+
+    // Sent without yielding, so the eight-slot channel overflows.
+    for _ in 0..9 {
+        pushes
+            .send(SnapshotPush {
+                principal: LATER_PRINCIPAL,
+                resolution: narrowed(2),
+            })
+            .expect("the manager is subscribed");
+    }
+    settle().await;
+    assert_eq!(
+        admit_as(&fixture, LATER_PRINCIPAL),
+        Err(DenyReason::MissingPermission)
+    );
+    fixture.manager.shutdown().await;
+}
+
+/// One scripted pull.
+#[derive(Clone)]
+enum Step {
+    Answer(SnapshotResolution),
+    Fail,
+    /// Answer once the test releases it.
+    Gated(SnapshotResolution),
+    /// Fail once the test releases it.
+    GatedFail,
+}
+
+/// A source whose pulls follow a script and then never answer, so no later read
+/// can paper over an applied stale answer. Pushes are the test's.
+struct Scripted {
+    source: Arc<DelegatingStore<RejectingStore>>,
+    pushes: tokio::sync::broadcast::Sender<SnapshotPush>,
+    release: Arc<tokio::sync::Notify>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Scripted {
+    fn new(script: impl IntoIterator<Item = Step>) -> Self {
+        let script: Arc<Vec<Step>> = Arc::new(script.into_iter().collect());
+        let (pushes, _) = tokio::sync::broadcast::channel(8);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = {
+            let (subscribers, release, calls) =
+                (pushes.clone(), Arc::clone(&release), Arc::clone(&calls));
+            rejecting("a scripted fixture answers snapshots and nothing else")
+                .on_subscribe(move |_| subscribers.subscribe())
+                .on_principals(|_| async { Ok(None) })
+                .on_snapshot(move |_, _| {
+                    let step = script.get(calls.fetch_add(1, Ordering::AcqRel)).cloned();
+                    let release = Arc::clone(&release);
+                    async move {
+                        match step {
+                            Some(Step::Answer(resolution)) => Ok(resolution),
+                            Some(Step::Fail) => Err(StoreError("scripted failure".into())),
+                            Some(Step::Gated(resolution)) => {
+                                release.notified().await;
+                                Ok(resolution)
+                            }
+                            Some(Step::GatedFail) => {
+                                release.notified().await;
+                                Err(StoreError("scripted failure".into()))
+                            }
+                            None => std::future::pending().await,
+                        }
+                    }
+                })
+        };
+        Scripted {
+            source: Arc::new(source),
+            pushes,
+            release,
+            calls,
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Acquire)
+    }
+
+    fn push(&self, resolution: SnapshotResolution) {
+        self.pushes
+            .send(SnapshotPush {
+                principal: PRINCIPAL,
+                resolution,
+            })
+            .expect("the manager is subscribed");
+    }
+}
+
+/// A push applied while a retry is in flight is newer than that read, so the
+/// read's answer is discarded: here, an absence that would otherwise withdraw
+/// what the push delivered.
+#[tokio::test(start_paused = true)]
+async fn a_push_overtakes_a_retry_of_a_held_principal() {
+    let scripted = Scripted::new([
+        Step::Answer(present(1)),
+        Step::Fail,
+        Step::Gated(SnapshotResolution::Unknown),
+    ]);
+    let fixture = spawn_with(
+        scripted.source.clone(),
+        SnapshotManagerConfig {
+            fetch_timeout: std::time::Duration::from_secs(3_600),
+            ..push_only_config()
+        },
+    );
+    stock_slot(&fixture);
+    // The first sweep fails, and the retry an interval later is held open.
+    tokio::time::sleep(std::time::Duration::from_secs(1_201)).await;
+    assert_eq!(scripted.calls(), 3, "the retry is in flight");
+
+    scripted.push(present(2));
+    settle().await;
+    scripted.release.notify_one();
+    settle().await;
+    assert_eq!(admit(&fixture), Ok(()));
+    fixture.manager.shutdown().await;
+}
+
+fn narrowed(generation: u64) -> SnapshotResolution {
+    SnapshotResolution::Present(publishable(snapshot(generation, PermissionBits::NONE)))
+}
+
+fn revoked(generation: u64) -> SnapshotResolution {
+    SnapshotResolution::Revoked {
+        generation: Generation(generation),
+    }
+}
+
+/// Pushes for a principal whose first read is being retried are applied on top
+/// of that read's answer, so what they superseded is never served: whatever
+/// arrived during the read, the outcome is that of the answer followed by every
+/// push (INVARIANTS.md GL-10, GL-15).
+#[tokio::test(start_paused = true)]
+async fn pushes_during_an_unresolved_read_apply_on_top_of_its_answer() {
+    let denied = Err(DenyReason::UnknownPrincipal);
+    let narrow = Err(DenyReason::MissingPermission);
+    for (answer, pushes, expected, replay) in [
+        (present(1), vec![narrowed(2)], narrow, Some(1)),
+        (narrowed(2), vec![present(1)], narrow, None),
+        (present(1), vec![revoked(2)], denied, Some(2)),
+        (present(1), vec![SnapshotResolution::Unknown], denied, None),
+        (present(1), vec![unreadable(2)], denied, Some(1)),
+        (present(1), vec![revoked(2), present(2)], denied, Some(2)),
+        (
+            present(1),
+            vec![SnapshotResolution::Unknown, narrowed(2)],
+            narrow,
+            None,
+        ),
+        (
+            present(1),
+            vec![narrowed(2), SnapshotResolution::Unknown],
+            denied,
+            Some(1),
+        ),
+        (
+            SnapshotResolution::Unknown,
+            vec![revoked(9)],
+            denied,
+            Some(9),
+        ),
+        (revoked(9), vec![present(8)], denied, Some(9)),
+    ] {
+        let scripted = Scripted::new([Step::Fail, Step::Gated(answer.clone())]);
+        let fixture = spawn_with(scripted.source.clone(), push_only_config());
+        stock_slot(&fixture);
+        settle().await;
+        assert_eq!(scripted.calls(), 2, "the retry is in flight");
+
+        for push in &pushes {
+            scripted.push(push.clone());
+        }
+        settle().await;
+        scripted.release.notify_one();
+        settle().await;
+        let case = format!("{answer:?} then {pushes:?}");
+        assert_eq!(admit(&fixture), expected, "{case}");
+        assert_eq!(scripted.calls(), 2, "{case}: the answer was used");
+        // The ordering the pushes established is retained.
+        if let Some(generation) = replay {
+            scripted.push(present(generation));
+            settle().await;
+            assert_eq!(admit(&fixture), expected, "{case}: replay");
+        }
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// A read in flight when the push stream lags may predate a dropped push, so
+/// its answer is never served and the principal is read again.
+#[tokio::test(start_paused = true)]
+async fn lag_recovery_discards_a_read_already_in_flight() {
+    let scripted = Scripted::new([
+        Step::Fail,
+        Step::Gated(present(1)),
+        Step::Answer(revoked(2)),
+    ]);
+    let fixture = spawn_with(scripted.source.clone(), push_only_config());
+    stock_slot(&fixture);
+    settle().await;
+    assert_eq!(scripted.calls(), 2, "the retry is in flight");
+
+    // Sent without yielding, so the eight-slot channel overflows. None of them
+    // names a principal this instance serves.
+    for _ in 0..9 {
+        scripted
+            .pushes
+            .send(SnapshotPush {
+                principal: LATER_PRINCIPAL,
+                resolution: SnapshotResolution::Unknown,
+            })
+            .expect("the manager is subscribed");
+    }
+    settle().await;
+    scripted.release.notify_one();
+    settle().await;
+    assert_eq!(
+        admit(&fixture),
+        Err(DenyReason::UnknownPrincipal),
+        "the answer predates the lag"
+    );
+    assert_eq!(scripted.calls(), 3, "read again");
+    fixture.manager.shutdown().await;
+}
+
+/// A push is not authority for a principal the answer does not hold: a newer
+/// snapshot pushed during a read that found none only has it read again, at
+/// once.
+#[tokio::test(start_paused = true)]
+async fn a_newer_push_over_a_negative_answer_is_read_again_not_installed() {
+    for answer in [SnapshotResolution::Unknown, revoked(9), unreadable(9)] {
+        let scripted = Scripted::new([Step::Fail, Step::Gated(answer.clone())]);
+        let fixture = spawn_with(scripted.source.clone(), push_only_config());
+        stock_slot(&fixture);
+        settle().await;
+        scripted.push(present(10));
+        settle().await;
+        scripted.release.notify_one();
+        settle().await;
+        assert_eq!(
+            admit(&fixture),
+            Err(DenyReason::UnknownPrincipal),
+            "{answer:?}"
+        );
+        assert_eq!(scripted.calls(), 3, "{answer:?}: read again at once");
+        fixture.manager.shutdown().await;
+    }
+}
+
+/// A push that arrived during a read the source then failed brings the next
+/// attempt forward.
+#[tokio::test(start_paused = true)]
+async fn a_push_during_a_failed_read_retries_at_once() {
+    let scripted = Scripted::new([Step::Fail, Step::GatedFail, Step::Answer(present(2))]);
+    let fixture = spawn_with(
+        scripted.source.clone(),
+        SnapshotManagerConfig {
+            retry_backoff: std::time::Duration::from_secs(600),
+            ..push_only_config()
+        },
+    );
+    stock_slot(&fixture);
+    settle().await;
+    scripted.push(present(2));
+    settle().await;
+    assert_eq!(scripted.calls(), 2, "the push brought the retry forward");
+    scripted.push(present(2));
+    settle().await;
+    scripted.release.notify_one();
+    settle().await;
+    assert_eq!(scripted.calls(), 3);
+    assert_eq!(admit(&fixture), Ok(()));
+    fixture.manager.shutdown().await;
+}
+
+/// A principal whose pushes arrive faster than the source answers still
+/// resolves, while they keep arriving, and then follows them (INVARIANTS.md
+/// GL-10). The source answers with what it held when asked, so every answer is
+/// already behind the publications made while it was in flight.
+#[tokio::test(start_paused = true)]
+async fn a_principal_resolves_while_pushes_keep_arriving() {
+    let store = two_account_store();
+    let first = Arc::new(AtomicBool::new(true));
+    let source = Arc::new(DelegatingStore::wrapping(Arc::clone(&store)).on_snapshot(
+        move |inner, principal| {
+            let fails = first.swap(false, Ordering::AcqRel);
+            async move {
+                if fails {
+                    return Err(StoreError("not yet".into()));
+                }
+                let stored = SnapshotSource::snapshot(&*inner, principal).await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                stored
+            }
+        },
+    ));
+    let fixture = spawn_with(source, push_only_config());
+    stock_slot(&fixture);
+
+    let publish = async |generation, permissions| {
+        store
+            .publish_snapshot(PRINCIPAL, publishable(snapshot(generation, permissions)))
+            .expect("snapshot fixture matches its account and credential");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    for generation in 2..50 {
+        publish(generation, PermissionBits::bit(0)).await;
+    }
+    assert_eq!(admit(&fixture), Ok(()), "resolved during the stream");
+    publish(50, PermissionBits::NONE).await;
+    assert_eq!(admit(&fixture), Err(DenyReason::MissingPermission));
+    fixture.manager.shutdown().await;
+}
+
+/// Due retries start between pushes, without waiting for a timer a stream of
+/// them could hold off. No time passes here while they arrive.
+#[tokio::test(start_paused = true)]
+async fn a_due_retry_starts_while_pushes_leave_no_idle_moment() {
+    let store = two_account_store();
+    let fault = Fault::new(FAILS);
+    let fixture = spawn_with(
+        Arc::new(faulty(&store, &fault)),
+        SnapshotManagerConfig {
+            retry_backoff: std::time::Duration::from_secs(600),
+            ..push_only_config()
+        },
+    );
+    stock_slot(&fixture);
+    settle().await;
+    fault.set(ANSWERS);
+    // Off the timer's millisecond boundary, so that even a zero-length wait
+    // lies ahead of a clock that does not move.
+    tokio::time::advance(std::time::Duration::from_micros(500)).await;
+    let started = tokio::time::Instant::now();
+    for generation in 2..200 {
+        store
+            .publish_snapshot(
+                PRINCIPAL,
+                publishable(snapshot(generation, PermissionBits::bit(0))),
+            )
+            .expect("snapshot fixture matches its account and credential");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    assert_eq!(admit(&fixture), Ok(()));
+    fixture.manager.shutdown().await;
+}
+
+/// A tombstone's recheck that never answers runs beside the loop too.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_recheck_does_not_hold_back_the_others() {
+    let store = two_account_store();
+    store.remove_snapshot(PRINCIPAL);
+    let fault = Fault::new(ANSWERS);
+    let clock = Arc::new(ManualClock::new(t(0)));
+    let fixture = spawn_clocked(
+        pull_only(Arc::new(faulty(&store, &fault))),
+        &clock,
+        SnapshotManagerConfig {
+            principals: three_principals(),
+            ..discovering_config(20)
+        },
+    );
+    stock_slot(&fixture);
+    settle().await;
+    fault.set(HANGS);
+    clock.set(t(3_600));
+    settle().await;
+    assert_eq!(fault.calls(), 2, "the recheck is in flight");
+
+    AdminStore::set_account_status(&*store, ACCOUNT, AccountStatus::Suspended)
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        admit_as(&fixture, LATER_PRINCIPAL),
+        Err(DenyReason::AccountSuspended)
+    );
+    // Shutdown does not wait for the read in flight.
+    let started = tokio::time::Instant::now();
+    fixture.manager.shutdown().await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }

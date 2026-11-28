@@ -36,7 +36,9 @@ pub struct ApiError {
     /// A short public description. Not a contract; classify by `status` and
     /// `code`.
     pub title: String,
-    /// The tombstone's generation on a `revoked-principal` refusal.
+    /// The stored generation: the tombstone's on a `revoked-principal`
+    /// refusal, and the undecodable snapshot's on an `unknown-principal` one
+    /// that carries it.
     pub generation: Option<Generation>,
     /// The allocator's evidence on a `balance-exhausted` refusal.
     pub balance_exhaustion: Option<tollgate_core::BalanceExhaustion>,
@@ -120,6 +122,19 @@ impl ApiError {
         }
     }
 
+    /// A `422` for a value outside the backend's numeric domain, which the
+    /// unchanged request can never satisfy.
+    fn out_of_range(code: &'static str, title: String) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            title,
+            generation: None,
+            balance_exhaustion: None,
+            balance_shortfall: None,
+        }
+    }
+
     /// A `403` naming why an authenticated identity may not do this (#39):
     /// `scope-forbidden` for an argument its role may not send,
     /// `account-not-provisioned` or `operator-hold` for an account outside a
@@ -170,6 +185,18 @@ impl ApiError {
             generation: Some(generation),
             balance_exhaustion: None,
             balance_shortfall: None,
+        }
+    }
+
+    /// `404 unknown-principal` with a `generation`: a live snapshot is stored
+    /// and does not decode. A client that reads the generation withdraws the
+    /// principal as unreadable; one that predates it sees an unknown principal,
+    /// which also withdraws. A 5xx would leave both serving what they hold
+    /// (INVARIANTS.md 22).
+    pub fn unreadable(generation: Generation) -> Self {
+        ApiError {
+            generation: Some(generation),
+            ..Self::not_found("unknown-principal", "stored snapshot does not decode")
         }
     }
 
@@ -299,6 +326,9 @@ impl From<CreateAccountError> for ApiError {
                 balance_exhaustion: None,
                 balance_shortfall: None,
             },
+            CreateAccountError::UnitsOutOfRange => {
+                ApiError::out_of_range("units-out-of-range", e.to_string())
+            }
             CreateAccountError::Storage(inner) => ApiError::from(inner),
         }
     }
@@ -319,6 +349,11 @@ impl From<tollgate_store::KeyError> for ApiError {
             // The account is at the bound it was asked to respect, and the
             // remedy is to revoke a credential, not to rephrase the call.
             KeyError::ActiveKeyLimit { .. } => (StatusCode::CONFLICT, "active-key-limit"),
+            // The caller never states a principal: the configured issuer
+            // minted this record, as for a secret that cannot be presented.
+            KeyError::PrincipalMismatch => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "issuer-misconfigured")
+            }
             KeyError::Storage(inner) => return inner.clone().into(),
         };
         ApiError {
@@ -366,6 +401,9 @@ impl From<tollgate_store::BudgetError> for ApiError {
                 balance_exhaustion: None,
                 balance_shortfall: None,
             },
+            tollgate_store::BudgetError::UnitsOutOfRange => {
+                ApiError::out_of_range("units-out-of-range", e.to_string())
+            }
             tollgate_store::BudgetError::Storage(inner) => inner.into(),
         }
     }
@@ -435,6 +473,9 @@ impl From<PublishSnapshotError> for ApiError {
                 balance_exhaustion: None,
                 balance_shortfall: None,
             },
+            PublishSnapshotError::GenerationOutOfRange { .. } => {
+                ApiError::out_of_range("generation-out-of-range", e.to_string())
+            }
             PublishSnapshotError::Storage(inner) => ApiError::from(inner),
         }
     }

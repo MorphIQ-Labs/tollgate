@@ -25,7 +25,7 @@ use jiff::{SignedDuration, Timestamp};
 use tollgate_core::{AccountId, AccountStatus, CapacityClass, CostUnits};
 use tollgate_store::{
     AccountConfig, AdminStore, DEFAULT_RECLAIM_BATCH_LIMIT, GrantPolicy, LeaseAllocator,
-    MemoryStore, StoreError, SystemClock,
+    MemoryStore, ReclaimError, RolloverError, StoreError, SystemClock,
 };
 #[path = "../../tollgate-store/tests/support/delegating.rs"]
 mod delegating;
@@ -48,17 +48,22 @@ struct Call {
 enum Action {
     Succeed,
     Fail,
+    /// Do the work, then fail reporting what it committed.
+    FailAfterCommit,
     Panic,
 }
 
 impl Control {
-    async fn call(&self, operation: &'static str) -> Result<(), StoreError> {
+    /// Wait for the test's decision: `Ok(true)` asks for the work to be done
+    /// and then reported as a failed call.
+    async fn call(&self, operation: &'static str) -> Result<bool, StoreError> {
         let (reply, action) = tokio::sync::oneshot::channel();
         self.0
             .send(Call { operation, reply })
             .expect("test owns call receiver");
         match action.await.expect("test supplies each call outcome") {
-            Action::Succeed => Ok(()),
+            Action::Succeed => Ok(false),
+            Action::FailAfterCommit => Ok(true),
             Action::Fail => Err(StoreError("private-fixture-maintenance-71".into())),
             Action::Panic => panic!("public test panic fixture"),
         }
@@ -99,10 +104,14 @@ struct ControlledServer {
 
 impl ControlledServer {
     async fn start() -> Self {
+        Self::over(store_with_expired_lease()).await
+    }
+
+    async fn over(inner: Arc<MemoryStore>) -> Self {
         install_subscriber();
         let (calls_tx, calls) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(SweepState::default().controlled(Control(calls_tx)));
-        let store = flaky(store_with_expired_lease(), &state);
+        let store = flaky(inner, &state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopping) = tokio::sync::oneshot::channel();
@@ -220,6 +229,63 @@ async fn readiness_requires_both_passes_and_tracks_independent_failure_and_recov
     let _pending = server.call("reclaim").await;
     assert_eq!(server.probe("/readyz").await, 200);
     server.shutdown().await;
+}
+
+/// GH-113: what a failed call had committed is counted, because no later call
+/// reports it, and the tick is still a failed one.
+#[tokio::test]
+async fn a_failed_pass_counts_what_it_committed_and_withdraws_readiness() {
+    let inner = store_with_expired_lease();
+    inner
+        .acquire(ACCOUNT, CostUnits(7), SignedDuration::from_secs(1), t(0))
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*inner,
+        ACCOUNT,
+        Some(tollgate_core::BudgetSchedule::monthly(CostUnits(500))),
+    )
+    .await
+    .unwrap();
+    let (captor, guard) = capture();
+    let mut server = ControlledServer::over(Arc::clone(&inner)).await;
+    let reclaim = server.call("reclaim").await;
+    complete(reclaim, Action::FailAfterCommit);
+    let rollover = server.call("budget-rollover").await;
+    complete(rollover, Action::FailAfterCommit);
+    let _next = server.call("reclaim").await;
+    assert_eq!(server.probe("/readyz").await, 503);
+    server.shutdown().await;
+    drop(guard);
+
+    assert_eq!(
+        inner.balance(ACCOUNT),
+        CostUnits(1_493),
+        "both calls committed before they failed"
+    );
+    let events = captor.0.lock().unwrap();
+    let failure = |operation: &str| {
+        let name = ("operation".to_string(), format!("{operation:?}"));
+        events
+            .iter()
+            .find(|event| event.level == Level::WARN && event.fields.contains(&name))
+            .unwrap_or_else(|| panic!("no {operation} failure: {events:?}"))
+    };
+    for (operation, field, value) in [
+        ("reclaim", "reclaimed_leases", "1"),
+        ("reclaim", "forfeited_units", "7"),
+        ("reclaim", "completed_batches", "0"),
+        ("budget-rollover", "rolled_accounts", "1"),
+        ("budget-rollover", "completed_batches", "0"),
+    ] {
+        let event = failure(operation);
+        assert!(
+            event.fields.contains(&(field.into(), value.into())),
+            "{operation} {field}={value}: {:?}",
+            event.fields
+        );
+    }
+    assert!(!format!("{events:?}").contains("fixture-maintenance-sensitive-70"));
 }
 
 #[tokio::test]
@@ -484,39 +550,65 @@ fn flaky(inner: Arc<MemoryStore>, state: &Arc<SweepState>) -> Arc<SweepStore> {
                         state.cycles.fetch_add(1, Ordering::AcqRel);
                         state.called.notify_one();
                     }
+                    let mut fail_after_commit = false;
                     if let Some(control) = &state.control {
-                        control.call("reclaim").await?;
+                        fail_after_commit = control
+                            .call("reclaim")
+                            .await
+                            .map_err(ReclaimError::nothing_committed)?;
                     }
-                    if state.fail_on_call == Some(call) {
-                        return Err(StoreError(
+                    let failure = || {
+                        StoreError(
                             "backend failure: password=fixture-maintenance-sensitive-70".into(),
-                        ));
+                        )
+                    };
+                    if state.fail_on_call == Some(call) {
+                        return Err(ReclaimError::nothing_committed(failure()));
                     }
                     if state
                         .failures_left
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                         .is_ok()
                     {
-                        return Err(StoreError(
-                            "backend failure: password=fixture-maintenance-sensitive-70".into(),
-                        ));
+                        return Err(ReclaimError::nothing_committed(failure()));
                     }
-                    inner.reclaim_expired_batch(now, limit).await
+                    let batch = inner.reclaim_expired_batch(now, limit).await?;
+                    if fail_after_commit {
+                        return Err(ReclaimError {
+                            committed: batch,
+                            source: failure(),
+                        });
+                    }
+                    Ok(batch)
                 }
             })
             .on_roll_due_periods(move |inner, now, limit| {
                 let state = Arc::clone(&rollover);
                 async move {
                     let result = async {
+                        let mut fail_after_commit = false;
                         if let Some(control) = &state.control {
-                            control.call("budget-rollover").await?;
+                            fail_after_commit = control
+                                .call("budget-rollover")
+                                .await
+                                .map_err(|e| RolloverError::nothing_committed(limit, e))?;
                         }
-                        if state.fail_rollover.load(Ordering::Acquire) {
-                            return Err(StoreError(
+                        let failure = || {
+                            StoreError(
                                 "backend failure: password=fixture-maintenance-sensitive-70".into(),
-                            ));
+                            )
+                        };
+                        if state.fail_rollover.load(Ordering::Acquire) {
+                            return Err(RolloverError::nothing_committed(limit, failure()));
                         }
-                        AdminStore::roll_due_periods(&*inner, now, limit).await
+                        let batch = AdminStore::roll_due_periods(&*inner, now, limit).await?;
+                        if fail_after_commit {
+                            return Err(RolloverError {
+                                committed: batch,
+                                source: failure(),
+                            });
+                        }
+                        Ok(batch)
                     }
                     .await;
                     // A terminal rollover outcome ends the cycle. Saturated
@@ -1266,7 +1358,9 @@ async fn a_tick_reports_the_accounts_it_had_to_defer() {
                         1 => (Vec::new(), 3),
                         _ => (Vec::new(), 0),
                     };
-                    Ok(tollgate_store::RolloverBatch::try_new(rolled, limit)?.deferring(deferred))
+                    Ok(tollgate_store::RolloverBatch::try_new(rolled, limit)
+                        .map_err(|e| RolloverError::nothing_committed(limit, e))?
+                        .deferring(deferred))
                 }
             },
         ),
@@ -1308,6 +1402,153 @@ async fn a_tick_reports_the_accounts_it_had_to_defer() {
         "{:?}",
         deferrals[0].fields
     );
+}
+
+/// A pass that fails after deferring accounts reports every one it deferred:
+/// those of the batches before the failure and those the failed call counted.
+#[tokio::test]
+async fn a_failed_tick_counts_the_deferrals_before_and_in_the_failed_call() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&calls);
+    let store = Arc::new(
+        DelegatingStore::wrapping(store_with_expired_lease()).on_roll_due_periods(
+            move |_, _, limit| {
+                // A saturated batch, then a failure; later ticks find nothing.
+                let call = counted.fetch_add(1, Ordering::AcqRel);
+                async move {
+                    let full = (0..limit.get())
+                        .map(|account| tollgate_store::RolledAccount {
+                            account_id: AccountId(account as u128 + 100),
+                            deposited: CostUnits(1),
+                            expired: CostUnits::ZERO,
+                        })
+                        .collect();
+                    let batch = |rolled, deferred| {
+                        tollgate_store::RolloverBatch::try_new(rolled, limit)
+                            .map(|batch| batch.deferring(deferred))
+                            .map_err(|e| RolloverError::nothing_committed(limit, e))
+                    };
+                    match call {
+                        0 => batch(full, 2),
+                        1 => Err(RolloverError {
+                            committed: batch(Vec::new(), 3)?,
+                            source: StoreError("injected rollover failure".into()),
+                        }),
+                        _ => batch(Vec::new(), 0),
+                    }
+                }
+            },
+        ),
+    );
+    let (captor, guard) = capture();
+    let (server, stop) = spawn_server(
+        store,
+        Arc::new(SystemClock),
+        std::time::Duration::from_millis(10),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while calls.load(Ordering::Acquire) < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the sweep keeps running");
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+    drop(guard);
+
+    let events = captor.0.lock().unwrap();
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event
+                .fields
+                .iter()
+                .any(|(key, _)| key == "deferred_accounts")
+        })
+        .collect();
+    assert_eq!(reports.len(), 1, "only the failed tick deferred");
+    assert_eq!(reports[0].level, Level::WARN);
+    assert!(
+        reports[0]
+            .fields
+            .contains(&("deferred_accounts".to_string(), "5".to_string())),
+        "{:?}",
+        reports[0].fields
+    );
+}
+
+/// A sweep that leaves expired leases behind held accounts names each account
+/// once, across every batch it drained.
+#[tokio::test]
+async fn a_tick_names_the_accounts_whose_expired_leases_it_left() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&calls);
+    let store = Arc::new(
+        DelegatingStore::wrapping(store_with_expired_lease()).on_reclaim_expired_batch(
+            move |_, _, limit| {
+                // The first tick drains a saturated batch and then a partial
+                // one, each deferring; later ticks find nothing.
+                let call = counted.fetch_add(1, Ordering::AcqRel);
+                async move {
+                    let full = (0..limit.get())
+                        .map(|lease| tollgate_store::ReclaimedLease {
+                            lease_id: tollgate_core::LeaseId(lease as u128 + 100),
+                            account_id: ACCOUNT,
+                            forfeited: CostUnits::ZERO,
+                        })
+                        .collect();
+                    let (reclaimed, deferred) = match call {
+                        0 => (full, vec![AccountId(71)]),
+                        1 => (Vec::new(), vec![AccountId(71), AccountId(72)]),
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    Ok(tollgate_store::ReclaimBatch::try_new(reclaimed, limit)
+                        .map_err(ReclaimError::nothing_committed)?
+                        .deferring(deferred))
+                }
+            },
+        ),
+    );
+    let (captor, guard) = capture();
+    let (server, stop) = spawn_server(
+        store,
+        Arc::new(SystemClock),
+        std::time::Duration::from_millis(10),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while calls.load(Ordering::Acquire) < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the sweep keeps running");
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+    drop(guard);
+
+    let events = captor.0.lock().unwrap();
+    let deferrals: Vec<_> = events
+        .iter()
+        .filter(|event| event.fields.iter().any(|(key, _)| key == "held_accounts"))
+        .collect();
+    assert_eq!(deferrals.len(), 1, "only the tick that deferred says so");
+    assert_eq!(deferrals[0].level, Level::WARN);
+    let field = |name: &str| {
+        deferrals[0]
+            .fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .expect(name)
+    };
+    assert_eq!(field("held_accounts"), "2");
+    let named = field("account_ids");
+    for id in [71, 72] {
+        assert!(named.contains(&format!("{:?}", AccountId(id))), "{named}");
+    }
 }
 
 /// An account with no schedule is not "rolled with zero accounts" — the pass
@@ -1365,4 +1606,81 @@ async fn cancelling_the_server_releases_its_owned_maintenance_task() {
     })
     .await
     .expect("a detached sweeper would keep holding the backend");
+}
+
+/// A pass that cannot fund an account's allowance names it, so an operator can
+/// change the schedule. The ticks keep running.
+#[tokio::test]
+async fn a_tick_names_the_accounts_it_cannot_fund() {
+    let inner = store_with_expired_lease();
+    AdminStore::deposit(&*inner, ACCOUNT, CostUnits(u64::MAX - 1_000))
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*inner,
+        ACCOUNT,
+        Some(tollgate_core::BudgetSchedule::monthly(CostUnits(500))),
+    )
+    .await
+    .unwrap();
+    let calls = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&calls);
+    let rolling = Arc::clone(&inner);
+    let store = Arc::new(
+        DelegatingStore::wrapping(Arc::clone(&inner)).on_roll_due_periods(move |_, now, limit| {
+            counted.fetch_add(1, Ordering::AcqRel);
+            let rolling = Arc::clone(&rolling);
+            async move { AdminStore::roll_due_periods(&*rolling, now, limit).await }
+        }),
+    );
+    let (captor, guard) = capture();
+    let (server, stop) = spawn_server(
+        store,
+        Arc::new(tollgate_store::ManualClock::new(t(1_771_027_200))),
+        std::time::Duration::from_millis(10),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while calls.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the sweep keeps running");
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+    drop(guard);
+
+    let events = captor.0.lock().unwrap();
+    let refusal = events
+        .iter()
+        .find(|event| {
+            event
+                .fields
+                .iter()
+                .any(|(key, _)| key == "refused_accounts")
+        })
+        .expect("the refusal is reported");
+    assert_eq!(refusal.level, Level::WARN);
+    assert!(
+        refusal
+            .fields
+            .contains(&("refused_accounts".to_string(), "1".to_string())),
+        "{:?}",
+        refusal.fields
+    );
+    assert!(
+        refusal
+            .fields
+            .contains(&("accounts".to_string(), format!("{:?}", [ACCOUNT]))),
+        "{:?}",
+        refusal.fields
+    );
+    assert!(
+        refusal
+            .fields
+            .contains(&("more_refused".to_string(), "false".to_string())),
+        "{:?}",
+        refusal.fields
+    );
 }

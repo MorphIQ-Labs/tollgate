@@ -16,7 +16,8 @@ use tollgate_core::{
     PermissionBits, Principal, PublishableSnapshot, ResolvedLimits,
 };
 use tollgate_store::{
-    AccountConfig, AdminStore, GrantPolicy, LeaseAllocator, MemoryStore, SnapshotSource, StoreError,
+    AccountConfig, AdminStore, GrantPolicy, LeaseAllocator, MemoryStore, ReclaimError,
+    SnapshotSource, StoreError,
 };
 
 #[path = "support/delegating.rs"]
@@ -117,13 +118,16 @@ async fn the_full_drain_re_enters_the_batch_hook_rather_than_the_inner_store() {
             let observed = Arc::clone(&observed);
             async move {
                 observed.fetch_add(1, Ordering::AcqRel);
-                Err(StoreError("injected batch failure".into()))
+                Err(ReclaimError::nothing_committed(StoreError(
+                    "injected batch failure".into(),
+                )))
             }
         });
 
     let error = double.reclaim_expired(t(0)).await.unwrap_err();
 
-    assert_eq!(error, StoreError("injected batch failure".into()));
+    assert_eq!(error.source, StoreError("injected batch failure".into()));
+    assert!(error.committed.is_empty());
     assert_eq!(
         calls.load(Ordering::Acquire),
         1,

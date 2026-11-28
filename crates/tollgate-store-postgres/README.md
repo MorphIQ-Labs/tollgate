@@ -15,15 +15,22 @@ repository checks keep the two suites driving one contract.
   strictly monotonic per account across any number of servers sharing the
   database.
 - **Arithmetic** is checked in both directions: units are `BIGINT` with
-  checked conversion, a balance beyond `i64::MAX` is refused rather than
-  wrapped, and schema constraints keep every unit column non-negative.
+  checked conversion, a caller's balance, allowance or snapshot generation
+  beyond `i64::MAX` is permanently refused rather than wrapped, and schema
+  constraints keep every unit column non-negative.
 - **Usage ingest** is set-wise; **expiry reclaim** runs in bounded,
   set-wise `SKIP LOCKED` batches, oldest due first, in index order.
+- **Held rows** do not park background work: reclaim settles the other accounts,
+  waits a few seconds per call for held ones and names those it left, and ingest
+  rolls back a batch that waits more than two seconds for a row, as retryable.
 - **Budget rollover** crosses the free accounts of a bounded page set-wise,
   then queues for each held one within a few seconds per call, so an account in
   constant use is still crossed and one held for good is reported, not waited
   on.
-- **Migrations** are embedded and run on connect.
+- **Migrations** are embedded and run on connect. Instances starting together
+  take turns, waiting without a snapshot so a concurrent index build cannot
+  deadlock against them; see
+  [`migrations/README.md`](https://github.com/MorphIQ-Labs/tollgate/blob/main/crates/tollgate-store-postgres/migrations/README.md).
 
 The conservation equation holds on this backend as on every other, and a
 reconciliation query checks it on a live database.
@@ -34,11 +41,18 @@ reconciliation query checks it on a live database.
 [sqlx](https://docs.rs/sqlx/0.9/sqlx/postgres/struct.PgConnectOptions.html)
 reads together with the `PG*` environment variables and the password file.
 
-- The crate enables no TLS backend for sqlx. Unless another dependency of the
-  same build enables one, connections are plaintext: `sslmode=prefer`, the
-  default, falls back to plaintext, and `require`, `verify-ca` and
-  `verify-full` are refused. Keep the database on a trusted network or put a
-  TLS-terminating proxy beside the application.
+- TLS is rustls with ring. `sslmode=verify-full` with `sslrootcert` requires
+  TLS and authenticates the server. The default, `prefer`, does neither: it
+  encrypts when the server offers TLS, to any certificate, and otherwise
+  connects in plaintext. `require` encrypts without verifying.
+- `sslrootcert` adds to the bundled Mozilla roots, so `verify-ca` also accepts a
+  publicly issued certificate for any name.
+- A non-loopback database under any mode but `verify-full` is connected to as
+  configured and reported with a `tracing` warning.
+- [Control-plane security](https://github.com/MorphIQ-Labs/tollgate/blob/main/docs/CONTROL_PLANE_SECURITY.md#postgresql-connections)
+  lists each mode, the differences from libpq, and certificate rotation.
+- If another dependency of the same build enables sqlx's native-TLS feature,
+  sqlx uses that in place of rustls.
 - `hostaddr` and `PGHOSTADDR` give the address to connect to without replacing
   the host name. `PGHOSTADDR` applies even when the URL names a host.
 - A password or user name that SASLprep prohibits, such as one containing a

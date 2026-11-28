@@ -7,8 +7,8 @@ use axum::response::IntoResponse;
 use http_body_util::BodyExt;
 use tollgate_server::error::ApiError;
 use tollgate_store::{
-    AllocateError, CreateAccountError, IngestError, PublishSnapshotError, SetStatusError,
-    StoreError,
+    AllocateError, BudgetError, CreateAccountError, IngestError, KeySnapshotError,
+    PublishSnapshotError, SetStatusError, StoreError,
 };
 
 type Conversion = fn(StoreError) -> ApiError;
@@ -117,7 +117,7 @@ async fn router_correlates_backend_failures_without_logging_request_or_error_pay
         &*store,
         AccountConfig {
             account_id: account,
-            initial_balance: CostUnits(u64::MAX),
+            initial_balance: CostUnits::ZERO,
             status: AccountStatus::Active,
             capacity_class: CapacityClass::BestEffort,
         },
@@ -274,4 +274,31 @@ async fn tombstone_responses_preserve_generation_without_creating_backend_incide
     assert_eq!(problem.generation, Some(tollgate_core::Generation(70)));
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(body.get("error_id").is_none());
+}
+
+/// A value outside the backend's domain is the request's fault: a client must be
+/// told not to repeat it, never to wait out an outage.
+#[test]
+fn out_of_domain_refusals_are_permanent_client_errors() {
+    let publish = || PublishSnapshotError::GenerationOutOfRange {
+        submitted: tollgate_core::Generation(u64::MAX),
+    };
+    for (error, code) in [
+        (
+            ApiError::from(CreateAccountError::UnitsOutOfRange),
+            "units-out-of-range",
+        ),
+        (
+            ApiError::from(BudgetError::UnitsOutOfRange),
+            "units-out-of-range",
+        ),
+        (ApiError::from(publish()), "generation-out-of-range"),
+        (
+            ApiError::from(KeySnapshotError::Publish(publish())),
+            "generation-out-of-range",
+        ),
+    ] {
+        assert_eq!(error.status.as_u16(), 422);
+        assert_eq!(error.code, code);
+    }
 }

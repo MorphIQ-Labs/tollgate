@@ -100,13 +100,34 @@ pub struct KeysResponse {
     /// an omitted field is refused rather than read as terminal.
     #[serde(deserialize_with = "crate::credentials::required_option")]
     pub next_after: Option<tollgate_core::KeyId>,
+    /// Active credentials in this page's range that the source withholds
+    /// because it cannot decode them, in strictly increasing key-id order.
+    /// Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<tollgate_core::KeyId>,
+    /// Withheld credentials whose key id does not decode either, counted on the
+    /// first page. Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unnamed_unreadable: u64,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's predicate signature"
+)]
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// Fixed-width identifiers/digest plus the widest timestamp and JSON framing.
 /// `wire_limits` measures a maximal record and page against these bounds.
 pub const MAX_KEY_RECORD_BYTES: usize = 216;
-/// The maximal envelope is 134 bytes; the first record needs no comma.
-pub const MAX_KEYS_BODY_BYTES: usize = crate::MAX_KEY_PAGE_LIMIT * (MAX_KEY_RECORD_BYTES + 1) + 133;
+/// The envelope of a page that withholds nothing is 134 bytes and its first
+/// record needs no comma. A page can also name a page limit's worth of withheld
+/// ids, 34 bytes and a comma each, beside their field names and the widest
+/// count.
+pub const MAX_KEYS_BODY_BYTES: usize =
+    crate::MAX_KEY_PAGE_LIMIT * (MAX_KEY_RECORD_BYTES + 1 + 35) + 133 + 57;
 
 /// The TTL fields shared by both lease-creating requests.
 ///
@@ -359,7 +380,9 @@ pub struct Problem {
     pub code: String,
     /// Human-readable summary. Never carries backend error text (INVARIANTS.md 37).
     pub title: String,
-    /// Optional extension used by versioned tombstone responses.
+    /// The stored generation of a versioned snapshot answer: a tombstone's on
+    /// `revoked-principal`, and on `unknown-principal` that of a live snapshot
+    /// which does not decode. An `unknown-principal` without it is an absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<Generation>,
     /// Authoritative exhaustion, present only on a confirmed allocator refusal.
@@ -401,6 +424,47 @@ mod tests {
         assert_eq!(demand["needed"], 51);
         let parsed: ConsolidateRequest = serde_json::from_value(demand).unwrap();
         assert_eq!(parsed.needed, CostUnits(51));
+    }
+
+    fn account_response() -> AccountResponse {
+        AccountResponse {
+            account_id: tollgate_core::AccountId(1),
+            as_of: Timestamp::UNIX_EPOCH,
+            status: tollgate_core::AccountStatus::Active,
+            capacity_class: tollgate_core::CapacityClass::BestEffort,
+            origin: crate::AdminAuthority::Operator,
+            status_set_by: crate::AdminAuthority::Operator,
+            budget: None,
+            period_start: Timestamp::UNIX_EPOCH,
+            balance: CostUnits(1),
+            outstanding_lease_grants: CostUnits(2),
+            settled_usage: CostUnits(3),
+            expired_allowance: CostUnits(4),
+            settlement_loss: CostUnits(5),
+            deposited: CostUnits(6),
+            overage_recorded: CostUnits(7),
+            restored: CostUnits(8),
+            overage_forgiven: CostUnits(9),
+        }
+    }
+
+    /// #98: the two credit fields travel, and a response from a server that
+    /// predates them reads as an account no credit has touched.
+    #[test]
+    fn an_account_response_without_credit_fields_reads_as_zero() {
+        let mut wire = serde_json::to_value(account_response()).unwrap();
+        assert_eq!(wire["restored"], 8);
+        assert_eq!(wire["overage_forgiven"], 9);
+        let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.restored, CostUnits(8));
+        assert_eq!(parsed.overage_forgiven, CostUnits(9));
+
+        let fields = wire.as_object_mut().unwrap();
+        fields.remove("restored");
+        fields.remove("overage_forgiven");
+        let older: AccountResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.restored, CostUnits::ZERO);
+        assert_eq!(older.overage_forgiven, CostUnits::ZERO);
     }
 
     fn event(seq: u128) -> UsageEvent {
@@ -551,12 +615,22 @@ pub struct AccountResponse {
     /// reported rather than absorbed, because silence would make loss look
     /// like unspent capacity.
     pub settlement_loss: tollgate_core::CostUnits,
-    /// Everything ever deposited, and unfunded units admitted under
-    /// `Elastic`. Together these are the left side of the funding equation
-    /// whose right side is the four figures above.
+    /// Everything ever deposited. With `overage_recorded` and `restored`, the
+    /// left side of the funding equation whose right side is the five figures
+    /// above.
     pub deposited: tollgate_core::CostUnits,
     /// Unfunded units admitted under `Elastic` enforcement; see [`Conservation::overage_recorded`](crate::Conservation::overage_recorded).
     pub overage_recorded: tollgate_core::CostUnits,
+    /// Units compensating credits returned to the account; see
+    /// [`Conservation::restored`](crate::Conservation::restored). Zero when
+    /// absent, which is the only value a server predating the field holds.
+    #[serde(default)]
+    pub restored: tollgate_core::CostUnits,
+    /// Overage no longer owed because a credit forgave it; see
+    /// [`AccountView::overage_forgiven`](crate::AccountView::overage_forgiven).
+    /// Outside the funding equation. Zero when absent, as `restored` is.
+    #[serde(default)]
+    pub overage_forgiven: tollgate_core::CostUnits,
 }
 
 /// Set or clear an account's periodic allowance (GL-121).

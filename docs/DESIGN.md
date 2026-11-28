@@ -506,10 +506,9 @@ validator and publish corrected snapshots at a higher generation, then
 upgrade every server/admin writer and client before relying on the invariant.
 Mixed versions are safe only in the fail-closed sense: an older writer can
 still persist invalid data, while a new Postgres reader or HTTP client refuses
-it. An already cached older snapshot remains usable only through its existing
-`valid_until`; if no corrected generation arrives, continuous readiness falls
-and admission denies. Recovery is to correct the plan and publish a higher
-generation. No SQL migration or automatic data rewrite is performed.
+it and [withdraws its principal](#an-unreadable-snapshot-withdraws-its-principal-gh-102-2026-11-27).
+Recovery is to correct the plan and publish a higher generation. No SQL
+migration or automatic data rewrite is performed.
 
 Two deliberate consequences:
 
@@ -735,11 +734,10 @@ snapshot's `valid_until`, counting each failure, and the next successful pull
 applies the change.
 
 The status change answers with what it did — `republished`, and `unreadable`
-for rows that changed durably but could not be decoded. Neither a push nor a
-pull delivers the change for an unreadable row: an instance holding that
-principal's earlier snapshot keeps admitting on it until its `valid_until`
-(leases are refused for the account regardless), and publishing a valid snapshot
-above the new generation repairs it. `republished: 0`
+for the rows among them that could not be decoded. An unreadable row is pushed,
+and answered to pulls, as unreadable at its new generation, so instances
+withdraw that principal within the same bound as any other and deny it until a
+valid snapshot is published above that generation. `republished: 0`
 is the one worth reading: the account had no live snapshot to change, so it has
 no credentials, or they are all revoked, or the call was a repeat. Any of those
 is better learned at the call than from a later denial.
@@ -1193,7 +1191,7 @@ nonzero limit and returns `ReclaimBatch`: its private saturation evidence is
 derived from the returned row count, so the server consumes verified evidence
 rather than guessing whether to continue. The original `reclaim_expired(now)`
 API remains as a full-drain convenience over bounded batches; if a later batch
-fails, its error names the already-committed partial progress. Existing callers
+fails, its error carries the already-committed leases (GH-113). Existing callers
 and the `/v1/leases/reclaim` JSON array therefore retain their contract. Store
 trait implementors must add the bounded primitive; that is the sole source
 migration.
@@ -3471,10 +3469,10 @@ stuck rollover stranding quota would be strictly worse than a late allowance.
 
 A batch is planned before it is applied. `MemoryStore` computes every selected
 account's new totals, and only then writes any of them, as its ingest and
-reclaim do (GL-57): PostgreSQL's single statement moves every selected account or
-none, and a reference backend that stopped partway would cross some accounts and
-report none of them. The backend suites witness an unrepresentable total on one
-account leaving the others due.
+reclaim do (GL-57): PostgreSQL's single statement moves every account of its
+page or none, and a reference backend that stopped partway would cross some
+accounts and report none of them. An account whose allowance the ledger cannot
+absorb is left out of the selection and reported (GH-125).
 
 Idempotency is the store's, not the caller's. The pass runs on every replica,
 so two of them race the boundary; the crossing is done under a row lock guarded
@@ -4851,9 +4849,10 @@ shutdown future still drops the owner and aborts its task.
 
 Progress is evidence, not a second ledger. A store error, timeout, or cancelled
 call can conceal committed work. Such calls increment `uncertain_calls`, while
-returned batches contribute confirmed accounts and unit totals. Retrying is
-safe because the backend owns the period marker; a retry does not reconstruct
-missing accounting observations. Reports retain uncertainty across successful
+returned batches, and the crossings a failed call reports (GH-113), contribute
+confirmed accounts and unit totals. Retrying is safe because the backend owns
+the period marker; a retry does not reconstruct missing accounting
+observations. Reports retain uncertainty across successful
 recovery and shutdown. Unit totals are checked u128 values because one batch
 can legitimately exceed u64; all cumulative counters report overflow and stop
 scheduling rather than wrap. The shutdown deadline is an independent bound on
@@ -8625,12 +8624,10 @@ puts every scheduled pull beyond the test, and due work becomes due while the
 component runs.
 
 The same audit found one claim that was false rather than unwitnessed. A status
-or class change cannot reach a principal whose stored snapshot does not decode:
-the next refresh reads the same row. The bound is that snapshot's `valid_until`
-and the repair is publishing a valid snapshot above the new generation
-(INVARIANTS GL-22). Having the source answer such a row with a withdrawal would
-close the window at the price of denying on corruption that today leaves the
-instance serving; it is not decided here.
+or class change did not reach a principal whose stored snapshot does not decode:
+the next refresh read the same row. [An unreadable snapshot withdraws its
+principal](#an-unreadable-snapshot-withdraws-its-principal-gh-102-2026-11-27)
+records how it was closed.
 
 ## Sustained load, and a boundary without a clock seam (GH-80, 2026-11-27)
 
@@ -8813,8 +8810,8 @@ statement.
 - Dropped while acquiring, the connection is closed or never added to the pool.
 - Dropped inside a transaction, the rollback is queued and sent when the
   connection returns. Behind a statement waiting on a lock, it runs after that
-  statement, and the connection stays out of the pool until then: apart from a
-  queued rollover crossing, the store sets no `statement_timeout`.
+  statement, and the connection stays out of the pool until then. The store
+  bounds that wait in rollover, reclaim and ingest only (GH-109).
 - A queued crossing has no client-side transaction to abandon. Dropped while it
   waits, it still commits if it gets its row in time. If its timeout ends it
   first, the connection reads that error on return and is closed.
@@ -8826,13 +8823,76 @@ statement.
   lost though the crossing stands.
 - A committed change whose caller was dropped is not pushed to in-process
   subscribers; their next pull observes it.
-- The store holds no session state outside a transaction: no advisory lock of
-  its own, `LISTEN`, or session `SET`; a crossing's `SET LOCAL` ends with its
-  implicit transaction. A migration dropped during connect goes
-  down with that connection's pool.
+- No pooled connection holds session state outside a transaction: no advisory
+  lock, `LISTEN`, or session `SET`; a crossing's `SET LOCAL` ends with its
+  implicit transaction. The migration lock is the one session-level lock, taken
+  on a connection detached from the pool (GH-112), so a dropped connect closes
+  that session.
 
 Every one of those outcomes is the ordinary uncertainty of a lost reply. An
 administrative operation's audit event already reports an unknown commit (33).
+
+## An unreadable snapshot withdraws its principal (GH-102, 2026-11-27)
+
+A source reported a row it could not decode as a `StoreError`, the same answer
+as an outage, and an instance keeps what it holds through an outage. A
+suspension, closure or class change restamps such a row, so the one principal
+that could not be told kept being admitted until its `valid_until`. The
+contract broke at the source: it had an answer, "a live snapshot exists at this
+generation and I cannot say what it authorizes", and no way to give it.
+
+`SnapshotResolution::Unreadable { generation }` is that answer. The manager
+withdraws the principal and negative-caches it for `unknown_ttl`. The decision
+costs availability on corruption: a row that stops decoding for a reason
+unrelated to any change now denies its principal, where it previously served
+until expiry. That is the fail-closed constraint, applied to the one principal.
+
+**Not a revocation.** Answering with a tombstone would have needed no new
+variant, and would have been wrong twice. A revocation refuses its own
+generation, so an instance upgraded to understand the row could never accept it,
+and it waits `revoked_ttl`, an operator-reinstatement interval, for what may be
+repaired in a minute. It would also record corruption as an operator's decision.
+
+**Not an absence either.** An absence carries no generation, so a delayed older
+snapshot, the pre-suspension one, would be accepted straight back. The
+unreadable generation raises the instance's watermark as a positive that nothing
+holds (`accept_unreadable`, `SnapshotCache.installUnreadable`): older is
+refused, the same generation is accepted once it reads, and a tombstone is never
+weakened. The admission map is told the principal is unknown, which denies and
+leaves its own watermark alone; the manager is its only publisher and holds the
+higher floor. A new map update variant would have changed the public map trait
+to restate that floor. The floor lives as long as the manager's resolution, so a
+publication the map refuses discards it, as it does any other generation, and
+the next source read restores it.
+
+**Where it is decided.** The source decides, because only it knows the row
+exists. `PostgresStore` answers it for a pull and pushes it for a restamped row.
+`MemoryStore` holds validated snapshots and cannot produce it. The HTTP client is
+a second reader: a complete successful body that states a generation and does not
+decode is the same fact seen one hop later, which is what a newer server
+publishing an unknown value looks like. A body with no readable generation, a
+partial response and every transport failure stay errors.
+
+**The wire.** The server answers `404 unknown-principal` with a `generation`.
+A new code would have been clearer and useless to the instances already
+running: an unrecognized code is an error to them, which keeps them serving.
+Reading an unknown principal, they withdraw. Upgrading the server alone closes
+the window fleet-wide. A new instance against an older server still receives
+`503` and keeps the old bound, and an older instance cannot be made to withdraw
+on a body it fails to decode. No schema or stored data changes.
+
+**Readiness** counts the withdrawn principal as resolved, as it does any
+negative. Counting it unresolved would let one corrupt row withdraw every
+instance of a fixed-set deployment from service. It also removed one cause of a
+worse case, an initial load held open by a row that errored on every read; [an
+unanswered principal delays no
+other](#an-unanswered-principal-delays-no-other-gh-106-2026-11-27) removed the
+case itself. `unreadable_snapshots` and the logs are the signal.
+
+Compatibility: `SnapshotResolution` gains a variant, which breaks exhaustive
+matches in embedder code and custom sources must decide whether to produce it.
+`SnapshotStats` gains `unreadable_snapshots`. No request-path, threshold or
+migration changes.
 
 ## The witness-mutant gate (GH-103, 2026-11-28)
 
@@ -8841,7 +8901,10 @@ mechanism, one source edit that disables it and the tests that must then fail.
 The catalogue is Rust data in `tollgate-repo-check`, so an entry is typed and a
 multi-line pattern needs no parser of its own. The runner copies the repository
 under `target/` and edits the copy, so an interrupted run leaves nothing behind
-in the working tree.
+in the working tree. The cargo target directory is kept between runs, so each
+copied file is stamped with the time of the copy: cargo compares modification
+times, and a copy that kept an older one would leave a binary built from an
+earlier run's mutant in use.
 
 A mutant counts only as a witness that ran and failed. A compile error, a crash,
 a hang past the bound and a filter that matched no test are all failures of the
@@ -8860,3 +8923,550 @@ The catalogue is the limit of the claim. Nothing derives the list of mechanisms
 from the code: a new `select!` arm with no entry passes the gate. Counting arms
 or spawns would assert source text and would miss a mechanism that is neither,
 so adding the entry stays a review obligation.
+
+## Startups waiting to migrate held a snapshot (GH-112, 2026-11-27)
+
+Several instances connecting to a new database could see one fail with
+"deadlock detected". sqlx takes its migration lock with `pg_advisory_lock`,
+which waits inside a statement, and a waiting statement holds a snapshot.
+Migration 0005 builds an index `CONCURRENTLY`, which ends by waiting for every
+older snapshot in the database. The holder therefore waited for the waiter's
+snapshot while the waiter waited for the holder's lock. PostgreSQL aborts
+whichever runs the deadlock check, and when that is the index build it also
+leaves an invalid index that blocks the next startup.
+
+**Why nothing caught it.** The cycle was known to the tests: the migration
+suites serialized themselves around it, which removed the one condition that
+exposes it from every run. Nothing started two stores against one new database.
+The witnesses now do that, and one places the interleaving with a held table
+lock so that it does not depend on racing.
+
+**The choice.** The store takes the same advisory lock itself with
+`pg_try_advisory_lock`, pausing between attempts with the session idle, and
+turns the migrator's own locking off. The alternatives:
+
+- *Retrying on the deadlock error* does not cover the build being the victim:
+  its invalid index makes the retry fail until an operator drops it.
+- *A short `lock_timeout` around sqlx's acquisition* still waits with a
+  snapshot, and is safe only while the timeout stays below the server's
+  `deadlock_timeout`.
+- *Dropping `CONCURRENTLY`* means editing an applied migration, which startup
+  refuses, and would block lease writes during any later index build.
+- *A different lock* would not exclude an instance still using sqlx's.
+
+Using sqlx's lock means computing its key, a CRC-32 of the database name times
+a constant, which sqlx does not export. A witness holds the lock through sqlx
+and requires a startup to wait for it, so a changed derivation fails the suite
+instead of silently removing the exclusion. The `crc` crate was already compiled
+by `sqlx-postgres`. The migrator runs through `Migrator::run_direct`, the
+connection-level entry point sqlx hides from its documentation, because the
+generic `run` over a borrowed connection leaves the connect future unspawnable.
+
+The wait was bounded by `lock_timeout` and `statement_timeout` when the
+statement did the waiting, so it still is, and the startup error names the
+setting. Without either it remains unbounded.
+
+**Compatibility.** No schema, migration file or public API changes. Old and new
+instances exclude each other. An older instance waiting while any instance runs
+a concurrent index build can still deadlock. Only a database below version 5
+has one pending: for published releases, a new database first opened by an older
+and a newer instance together.
+
+**Siblings searched.** The crate takes no other advisory lock, and 0005 is the
+only `no-transaction` migration. The migration suites' own serialization stays:
+they drive sqlx's migrator directly, with its waiting acquisition.
+
+## A held row parked reclaim and ingest (GH-109, 2026-11-28)
+
+Reclaim selected expired leases with `SKIP LOCKED` and then waited for their
+account rows with no timeout. Ingest waited the same way for lease rows, account
+rows and the rows its inserts conflict with or reference. One session keeping an
+account row parked the server's maintenance task, rollover behind it, and every
+ingest that touched the account, each holding a pooled connection and the lease
+locks of the other accounts in its transaction.
+
+**Why nothing caught it.** The rule that background work is wall-clock bounded
+(18) was witnessed against the client tasks, which wrap every call in a
+deadline. The server calls the store with none. The first witness that held an
+account row was written for rollover (GH-80), bounded that pass alone, and
+recorded the other waits as unchanged instead of treating them as the same
+defect.
+
+**Reclaim** follows the rollover's shape. The page locks lease and account rows
+in one `SKIP LOCKED` selection, so a held account is passed over before the
+`LIMIT` counts it; skipping after the limit would let a held account's old
+leases fill every page. A partial page is followed by one transaction per
+account with leases still due, which waits for the account row under the same
+two-second and three-second bounds as a rollover crossing, with the same
+rotation. That transaction takes the account first and then its leases with
+`SKIP LOCKED`, so nothing is held while it waits and the reversed order cannot
+close a cycle. A client-side transaction is safe to abandon since sqlx 0.9.1
+(GH-101). `SKIP LOCKED` alone was not taken: an exhausted account's row is held
+almost continuously (GH-80). The plan stays an ordered walk of the expiry index
+with an account lookup per row, which the GL-65 witness still checks.
+
+A call can now commit more than one transaction, which
+`LeaseAllocator::reclaim_expired_batch` states. `ReclaimBatch` gained
+`deferred_accounts`, naming the accounts rather than counting them, because the
+account is what an operator has to find.
+
+**Ingest** keeps its contract: a batch is applied whole or not at all, so it
+refuses the batch instead of waiting. `lock_timeout` covers every wait in the
+transaction, including those inside inserts; the two row-locking selections also
+run under `statement_timeout`, which bounds all of a selection's waiting where
+`lock_timeout` restarts per row version. The writes keep the session's own
+statement timeout, so a large batch on a slow database is not cut off by a bound
+meant for waiting. The accounts are named by a probe after the rollback.
+
+**Witnessing a bound without racing it.** A test that releases a held row while
+a call waits for it would fail on a host too busy to act within two seconds. It
+lengthens that store's waits through `test_support`, which no production build
+enables; the tests of the bounds themselves keep the shipped values and only
+require the call to return and the report to be right.
+
+**Not taken: recording part of a batch.** Letting the free accounts' events
+commit while the held account's wait needs an acknowledgement that says which
+events were deferred: `IngestReport` partitions a batch into accepted,
+duplicate and rejected, and the writer releases its whole batch on that answer.
+Committing the others and then returning an error would make the replay report
+billed events as duplicates, which the writer counts and an operator reads.
+Per-event deferral changes the sink contract, the wire response and the writer's
+queue, and needs its own design.
+
+**Compatibility.** No schema or wire change. `ReclaimBatch` adds methods. An
+ingest that previously waited longer than two seconds for a row now returns a
+retryable error, including behind a legitimate transaction that long; a shorter
+configured timeout behaves as before.
+
+**Siblings searched.** Every row lock the crate takes: rollover was already
+bounded (GH-80). Acquire, release, consolidate, deposit, account, budget, status,
+class, credential and snapshot writes still wait without a bound of their own.
+Each serves one caller's request and its failure changes that caller's contract,
+so bounding them is a policy for the whole store rather than for background
+work; until then `lock_timeout` in the connection URL bounds them.
+
+## An unanswered principal delays no other (GH-106, 2026-11-27)
+
+The snapshot manager ran its initial load as a loop of its own: fetch whatever
+was still unresolved, wait `retry_backoff`, repeat until nothing was left. The
+select loop that refreshes, discovers and applies pushes started afterwards. One
+principal with a persistent error therefore left every other principal frozen
+at its first snapshot, expiring and missing suspensions. The same coupling
+existed in a smaller form after startup: a principal that hung held every sweep,
+and every targeted recheck, at `fetch_timeout`, and the loop processed no push
+while it waited.
+
+The loop is gone. The initial load is one pass, and an unanswered read is
+scheduled where negative rechecks already were: on its own, outside the sweep.
+Both now run as a batch the select loop polls rather than awaits.
+
+Alternatives considered:
+
+- **Retry inside the loop.** The smallest change, and enough for a source that
+  fails quickly. A source that hangs would still hold pushes and the refresh
+  tick for `fetch_timeout` on every retry.
+- **Make the sweep asynchronous too.** Nothing would ever wait, but a sweep
+  publishes its batch in one map write, which is what keeps an `ArcSwap` map
+  from being copied once per principal, and would need a second batching rule
+  for completion order. The remaining cost is one delayed sweep when a principal
+  first stops answering, which is bounded and stated in GL-10.
+- **One fetch pool shared by the sweep and the retries.** Hanging retries would
+  occupy the pool the healthy sweep needs. Each gets its own
+  `max_concurrent_fetches`, doubling the worst case in flight.
+
+Running reads beside the loop creates an ordering the manager did not have: a
+push can be applied while an older read is outstanding. Recording any resolution
+invalidates that read, in the one write path every resolution goes through, so
+no caller can forget it.
+
+A push for a principal with nothing resolved is still only a hint (GL-15), so it
+cannot be applied while that principal's read is outstanding. Discarding the
+read and reading again was the first answer, and it starves: pushes arriving
+faster than the source answers discard every read, and the principal is never
+resolved. The push is held instead and applied on top of the answer, which is
+the order the loop produced when it waited for each read, with the two
+publications made one so that the superseded answer is never visible. Rejected:
+
+- **Accepting only an answer at least as new as every push.** Safe, and starves
+  the same way under a publisher that outpaces the source.
+- **Queueing every push.** Unbounded for as long as a read takes, or bounded by
+  discarding the read on overflow, which starves again. The newest versioned
+  push and the last absence determine the outcome of any sequence, so nothing
+  else is kept.
+
+A held snapshot is applied only over an answer that is itself a snapshot. Over
+an absence or a tombstone it would give a push the authority to open what the
+source did not, so the principal is read again. A lagged stream still discards
+the reads in flight: what was dropped cannot be held.
+
+Work due beside the loop is started at the top of the loop. Starting it when the
+wakeup timer fired let a stream of events recreate the timer ahead of its next
+tick indefinitely.
+
+Retries are timed by the task's timer rather than the injected clock. The clock
+decides validity; a retry delay only paces calls, as the old loop's sleep did. A
+principal holding a snapshot is retried at `refresh_interval`, the load it put
+on the source before.
+
+Compatibility: no public API, wire, schema or configuration change. Readiness
+rules are unchanged. `retry_backoff` now also paces any principal with nothing
+resolved after startup, which previously waited for the next sweep, and
+`max_concurrent_fetches` bounds retries separately from the sweep. No
+request-path or threshold change.
+
+## One unreadable credential does not stall the feed (GH-107, 2026-11-27)
+
+A page of the credential feed was all or nothing. One active row that failed to
+decode, or whose digest did not name its principal, failed the page, the page
+failed the drain, and an instance kept its previous table until `max_age`. Every
+revocation and issuance in the catalogue waited on that one row, and then
+authentication stopped for everyone. The reproduction needs no corrupted
+database: both stores accept, through `KeyDirectory::insert_key`, a record whose
+principal is not its digest's.
+
+The contract broke where it did for an unreadable snapshot: the source knew that
+a credential existed and could not say what it was, and had no way to answer
+that. The page now carries the withheld ids. Withholding is fail-closed for the
+one credential, since replacement never merges (GL-27), and it needs no marker:
+a credential absent from the table does not verify.
+
+**Failing the page was deliberate**, so that corrupt identity evidence could not
+masquerade as a smaller complete projection. The report replaces that guarantee:
+the omission is in the same revisioned read, logged at the source, and counted by
+the manager.
+
+**Pages are filled past withheld rows.** A direct store keeps reading until the
+page holds `limit` records or `limit` withheld ids. Counting withheld rows
+against the record limit would have been simpler and would have broken instances
+already running: they accept a continuation only from a page of `limit` records.
+Filled this way, upgrading the control plane alone restores their revocations in
+every case where a page reaches `limit` readable rows before it meets more
+than `limit` damaged ones. The bound on withheld ids
+keeps one call's work and the response body finite when a whole catalogue is
+damaged. `KeyPageBuilder` is public so that both direct stores, and an
+embedder's, share the rule.
+
+**Rows without a usable id** are counted rather than listed, once per drain,
+because they cannot be a cursor. The schema has never constrained the key id's
+length; adding the constraint would refuse the upgrade of the very databases that
+need this.
+
+**The HTTP reader** applies the same rule to a record it cannot decode and can
+name, which is what a newer server's unknown encoding would look like.
+
+Not changed: `CredentialSet` still refuses a set holding a mismatched or
+duplicate identity, so nothing a source withholds, or fails to withhold, can be
+installed. Duplicate principals need the unique constraint removed and still fail
+the drain. Refusing a mismatched record at insertion is a separate change to the
+public lifecycle API (GH-120).
+
+Compatibility: `KeysResponse` gains two fields omitted when empty,
+`KeyManagerStats` gains `unreadable_credentials`, and `KeyPage` gains a
+constructor and accessor. The two struct fields break exhaustive construction in
+embedder code. The response body bound grows. No migration and no request-path
+or threshold change. Each PostgreSQL drain adds one count over the active rows.
+
+## The funding total is bounded by its writers (GH-110)
+
+Each funding counter was checked on its own, but `deposited + overage_recorded`
+was not, while `MemoryStore` derived every budget view from that sum under an
+`expect`. A deposit near `u64::MAX` followed by one unit of overage was
+accepted, and the next snapshot publication or read panicked. The conservation
+read answered "violated" for a ledger every operation had accepted. The
+existing witnesses each filled one counter, which is the case the per-counter
+checks cover.
+
+The bound is `deposited + overage_recorded <= u64::MAX`, the domain of
+`CostUnits`. It is the only bound needed: units are nonnegative and the
+conservation equation places the whole total in the resting places, so every
+sum a reader takes over them fits. `MemoryStore` keeps the two terms in a type
+whose mutators return `None` past the bound, so a writer cannot skip the check.
+PostgreSQL's columns are nonnegative `BIGINT`s, whose sum cannot reach the
+bound, so it needs no new check. A tighter total of `i64::MAX` there would have
+refused ledgers that already work, for no read that needs it.
+
+A rollover that meets the bound refuses that account, as one whose allowance
+overflows a column does (GH-125). There is no wire, schema or request-path
+change. A ledger already past the bound could exist only inside a running
+`MemoryStore`, which persists nothing.
+
+## TLS to PostgreSQL (GH-100, 2026-11-27)
+
+The store was built with no TLS backend: the default `sslmode` connected in
+plaintext without saying so, and `require` was refused. Account, credential and
+ledger traffic depended entirely on the network. sqlx's
+`tls-rustls-ring-webpki` feature closes that with the URL parameters operators
+already know, and invariant 43 states the result.
+
+**Choices.** rustls with ring is what the control plane and `reqwest` already
+use, so no process has two TLS stacks to patch, and no OpenSSL or platform TLS
+enters. The bundled `webpki-roots` were chosen over native roots: they are
+already in the graph through `reqwest`, while reading the system store would add
+`rustls-native-certs` and its platform dependencies. The feature adds no package
+to this workspace's `Cargo.lock`; `rustls` and `webpki-roots` gain an edge from
+`sqlx-core`, and `url`, also already present, is taken directly to read the
+query parameters the driver does not expose (`hostaddr`, `sslrootcert`). Their
+licenses were already admitted. A consumer of `tollgate-store-postgres` that had
+no rustls in its graph now compiles rustls, `ring`, `rustls-webpki` and the
+roots. Nothing on the request path depends on sqlx. TLS costs
+a handshake for each new pooled connection and record encryption on each
+statement, in the control plane only. Neither is measured. The feature is not
+optional: a cargo feature that removes TLS would recreate the silent plaintext
+build.
+
+**Warn rather than refuse.** The server refuses to listen in plaintext off
+loopback, and the same rule for its database was considered. It differs in two
+ways. The listener's configuration is Tollgate's own and carried the rule from
+the day it could be exposed. The database URL is libpq's vocabulary, its
+default is `prefer`, and every deployment with a database on a private network,
+which is the arrangement the earlier documentation recommended, connects off
+loopback without asking for TLS. Refusing would stop those deployments on
+upgrade and give `prefer` and `disable` a meaning they have nowhere else. So the
+settings keep their meaning, the exposure is logged with a field to alert on,
+and `sslmode=verify-full` is the explicit way to require protection. No second
+Tollgate switch was added: it could only disagree with the URL.
+
+The warning is decided from the settings, not from what a connection negotiated.
+Under `prefer`, one encrypted connection says nothing about the next, and a
+party on the path can answer that TLS is unavailable; what is true for the life
+of the pool is what the settings permit.
+
+**What does change for an existing configuration.** `prefer` now upgrades where
+the server offers TLS, which is what the value has always asked for. A
+deployment whose server offers TLS that rustls cannot complete (before TLS 1.2,
+or only suites it lacks) fails to connect where it used to use plaintext, because
+this driver does not fall back after a failed handshake. A server whose
+`pg_hba.conf` treats `hostssl` differently now applies those rules. `sslcert`,
+`sslkey` and their variables, formerly inert, are now loaded, so a half or
+unreadable pair stops startup. The remedy in each case is a correct setting or
+an explicit `sslmode=disable`. The schema, SQL and wire contracts are unchanged,
+and old and new builds may share a database during a rollout or rollback.
+
+**The driver's verification differs from libpq's**, and the difference matters in
+one direction: `sslrootcert` adds to the public roots. A private authority is
+trusted as intended, but `verify-ca`, which ignores the name, then also accepts
+any publicly issued certificate. The store cannot supply its own verifier to
+sqlx, so that mode warns like the weaker ones and the documentation points to
+`verify-full`.
+
+**What the driver logs.** While parsing, sqlx 0.9 warns with the value of any
+parameter it does not read, which includes libpq's `sslpassword` and a password
+split by an unescaped `&`, and with a whole malformed password-file line. The
+store parses inside a scoped `tracing` subscriber that keeps the message and an
+allow-list of fields, then logs those. Rewriting the URL was rejected: it would
+duplicate the driver's parameter list and drop a parameter a later release
+learns, and it cannot reach the password file. The scoped subscriber is skipped
+while no dispatcher has been installed, because installing one would permanently
+stop `tracing`'s forwarding to the `log` crate for the whole process. It reads
+`tracing::dispatcher::has_been_set`, which is public and hidden from that crate's
+documentation.
+
+**Evidence.** `scripts/with_tls_postgres.sh` creates a certificate authority, an
+unrelated one and a server certificate for each run, starts one PostgreSQL with
+them and one without TLS, and removes both and the keys afterwards. The store
+suite observes encryption through `pg_stat_ssl` on its own connections; the
+end-to-end suite does the same for every connection of a running server and
+shows the three refusals from the binary. Both run in the existing
+`test / test-postgres` and `test / test-e2e` jobs. The tests of what is assessed
+and logged need no database, so the diff-scoped mutation gate reaches that code.
+Client certificates are passed to the driver and are not witnessed here.
+
+## Values outside the storage domain are refusals (GH-126, 2026-11-28)
+
+The deposit refusal (GH-40) fixed one write. The others that convert a caller's
+`u64` into `BIGINT` still reported the conversion as `StoreError`, which the
+server answers `503 storage`: advice to retry a request that can never succeed.
+They were account creation, the budget schedule, both snapshot publication
+routes' generation, and the unspent claim of a release or consolidation.
+
+Each now has a permanent refusal in the shared error vocabulary. The
+over-claim needed no new one, since a claim beyond any grant is already
+`InvalidRelease`. The domain stays a property of the backend: `MemoryStore`
+keeps its full `u64` range, as ingest and deposit already do, so it never
+returns the three new variants. Narrowing it to `i64::MAX` to make the answers
+identical would refuse values it can represent and has always accepted.
+
+Arithmetic on stored values is not in this group. A counter that cannot advance
+is not the caller's value, and keeps its storage classification. Reclaim and
+rollover batch limits above `i64::MAX` are operator configuration, not request
+data, and are unchanged.
+
+The variants are a breaking change for exhaustive matches on
+`CreateAccountError`, `BudgetError` and `PublishSnapshotError`. There is no
+schema, migration or request-path change.
+
+## An unfundable allowance is refused for its account alone (GH-125)
+
+A rollover pass funds many accounts. One whose allowance the ledger could not
+absorb failed the whole call: PostgreSQL crosses a page in one statement, so
+one `BIGINT` overflow moved nothing, and `MemoryStore` matched it (GH-91). The
+selection is oldest first, so the same account headed every later page and the
+accounts selected with it never crossed until an operator changed its
+schedule. The error did not name it.
+
+Both backends now leave such an account out of the selection, before the batch
+limit, and name it in `RolloverBatch::refused`. Excluding it before the limit
+is what stops any number of refused accounts, all with the oldest boundaries,
+from filling every batch or every place in the queue for held rows.
+
+Rejected alternatives:
+
+- Failing the call atomically, with the id in the error, tells the operator
+  which account to fix and still withholds every other allowance until then.
+- Crossing the account without a deposit expires its allowance and funds
+  nothing. That is a budget decision for its operator, not the sweep's.
+
+The batch that ends a drain carries the list, so a drain reports each account
+once. A saturated batch carries none. PostgreSQL reads the list after its
+crossings, so an account that a deposit filled while the call waited for its
+row is named by that call. The list is bounded by the batch limit and flagged
+when cut.
+
+What still commits whole is the page: a failure while writing it moves none of
+its accounts, and a call that fails after its page reports it (GH-113). A
+refused account is no failure, so the call succeeds and a caller has to read
+the list. The server and `PeriodRoller` warn with it, and the roller does not
+claim the pass's cutoff. Readiness does not fall: one account's configuration
+is no reason to withdraw the control plane.
+
+PostgreSQL states the column condition in its selections and adds one read per
+period kind on the batch that ends a drain. Refused rows stay at the head of the
+due index, so each page walks past them; their number is bounded by how many
+schedules operators have left unfundable. There is no schema migration, wire
+change or request-path work. `RolloverBatch` gains accessors, which is
+additive. A caller that treated a failed `roll_due_periods` as the only sign of
+an unfundable account has to read `refused` instead.
+
+## Credits are accounted for a release before they exist (GH-98)
+
+A compensating credit against a committed charge leaves the charge where it is
+and adds a term to the funding side, `restored`. Reducing `usage_recorded`
+instead would make a billing total move backwards, and the idempotency index and
+the lease's `used` would disagree with it. Forgiving overage grants nothing, so
+it is recorded outside the equation rather than as funding.
+
+**Readers ship before the writer.** A server that does not know the term sees a
+credited ledger as corrupt and can refuse that account a lease, so the schema,
+every read and every funding bound ship in a release that cannot write a credit.
+The credit table ships with them: a writer release that added a migration could
+not be rolled back to this one, because sqlx refuses a catalogue that ends before
+the applied history.
+
+**The schema carries the bounds a credit must respect.** The lease's two counters
+hold what recorded usage proves was drawn from each bucket: a lease spends its
+allowance first, so at most `used - from_allowance` is proven top-up spend and at
+most `min(used, from_allowance)` allowance spend. `used` never falls, so a bound
+true at the credit stays true. The account's counters cannot exceed the overage
+and usage they offset, and one credit per event is the credit table's primary key.
+
+**The third term needs no check of the total in PostgreSQL.** Three nonnegative
+`BIGINT` columns could pass `u64` together, but recorded usage holds both the
+overage and every leased unit a credit can restore, so a constraint keeping
+`overage_recorded + restored` within `usage_recorded` leaves the total where two
+columns left it (GH-110). The bound is the stronger statement as well: no write
+can restore a unit no charge consumed. `MemoryStore`'s domain is the whole of
+`u64`, so its funding type checks all three terms.
+
+## Stored identifiers are decoded, not assumed (GH-119, 2026-11-28)
+
+Identifiers are `BYTEA`, and only a credential's principal is constrained to
+sixteen bytes. `id_from` copied any column into a fixed array and panicked on
+another width, on paths that include the discovering snapshot task, reclaim and
+rollover; four other sites decoded by hand and returned errors. One fallible
+decoder replaces both.
+
+The answer depends on what the row stands for, as for undecodable snapshots
+(GH-102): an error where one caller asked about it, and left out and reported
+where a pass covers many. Failing reclaim on one bad lease would select the
+same oldest lease on every sweep, so a selection that meets such a row logs it
+and selects again with it excluded in SQL, which also keeps it from filling the
+page. The page, the accounts a partial page queues for and one queued account's
+leases all do this (GH-109), as do the accounts a rollover queues for and its
+list of refused crossings (GH-125), whose rows stay at the head of the due
+index. The exclusion is not in the
+ordinary selection: the planner assumes the length predicates match almost
+nothing and replaces the ordered index walk (GH-65) with a scan and sort, which
+the plan witness caught. A healthy sweep runs the same query as before.
+
+Rollover's set-wise page has already crossed the row it returns, so it omits it
+from the report. The row takes no place in the batch: a full page is followed by
+another until one comes back short or the batch is full, so the rows left due
+still show as saturation, and the accounts a short page leaves keep their room
+in the queue. Each further page follows only a crossing that committed, so the
+repetition ends. A held one is not queued for, since the queued statement names
+an account by its identifier; the selection of accounts to queue for is taken
+again without it, like the others.
+
+A `CHECK (octet_length(...) = 16)` migration was not added. Validated, it would
+stop startup on a database that already holds such a row; `NOT VALID`, it would
+still refuse the updates that settle or restamp that row.
+
+## A failed call reports what it committed (GH-113, 2026-11-28)
+
+One PostgreSQL rollover call commits a page, then each queued crossing, then
+reads the refused accounts. Any later step that failed returned `StoreError`
+alone, and the accounts already crossed were in no report: the next call finds
+them current. The roller's totals and the server's log both missed them.
+
+**Why nothing caught it.** The contract from GH-80 made a call several
+transactions and left its result type describing one. The witness for a failed
+queued crossing had one due account, so nothing had committed before it failed.
+Reclaim took the same shape in GH-109 and kept only totals, formatted into the
+error's text, where no caller could count them.
+
+`roll_due_periods` now fails with `RolloverError { committed, source }`, and
+the two reclaim methods with `ReclaimError` of the same shape. In the
+PostgreSQL backend each call keeps one record that a crossing or settlement
+enters as soon as it commits, and builds the success and the failure from it,
+so a new fallible step cannot be added outside the report. The server and
+`PeriodRoller` count what `committed` holds and otherwise treat the call as
+failed.
+
+Neither error converts into `StoreError`. A conversion would let `?` discard
+the report at any caller, which is the defect.
+
+Rejected alternatives:
+
+- Succeeding with the partial batch and a failure flag keeps the old signature
+  and lets every existing caller count a failed pass as a completed one.
+- Formatting the totals into the error, as reclaim did, cannot be counted and
+  does not name the accounts.
+- One transaction per call would hold every crossed row while queueing for a
+  held one, which GH-80 and GH-109 removed.
+
+`committed` is a lower bound. A statement whose reply is lost may have
+committed, and nothing in this call can say; `PeriodRoller` keeps counting the
+call as uncertain.
+
+**Compatibility.** A breaking change for implementors of `LeaseAllocator` and
+`AdminStore` and for callers that name these error types. A caller that only
+needs the cause reads `source`. No schema, wire, configuration or request-path
+change; `/v1/leases/reclaim` still answers `503 storage`.
+
+**Siblings searched.** Every operation that commits more than once: rollover,
+bounded reclaim and the full drain, all fixed here. Ingest, release,
+consolidation, publication, status, class and credential writes each commit one
+transaction. `reclaim_account` and the reclaim page each commit one, and their
+failures are covered by the call that owns them.
+
+## A mismatched principal is refused at issuance (GH-120, 2026-11-28)
+
+Withholding (GH-107) left the write that creates the commonest such row open:
+`insert_key` accepted a principal its digest does not name, answered success,
+and the credential then never authenticated. Both stores now apply
+`CredentialRecord::validate`, the readers' own rule, before writing. The HTTP
+server reports it as `issuer-misconfigured`, the existing code for a record the
+embedder's issuer got wrong, so no wire code is added.
+
+Tests that need such a row now damage a stored one:
+`MemoryStore::damage_credential_principal`, behind the new `test-support`
+feature, and the PostgreSQL crate's helper of the same name. Without a hook the
+reference backend could no longer reach the withheld state at all.
+
+`KeyError` gains `PrincipalMismatch`, which breaks exhaustive matches. Rows
+already stored are unaffected and stay withheld. No schema, migration or
+request-path change.
+
+Not changed: `KeyDirectory::active_keys` and the account listing still fail on
+a row they cannot decode, and duplicate principals still fail the whole drain.
+Both need a decision on what the operator reads and the projection answer.

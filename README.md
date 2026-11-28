@@ -57,16 +57,16 @@ permission bits, never plan names, product currencies or SQL.
 
 Tollgate is built so that its claims are checked, not asserted:
 
-- **[41 numbered invariants](INVARIANTS.md)** form the testable contract.
+- **[43 numbered invariants](INVARIANTS.md)** form the testable contract.
   Each one names the tests that enforce it, and CI fails if a named witness
   stops existing.
 - **Fail closed:** unknown, stale, exhausted or backpressured states deny with
   zero units charged. There is no slower fallback path to fail open into.
 - **Exact conservation:** every backend's suite asserts, per account,
-  `deposited + overage_recorded == balance + active grants + settled usage +
-  settlement loss + expired`.
+  `deposited + overage_recorded + restored == balance + active grants + settled
+  usage + settlement loss + expired`.
 - **Machine-checked proofs:** [25 Lean 4 modules](formal/lean/README.md)
-  with 381 theorems, and no `sorry` or axioms, model a request's charge
+  with 396 theorems, and no `sorry` or axioms, model a request's charge
   lifecycle, lease timing and fencing, idempotent ingest, sharded counters,
   snapshot revocation, conservation and more. CI checks them on every pull
   request.

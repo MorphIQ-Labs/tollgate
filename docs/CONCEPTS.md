@@ -165,9 +165,13 @@ Every backend keeps a per-account ledger that must satisfy one equation
 exactly, at every step:
 
 ```text
-deposited + overage_recorded
+deposited + overage_recorded + restored
     == balance + active grants + settled usage + settlement loss + expired
 ```
+
+`restored` counts units returned by a compensating credit against a committed
+charge. This release accounts for it and has no operation that writes it, so it
+is zero unless a newer release wrote it.
 
 The in-memory store and the PostgreSQL store assert it in the same test
 suite.

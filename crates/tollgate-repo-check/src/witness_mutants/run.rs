@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use super::{Mutant, Target, Verdict, Witness, drift};
@@ -79,6 +79,11 @@ impl Runner<'_> {
             .env("CARGO_INCREMENTAL", "1")
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env("CARGO_PROFILE_TEST_DEBUG", "0")
+            // With debug info off, cargo strips it from what it builds, and
+            // macOS cannot load a proc-macro library stripped that way
+            // ("mis-aligned LINKEDIT string pool").
+            .env("CARGO_PROFILE_DEV_STRIP", "false")
+            .env("CARGO_PROFILE_TEST_STRIP", "false")
             .env("CARGO_TERM_COLOR", "never")
             // A database that is configured but unusable must fail a witness,
             // not skip it.
@@ -183,6 +188,16 @@ impl Runner<'_> {
 
 /// Copy the tracked and unignored files of `root` into `tree`, which is
 /// replaced. A tracked file deleted in the working tree is simply absent.
+///
+/// Every copy is stamped as modified now. The build directory outlives the
+/// tree, and cargo rebuilds a crate only when a source is newer than its last
+/// build: a copy that kept its source's time would look older than what an
+/// earlier run built from a mutated file, and that run's binary would be tested.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a file modification time, which cargo compares with other file times; no decision \
+              depends on the instant"
+)]
 fn copy_tree(root: &Path, tree: &Path) -> Result<(), String> {
     let listed = Command::new("git")
         .args([
@@ -218,6 +233,11 @@ fn copy_tree(root: &Path, tree: &Path) -> Result<(), String> {
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
         fs::copy(&source, &copy).map_err(|e| format!("cannot copy {name}: {e}"))?;
+        File::options()
+            .write(true)
+            .open(&copy)
+            .and_then(|file| file.set_modified(SystemTime::now()))
+            .map_err(|e| format!("cannot stamp the copy of {name}: {e}"))?;
     }
     Ok(())
 }

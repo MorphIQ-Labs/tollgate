@@ -2496,18 +2496,18 @@ async fn an_overage_replay_is_idempotent() {
 #[tokio::test]
 async fn overage_accounting_overflow_is_surfaced() {
     let store = store_with_balance(full_grant_policy(), 1_000).await;
-    // Fill the funding term to the top of its domain, which an accepted event
+    // Fill the funding total to the top of its domain, which an accepted event
     // is allowed to do.
     assert_eq!(
         store
-            .ingest(&[overage_usage(ACCOUNT, 1, u64::MAX, 1)], t(1))
+            .ingest(&[overage_usage(ACCOUNT, 1, u64::MAX - 1_000, 1)], t(1))
             .await
             .unwrap()
             .accepted,
         1
     );
     let before = store.conservation(ACCOUNT).unwrap();
-    assert_eq!(before.overage_recorded, CostUnits(u64::MAX));
+    assert_eq!(before.overage_recorded, CostUnits(u64::MAX - 1_000));
 
     let error = store
         .ingest(&[overage_usage(ACCOUNT, 2, 1, 2)], t(2))
@@ -2680,9 +2680,16 @@ fn key(id: u128, principal: u128, digest_byte: u8, not_after: Option<Timestamp>)
         key_id: KeyId(id),
         account_id: ACCOUNT,
         principal: Principal(principal),
-        digest: [digest_byte; 32],
+        digest: digest_naming(principal, digest_byte),
         not_after,
     }
+}
+
+/// A digest whose leading 128 bits are `principal`, as issuance requires.
+fn digest_naming(principal: u128, digest_byte: u8) -> [u8; 32] {
+    let mut digest = [digest_byte; 32];
+    digest[..16].copy_from_slice(&principal.to_be_bytes());
+    digest
 }
 
 #[tokio::test]
@@ -2694,7 +2701,7 @@ async fn a_recorded_credential_is_active_until_it_is_revoked() {
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].key_id, KeyId(1));
     assert_eq!(active[0].principal, Principal(11));
-    assert_eq!(active[0].digest, [0xa1; 32]);
+    assert_eq!(active[0].digest, digest_naming(11, 0xa1));
 
     assert_eq!(
         store.revoke_key(KeyId(1), t(10)).await,
@@ -2760,7 +2767,8 @@ async fn issuance_is_never_destructive() {
     let active = store.active_keys(t(0)).await.unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(
-        active[0].digest, [0xa1; 32],
+        active[0].digest,
+        digest_naming(11, 0xa1),
         "the refused insert changed nothing"
     );
 }
@@ -3514,51 +3522,153 @@ async fn the_rollover_pass_is_bounded_and_saturation_says_there_is_more() {
     );
 }
 
-/// A batch crosses every account it selected or none of them: one whose totals
-/// cannot absorb its allowance fails the call before an earlier account has
-/// moved, so no crossing happens that the caller was never told about.
+/// An allowance the ledger cannot absorb is refused for its account alone. The
+/// refused accounts have the oldest boundaries and outnumber a batch, and still
+/// take no place in one: every other account crosses, at this boundary and the
+/// next. The batch that ends a drain names them, and an account crosses once its
+/// schedule fits.
 #[tokio::test]
-async fn a_rollover_that_cannot_complete_moves_no_account() {
-    let store = MemoryStore::new(full_grant_policy()).unwrap();
-    for (id, balance) in [(1u128, 0), (2, u64::MAX - 5)] {
+async fn an_allowance_the_ledger_cannot_absorb_is_refused_without_stopping_the_pass() {
+    let ceiling = u64::MAX;
+    let store = store_with_balance(full_grant_policy(), ceiling - 100).await;
+    let refused = [AccountId(1), AccountId(2), AccountId(3)];
+    let healthy = [AccountId(4), AccountId(5), AccountId(6)];
+    for account in refused.into_iter().chain(healthy).skip(1) {
         AdminStore::create_account(
             &*store,
             AccountConfig {
-                account_id: AccountId(id),
-                initial_balance: CostUnits(balance),
+                account_id: account,
+                initial_balance: if refused.contains(&account) {
+                    CostUnits(ceiling - 100)
+                } else {
+                    CostUnits::ZERO
+                },
                 status: AccountStatus::Active,
                 capacity_class: CapacityClass::Assured,
             },
         )
         .await
         .unwrap();
-        AdminStore::set_budget_schedule(&*store, AccountId(id), Some(monthly(100)))
+    }
+    for account in refused.into_iter().chain(healthy) {
+        AdminStore::set_budget_schedule(&*store, account, Some(monthly(500)))
             .await
             .unwrap();
     }
-    let limit = NonZeroUsize::new(10).unwrap();
+    let mut untouched = Vec::new();
+    for account in refused {
+        untouched.push(store.conservation(account).unwrap());
+    }
+    let limit = NonZeroUsize::new(2).unwrap();
 
-    assert!(
-        AdminStore::roll_due_periods(&*store, t(FEB), limit)
-            .await
-            .is_err()
-    );
+    for boundary in [t(JAN + 1), t(FEB)] {
+        let mut crossed = Vec::new();
+        let mut batches = 0;
+        let last = loop {
+            let batch = AdminStore::roll_due_periods(&*store, boundary, limit)
+                .await
+                .unwrap();
+            batches += 1;
+            assert!(batches <= 2, "the drain must terminate");
+            assert_eq!(batch.deferred(), 0);
+            crossed.extend(batch.rolled().iter().map(|rolled| rolled.account_id));
+            if !batch.is_saturated() {
+                break batch;
+            }
+            assert!(batch.refused().is_empty(), "the drain's last batch reports");
+            assert!(!batch.refused_truncated());
+        };
+        assert_eq!(crossed, healthy);
+        // Bounded by the batch limit, oldest boundary first, and says so.
+        assert_eq!(last.refused(), &refused[..2]);
+        assert!(last.refused_truncated());
+        for (account, before) in refused.into_iter().zip(&untouched) {
+            assert_eq!(&store.conservation(account).unwrap(), before);
+        }
+    }
 
-    // With the offending schedule gone, the other account is still due.
+    let wide = NonZeroUsize::new(64).unwrap();
+    let report = AdminStore::roll_due_periods(&*store, t(FEB), wide)
+        .await
+        .unwrap();
+    assert!(report.rolled().is_empty());
+    assert_eq!(report.refused(), &refused);
+    assert!(!report.refused_truncated());
+
+    // An allowance that exactly fits is the operator's way out, and so is no
+    // schedule at all.
+    AdminStore::set_budget_schedule(&*store, AccountId(1), Some(monthly(100)))
+        .await
+        .unwrap();
     AdminStore::set_budget_schedule(&*store, AccountId(2), None)
         .await
         .unwrap();
-    let batch = AdminStore::roll_due_periods(&*store, t(FEB), limit)
+    let repaired = AdminStore::roll_due_periods(&*store, t(FEB), wide)
         .await
         .unwrap();
     assert_eq!(
-        batch.rolled(),
+        repaired.rolled(),
         [RolledAccount {
             account_id: AccountId(1),
             deposited: CostUnits(100),
             expired: CostUnits::ZERO,
         }]
     );
+    assert_eq!(repaired.refused(), &[AccountId(3)]);
+    assert_conserved(&store);
+}
+
+/// A call that selects accounts from two boundaries reports its refused oldest
+/// boundary first, whatever the account ids.
+#[tokio::test]
+async fn refused_accounts_are_reported_oldest_boundary_first() {
+    let ceiling = u64::MAX;
+    let store = store_with_balance(full_grant_policy(), ceiling - 100).await;
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: AccountId(2),
+            initial_balance: CostUnits(ceiling - 100),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    // Account 2 crosses January while its allowance fits, so its boundary is
+    // later than that of account 1, which never crossed.
+    AdminStore::set_budget_schedule(&*store, AccountId(2), Some(monthly(1)))
+        .await
+        .unwrap();
+    let january = AdminStore::roll_due_periods(&*store, t(JAN + 1), NonZeroUsize::new(64).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(january.len(), 1);
+    for account in [AccountId(1), AccountId(2)] {
+        AdminStore::set_budget_schedule(&*store, account, Some(monthly(500)))
+            .await
+            .unwrap();
+    }
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: AccountId(3),
+            initial_balance: CostUnits(ceiling - 100),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    AdminStore::set_budget_schedule(&*store, AccountId(3), Some(monthly(500)))
+        .await
+        .unwrap();
+
+    let batch = AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(64).unwrap())
+        .await
+        .unwrap();
+    assert!(batch.rolled().is_empty());
+    assert_eq!(batch.refused(), &[AccountId(1), AccountId(3), AccountId(2)]);
 }
 
 /// An unscheduled account is never selected, however many scheduled ones sit
@@ -4494,12 +4604,13 @@ async fn racing_publication_and_revocation_receipts_name_the_actual_predecessor(
             revoked: true,
         },
         SnapshotResolution::Unknown => AdminState::Absent,
+        SnapshotResolution::Unreadable { .. } => panic!("a row the store wrote must read"),
     };
     assert_eq!(previous, final_state);
 }
 
 #[tokio::test]
-async fn credential_projection_preserves_lifecycle_truth_and_refuses_corrupt_identity() {
+async fn credential_projection_preserves_lifecycle_truth_and_withholds_corrupt_identity() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     use tollgate_store::KeySource;
     for (id, expiry) in [(1u128, None), (2, Some(t(100))), (3, None)] {
@@ -4538,24 +4649,15 @@ async fn credential_projection_preserves_lifecycle_truth_and_refuses_corrupt_ide
             .records()
             .is_empty()
     );
-    // Corrupt identity evidence is reported, not silently dropped from a
-    // partially successful projection.
-    store
-        .insert_key(KeyRecord {
-            key_id: KeyId(4),
-            account_id: ACCOUNT,
-            principal: Principal(4),
-            digest: [0; 32],
-            not_after: None,
-        })
+    // Corrupt identity evidence is withheld and named, and never verifies.
+    store.insert_key(key(4, 4, 0, None)).await.unwrap();
+    store.damage_credential_principal(KeyId(4), Principal(5));
+    let withheld = store
+        .active_keys_page(t(100), None, tollgate_store::DEFAULT_KEY_PAGE_LIMIT)
         .await
         .unwrap();
-    assert!(
-        store
-            .active_keys_page(t(100), None, tollgate_store::DEFAULT_KEY_PAGE_LIMIT)
-            .await
-            .is_err()
-    );
+    assert!(withheld.records().is_empty());
+    assert_eq!(withheld.unreadable().key_ids, vec![KeyId(4)]);
 }
 
 #[tokio::test]
@@ -4865,6 +4967,53 @@ async fn an_unrepresentable_replacement_expiry_leaves_the_original_grant_untouch
 }
 #[path = "support/credential_expiry.rs"]
 mod credential_expiry;
+
+#[path = "support/credential_unreadable.rs"]
+mod credential_unreadable;
+
+#[tokio::test]
+async fn unreadable_credentials_are_withheld_from_every_page() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    credential_unreadable::unreadable_credentials_are_withheld(
+        &*store,
+        &*store,
+        ACCOUNT,
+        t(100),
+        async |key, principal| store.damage_credential_principal(key, principal),
+    )
+    .await;
+}
+
+/// Readers pick damage up by revision, so the hook that plants it publishes one.
+#[tokio::test]
+async fn planted_credential_damage_is_a_new_revision() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let digest = [0x07; 32];
+    let principal = Principal(u128::from_be_bytes([0x07; 16]));
+    tollgate_store::KeyDirectory::insert_key(
+        &*store,
+        tollgate_store::KeyRecord {
+            key_id: tollgate_core::KeyId(1),
+            account_id: ACCOUNT,
+            principal,
+            digest,
+            not_after: None,
+        },
+    )
+    .await
+    .unwrap();
+    let revision = async || {
+        tollgate_store::KeySource::active_keys_page(&*store, t(100), None, NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .revision()
+    };
+    let before = revision().await;
+
+    store.damage_credential_principal(tollgate_core::KeyId(1), Principal(1));
+
+    assert!(revision().await > before);
+}
 
 #[tokio::test]
 async fn credential_expiry_is_exact_in_directory_and_every_page() {
@@ -5499,4 +5648,230 @@ async fn repeating_operator_suspension_establishes_a_hold() {
         .unwrap();
     assert_eq!(view.status, AccountStatus::Suspended);
     assert_eq!(view.status_set_by, AdminAuthority::Operator);
+}
+
+/// A principal of `ACCOUNT` whose snapshot reads carry the ledger's budget.
+async fn publish_budget_reader(store: &MemoryStore) -> Principal {
+    let principal = Principal(0x110);
+    AdminStore::publish_snapshot(
+        store,
+        principal,
+        publishable(Arc::new(account_snapshot(
+            ACCOUNT,
+            1,
+            AccountStatus::Active,
+        ))),
+    )
+    .await
+    .unwrap();
+    principal
+}
+
+async fn read_budget(store: &MemoryStore, principal: Principal) -> BudgetView {
+    let SnapshotResolution::Present(snapshot) = store.snapshot(principal).await.unwrap() else {
+        panic!("the snapshot must be present");
+    };
+    snapshot.budget.expect("the ledger holds the account")
+}
+
+/// #110: each funding counter had room of its own, so deposits, allowances and
+/// overage could together take the funding total past `u64`, and the next
+/// budget read panicked. Every writer reaches the exact ceiling and none
+/// passes it.
+///
+/// Mirrored by name in the Postgres suite, whose columns cannot reach this
+/// total.
+#[tokio::test]
+async fn funding_at_the_unit_ceiling_stays_readable_and_refuses_more() {
+    let store = store_with_balance(full_grant_policy(), u64::MAX - 100).await;
+    let principal = publish_budget_reader(&store).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(40)))
+        .await
+        .unwrap();
+    assert!(roll(&store, JAN + 1).await.is_some());
+    store
+        .ingest(&[overage_usage(ACCOUNT, 1, 50, 1)], t(JAN + 2))
+        .await
+        .unwrap();
+    AdminStore::deposit(&*store, ACCOUNT, CostUnits(10))
+        .await
+        .unwrap();
+
+    let full = store.conservation(ACCOUNT).unwrap();
+    assert_eq!(full.deposited, CostUnits(u64::MAX - 50));
+    assert_eq!(full.overage_recorded, CostUnits(50));
+    assert!(full.holds(), "{full:?}");
+
+    // One more unit from each writer. Both counters still have room, so only
+    // the total refuses.
+    assert_eq!(
+        AdminStore::deposit(&*store, ACCOUNT, CostUnits(1))
+            .await
+            .unwrap_err(),
+        AllocateError::BalanceOverflow
+    );
+    let refused = store
+        .ingest(&[overage_usage(ACCOUNT, 2, 1, 2)], t(JAN + 3))
+        .await;
+    assert!(
+        matches!(refused, Err(tollgate_store::IngestError::Refused(_))),
+        "{refused:?}"
+    );
+    let pass = store
+        .roll_due_periods(t(FEB), NonZeroUsize::new(64).unwrap())
+        .await
+        .unwrap();
+    assert!(pass.rolled().is_empty());
+    assert_eq!(pass.refused(), &[ACCOUNT]);
+    assert_eq!(store.conservation(ACCOUNT).unwrap(), full);
+
+    let view = read_budget(&store, principal).await;
+    assert_eq!(view.balance, CostUnits(u64::MAX - 50));
+    assert_eq!(view.consumed, Some(CostUnits(50)));
+    // The reads taken inside a publication and a grant derive the same view.
+    AdminStore::publish_snapshot(
+        &*store,
+        principal,
+        publishable(Arc::new(account_snapshot(
+            ACCOUNT,
+            2,
+            AccountStatus::Active,
+        ))),
+    )
+    .await
+    .unwrap();
+    store
+        .acquire(ACCOUNT, CostUnits(10), TTL, t(JAN + 4))
+        .await
+        .unwrap();
+}
+
+/// One batch's overage events share the funding total: the second sees the
+/// first, and the refusal leaves neither applied.
+#[tokio::test]
+async fn overage_in_one_batch_is_bounded_together() {
+    let store = store_with_balance(full_grant_policy(), u64::MAX - 10).await;
+    let before = store.conservation(ACCOUNT).unwrap();
+    let refused = store
+        .ingest(
+            &[
+                overage_usage(ACCOUNT, 1, 6, 1),
+                overage_usage(ACCOUNT, 2, 5, 1),
+            ],
+            t(1),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(tollgate_store::IngestError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(store.conservation(ACCOUNT).unwrap(), before);
+
+    let exact = store
+        .ingest(
+            &[
+                overage_usage(ACCOUNT, 1, 6, 1),
+                overage_usage(ACCOUNT, 2, 4, 1),
+            ],
+            t(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact.accepted, 2);
+    assert!(store.conservation(ACCOUNT).unwrap().holds());
+}
+
+/// A claim no lease could hold is the same over-claim at any size, never a
+/// backend failure to retry (INVARIANTS.md 7).
+#[tokio::test]
+async fn an_over_claim_of_any_size_is_an_invalid_release() {
+    let store = store_with_balance(full_grant_policy(), 1_000).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(500), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    for unspent in [501, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+        assert_eq!(
+            store
+                .release(
+                    lease.lease_id,
+                    lease.fencing_token,
+                    CostUnits(unspent),
+                    t(1)
+                )
+                .await
+                .unwrap_err(),
+            AllocateError::InvalidRelease,
+        );
+        assert_eq!(
+            store
+                .consolidate(
+                    lease.lease_id,
+                    lease.fencing_token,
+                    CostUnits(unspent),
+                    CostUnits(100),
+                    CostUnits::ZERO,
+                    TTL,
+                    t(1),
+                )
+                .await
+                .unwrap_err(),
+            AllocateError::InvalidRelease,
+        );
+    }
+    // Nothing settled: the lease still releases its whole grant.
+    store
+        .release(lease.lease_id, lease.fencing_token, CostUnits(500), t(2))
+        .await
+        .unwrap();
+}
+
+/// A record whose principal is not its digest's could never verify. Both
+/// issuance routes refuse it and leave nothing behind (INVARIANTS.md 34).
+#[tokio::test]
+async fn a_principal_its_digest_does_not_name_is_refused_at_issuance() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let mut digest = [0x34; 32];
+    digest[..16].copy_from_slice(&120_u128.to_be_bytes());
+    let record = || KeyRecord {
+        key_id: KeyId(120),
+        account_id: ACCOUNT,
+        principal: Principal(121),
+        digest,
+        not_after: None,
+    };
+    let limit = NonZeroUsize::new(4).unwrap();
+    let before = tollgate_store::KeySource::active_keys_page(&*store, t(0), None, limit)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.insert_key(record()).await.unwrap_err(),
+        KeyError::PrincipalMismatch
+    );
+    assert_eq!(
+        store
+            .insert_key_within(record(), limit, t(0))
+            .await
+            .unwrap_err(),
+        KeyError::PrincipalMismatch
+    );
+    assert!(
+        store
+            .account_keys(ACCOUNT, None, limit)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let after = tollgate_store::KeySource::active_keys_page(&*store, t(0), None, limit)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "no record and no revision change");
+    store
+        .insert_key(KeyRecord {
+            principal: Principal(120),
+            ..record()
+        })
+        .await
+        .unwrap();
 }

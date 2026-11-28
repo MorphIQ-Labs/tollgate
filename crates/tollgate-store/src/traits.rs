@@ -58,8 +58,10 @@ pub enum AllocateError {
     /// (`unspent + recorded usage > granted`) — a client accounting bug,
     /// surfaced rather than absorbed.
     InvalidRelease,
-    /// A deposit exceeds the backend's unit domain or would overflow its
-    /// top-up balance or lifetime deposited total. Nothing changes; do not retry.
+    /// A deposit exceeds the backend's unit domain, or would overflow the
+    /// account's top-up balance, lifetime deposited total or funding total
+    /// ([`Conservation::deposited`], [`Conservation::overage_recorded`] and
+    /// [`Conservation::restored`] together). Nothing changes; do not retry.
     BalanceOverflow,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
@@ -185,10 +187,15 @@ pub struct AccountConfig {
 ///
 /// Read the equation as a funding statement: the left side is everything the
 /// account was ever funded with, the right side is where those units now sit.
-/// The two sources of funding are money in ([`deposited`](Self::deposited))
-/// and credit extended ([`overage_recorded`](Self::overage_recorded)); the
-/// three resting places are unspent balance, capacity currently out on lease,
-/// and units already consumed or written off.
+/// The three sources of funding are money in ([`deposited`](Self::deposited)),
+/// credit extended ([`overage_recorded`](Self::overage_recorded)) and units a
+/// compensating credit returned ([`restored`](Self::restored)); the resting
+/// places are unspent balance, capacity currently out on lease, and units
+/// already consumed or written off.
+///
+/// A store keeps the left side within [`CostUnits`]: every writer of a funding
+/// term refuses a total that does not fit, so on a ledger that holds, every
+/// term and every sum of resting places fits too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Conservation {
     /// Every unit ever deposited: the opening balance, top-ups, and periodic
@@ -205,6 +212,18 @@ pub struct Conservation {
     ///
     /// [`EnforcementMode::Elastic`]: tollgate_core::EnforcementMode::Elastic
     pub overage_recorded: CostUnits,
+    /// Units returned to the account by compensating credits against committed
+    /// leased charges.
+    ///
+    /// A funding term. A credit leaves the charge it offsets in
+    /// [`settled_usage`](Self::settled_usage), or inside its active lease, so
+    /// the returned units also sit on the right side, as balance or as expired
+    /// allowance, and this term counts them on the left. A credit against
+    /// overage grants nothing and does not appear here; see
+    /// [`AccountView::overage_forgiven`].
+    ///
+    /// Monotonic, like the other funding terms.
+    pub restored: CostUnits,
     /// Spendable units not out on lease: allowance plus top-up.
     pub balance: CostUnits,
     /// Units granted to leases that have not settled, including usage already
@@ -235,8 +254,8 @@ pub struct Conservation {
 }
 
 impl Conservation {
-    /// `deposited + overage == balance + active grants + settled usage + loss
-    /// + expired`, exactly.
+    /// `deposited + overage + restored == balance + active grants + settled
+    /// usage + loss + expired`, exactly.
     ///
     /// Both sides accumulate with checked arithmetic and an overflow answers
     /// `false`, never a wrap or a panic: this function exists to *detect*
@@ -245,7 +264,11 @@ impl Conservation {
     /// happens to match (INVARIANTS.md GL-11).
     #[must_use]
     pub fn holds(&self) -> bool {
-        let Some(funded) = self.deposited.checked_add(self.overage_recorded) else {
+        let Some(funded) = self
+            .deposited
+            .checked_add(self.overage_recorded)
+            .and_then(|funded| funded.checked_add(self.restored))
+        else {
             return false;
         };
         let mut sum = self.balance;
@@ -432,6 +455,7 @@ pub const DEFAULT_RECLAIM_BATCH_LIMIT: NonZeroUsize =
 pub struct ReclaimBatch {
     reclaimed: Vec<ReclaimedLease>,
     saturated: bool,
+    deferred_accounts: Vec<AccountId>,
 }
 
 impl ReclaimBatch {
@@ -450,7 +474,24 @@ impl ReclaimBatch {
         Ok(ReclaimBatch {
             saturated: reclaimed.len() == limit.get(),
             reclaimed,
+            deferred_accounts: Vec::new(),
         })
+    }
+
+    /// Record that the call left expired leases of `accounts` unsettled because
+    /// other work held those accounts for longer than it would wait.
+    #[must_use]
+    pub fn deferring(mut self, accounts: Vec<AccountId>) -> Self {
+        self.deferred_accounts = accounts;
+        self
+    }
+
+    /// Accounts this call could not lock in time. Their expired leases stay
+    /// active until a later call reaches them. An empty slice does not say that
+    /// every expired lease has been settled.
+    #[must_use]
+    pub fn deferred_accounts(&self) -> &[AccountId] {
+        &self.deferred_accounts
     }
 
     /// The leases this batch settled.
@@ -482,6 +523,65 @@ impl ReclaimBatch {
     #[must_use]
     pub fn into_reclaimed(self) -> Vec<ReclaimedLease> {
         self.reclaimed
+    }
+}
+
+/// A reclaim that failed, with what it had committed first.
+///
+/// One call may commit several transactions, so a failure can follow
+/// settlements that stand. They are reported here and nowhere else: a later
+/// call does not select them again. There is deliberately no conversion into
+/// [`StoreError`], so `?` cannot drop the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimError {
+    /// What the call had committed, as far as the backend confirmed it: the
+    /// settled leases, and the accounts deferred before the failure. Empty
+    /// when nothing was confirmed. A lower bound, because the transaction that
+    /// failed may itself have committed before its reply was lost. Never a
+    /// reason to run another batch.
+    pub committed: ReclaimBatch,
+    /// Why the call failed.
+    pub source: StoreError,
+}
+
+impl ReclaimError {
+    /// A failure with no confirmed settlement.
+    #[must_use]
+    pub fn nothing_committed(source: StoreError) -> Self {
+        ReclaimError {
+            committed: ReclaimBatch {
+                reclaimed: Vec::new(),
+                saturated: false,
+                deferred_accounts: Vec::new(),
+            },
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for ReclaimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.committed.is_empty() {
+            return self.source.fmt(f);
+        }
+        let forfeited: u128 = self
+            .committed
+            .reclaimed()
+            .iter()
+            .map(|lease| u128::from(lease.forfeited.get()))
+            .sum();
+        write!(
+            f,
+            "reclaim failed after settling {} leases forfeiting {forfeited} units: {}",
+            self.committed.len(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for ReclaimError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
     }
 }
 
@@ -614,23 +714,31 @@ pub trait LeaseAllocator: Send + Sync {
     /// flushed (INVARIANTS.md GL-9, GL-136). Usage for the lease that arrives
     /// later fits in that loss and converts it into billed usage.
     ///
-    /// One call is one bounded atomic
-    /// transaction; [`ReclaimBatch::is_saturated`] is verified evidence that
-    /// the caller should immediately run another batch. It must be safe to
-    /// run concurrently with everything else.
+    /// One call does a bounded amount of work, in one or more atomic
+    /// transactions that each settle a lease completely or not at all;
+    /// [`ReclaimBatch::is_saturated`] is verified evidence that the caller
+    /// should immediately run another batch. A backend that other work can keep
+    /// from an account bounds its wait, settles the other accounts' leases, and
+    /// names the ones it left in [`ReclaimBatch::deferred_accounts`]. A
+    /// failure may follow transactions of the same call that committed, and
+    /// [`ReclaimError::committed`] reports what they settled. It must be safe
+    /// to run concurrently with everything else.
     async fn reclaim_expired_batch(
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<ReclaimBatch, StoreError>;
+    ) -> Result<ReclaimBatch, ReclaimError>;
 
     /// Settle every currently expired lease through bounded transactions.
+    /// Leases a batch deferred are not settled, and this return value does not
+    /// say so; call [`reclaim_expired_batch`](Self::reclaim_expired_batch) to
+    /// learn which accounts were left.
     ///
-    /// This preserves the original full-drain caller API. If a later batch
-    /// fails, earlier batches are already committed, so the returned error
-    /// explicitly reports that partial progress rather than presenting the
-    /// operation as all-or-nothing.
-    async fn reclaim_expired(&self, now: Timestamp) -> Result<Vec<ReclaimedLease>, StoreError> {
+    /// A drain is not all or nothing. If a batch fails, the batches before it
+    /// are already committed, and [`ReclaimError::committed`] holds every
+    /// lease the drain settled, those of the failed batch included, with the
+    /// accounts it had deferred. That evidence can exceed one batch's limit.
+    async fn reclaim_expired(&self, now: Timestamp) -> Result<Vec<ReclaimedLease>, ReclaimError> {
         drain_reclaim_expired(self, now).await
     }
 }
@@ -655,30 +763,33 @@ pub trait LeaseAllocator: Send + Sync {
 pub async fn drain_reclaim_expired<A>(
     allocator: &A,
     now: Timestamp,
-) -> Result<Vec<ReclaimedLease>, StoreError>
+) -> Result<Vec<ReclaimedLease>, ReclaimError>
 where
     A: LeaseAllocator + ?Sized,
 {
     let mut reclaimed: Vec<ReclaimedLease> = Vec::new();
+    let mut deferred = std::collections::BTreeSet::new();
     loop {
         let batch = match allocator
             .reclaim_expired_batch(now, DEFAULT_RECLAIM_BATCH_LIMIT)
             .await
         {
             Ok(batch) => batch,
-            Err(error) if reclaimed.is_empty() => return Err(error),
-            Err(error) => {
-                let units: u128 = reclaimed
-                    .iter()
-                    .map(|lease| u128::from(lease.forfeited.get()))
-                    .sum();
-                return Err(StoreError(format!(
-                    "reclaim drain failed after {} leases forfeiting {units} units were committed: {error}",
-                    reclaimed.len()
-                )));
+            Err(ReclaimError { committed, source }) => {
+                deferred.extend(committed.deferred_accounts().iter().copied());
+                reclaimed.extend(committed.into_reclaimed());
+                return Err(ReclaimError {
+                    committed: ReclaimBatch {
+                        reclaimed,
+                        saturated: false,
+                        deferred_accounts: deferred.into_iter().collect(),
+                    },
+                    source,
+                });
             }
         };
         let saturated = batch.is_saturated();
+        deferred.extend(batch.deferred_accounts().iter().copied());
         reclaimed.extend(batch.into_reclaimed());
         if !saturated {
             return Ok(reclaimed);
@@ -701,6 +812,24 @@ pub enum SnapshotResolution {
     },
     /// The source has never observed this principal.
     Unknown,
+    /// The source holds a live snapshot for this principal at this generation
+    /// and cannot decode or validate it, so what it authorizes is unknown.
+    ///
+    /// An instance withdraws the principal: the change that wrote the stored
+    /// snapshot may have been a suspension, so nothing held at or below this
+    /// generation can be assumed current (INVARIANTS.md 22). It is not a
+    /// revocation. The generation is live, so a strictly older snapshot is
+    /// refused while the same generation is accepted once it reads, as is any
+    /// newer one.
+    ///
+    /// Distinct from a [`StoreError`], which says the source did not answer and
+    /// leaves the held snapshot serving. A source answering this reports why,
+    /// since nothing downstream can. A source that holds validated snapshots,
+    /// as `MemoryStore` does, never answers it.
+    Unreadable {
+        /// The generation of the stored snapshot that cannot be read.
+        generation: Generation,
+    },
 }
 
 /// Slots in a backend's snapshot push channel.
@@ -803,6 +932,9 @@ pub trait StoreHealth: Send + Sync {
 pub enum CreateAccountError {
     /// An account with this id already exists. It is left untouched.
     AlreadyExists,
+    /// The opening balance is outside the backend's unit domain. Nothing is
+    /// created, and the unchanged request can never succeed.
+    UnitsOutOfRange,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -811,6 +943,9 @@ impl std::fmt::Display for CreateAccountError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CreateAccountError::AlreadyExists => f.write_str("account already exists"),
+            CreateAccountError::UnitsOutOfRange => {
+                f.write_str("opening balance is outside the backend's unit domain")
+            }
             CreateAccountError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -836,17 +971,16 @@ pub struct StatusChange {
     /// Excludes tombstones, which are never republished, and snapshots already
     /// carrying the target status, which are not rewritten.
     pub republished: usize,
-    /// Rows that changed durably but could not be decoded well enough to push.
+    /// Rows that changed durably but could not be decoded.
     ///
     /// Always zero in `MemoryStore`, which holds validated snapshots rather
     /// than encoded ones. In a stored backend a row can be undecodable — it
     /// already was before the transition touched it — and the transition
-    /// deliberately does not fail whole over one corrupt credential. But it is
-    /// not silently absorbed either: those principals got no push and no pull
-    /// can read them, so the change does not reach them by itself. An instance
-    /// still holding an earlier snapshot of one keeps admitting on it until
-    /// that snapshot's `valid_until`, counting each failed refresh. Publishing
-    /// a valid snapshot above the new generation repairs the row.
+    /// deliberately does not fail whole over one corrupt credential. It is not
+    /// silently absorbed either: those principals are pushed, and answered to
+    /// pulls, as [`SnapshotResolution::Unreadable`], which withdraws them from
+    /// instances. They stay denied, whatever the new value permits, until a
+    /// valid snapshot is published above the new generation.
     pub unreadable: usize,
 }
 
@@ -884,6 +1018,9 @@ pub struct RolloverBatch {
     rolled: Vec<RolledAccount>,
     saturated: bool,
     deferred: usize,
+    limit: NonZeroUsize,
+    refused: Vec<AccountId>,
+    refused_truncated: bool,
 }
 
 impl RolloverBatch {
@@ -900,6 +1037,9 @@ impl RolloverBatch {
             saturated: rolled.len() == limit.get(),
             rolled,
             deferred: 0,
+            limit,
+            refused: Vec::new(),
+            refused_truncated: false,
         })
     }
 
@@ -917,6 +1057,37 @@ impl RolloverBatch {
     #[must_use]
     pub fn deferred(&self) -> usize {
         self.deferred
+    }
+
+    /// Record that `accounts`, oldest boundary first, are due and cannot be
+    /// funded. At most the batch limit are kept, and
+    /// [`refused_truncated`](Self::refused_truncated) says whether any were
+    /// left out, so a backend that has more passes at least one past the limit.
+    #[must_use]
+    pub fn refusing(mut self, mut accounts: Vec<AccountId>) -> Self {
+        self.refused_truncated = accounts.len() > self.limit.get();
+        accounts.truncate(self.limit.get());
+        self.refused = accounts;
+        self
+    }
+
+    /// Due accounts whose allowance the ledger cannot absorb, oldest boundary
+    /// first, at most the batch limit. Unlike [`deferred`](Self::deferred)
+    /// accounts, no later call crosses them while their ledger totals and
+    /// schedules stay as they are.
+    ///
+    /// Reported by a batch that is not saturated, so a drain sees each once;
+    /// a saturated batch's list is empty and says nothing.
+    #[must_use]
+    pub fn refused(&self) -> &[AccountId] {
+        &self.refused
+    }
+
+    /// Whether more accounts were refused than [`refused`](Self::refused)
+    /// names.
+    #[must_use]
+    pub fn refused_truncated(&self) -> bool {
+        self.refused_truncated
     }
 
     /// The accounts this batch rolled.
@@ -945,12 +1116,74 @@ impl RolloverBatch {
     }
 }
 
+/// A rollover call that failed, with what it had committed first.
+///
+/// One call crosses accounts in several transactions, so a failure can follow
+/// crossings that stand. They are reported here and nowhere else: a later call
+/// finds those accounts current. There is deliberately no conversion into
+/// [`StoreError`], so `?` cannot drop the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloverError {
+    /// What the call had committed, as far as the backend confirmed it: the
+    /// crossed accounts, and the count deferred before the failure. Empty when
+    /// nothing was confirmed. A lower bound, because the transaction that
+    /// failed may itself have committed before its reply was lost.
+    ///
+    /// It is not the result of a pass. It is never a reason to run another
+    /// batch, and its empty [`refused`](RolloverBatch::refused) list says
+    /// nothing about which accounts cannot be funded.
+    pub committed: RolloverBatch,
+    /// Why the call failed.
+    pub source: StoreError,
+}
+
+impl RolloverError {
+    /// A failure with no confirmed crossing, of a call limited to `limit`.
+    #[must_use]
+    pub fn nothing_committed(limit: NonZeroUsize, source: StoreError) -> Self {
+        RolloverError {
+            committed: RolloverBatch {
+                rolled: Vec::new(),
+                saturated: false,
+                deferred: 0,
+                limit,
+                refused: Vec::new(),
+                refused_truncated: false,
+            },
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for RolloverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.committed.is_empty() {
+            return self.source.fmt(f);
+        }
+        write!(
+            f,
+            "rollover failed after crossing {} accounts: {}",
+            self.committed.len(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for RolloverError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Refusals from setting or rolling a budget schedule (GL-97).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetError {
     /// No such account. Never a silent no-op: an operator setting a schedule
     /// on a mistyped id has to learn it now rather than at the next boundary.
     UnknownAccount,
+    /// The allowance is outside the backend's unit domain. The schedule is
+    /// unchanged, and the unchanged request can never succeed.
+    UnitsOutOfRange,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -959,6 +1192,9 @@ impl std::fmt::Display for BudgetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BudgetError::UnknownAccount => f.write_str("no such account"),
+            BudgetError::UnitsOutOfRange => {
+                f.write_str("budget allowance is outside the backend's unit domain")
+            }
             BudgetError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -1055,6 +1291,12 @@ pub enum PublishSnapshotError {
         /// The class the snapshot carried.
         submitted: CapacityClass,
     },
+    /// The submitted generation is outside the backend's generation domain.
+    /// Nothing is published, and the unchanged request can never succeed.
+    GenerationOutOfRange {
+        /// The generation the snapshot carried.
+        submitted: Generation,
+    },
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -1079,6 +1321,11 @@ impl std::fmt::Display for PublishSnapshotError {
                 "snapshot capacity class {} contradicts account capacity class {}",
                 submitted.as_str(),
                 ledger.as_str()
+            ),
+            PublishSnapshotError::GenerationOutOfRange { submitted } => write!(
+                f,
+                "snapshot generation {} is outside the backend's generation domain",
+                submitted.0
             ),
             PublishSnapshotError::Storage(e) => write!(f, "{e}"),
         }
@@ -1131,6 +1378,11 @@ pub struct AccountView {
     /// Every term of the funding equation, so a caller can distinguish
     /// remaining funding from outstanding grants from settled usage.
     pub conservation: Conservation,
+    /// Overage the account no longer owes, because a compensating credit
+    /// forgave it. Never more than [`Conservation::overage_recorded`], which
+    /// keeps the gross figure. Outside the funding equation: forgiving overage
+    /// grants nothing spendable.
+    pub overage_forgiven: CostUnits,
 }
 
 /// Administrative writes: the control plane's mutation surface. Kept apart
@@ -1173,8 +1425,9 @@ pub trait AdminStore: Send + Sync {
     /// boundaries, raising its balance and its `deposited` total together.
     ///
     /// A missing account is [`AllocateError::UnknownAccount`]. An overflow of
-    /// either counter, or units outside the backend's numeric domain, is
-    /// [`AllocateError::BalanceOverflow`] and moves neither. Account
+    /// either counter or of the funding total, or units outside the backend's
+    /// numeric domain, is [`AllocateError::BalanceOverflow`] and moves
+    /// neither. Account
     /// status is not checked. The receipt carries
     /// [`AdminState::Funding`](crate::AdminState::Funding) before and after.
     async fn deposit(
@@ -1326,11 +1579,26 @@ pub trait AdminStore: Send + Sync {
     /// be crossed. That wait is bounded, so one held account cannot park the
     /// caller; what it could not cross is reported as
     /// [`RolloverBatch::deferred`].
+    ///
+    /// A call that crosses accounts in several transactions can fail after
+    /// some of them committed. Those crossings stand, no later call reports
+    /// them, and [`RolloverError::committed`] does: every crossing the backend
+    /// confirmed before the failure, whichever step failed afterwards. A
+    /// backend that crosses a call in one transaction reports none.
+    ///
+    /// An account whose allowance the ledger cannot absorb, because its
+    /// deposited counter or funding total would leave the backend's unit
+    /// domain, is refused alone: nothing is deposited or expired, its period
+    /// marker does not move, it does not count against `limit`, and it does not
+    /// fail the call for any other account. The batch that ends a drain names
+    /// it in [`RolloverBatch::refused`] and the call succeeds, so a caller has
+    /// to read that list. Retrying cannot help; lowering or removing its
+    /// schedule does.
     async fn roll_due_periods(
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
-    ) -> Result<RolloverBatch, StoreError>;
+    ) -> Result<RolloverBatch, RolloverError>;
     /// Publish a principal's compiled snapshot.
     ///
     /// Refused with [`PublishSnapshotError::StatusMismatch`] when the
@@ -1605,6 +1873,10 @@ pub enum KeyError {
         /// The bound the caller supplied.
         limit: NonZeroUsize,
     },
+    /// The record's principal is not the leading 128 bits of its digest, so no
+    /// reader could verify it: a defect in whatever minted it. Nothing is
+    /// stored.
+    PrincipalMismatch,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -1615,6 +1887,9 @@ impl std::fmt::Display for KeyError {
             KeyError::UnknownKey => f.write_str("no such credential"),
             KeyError::UnknownAccount => f.write_str("no such account"),
             KeyError::AlreadyExists => f.write_str("credential already exists"),
+            KeyError::PrincipalMismatch => {
+                f.write_str("credential digest does not identify its principal")
+            }
             KeyError::ActiveKeyLimit { limit } => {
                 write!(f, "account already holds {limit} live credentials")
             }
@@ -1744,7 +2019,9 @@ pub trait KeyDirectory: crate::KeySource {
     ) -> Result<Vec<CredentialActivity>, StoreError>;
 
     /// Record a minted credential. The caller has already generated the
-    /// secret and computed its digest; this stores what remains.
+    /// secret and computed its digest; this stores what remains. A record
+    /// whose principal is not the leading 128 bits of its digest is refused
+    /// with [`KeyError::PrincipalMismatch`] and stored nowhere.
     async fn insert_key(&self, record: KeyRecord) -> Result<(), KeyError>;
 
     /// Retire one credential, reporting whether it was live.
@@ -1963,19 +2240,28 @@ mod tests {
             &self,
             _now: Timestamp,
             limit: NonZeroUsize,
-        ) -> Result<ReclaimBatch, StoreError> {
+        ) -> Result<ReclaimBatch, ReclaimError> {
             let call = self.calls.fetch_add(1, Ordering::AcqRel);
-            if matches!(self.script, ReclaimScript::FailFirst) || call > 0 {
-                return Err(StoreError("scripted reclaim failure".into()));
+            let lease = |id: usize| ReclaimedLease {
+                lease_id: LeaseId(u128::try_from(id).unwrap()),
+                account_id: AccountId(1),
+                forfeited: CostUnits(1),
+            };
+            let failure = StoreError("scripted reclaim failure".into());
+            match (self.script, call) {
+                (ReclaimScript::FullBatchThenFail, 0) => {
+                    ReclaimBatch::try_new((0..limit.get()).map(lease).collect(), limit)
+                        .map_err(ReclaimError::nothing_committed)
+                }
+                (ReclaimScript::FailFirst, _) => Err(ReclaimError::nothing_committed(failure)),
+                // The failing batch had settled one lease and left an account.
+                (ReclaimScript::FullBatchThenFail, _) => Err(ReclaimError {
+                    committed: ReclaimBatch::try_new(vec![lease(limit.get())], limit)
+                        .map_err(ReclaimError::nothing_committed)?
+                        .deferring(vec![AccountId(2)]),
+                    source: failure,
+                }),
             }
-            let reclaimed = (0..limit.get())
-                .map(|id| ReclaimedLease {
-                    lease_id: LeaseId(u128::try_from(id).unwrap()),
-                    account_id: AccountId(1),
-                    forfeited: CostUnits(1),
-                })
-                .collect();
-            ReclaimBatch::try_new(reclaimed, limit)
         }
     }
 
@@ -2112,6 +2398,7 @@ mod tests {
         let balanced = Conservation {
             deposited: CostUnits(10),
             overage_recorded: CostUnits::ZERO,
+            restored: CostUnits::ZERO,
             balance: CostUnits(1),
             active_lease_grants: CostUnits(2),
             settled_usage: CostUnits(3),
@@ -2129,6 +2416,7 @@ mod tests {
         let overflowing = Conservation {
             deposited: CostUnits(u64::MAX),
             overage_recorded: CostUnits::ZERO,
+            restored: CostUnits::ZERO,
             balance: CostUnits(u64::MAX),
             active_lease_grants: CostUnits(1),
             settled_usage: CostUnits::ZERO,
@@ -2146,6 +2434,7 @@ mod tests {
         let elastic = Conservation {
             deposited: CostUnits(10),
             overage_recorded: CostUnits(5),
+            restored: CostUnits::ZERO,
             balance: CostUnits(1),
             active_lease_grants: CostUnits(2),
             settled_usage: CostUnits(8),
@@ -2171,6 +2460,7 @@ mod tests {
         let overflowing = Conservation {
             deposited: CostUnits(u64::MAX),
             overage_recorded: CostUnits(1),
+            restored: CostUnits::ZERO,
             balance: CostUnits::ZERO,
             active_lease_grants: CostUnits::ZERO,
             settled_usage: CostUnits::ZERO,
@@ -2178,6 +2468,41 @@ mod tests {
             expired: CostUnits::ZERO,
         };
         assert!(!overflowing.holds());
+    }
+
+    /// A credit returns units that settled usage still counts, so the equation
+    /// only closes if `restored` is on the funding side — and the same ledger
+    /// without the term must fail by exactly the returned units (#98).
+    #[test]
+    fn restored_units_fund_what_a_credit_returned() {
+        let credited = Conservation {
+            deposited: CostUnits(10),
+            overage_recorded: CostUnits(2),
+            restored: CostUnits(5),
+            balance: CostUnits(4),
+            active_lease_grants: CostUnits(2),
+            settled_usage: CostUnits(8),
+            settlement_loss: CostUnits(1),
+            expired: CostUnits(2),
+        };
+        assert!(credited.holds());
+        assert!(
+            !Conservation {
+                restored: CostUnits::ZERO,
+                ..credited
+            }
+            .holds(),
+            "the same ledger without the restored term must fail by exactly the returned units"
+        );
+        // The third funding term is checked like the other two.
+        assert!(
+            !Conservation {
+                deposited: CostUnits(u64::MAX - 2),
+                balance: CostUnits(u64::MAX),
+                ..credited
+            }
+            .holds()
+        );
     }
 
     /// An allowance that expired at a period boundary left the balance without
@@ -2189,6 +2514,7 @@ mod tests {
         let rolled = Conservation {
             deposited: CostUnits(10),
             overage_recorded: CostUnits::ZERO,
+            restored: CostUnits::ZERO,
             balance: CostUnits(1),
             active_lease_grants: CostUnits(2),
             settled_usage: CostUnits(3),
@@ -2230,6 +2556,16 @@ mod tests {
         let partial = RolloverBatch::try_new(vec![rolled(1)], limit).unwrap();
         assert_eq!(partial.deferred(), 0);
         assert_eq!(partial.clone().deferring(3).deferred(), 3);
+        assert!(partial.refused().is_empty());
+        assert!(!partial.refused_truncated());
+        let named = partial.clone().refusing(vec![AccountId(2), AccountId(3)]);
+        assert_eq!(named.refused(), &[AccountId(2), AccountId(3)]);
+        assert!(!named.refused_truncated());
+        let cut = partial
+            .clone()
+            .refusing(vec![AccountId(2), AccountId(3), AccountId(4)]);
+        assert_eq!(cut.refused(), &[AccountId(2), AccountId(3)]);
+        assert!(cut.refused_truncated());
         assert!(!partial.is_empty());
         assert_eq!(partial.len(), 1);
         assert!(
@@ -2263,6 +2599,15 @@ mod tests {
     }
 
     #[test]
+    fn a_reclaim_batch_names_the_accounts_it_deferred() {
+        let batch = ReclaimBatch::try_new(Vec::new(), NonZeroUsize::new(2).unwrap()).unwrap();
+        assert!(batch.deferred_accounts().is_empty());
+        let deferred = batch.deferring(vec![AccountId(7), AccountId(3)]);
+        assert_eq!(deferred.deferred_accounts(), [AccountId(7), AccountId(3)]);
+        assert!(!deferred.is_saturated());
+    }
+
+    #[test]
     fn reclaim_batch_reports_an_empty_result() {
         let batch = ReclaimBatch::try_new(Vec::new(), NonZeroUsize::new(2).unwrap()).unwrap();
         assert!(batch.is_empty());
@@ -2271,13 +2616,72 @@ mod tests {
         assert!(batch.reclaimed().is_empty());
     }
 
+    /// GH-113: the message says what a failed call had committed, and is the
+    /// cause's own when it had committed nothing.
+    #[test]
+    fn a_partial_reclaim_failure_carries_what_was_settled() {
+        let failed = || StoreError("postgres: lost".into());
+        assert_eq!(
+            ReclaimError::nothing_committed(failed()).to_string(),
+            "store error: postgres: lost"
+        );
+        let lease = |forfeited| ReclaimedLease {
+            lease_id: LeaseId(1),
+            account_id: AccountId(1),
+            forfeited: CostUnits(forfeited),
+        };
+        let error = ReclaimError {
+            committed: ReclaimBatch::try_new(
+                vec![lease(3), lease(4)],
+                NonZeroUsize::new(8).unwrap(),
+            )
+            .unwrap(),
+            source: failed(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "reclaim failed after settling 2 leases forfeiting 7 units: store error: postgres: lost"
+        );
+        assert_eq!(
+            std::error::Error::source(&error).map(ToString::to_string),
+            Some(failed().to_string())
+        );
+    }
+
+    #[test]
+    fn a_partial_rollover_failure_carries_what_was_crossed() {
+        let limit = NonZeroUsize::new(4).unwrap();
+        let failed = || StoreError("postgres: lost".into());
+        let nothing = RolloverError::nothing_committed(limit, failed());
+        assert!(nothing.committed.is_empty() && !nothing.committed.is_saturated());
+        assert_eq!(nothing.to_string(), "store error: postgres: lost");
+        let rolled = RolledAccount {
+            account_id: AccountId(1),
+            deposited: CostUnits(1),
+            expired: CostUnits::ZERO,
+        };
+        let error = RolloverError {
+            committed: RolloverBatch::try_new(vec![rolled], limit).unwrap(),
+            source: failed(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "rollover failed after crossing 1 accounts: store error: postgres: lost"
+        );
+        assert_eq!(
+            std::error::Error::source(&error).map(ToString::to_string),
+            Some(failed().to_string())
+        );
+    }
+
     #[tokio::test]
     async fn full_drain_preserves_an_initial_batch_error() {
         let allocator = ScriptedReclaimer {
             script: ReclaimScript::FailFirst,
             calls: AtomicUsize::new(0),
         };
-        let expected = StoreError("scripted reclaim failure".into());
+        let expected =
+            ReclaimError::nothing_committed(StoreError("scripted reclaim failure".into()));
         assert_eq!(
             allocator.reclaim_expired(Timestamp::MIN).await,
             Err(expected)
@@ -2285,17 +2689,26 @@ mod tests {
         assert_eq!(allocator.calls.load(Ordering::Acquire), 1);
     }
 
+    /// GH-113: every lease the drain settled, in earlier batches and in the
+    /// failed one, with the account that batch deferred.
     #[tokio::test]
     async fn full_drain_reports_progress_before_a_later_batch_error() {
         let allocator = ScriptedReclaimer {
             script: ReclaimScript::FullBatchThenFail,
             calls: AtomicUsize::new(0),
         };
-        let original = StoreError("scripted reclaim failure".into());
         let error = allocator.reclaim_expired(Timestamp::MIN).await.unwrap_err();
-        assert_ne!(error, original);
-        assert!(error.0.contains("256 leases"));
-        assert!(error.0.contains("256 units"));
+        assert_eq!(error.source, StoreError("scripted reclaim failure".into()));
+        let settled: Vec<_> = error
+            .committed
+            .reclaimed()
+            .iter()
+            .map(|lease| lease.lease_id.0)
+            .collect();
+        let expected: Vec<_> = (0..=DEFAULT_RECLAIM_BATCH_LIMIT.get() as u128).collect();
+        assert_eq!(settled, expected);
+        assert_eq!(error.committed.deferred_accounts(), [AccountId(2)]);
+        assert!(!error.committed.is_saturated());
         assert_eq!(allocator.calls.load(Ordering::Acquire), 2);
     }
 

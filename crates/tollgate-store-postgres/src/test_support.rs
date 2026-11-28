@@ -10,7 +10,7 @@ use tollgate_core::AccountId;
 use tollgate_store::StoreError;
 
 use crate::{
-    ACTIVE_LEASE_SUM_SQL, DUE_PERIODS_SQL, PostgresStore, RECLAIM_DUE_LEASES_SQL, id_bytes,
+    ACTIVE_LEASE_SUM_SQL, DUE_PERIODS_SQL, PostgresStore, RECLAIM_DUE_LEASES, id_bytes,
     instant::StoredInstant, storage,
 };
 
@@ -68,7 +68,7 @@ pub async fn explain_reclaim_due_leases(
         .execute(&store.pool)
         .await
         .map_err(storage)?;
-    let rows = sqlx::query(explain(RECLAIM_DUE_LEASES_SQL))
+    let rows = sqlx::query(explain(RECLAIM_DUE_LEASES.all))
         .bind(cutoff.micros)
         .bind(cutoff.submicro_nanos)
         .bind(limit)
@@ -122,14 +122,46 @@ fn plan_text(rows: &[sqlx::postgres::PgRow]) -> String {
 /// against a production store or a database another test process is using.
 pub async fn truncate_all(store: &PostgresStore) -> Result<(), StoreError> {
     sqlx::raw_sql(
-        "TRUNCATE tollgate_credential_keys, tollgate_usage_events, tollgate_leases, \
-         tollgate_snapshots, tollgate_accounts CASCADE",
+        "TRUNCATE tollgate_credential_keys, tollgate_usage_credits, tollgate_usage_events, \
+         tollgate_leases, tollgate_snapshots, tollgate_accounts CASCADE",
     )
     .execute(&store.pool)
     .await
     .map_err(storage)?;
     Ok(())
 }
+
+/// Make every wait for a held row last far longer than a test takes to act on
+/// it, so that releasing the row mid-wait does not race the bound. Call it on a
+/// store that nothing else holds yet.
+///
+/// # Panics
+///
+/// If the handle has been cloned.
+pub fn wait_patiently(store: &mut std::sync::Arc<PostgresStore>) {
+    let store = std::sync::Arc::get_mut(store).expect("a store not yet shared");
+    store.waits = crate::HeldRowWaits {
+        row: std::time::Duration::from_secs(60),
+        queue: std::time::Duration::from_secs(90),
+    };
+}
+
+/// Leave a call no time to queue for a held row, so that only what its
+/// set-wise statements take is done. Call it on a store that nothing else holds
+/// yet.
+///
+/// # Panics
+///
+/// If the handle has been cloned.
+pub fn queue_nothing(store: &mut std::sync::Arc<PostgresStore>) {
+    let store = std::sync::Arc::get_mut(store).expect("a store not yet shared");
+    store.waits.queue = std::time::Duration::ZERO;
+}
+
+/// The statement that bounds a background pass's waits: it sets the timeout
+/// named by `$1` to `$2` milliseconds for the transaction, unless a shorter one
+/// is already in force. Exposed so a test drives the store's own statement.
+pub const TIGHTEN_TIMEOUT: &str = crate::TIGHTEN_TIMEOUT_SQL;
 
 /// The statements [`KeyDirectory::insert_key_within`] serialises with, exposed
 /// so a test can demonstrate the race the lock prevents by driving the same
@@ -147,4 +179,24 @@ pub mod issuance_sql {
 #[must_use]
 pub fn pool(store: &PostgresStore) -> sqlx::PgPool {
     store.pool.clone()
+}
+
+/// Rewrite a stored credential's principal, as damage to its row would. No API
+/// stores such a record; tests of the readers plant one.
+pub async fn damage_credential_principal(
+    store: &PostgresStore,
+    key: tollgate_core::KeyId,
+    principal: tollgate_core::Principal,
+) -> Result<(), StoreError> {
+    let changed =
+        sqlx::query("UPDATE tollgate_credential_keys SET principal = $2 WHERE key_id = $1")
+            .bind(id_bytes(key.0))
+            .bind(id_bytes(principal.0))
+            .execute(&store.pool)
+            .await
+            .map_err(storage)?;
+    if changed.rows_affected() != 1 {
+        return Err(StoreError("no credential to damage".into()));
+    }
+    Ok(())
 }

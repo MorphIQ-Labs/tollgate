@@ -175,13 +175,14 @@ covers the refusal fields and recovery procedure.
 | Field | Kind | Unit | Counts | A non-zero or rising value means |
 |---|---|---|---|---|
 | `refresh_attempts` | counter | fetches | Fetches attempted, one per principal per pass. | A flat rate means no fetches; check task health before inferring an outage. |
-| `refresh_failures` | counter | fetches | Fetches the source could not answer. | Known principals are going stale; `unresolved` shows it once their resolution lapses. |
+| `refresh_failures` | counter | fetches | Fetches the source could not answer. | The named principals are going stale and are being retried on their own; `unresolved` shows it once their resolution lapses. |
 | `refresh_timeouts` | counter | fetches | Fetches abandoned at `fetch_timeout`. | Source latency, not a catalogue problem. |
 | `discovery_failures` | counter | enumerations | Principal enumerations the source could not answer. | The tracked set is frozen: new principals never appear, while everything known keeps working. |
 | `refused_updates` | counter | updates | Pushes or fetched updates refused by generation ordering, excluding an unchanged positive at the installed generation. | A stale or revoked update was offered. |
 | `history_evictions` | counter | histories | Histories reclaimed under snapshot capacity pressure. | Snapshot capacity is too small; each eviction needs a fresh authoritative read to recover. |
 | `refused_observations` | counter | observations | Fetched budget observations older than the one held for the account. | Occasional counts are reordered reads. A steady rise while estimates stand still means the source's ledger moved backwards; restart the instance once the source is authoritative. |
 | `publication_failures` | counter | publications | Reservations or publications refused by history retention or a superseded source read. | Distinct from source failures and generation refusals. |
+| `unreadable_snapshots` | counter | answers | Pulls and pushes saying a stored snapshot does not decode. It counts each retry, so it rises every `unknown_ttl` while the row stays bad. | Those principals are denied as `unknown_principal`. Normal is zero; see [unreadable snapshots](SNAPSHOT_OPERATIONS.md#unreadable-snapshots). |
 | `unresolved` | gauge | principals | Principals with no currently valid resolution at the last pass. | Non-zero with `denials.unknown_principal` rising means distribution, not credentials. It reports the last pass, not task liveness. |
 
 ## Deny-reason labels
@@ -288,26 +289,27 @@ reads its `ready` bit in `/readyz`. Configuration and outage behavior are in
 | `stats.pages` | counter | pages | Pages received and validated. |
 | `stats.revision_conflicts` | counter | restarts | Passes restarted because the source revision changed between pages. Rising means the catalogue changes faster than a pass completes. |
 | `stats.page_budget_exceeded` | counter | passes | Passes that hit `max_pages`. Rising means the catalogue has outgrown the page budget. |
+| `stats.unreadable_credentials` | counter | credentials | Credentials withheld because they cannot be decoded, counted on every page read. Any rise means those customers cannot authenticate: [repair or retire them](CREDENTIAL_PROJECTION.md#unreadable-credentials). Readiness does not move. |
 | `stats.counter_overflow` | flag | — | A stats counter could not be incremented. |
 
 ## Budget rollover
 
 A direct-store service that applies budget schedules runs a `PeriodRoller`.
 `PeriodRollerMonitor::report()` returns a `PeriodRollerReport`. The counters
-are confirmed observations, not a second ledger: an unanswered call may have
-committed more than they report.
+are confirmed observations, not a second ledger: an unanswered or failed call
+may have committed more than they report.
 
 | Field | Kind | Unit | Meaning |
 |---|---|---|---|
 | `health` | state | — | `Starting`, `Healthy` (the last pass drained to a partial batch), `Degraded`, `Stopped`, or `Failed` (the task exited without being asked). |
-| `last_successful_cutoff` | gauge | timestamp | Cutoff of the last completed pass. Falling behind wall time means periods are crossed late. |
+| `last_successful_cutoff` | gauge | timestamp | Cutoff of the last completed pass that left no account deferred or refused. Falling behind wall time means periods are crossed late, or an account stays uncrossed; the warning names which. |
 | `counter_overflow` | flag | — | A total could not be represented; totals are incomplete, never wrapped. |
 | `stats.passes_started`, `passes_completed`, `passes_incomplete` | counter | passes | Passes begun, drained to completion, and interrupted. |
-| `stats.batches` | counter | batches | Rollover batches committed. |
-| `stats.accounts_rolled` | counter | accounts | Account period crossings confirmed. |
+| `stats.batches` | counter | batches | Store calls that returned a batch. |
+| `stats.accounts_rolled` | counter | accounts | Account period crossings confirmed, including those a failed call reported. |
 | `stats.deposited_units` | counter | cost units (`u128`) | Allowance deposited by those crossings. |
 | `stats.expired_units` | counter | cost units (`u128`) | Unspent allowance expired by those crossings. |
-| `stats.failures` | counter | calls | Store calls that failed. Confirmed batches stay committed; affected accounts keep last period's allowance until a later pass succeeds. |
+| `stats.failures` | counter | calls | Store calls that failed. Confirmed crossings stay committed; affected accounts keep last period's allowance until a later pass succeeds. |
 | `stats.call_timeouts`, `stats.pass_timeouts` | counter | calls | Calls abandoned at the per-call or per-pass deadline. |
 | `stats.uncertain_calls` | counter | calls | Calls with unknown effects: store errors, timeouts, interrupted calls. |
 

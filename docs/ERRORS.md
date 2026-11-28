@@ -22,7 +22,7 @@ from the `Problem` type in
 | `status` | always | the HTTP status, repeated |
 | `code` | always | the stable machine code below; classify by this and `status` |
 | `title` | always | a human-readable summary. Never backend text: storage failures always read `backend unavailable` |
-| `generation` | `revoked-principal` only | the tombstone's generation |
+| `generation` | `revoked-principal`, and `unknown-principal` for a snapshot that does not decode | the tombstone's generation, or the undecodable snapshot's |
 | `balance_exhaustion` | `balance-exhausted`, when the allocator attests it | `{"period_end": …}`: when the period that could refund the account ends, or `null` without a schedule |
 | `balance_shortfall` | `insufficient-balance`, when the allocator attests it | `{"remaining": …, "period_end": …}`: funding still held in other leases |
 | `error_id` | every 5xx, and `usage-refused` | 32 lowercase hex digits naming the matching `tollgate::diagnostics` warning; see [backend failures and diagnostics](CONTROL_PLANE_SECURITY.md#backend-failures-and-diagnostics) |
@@ -71,30 +71,32 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 
 | code | status | meaning | retry |
 | --- | --- | --- | --- |
-| `unknown-principal` | 404 | no snapshot was ever published for this principal | after one is published |
+| `unknown-principal` | 404 | no snapshot was ever published for this principal; or, with `generation`, the stored one [does not decode](SNAPSHOT_OPERATIONS.md#unreadable-snapshots) | after one is published, above `generation` when it is present |
 | `revoked-principal` | 410 | the principal's snapshot was withdrawn; `generation` is the tombstone's | only after a republish at a higher generation |
 | `enumeration-unsupported` | 501 | the backend cannot list principals. Not an empty catalogue | no — track a configured principal set |
 | `invalid-snapshot-limits` | 422 | the snapshot's limits cannot be enforced as published | no — fix the snapshot |
 | `invalid-credential-binding` | 422 | the snapshot's `key_id` names a different credential, principal or account than the one being published | no — fix the snapshot |
 | `snapshot-status-mismatch` | 409 | the snapshot's status contradicts the account ledger | no — change status through the status route |
 | `snapshot-capacity-class-mismatch` | 409 | the snapshot's capacity class contradicts the account ledger | no — change it through the capacity-class route |
+| `generation-out-of-range` | 422 | the submitted generation is outside the backend's domain (`i64::MAX` on PostgreSQL); nothing is published | never |
 
 ### Accounts and credentials
 
 | code | status | meaning | retry |
 | --- | --- | --- | --- |
 | `account-exists` | 409 | the account is already created | no — creation already succeeded |
+| `units-out-of-range` | 422 | an opening balance or budget allowance outside the backend's unit domain (`i64::MAX` on PostgreSQL); nothing changes | never |
 | `account-closed` | 409 | the account is `Closed`, which no status or class change leaves | no |
 | `account-not-provisioned` | 403 | a `provisioner` addressed an account an operator created | no — an operator administers it |
 | `operator-hold` | 403 | a `provisioner` tried to activate an account whose current status an operator set | no — only an operator lifts the hold |
 | `zero-deposit` | 400 | a deposit of zero units | no — deposit a positive amount |
-| `balance-overflow` | 422 | a deposit exceeds the backend's unit domain or would overflow the top-up balance or lifetime deposited total; nothing changes | never |
+| `balance-overflow` | 422 | a deposit exceeds the backend's unit domain or would overflow the top-up balance, the lifetime deposited total or the funding total (`deposited + overage_recorded + restored`); nothing changes | never |
 | `unknown-credential` | 404 | no such credential for this account, including another account's key | no |
 | `credential-exists` | 409 | this `key_id` is already recorded | no — the first issuance succeeded; its secret is not disclosed again |
 | `active-key-limit` | 409 | the account already holds `max_active_keys` live credentials | after revoking one |
 | `credential-retired` | 409 | the credential is revoked and can never be bound to a policy again | no — issue a new credential |
 | `issuance-unsupported` | 501 | this server has no credential issuer configured | no — configure one; see [credential issuer](CONTROL_PLANE_SECURITY.md#credential-issuer) |
-| `issuer-misconfigured` | 500 | the configured issuer minted a secret that is not presentable text; nothing was stored | no — fix the issuer |
+| `issuer-misconfigured` | 500 | the configured issuer minted a secret that is not presentable text, or a principal its digest does not name; nothing was stored | no — fix the issuer |
 | `entropy-unavailable` | 503 | the issuer could not obtain entropy | yes, with backoff |
 
 ### Usage and availability

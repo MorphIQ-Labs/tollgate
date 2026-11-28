@@ -161,6 +161,49 @@ async fn reclaim_over_http_reports_each_settled_lease() {
     );
 }
 
+/// GH-113: a requested reclaim that fails after settling leases answers the
+/// failure and logs what had committed, which no response carries.
+#[tokio::test]
+async fn a_failed_requested_reclaim_logs_what_it_had_settled() {
+    let inner = MemoryStore::new(GrantPolicy::default()).unwrap();
+    let store = delegating::DelegatingStore::wrapping(inner).on_reclaim_expired(|_, _| async {
+        let lease = tollgate_store::ReclaimedLease {
+            lease_id: tollgate_core::LeaseId(1),
+            account_id: AccountId(1),
+            forfeited: CostUnits(7),
+        };
+        let limit = std::num::NonZeroUsize::MAX;
+        Err(tollgate_store::ReclaimError {
+            committed: tollgate_store::ReclaimBatch::try_new(vec![lease], limit)
+                .map_err(tollgate_store::ReclaimError::nothing_committed)?,
+            source: tollgate_store::StoreError("private-fixture-reclaim-113".into()),
+        })
+    });
+    let router = router(ServerState {
+        security: common::security(),
+        issuer: None,
+        store: Arc::new(store),
+        clock: Arc::new(ManualClock::new(t(0))),
+    });
+    let capture = common::EventCapture::default();
+
+    let (status, problem) = capture
+        .during(call(&router, "POST", &api("/leases/reclaim"), None))
+        .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem["code"], "storage");
+    let events = capture.events();
+    let warning = events
+        .iter()
+        .find(|event| event.fields.contains_key("reclaimed_leases"))
+        .expect("the settled leases are logged");
+    assert_eq!(warning.level, tracing::Level::WARN);
+    assert_eq!(warning.fields["reclaimed_leases"], "1");
+    assert_eq!(warning.fields["forfeited_units"], "7");
+    assert!(!format!("{events:?}").contains("private-fixture-reclaim-113"));
+}
+
 #[tokio::test]
 async fn problem_codes_are_stable() {
     let (store, router) = state();
@@ -1417,7 +1460,7 @@ async fn the_documented_provisioning_sequence_is_repeatable() {
     // The funding equation the document invites a caller to check.
     let total = |k: &str| view[k].as_u64().unwrap();
     assert_eq!(
-        total("deposited") + total("overage_recorded"),
+        total("deposited") + total("overage_recorded") + total("restored"),
         total("balance")
             + total("outstanding_lease_grants")
             + total("settled_usage")
@@ -1429,6 +1472,40 @@ async fn the_documented_provisioning_sequence_is_repeatable() {
 
 #[path = "../../tollgate-store/tests/support/delegating.rs"]
 mod delegating;
+
+/// #98: the account read reports the restored funding term and the forgiven
+/// overage exactly as the store holds them. No operation in this release moves
+/// either, so the store double states a credited account.
+#[tokio::test]
+async fn the_account_read_reports_restored_and_forgiven_units() {
+    let inner = MemoryStore::new(GrantPolicy::default()).unwrap();
+    make_account(&inner, 1).await;
+    let store =
+        delegating::DelegatingStore::wrapping(inner).on_account_view(|inner, account| async move {
+            let view = tollgate_store::AdminStore::account_view(&*inner, account).await?;
+            Ok(view.map(|mut view| {
+                view.conservation.restored = CostUnits(7);
+                view.overage_forgiven = CostUnits(3);
+                view
+            }))
+        });
+    let app = router(ServerState {
+        security: common::security(),
+        issuer: None,
+        store: Arc::new(store),
+        clock: Arc::new(ManualClock::new(t(0))),
+    });
+    let (status, view) = call(
+        &app,
+        "GET",
+        &api(&format!("/admin/accounts/{}", id(1))),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["restored"], 7);
+    assert_eq!(view["overage_forgiven"], 3);
+}
 
 #[tokio::test]
 async fn an_omitted_budget_is_rejected_without_clearing_the_schedule() {
@@ -1864,7 +1941,7 @@ async fn key_snapshot_audits_name_the_key_and_never_the_principal() {
 #[tokio::test]
 async fn an_issuer_minting_an_unpresentable_secret_is_refused_before_storage() {
     use tollgate_store::KeyDirectory;
-    struct Minting(&'static [u8]);
+    struct Minting(&'static [u8], Principal);
     impl tollgate_auth::CredentialIssuer for Minting {
         fn mint(
             &self,
@@ -1872,26 +1949,29 @@ async fn an_issuer_minting_an_unpresentable_secret_is_refused_before_storage() {
         ) -> Result<tollgate_auth::MintedKey, tollgate_auth::EntropyUnavailable> {
             Ok(tollgate_auth::MintedKey {
                 key_id,
-                principal: Principal(7),
+                principal: self.1,
                 digest: [7; 32],
                 secret: self.0.to_vec().into(),
             })
         }
     }
-    // Not text; empty; text a header cannot carry verbatim. Then one that is
-    // presentable, so the refusals are about the secret and nothing else.
-    for (secret, presentable) in [
-        (&[0x00, 0xff, 0x10][..], false),
-        (b"", false),
-        (b"two words", false),
-        (b"presentable-fixture-credential", true),
+    let named = Principal(u128::from_be_bytes([7; 16]));
+    // Not text; empty; text a header cannot carry verbatim; a principal the
+    // digest does not name. Then a good one, so each refusal is about its own
+    // defect and nothing else.
+    for (secret, principal, usable) in [
+        (&[0x00, 0xff, 0x10][..], named, false),
+        (b"", named, false),
+        (b"two words", named, false),
+        (b"presentable-fixture-credential", Principal(7), false),
+        (b"presentable-fixture-credential", named, true),
     ] {
         let store = MemoryStore::new(GrantPolicy::default()).unwrap();
         let app = router(ServerState {
             security: common::security(),
             store: Arc::clone(&store),
             clock: Arc::new(ManualClock::new(t(0))),
-            issuer: Some(Arc::new(Minting(secret))),
+            issuer: Some(Arc::new(Minting(secret, principal))),
         });
         make_account(&store, 1).await;
         let (status, body) = call(
@@ -1902,7 +1982,7 @@ async fn an_issuer_minting_an_unpresentable_secret_is_refused_before_storage() {
         )
         .await;
         let stored = store.active_keys(t(0)).await.unwrap();
-        if presentable {
+        if usable {
             assert_eq!(status, StatusCode::CREATED);
             assert_eq!(body["secret"], "presentable-fixture-credential");
             assert_eq!(stored.len(), 1);
@@ -2042,4 +2122,38 @@ async fn deposit_overflow_is_a_permanent_client_error() {
         assert_eq!(problem["code"], "balance-overflow");
         assert_eq!(store.conservation(AccountId(1)).unwrap(), before);
     }
+}
+
+/// The answer for a snapshot that does not decode is the shape an instance
+/// predating it already withdraws on, `404 unknown-principal`, plus the
+/// generation a current one orders it by (INVARIANTS.md GL-22). A `503` would
+/// leave both serving what they hold.
+#[tokio::test]
+async fn an_unreadable_snapshot_is_an_unknown_principal_carrying_its_generation() {
+    use tollgate_store::SnapshotResolution;
+    let store =
+        delegating::DelegatingStore::wrapping(MemoryStore::new(GrantPolicy::default()).unwrap())
+            .on_snapshot(|_, _| async {
+                Ok(SnapshotResolution::Unreadable {
+                    generation: tollgate_core::Generation(7),
+                })
+            });
+    let app = router(ServerState {
+        security: common::security(),
+        issuer: None,
+        store: Arc::new(store),
+        clock: Arc::new(ManualClock::new(t(0))),
+    });
+
+    let (status, problem) = call(
+        &app,
+        "GET",
+        &api(&format!("/snapshots/{}", Principal(42))),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(problem["code"], "unknown-principal");
+    assert_eq!(problem["generation"], 7);
+    assert_eq!(problem["title"], "stored snapshot does not decode");
 }

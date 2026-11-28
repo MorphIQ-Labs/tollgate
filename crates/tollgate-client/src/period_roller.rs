@@ -43,7 +43,10 @@ use jiff::Timestamp;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tollgate_store::{AdminStore, Clock, DEFAULT_ROLLOVER_BATCH_LIMIT, RolloverBatch};
+use tollgate_core::AccountId;
+use tollgate_store::{
+    AdminStore, Clock, DEFAULT_ROLLOVER_BATCH_LIMIT, RolloverBatch, RolloverError,
+};
 
 /// Cadence is measured from the end of a pass, so a slow pass or outage cannot
 /// cause catch-up bursts. The first pass starts without waiting for this interval.
@@ -139,7 +142,7 @@ pub enum PeriodRollerHealth {
     /// not proof that every account is current (other replicas may hold locks).
     Healthy,
     /// The last pass failed or timed out. Rollover
-    /// retries on the next pass; confirmed batches remain committed.
+    /// retries on the next pass; confirmed crossings remain committed.
     Degraded,
     /// The task stopped: on request, or after a counter overflow ended it.
     Stopped,
@@ -148,8 +151,8 @@ pub enum PeriodRollerHealth {
     Failed,
 }
 
-/// Confirmed observations, not a second ledger. An unanswered call may have
-/// committed more work than these counters can report. Unit totals use u128
+/// Confirmed observations, not a second ledger. An unanswered or failed call
+/// may have committed more work than these counters can report. Unit totals use u128
 /// because a single batch can contain several full u64 allowances.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PeriodRollerStats {
@@ -163,7 +166,8 @@ pub struct PeriodRollerStats {
     pub passes_incomplete: u64,
     /// Store calls that returned a batch, saturated or partial.
     pub batches: u64,
-    /// Account period crossings confirmed by the store.
+    /// Account period crossings confirmed by the store, including those a
+    /// failed call reported ([`RolloverError::committed`]).
     pub accounts_rolled: u64,
     /// Units deposited as new period allowances, across confirmed crossings.
     pub deposited_units: u128,
@@ -210,8 +214,9 @@ pub struct PeriodRollerReport {
     /// Confirmed progress since the task started.
     pub stats: PeriodRollerStats,
     /// Cutoff of the last pass that completed with no account deferred
-    /// ([`RolloverBatch::deferred`]). `None` until there is one. A stale value
-    /// is maintenance falling behind, or an account that stays held.
+    /// ([`RolloverBatch::deferred`]) or refused ([`RolloverBatch::refused`]).
+    /// `None` until there is one. A stale value is maintenance falling behind,
+    /// an account that stays held, or one whose allowance cannot be funded.
     pub last_successful_cutoff: Option<Timestamp>,
     /// Totals are incomplete after overflow, never silently wrapped.
     pub counter_overflow: bool,
@@ -391,24 +396,42 @@ impl Progress {
         self.publisher.send_replace(self.state);
     }
 
+    /// Count a returned batch and its crossings.
     fn batch(&mut self, batch: &RolloverBatch) -> bool {
-        // No per-account retained history: only the current bounded batch.
-        let delta = batch.rolled().iter().try_fold(
+        self.count(
+            batch,
             PeriodRollerStats {
                 batches: 1,
                 ..PeriodRollerStats::default()
             },
-            |mut sum, account| {
-                sum.accounts_rolled = sum.accounts_rolled.checked_add(1)?;
-                sum.deposited_units = sum
-                    .deposited_units
-                    .checked_add(u128::from(account.deposited.get()))?;
-                sum.expired_units = sum
-                    .expired_units
-                    .checked_add(u128::from(account.expired.get()))?;
-                Some(sum)
+        )
+    }
+
+    /// Count a failed call, and the crossings it reported committing first.
+    fn failure(&mut self, error: &RolloverError) -> bool {
+        self.count(
+            &error.committed,
+            PeriodRollerStats {
+                failures: 1,
+                uncertain_calls: 1,
+                ..PeriodRollerStats::default()
             },
-        );
+        )
+    }
+
+    /// Add `call` and the crossings `batch` confirms.
+    fn count(&mut self, batch: &RolloverBatch, call: PeriodRollerStats) -> bool {
+        // No per-account retained history: only the current bounded batch.
+        let delta = batch.rolled().iter().try_fold(call, |mut sum, account| {
+            sum.accounts_rolled = sum.accounts_rolled.checked_add(1)?;
+            sum.deposited_units = sum
+                .deposited_units
+                .checked_add(u128::from(account.deposited.get()))?;
+            sum.expired_units = sum
+                .expired_units
+                .checked_add(u128::from(account.expired.get()))?;
+            Some(sum)
+        });
         match delta {
             Some(delta) => self.state.add(delta),
             None => {
@@ -423,9 +446,12 @@ impl Progress {
 
 enum PassEnd {
     /// Reached a partial batch. `deferrals` counts the due accounts the store
-    /// reported it could not cross.
+    /// reported it could not cross in time, and `refused` names those it
+    /// reported it cannot fund.
     Complete {
         deferrals: u128,
+        refused: Vec<AccountId>,
+        refused_truncated: bool,
     },
     Failed,
     Stop,
@@ -476,18 +502,21 @@ async fn pass(
                 // `usize` terms cannot fill a `u128`.
                 deferrals += batch.deferred() as u128;
                 if !batch.is_saturated() {
-                    return PassEnd::Complete { deferrals };
+                    return PassEnd::Complete {
+                        deferrals,
+                        refused: batch.refused().to_vec(),
+                        refused_truncated: batch.refused_truncated(),
+                    };
                 }
                 progress.publish();
                 tokio::task::yield_now().await;
             }
             Ok(Err(error)) => {
-                progress.state.add(PeriodRollerStats {
-                    failures: 1,
-                    uncertain_calls: 1,
-                    ..PeriodRollerStats::default()
-                });
-                tracing::warn!(%error, %cutoff, "period rollover failed; confirmed batches remain committed, this call has unknown effects");
+                progress.failure(&error);
+                tracing::warn!(error = %error.source, %cutoff,
+                    confirmed_accounts = error.committed.len(),
+                    deferred_accounts = error.committed.deferred(),
+                    "period rollover failed; confirmed crossings remain committed, and the call may have committed more");
                 return PassEnd::Failed;
             }
             Err(_) => {
@@ -526,18 +555,28 @@ async fn run(
         .await
         {
             PassEnd::Stop => break,
-            PassEnd::Complete { deferrals } => {
+            PassEnd::Complete {
+                deferrals,
+                refused,
+                refused_truncated,
+            } => {
                 progress.state.in_pass = false;
                 if progress.state.add(PeriodRollerStats {
                     passes_completed: 1,
                     ..PeriodRollerStats::default()
                 }) {
                     progress.state.report.health = PeriodRollerHealth::Healthy;
-                    if deferrals == 0 {
+                    if deferrals == 0 && refused.is_empty() {
                         progress.state.report.last_successful_cutoff = Some(cutoff);
-                    } else {
+                    }
+                    if deferrals != 0 {
                         tracing::warn!(%cutoff, deferred_accounts = %deferrals,
                             "accounts held by other work were not rolled; a later pass will try again");
+                    }
+                    if !refused.is_empty() {
+                        tracing::warn!(%cutoff, refused_accounts = refused.len(), accounts = ?refused,
+                            more_refused = refused_truncated,
+                            "allowances that do not fit the ledger were not deposited; lower or remove those accounts' schedules");
                     }
                 }
             }

@@ -40,7 +40,7 @@ for tag in $RELEASES; do
   if [ "$(cat "$source.stamp" 2>/dev/null || true)" != "$wanted" ]; then
     rm -rf "$source" "$source.stamp"
     mkdir -p "$source"
-    git archive "$commit" | tar -x -C "$source"
+    git archive "$commit" | tar -x -m -C "$source"
     if [ -f "$patch" ]; then
       patch -p1 -s -d "$source" <"$patch"
     fi

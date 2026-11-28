@@ -23,11 +23,13 @@ reqwest = { workspace = true, optional = true }
 arc-swap = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Path only, so `cargo publish` strips it: tests damage stored credentials.
+tollgate-store = { path = "../tollgate-store", features = ["test-support"] }
 # The indexed resolution set (GL-22) must answer exactly what the scans it
 # replaced answered; a property test against a naive reference is the only way
 # to cover the interleavings the fixed tests do not reach.

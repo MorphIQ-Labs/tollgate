@@ -29,6 +29,7 @@ snapshot counters under `snapshots` in `/metrics`:
 | `history_evictions` | Histories reclaimed under capacity pressure; visible entries also removed |
 | `refused_observations` | Fetched budget observations older than the one held |
 | `publication_failures` | Reservation or publication refused by a retention/fence check |
+| `unreadable_snapshots` | Pulls and pushes saying a stored snapshot does not decode |
 | `unresolved` | Principals unresolved at the last resolution pass |
 
 An ordinary refresh of an already installed positive at the same generation is
@@ -44,6 +45,82 @@ Use these fields to identify a delayed publisher or lagging source replica.
 Recover the source's authoritative generation; do not clear tombstones or lower
 watermarks to make a replay pass. The aggregate counter supports alerting even
 when event collection is disabled, and carries no per-principal metric labels.
+
+## Unanswered principals
+
+A fetch can fail or time out for one principal while the rest are answered. That
+principal delays nobody else: the refresh, discovery and pushes carry on, from
+startup onwards. A Fixed instance stays unready until it resolves, because
+readiness still requires every configured principal.
+
+| Principal's state | Retried after | Meanwhile |
+| --- | --- | --- |
+| Nothing resolved | `retry_backoff` | Denied as `unknown_principal` |
+| Holds a snapshot | `refresh_interval` | Served from it until `valid_until` |
+| Negative due for recheck | `retry_backoff` | Stays denied |
+
+`refresh_failures` or `refresh_timeouts` rises with each attempt and a warning
+names the principal. A change reaches the other principals within one
+`refresh_interval`, with two exceptions. The sweep in which a principal first
+stops answering publishes up to `fetch_timeout` later. A principal that is
+itself waiting for a retry shares batches of at most `max_concurrent_fetches`
+with the other waiting ones, one batch at a time, so while many time out it can
+wait `fetch_timeout` for each batch ahead of it. Retries and rechecks have their
+own `max_concurrent_fetches` bound beside the sweep's, so one instance can have
+twice that many fetches in flight; size the source for it.
+
+Pushes for a principal still being retried do not restart its fetch: they are
+applied on top of its answer, so frequent publication does not keep it denied. A
+push stream that lags during the fetch does discard it, and the principal waits
+for a fetch the stream keeps up with.
+
+Upgrading changes no configuration or wire format. Instances may be upgraded in
+any order.
+
+## Unreadable snapshots
+
+A stored snapshot can fail to decode: a row damaged or hand-edited, one written
+before a limit it now violates, or a value published by a newer binary than the
+one reading it. Nothing can say what such a row authorizes, so every instance
+that learns of it withdraws the principal. Requests deny as `unknown_principal`
+with zero charge, under `Elastic` too, whatever the held snapshot allowed.
+Sibling principals and other accounts are unaffected. A source that fails to
+answer is different: the held snapshot keeps serving until its `valid_until`.
+
+| Where | Signal |
+| --- | --- |
+| PostgreSQL store, on a pull | error `stored snapshot does not decode; instances withdraw the principal`, with `principal`, `generation` and the decode error |
+| PostgreSQL store, on a status or class change | warning `restamped snapshot does not decode; instances withdraw the principal`, and `unreadable` in the response |
+| HTTP instance, when the served body is what does not decode | error `served snapshot does not decode; the principal is withdrawn` |
+| Instance | warning `stored snapshot does not decode; publish a valid one above this generation`; counter `unreadable_snapshots` |
+| Control plane HTTP | `404 unknown-principal` carrying `generation` |
+
+Alert on any rise of `unreadable_snapshots`. Readiness does not report it: the
+withdrawn principal counts as resolved, like an unknown one, so one bad row
+cannot make a healthy instance unready. A catalogue that is unreadable as a
+whole therefore leaves a ready instance denying everyone.
+
+To repair it, publish a valid snapshot for the principal at a generation above
+the reported one, through the operator publication route or by letting the
+control plane allocate the generation for a key. Publication overwrites the
+stored row without reading it. The status and capacity class must match the
+account ledger. Instances over a direct store receive the push at once; over
+HTTP they pull it when the withdrawal's `unknown_ttl` elapses, since the refresh
+sweep skips withdrawn principals. Revoking the principal is the other exit. Do not lower the generation:
+instances refuse anything older than the one reported. If the cause is version
+skew, upgrading the reader recovers it at the same generation.
+
+Rolling upgrades:
+
+- Upgrade the control plane first. An older one answers an undecodable row with
+  a storage error, so instances keep the snapshot they hold until `valid_until`.
+- An older instance reads the new control plane's answer as an unknown
+  principal. It withdraws and recovers the same way, without the counter or the
+  generation floor.
+- Upgrade every instance before publishing a value an older build cannot
+  decode. A new instance withdraws such a principal; an older HTTP instance
+  treats the body as a failed fetch and keeps serving the previous snapshot
+  until `valid_until`.
 
 ## Budget observations
 

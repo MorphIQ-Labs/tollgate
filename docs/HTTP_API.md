@@ -211,8 +211,9 @@ settlement loss, not credited back.
 [{"lease_id": "…", "account_id": "…", "forfeited": 880}]
 ```
 
-Errors: only the common ones. A `503 storage` after some batches committed
-leaves those batches committed.
+Errors: only the common ones. A `503 storage` after some settlements
+committed leaves them committed. The response does not list them; the server
+logs a warning with `reclaimed_leases` and `forfeited_units`.
 
 ## Snapshots
 
@@ -241,6 +242,13 @@ Errors: `404 unknown-principal` when no snapshot was ever published;
 `410 revoked-principal`, with the tombstone's `generation`, when it was
 withdrawn.
 
+A live snapshot that does not decode is answered `404 unknown-principal` **with
+its `generation`**. An instance withdraws the principal and refuses anything
+older than that generation; one that predates the extension reads an unknown
+principal, which also denies. It is not a `503`, which would leave instances
+serving the snapshot they hold. See
+[unreadable snapshots](SNAPSHOT_OPERATIONS.md#unreadable-snapshots).
+
 ## Credential feed
 
 ### `GET /v1/keys`
@@ -257,6 +265,12 @@ verifiers. Query: `after`, an exclusive key-ID cursor, and `limit`, 1–4096
            "not_after": null}],
  "next_after": null}
 ```
+
+Two further fields appear only when there is damage to report. `unreadable` lists
+the ids of active credentials in the page's range that the server cannot decode,
+in increasing order and at most `limit` of them. `unnamed_unreadable`, on the
+first page, counts those whose id does not decode either. Neither kind is in
+`keys`.
 
 Errors: `400 invalid-query`, `422 invalid-limit`,
 `503 credential-source-unavailable` in place of `storage`. The
@@ -352,8 +366,9 @@ Request `CreateAccountRequest`:
 {"account_id": "…", "initial_balance": 0, "status": "Suspended"}
 ```
 
-`201` with no body. Errors: `409 account-exists`, and for a provisioner
-`403 scope-forbidden`.
+`201` with no body. Errors: `409 account-exists`, `422 units-out-of-range` for
+an `initial_balance` outside the backend's unit domain (nonnegative `BIGINT`
+through `i64::MAX` for PostgreSQL), and for a provisioner `403 scope-forbidden`.
 
 ### `GET /v1/admin/accounts/{account}`
 
@@ -368,13 +383,17 @@ consistent backend snapshot as of `as_of`.
  "budget": null, "period_start": "…",
  "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
  "expired_allowance": 0, "settlement_loss": 0, "deposited": 1000,
- "overage_recorded": 0}
+ "overage_recorded": 0, "restored": 0, "overage_forgiven": 0}
 ```
 
 `origin` is the authority that created the account, `Operator` or
 `Provisioner`, and never changes. `status_set_by` is the authority that set
 the current status. A client reading a server that predates them sees
 `Operator` for both.
+
+`restored` is the third funding term and `overage_forgiven` is overage no
+longer owed ([reading an account](ACCOUNT_ADMINISTRATION.md#reading-an-account)).
+A client reading a server that predates them sees zero for both.
 
 Errors: `404 unknown-account`; for a provisioner, `403 account-not-provisioned`.
 
@@ -398,7 +417,8 @@ in force; equal values mean the call changed nothing.
 
 Errors: `404 unknown-account`; for a provisioner, `403 scope-forbidden` above
 its ceiling and `403 account-not-provisioned`. An absent `budget` field or an
-unknown field is `422 invalid-json`.
+unknown field is `422 invalid-json`. An allowance outside the backend's unit
+domain is `422 units-out-of-range` and leaves the schedule unchanged.
 
 ### `POST /v1/admin/accounts/{account}/deposit`
 
@@ -408,7 +428,8 @@ boundaries.
 Request `DepositRequest`: `{"units": 1000}`. `204` with no body.
 
 Errors: `400 zero-deposit`, `404 unknown-account`. A deposit that would
-overflow the account's balance or deposited total is refused as
+overflow the account's balance, deposited total or funding total
+(`deposited + overage_recorded + restored`, at most `u64::MAX`) is refused as
 `422 balance-overflow` and changes nothing. An amount outside the backend's
 unit domain is refused the same way (`u64` for memory, nonnegative `BIGINT`
 through `i64::MAX` for PostgreSQL). Never retry the unchanged request.
@@ -423,12 +444,12 @@ Request `SetStatusRequest`: `{"status": "Active"}` — `Active`, `Suspended` or
 `Closed`.
 
 `200` with `SetStatusResponse`: `republished` is the number of live snapshots
-rewritten; `unreadable` is the number of stored rows that changed but could not
-be decoded. No refresh delivers the change to those principals: an instance
-holding an earlier snapshot of one keeps admitting on it until its
-`valid_until`. To repair one, publish a valid snapshot above its new generation;
-the server's `restamped snapshot could not be decoded for push` warnings name
-them.
+rewritten; `unreadable` is the number of those rows that could not be decoded.
+Instances withdraw those principals at their next refresh and deny them,
+whatever the new status permits. To repair one, publish a valid snapshot above
+its new generation; the server's `restamped snapshot does not decode` warnings
+name them. See
+[unreadable snapshots](SNAPSHOT_OPERATIONS.md#unreadable-snapshots).
 
 ```json
 {"republished": 2, "unreadable": 0}
@@ -532,7 +553,9 @@ capacity-class changes. Exhaustion of the stored counter returns `503 storage`
 without a publication; the generation never wraps or resets.
 
 Errors: `404 unknown-credential`, `409 credential-retired`,
-`422 invalid-credential-binding`, `422 invalid-snapshot-limits`,
+`422 invalid-credential-binding`, `422 invalid-snapshot-limits`, for an operator
+`422 generation-out-of-range` for a generation outside the backend's domain
+(`i64::MAX` on PostgreSQL),
 `409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`; for a
 provisioner, `403 scope-forbidden` for a snapshot outside its approved templates
 (including `Elastic` enforcement),
@@ -559,6 +582,7 @@ Request `PublishSnapshotRequest`. `204` with no body.
 
 Errors: `422 invalid-snapshot-limits`, `422 invalid-credential-binding` when the
 snapshot names a `key_id` that does not bind this principal and account,
+`422 generation-out-of-range` for a generation outside the backend's domain,
 `409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`.
 
 ### `DELETE /v1/admin/snapshots/{principal}`

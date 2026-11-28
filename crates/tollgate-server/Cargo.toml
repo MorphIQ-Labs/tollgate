@@ -15,7 +15,7 @@ categories = ["web-programming::http-server", "authentication"]
 default = ["postgres"]
 postgres = ["dep:tollgate-store-postgres"]
 # Weak forwarding preserves the no-Postgres server build, including its tests.
-test-support = ["tollgate-store-postgres?/test-support"]
+test-support = ["tollgate-store/test-support", "tollgate-store-postgres?/test-support"]
 
 [dependencies]
 tollgate-auth = { path = "../tollgate-auth", version = "=0.33.0" }

@@ -83,11 +83,13 @@ pub async fn credential_receipts_capture_lifecycle<
     account(&*store).await;
     let now = Timestamp::from_second(100).unwrap();
     let key_id = KeyId(900);
+    let mut digest = [0xab; 32];
+    digest[..16].copy_from_slice(&901_u128.to_be_bytes());
     let record = KeyRecord {
         key_id,
         account_id: ACCOUNT,
         principal: Principal(901),
-        digest: [0xab; 32],
+        digest,
         // Expiry and retirement are separate facts, even for a lapsed key.
         not_after: Some(Timestamp::from_second(50).unwrap()),
     };

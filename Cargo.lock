@@ -2364,6 +2364,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.2",
@@ -2374,6 +2375,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2912,6 +2914,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tollgate-core",
+ "tollgate-store",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2921,6 +2924,7 @@ name = "tollgate-store-postgres"
 version = "0.33.0"
 dependencies = [
  "async-trait",
+ "crc",
  "criterion",
  "jiff",
  "proptest",
@@ -2932,6 +2936,8 @@ dependencies = [
  "tollgate-store",
  "tollgate-store-postgres",
  "tracing",
+ "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

@@ -12,7 +12,9 @@ use tollgate_client::{
     PeriodRollerReport,
 };
 use tollgate_core::{AccountId, AccountStatus, BudgetSchedule, CapacityClass, CostUnits};
-use tollgate_store::{AccountConfig, AdminStore, GrantPolicy, MemoryStore, StoreError};
+use tollgate_store::{
+    AccountConfig, AdminStore, GrantPolicy, MemoryStore, RolloverError, StoreError,
+};
 
 #[path = "../../tollgate-store/tests/support/delegating.rs"]
 mod delegating;
@@ -95,6 +97,8 @@ enum Action {
     Hang,
     CommitThenHang,
     CommitThenFail,
+    /// Roll, then fail with the crossings reported.
+    FailAfterCommit,
     Delay(Duration),
     Advance(Timestamp),
     Panic,
@@ -155,6 +159,11 @@ impl Drop for Active<'_> {
     }
 }
 
+/// A failure that confirms no crossing.
+fn refusal(limit: NonZeroUsize, message: &str) -> RolloverError {
+    RolloverError::nothing_committed(limit, StoreError(message.into()))
+}
+
 /// A store whose `roll_due_periods` follows `scripted`, and whose every other
 /// method is the wrapped store's.
 fn rolling(store: Arc<MemoryStore>, scripted: &Arc<Scripted>) -> Arc<DelegatingStore<MemoryStore>> {
@@ -175,7 +184,7 @@ fn rolling(store: Arc<MemoryStore>, scripted: &Arc<Scripted>) -> Arc<DelegatingS
                     .pop_front()
                     .unwrap_or(Action::Normal);
                 match action {
-                    Action::Fail => return Err(StoreError("roll unavailable".into())),
+                    Action::Fail => return Err(refusal(limit, "roll unavailable")),
                     Action::Hang => return std::future::pending().await,
                     Action::Delay(duration) => tokio::time::sleep(duration).await,
                     Action::Advance(to) => scripted.clock.set(to),
@@ -183,12 +192,17 @@ fn rolling(store: Arc<MemoryStore>, scripted: &Arc<Scripted>) -> Arc<DelegatingS
                     Action::Normal
                     | Action::Defer
                     | Action::CommitThenHang
-                    | Action::CommitThenFail => {}
+                    | Action::CommitThenFail
+                    | Action::FailAfterCommit => {}
                 }
                 let batch = AdminStore::roll_due_periods(&*inner, now, limit).await?;
                 match action {
                     Action::CommitThenHang => std::future::pending().await,
-                    Action::CommitThenFail => Err(StoreError("reply lost after commit".into())),
+                    Action::CommitThenFail => Err(refusal(limit, "reply lost after commit")),
+                    Action::FailAfterCommit => Err(RolloverError {
+                        committed: batch,
+                        source: StoreError("later read failed".into()),
+                    }),
                     Action::Defer => Ok(batch.deferring(1)),
                     _ => Ok(batch),
                 }
@@ -247,6 +261,32 @@ async fn a_pass_with_a_deferred_account_does_not_claim_its_cutoff() {
         assert!(scripted.calls().len() >= 3);
         roller.shutdown().await;
     }
+}
+
+/// An account whose allowance cannot be funded is not current either. Nothing
+/// but the roller and the store runs: the cutoff is claimed once the operator's
+/// schedule change lets the next pass cross the account.
+#[tokio::test(start_paused = true)]
+async fn a_pass_with_a_refused_account_does_not_claim_its_cutoff() {
+    let store = store(1).await;
+    AdminStore::deposit(&*store, AccountId(1), CostUnits(u64::MAX - 7))
+        .await
+        .unwrap();
+    let clock = Arc::new(ManualClock::new(january()));
+    let roller = PeriodRoller::spawn(store.clone(), clock, config()).unwrap();
+    let mut monitor = roller.monitor();
+
+    let refused = observe(&mut monitor, |report| report.stats.passes_completed == 2).await;
+    assert_eq!(refused.health, PeriodRollerHealth::Healthy);
+    assert_eq!(refused.stats.accounts_rolled, 0);
+    assert_eq!(refused.last_successful_cutoff, None);
+
+    AdminStore::set_budget_schedule(&*store, AccountId(1), None)
+        .await
+        .unwrap();
+    let current = observe(&mut monitor, |report| report.stats.passes_completed == 3).await;
+    assert_eq!(current.last_successful_cutoff, Some(january()));
+    roller.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -356,6 +396,35 @@ async fn failure_preserves_confirmed_progress_and_waits_before_retrying() {
     assert_eq!(recovered.stats.passes_started, 2);
     assert_eq!(recovered.stats.accounts_rolled, 5);
     assert_eq!(recovered.stats.batches, 3);
+    roller.shutdown().await;
+}
+
+/// GH-113: the crossings a failed call reports are counted, since no later call
+/// reports them again, and the pass is still a failed one.
+#[tokio::test(start_paused = true)]
+async fn a_failed_call_counts_the_crossings_it_committed() {
+    let store = store(5).await;
+    let clock = Arc::new(ManualClock::new(january()));
+    let (_scripted, rolling) = Scripted::new(
+        store.clone(),
+        clock.clone(),
+        [Action::Normal, Action::FailAfterCommit],
+    );
+    let roller = PeriodRoller::spawn(rolling, clock, config()).unwrap();
+    let mut monitor = roller.monitor();
+    let failed = observe(&mut monitor, |r| r.stats.failures == 1).await;
+    assert_eq!(failed.health, PeriodRollerHealth::Degraded);
+    assert_eq!(failed.last_successful_cutoff, None);
+    assert_eq!(failed.stats.accounts_rolled, 4);
+    assert_eq!(failed.stats.deposited_units, 400);
+    assert_eq!(failed.stats.batches, 1, "the failed call returned no batch");
+    assert_eq!(failed.stats.passes_completed, 0);
+    assert_eq!(failed.stats.passes_incomplete, 1);
+    assert_eq!(failed.stats.uncertain_calls, 1);
+    let recovered = observe(&mut monitor, |r| r.stats.passes_completed == 1).await;
+    assert_eq!(recovered.stats.accounts_rolled, 5, "each crossing once");
+    assert_eq!(recovered.stats.deposited_units, 500);
+    assert_eq!(recovered.last_successful_cutoff, Some(january()));
     roller.shutdown().await;
 }
 
