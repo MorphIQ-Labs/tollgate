@@ -939,12 +939,10 @@ pub const CATALOG: &[Mutant] = &[
         find: r#""status change emitted more pushes than the channel holds; subscribers will resync"
             );
         }
-        let republished = pushes.len();
         for push in pushes {"#,
         replace: r#""status change emitted more pushes than the channel holds; subscribers will resync"
             );
         }
-        let republished = pushes.len();
         for push in pushes.into_iter().take(0) {"#,
         witnesses: &[
             store_postgres(Target::Test("postgres_suite"), "a_status_change_pushes_every_republished_principal"),
@@ -957,12 +955,10 @@ pub const CATALOG: &[Mutant] = &[
         find: r#"                 subscribers will resync"
             );
         }
-        let republished = pushes.len();
         for push in pushes {"#,
         replace: r#"                 subscribers will resync"
             );
         }
-        let republished = pushes.len();
         for push in pushes.into_iter().take(0) {"#,
         witnesses: &[
             store_postgres(Target::Test("postgres_suite"), "a_capacity_class_change_pushes_every_republished_principal"),

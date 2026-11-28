@@ -8918,3 +8918,28 @@ The catalogue is the limit of the claim. Nothing derives the list of mechanisms
 from the code: a new `select!` arm with no entry passes the gate. Counting arms
 or spawns would assert source text and would miss a mechanism that is neither,
 so adding the entry stays a review obligation.
+
+## Stored identifiers are decoded, not assumed (GH-119, 2026-11-28)
+
+Identifiers are `BYTEA`, and only a credential's principal is constrained to
+sixteen bytes. `id_from` copied any column into a fixed array and panicked on
+another width, on paths that include the discovering snapshot task, reclaim and
+rollover; four other sites decoded by hand and returned errors. One fallible
+decoder replaces both.
+
+The answer depends on what the row stands for, as for undecodable snapshots
+(GH-102): an error where one caller asked about it, and left out and reported
+where a pass covers many. Failing reclaim on one bad lease would select the same
+oldest lease on every sweep, so a sweep that meets such a row logs it and
+selects again with it excluded in SQL, which also keeps it from filling the
+page. The exclusion is not in the ordinary selection: the planner assumes the
+length predicates match almost nothing and replaces the ordered index walk
+(GH-65) with a scan and sort, which the plan witness caught. A healthy sweep
+runs the same query as before. Rollover's set-wise page has already crossed the row it returns, so it
+omits it from the report; a held one is not queued for, since the queued
+statement names an account by its identifier.
+
+A `CHECK (octet_length(...) = 16)` migration was not added. Validated, it would
+stop startup on a database that already holds such a row; `NOT VALID`, it would
+still refuse the updates that settle or restamp that row.
+

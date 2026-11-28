@@ -1407,6 +1407,25 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     keys. *Tests:* `a_dead_security_reloader_reports_a_safe_error` and
     `dropping_an_unpolled_reloader_is_an_expected_stop`.
 
+    **A stored identifier of the wrong width is reported, never a crash.**
+    `PostgresStore` decodes every identifier column through one fallible
+    decoder; only a credential's principal also carries a length constraint. A
+    row that names one thing a caller asked for fails that call with a storage
+    error and writes nothing. In a pass over many rows the bad one does not stop
+    the others: enumeration leaves a snapshot principal out and logs the count;
+    a status or class change commits, counts the row `unreadable` and pushes
+    nothing for it; reclaim leaves a lease it cannot name active, logs how many
+    its page met and takes the page again without them, so they do not count
+    against its bound;
+    a rollover leaves the account out of its batch and logs it, crossing it only
+    where the set-wise page does. `MemoryStore` holds typed identifiers and
+    cannot be in this state.
+    *Tests (PostgreSQL):*
+    `a_malformed_snapshot_principal_blocks_neither_enumeration_nor_a_status_change`,
+    `releasing_a_lease_with_a_malformed_account_id_is_a_storage_error`,
+    `unnameable_leases_do_not_hold_back_reclamation` and
+    `an_unnameable_account_does_not_fail_a_rollover_pass`.
+
 20. **Every admission outcome is counted, exactly once, under its own reason.**
     The request path may not log (5), so its tallies are the only account it
     can give of itself; an instance refusing every request must be

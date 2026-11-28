@@ -212,10 +212,7 @@ impl KeyDirectory for PostgresStore {
             .map_err(storage)?
             .ok_or(KeyError::UnknownKey)?;
             let account_bytes: Vec<u8> = row.get(0);
-            let account_bytes: [u8; 16] = account_bytes
-                .try_into()
-                .map_err(|_| StoreError("credential account identifier is not 16 bytes".into()))?;
-            let account_id = AccountId(u128::from_be_bytes(account_bytes));
+            let account_id = AccountId(stored_id(&account_bytes, "credential account identifier")?);
             let revoked: bool = row.get(1);
             let before = AdminState::Credential {
                 account_id,
@@ -515,14 +512,20 @@ impl PostgresStore {
                 .await
                 .map_err(storage)?;
 
-            let (pushes, unreadable) =
+            let restamped =
                 republish_patched_snapshots(&mut tx, account, "{status}", status.as_str()).await?;
-            Ok(((before, before_set_by, set_by), pushes, unreadable))
+            Ok(((before, before_set_by, set_by), restamped))
         }
         .await;
 
-        let ((before, before_set_by, set_by), pushes, unreadable) =
-            finish_transaction(tx, result).await?;
+        let (
+            (before, before_set_by, set_by),
+            Restamped {
+                pushes,
+                republished,
+                unreadable,
+            },
+        ) = finish_transaction(tx, result).await?;
         // Publish only after commit, as with snapshot publication itself.
         if pushes_exceed_capacity(pushes.len()) {
             tracing::warn!(
@@ -532,14 +535,14 @@ impl PostgresStore {
                 "status change emitted more pushes than the channel holds; subscribers will resync"
             );
         }
-        let republished = pushes.len();
         for push in pushes {
             self.push_to_subscribers(push);
         }
         Ok(AdminReceipt::new(
             StatusChange {
-                // Every row that changed durably is pushed, `unreadable` of
-                // them as unreadable. The caller is told both numbers.
+                // Every row that changed durably, `unreadable` of them pushed as
+                // unreadable or, with no nameable principal, not at all. The
+                // caller is told both numbers.
                 republished,
                 unreadable,
             },
@@ -665,11 +668,7 @@ impl PostgresStore {
 }
 
 fn summary_from_row(row: sqlx::postgres::PgRow) -> Result<KeySummary, StoreError> {
-    let bytes: Vec<u8> = row.get(0);
-    let fixed: [u8; 16] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| StoreError("credential identifier is not 16 bytes".into()))?;
+    let key_id = stored_id(&row.get::<Vec<u8>, _>(0), "credential identifier")?;
     let not_after = match (row.get::<Option<i64>, _>(1), row.get::<Option<i16>, _>(2)) {
         (None, None) if !row.get::<bool, _>(3) => None,
         (Some(micros), Some(submicro_nanos)) => Some(
@@ -682,7 +681,7 @@ fn summary_from_row(row: sqlx::postgres::PgRow) -> Result<KeySummary, StoreError
         _ => return Err(StoreError("incomplete stored credential expiry".into())),
     };
     Ok(KeySummary {
-        key_id: KeyId(u128::from_be_bytes(fixed)),
+        key_id: KeyId(key_id),
         not_after,
         revoked_at: row
             .get::<Option<i64>, _>(4)
@@ -698,14 +697,7 @@ fn summary_from_row(row: sqlx::postgres::PgRow) -> Result<KeySummary, StoreError
 }
 
 fn credential_from_row(row: sqlx::postgres::PgRow) -> Result<KeyRecord, StoreError> {
-    let id = |index| -> Result<u128, StoreError> {
-        let bytes: Vec<u8> = row.get(index);
-        let fixed: [u8; 16] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| StoreError("credential identifier is not 16 bytes".into()))?;
-        Ok(u128::from_be_bytes(fixed))
-    };
+    let id = |index| stored_id(&row.get::<Vec<u8>, _>(index), "credential identifier");
     let key_id = KeyId(id(0)?);
     let not_after = match (row.get::<Option<i64>, _>(4), row.get::<Option<i16>, _>(5)) {
         (None, None) if !row.get::<bool, _>(6) => None,
@@ -987,11 +979,28 @@ pub(crate) const LIVE_KEY_COUNT_SQL: &str = "SELECT count(*) FROM tollgate_crede
        AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
             OR (not_after_floor_us, not_after_submicro_ns) > ($2, $3))";
 
-const RECLAIM_DUE_LEASES_SQL: &str = "SELECT lease_id, account_id, granted, used
+macro_rules! due_leases {
+    ($filter:literal) => {
+        concat!(
+            "SELECT lease_id, account_id, granted, used
      FROM tollgate_leases
-     WHERE state = 0 AND (expires_at_floor_us, expires_at_submicro_ns) <= ($1, $2)
+     WHERE state = 0 AND (expires_at_floor_us, expires_at_submicro_ns) <= ($1, $2)",
+            $filter,
+            "
      ORDER BY expires_at_floor_us, expires_at_submicro_ns
-     LIMIT $3 FOR UPDATE SKIP LOCKED";
+     LIMIT $3 FOR UPDATE SKIP LOCKED"
+        )
+    };
+}
+
+const RECLAIM_DUE_LEASES_SQL: &str = due_leases!("");
+
+/// The same page without the leases a report could not name, for a sweep that
+/// met one: excluded by the selection, they cannot fill it and hold back the
+/// leases behind them. Only that sweep runs it, because the planner estimates
+/// the length predicates as selective enough to give up the ordered index walk.
+const RECLAIM_NAMEABLE_DUE_LEASES_SQL: &str =
+    due_leases!(" AND octet_length(lease_id) = 16 AND octet_length(account_id) = 16");
 
 /// Cross the boundary for the due accounts that `$selection` picks and locks.
 /// `$period` and `$boundary` are how the statement spells its two values:
@@ -1029,15 +1038,32 @@ macro_rules! cross_periods {
 }
 
 /// A crossing's result row, with the boundary it crossed from.
-fn rolled_account(row: &sqlx::postgres::PgRow) -> Result<(i64, RolledAccount), StoreError> {
-    Ok((
-        row.get::<i64, _>(3),
-        RolledAccount {
-            account_id: AccountId(id_from(&row.get::<Vec<u8>, _>(0))),
-            deposited: to_units(row.get::<i64, _>(1), "budget allowance")?,
-            expired: to_units(row.get::<i64, _>(2), "expiring allowance")?,
-        },
-    ))
+///
+/// `None` for a row whose account identifier does not decode: the crossing is
+/// already part of its statement, and failing the batch would lose the report of
+/// every account crossed beside it. It is logged instead.
+fn rolled_account(row: &sqlx::postgres::PgRow) -> Result<Option<(i64, RolledAccount)>, StoreError> {
+    let deposited = to_units(row.get::<i64, _>(1), "budget allowance")?;
+    let expired = to_units(row.get::<i64, _>(2), "expiring allowance")?;
+    match stored_id(&row.get::<Vec<u8>, _>(0), "account identifier") {
+        Ok(account) => Ok(Some((
+            row.get::<i64, _>(3),
+            RolledAccount {
+                account_id: AccountId(account),
+                deposited,
+                expired,
+            },
+        ))),
+        Err(error) => {
+            tracing::error!(
+                %error,
+                deposited = deposited.get(),
+                expired = expired.get(),
+                "an account crossed its budget boundary but cannot be named in the report"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// The rollover sweep's selection, hoisted and fixed for the same reason
@@ -1143,10 +1169,14 @@ fn id_bytes(id: u128) -> Vec<u8> {
     id.to_be_bytes().to_vec()
 }
 
-fn id_from(bytes: &[u8]) -> u128 {
-    let mut buf = [0u8; 16];
-    buf.copy_from_slice(bytes);
-    u128::from_be_bytes(buf)
+/// Decode one stored identifier. No identifier column but a credential's
+/// principal carries a length constraint, so any other width is corruption a
+/// caller cannot rule out: reported, never padded, truncated or panicked on
+/// (INVARIANTS.md 19).
+fn stored_id(bytes: &[u8], what: &str) -> Result<u128, StoreError> {
+    <[u8; 16]>::try_from(bytes)
+        .map(u128::from_be_bytes)
+        .map_err(|_| StoreError(format!("{what} is not 16 bytes")))
 }
 
 fn to_i64(units: CostUnits, what: &str) -> Result<i64, StoreError> {
@@ -1749,7 +1779,9 @@ impl PostgresStore {
         // Decoded before the byte form is consumed by the credit below, and
         // returned so a consolidation draws its replacement grant from the
         // account this lease named rather than one a caller supplied.
-        let account = AccountId(id_from(&account_id));
+        let account = AccountId(
+            stored_id(&account_id, "lease account identifier").map_err(AllocateError::Storage)?,
+        );
         let unspent_i = to_i64(unspent, "unspent").map_err(AllocateError::Storage)?;
         let loss = granted
             .checked_sub(
@@ -1922,13 +1954,34 @@ impl LeaseAllocator for PostgresStore {
             // Both tuple components preserve the exact timestamp ordering.
             // SKIP LOCKED lets concurrent sweepers cooperate; the limit keeps
             // both the lease locks and the transaction's row work bounded.
-            let rows = sqlx::query(RECLAIM_DUE_LEASES_SQL)
-                .bind(cutoff.micros)
-                .bind(cutoff.submicro_nanos)
-                .bind(limit_i)
+            let page = |sql: &'static str| {
+                sqlx::query(sql)
+                    .bind(cutoff.micros)
+                    .bind(cutoff.submicro_nanos)
+                    .bind(limit_i)
+            };
+            let mut rows = page(RECLAIM_DUE_LEASES_SQL)
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(storage)?;
+            let unnameable = rows
+                .iter()
+                .filter(|row| {
+                    [0, 1].into_iter().any(|column| {
+                        stored_id(&row.get::<Vec<u8>, _>(column), "lease identifier").is_err()
+                    })
+                })
+                .count();
+            if unnameable > 0 {
+                tracing::error!(
+                    rows = unnameable,
+                    "expired leases have identifiers that are not 16 bytes; they are not reclaimed"
+                );
+                rows = page(RECLAIM_NAMEABLE_DUE_LEASES_SQL)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+            }
 
             // A holder that never released cannot prove any unit unspent, so
             // nothing is credited: each remainder becomes provisional
@@ -1958,8 +2011,8 @@ impl LeaseAllocator for PostgresStore {
                     .ok_or_else(|| StoreError("reclaim loss sum overflow".into()))?;
                 lease_ids.push(lease_bytes.clone());
                 reclaimed.push(ReclaimedLease {
-                    lease_id: LeaseId(id_from(&lease_bytes)),
-                    account_id: AccountId(id_from(&account_bytes)),
+                    lease_id: LeaseId(stored_id(&lease_bytes, "lease identifier")?),
+                    account_id: AccountId(stored_id(&account_bytes, "lease account identifier")?),
                     forfeited: forfeited_units,
                 });
             }
@@ -2278,6 +2331,7 @@ impl UsageSink for PostgresStore {
                     report.rejected += 1;
                     continue;
                 };
+                let lease_number = stored_id(lease_key, "lease identifier")?;
                 let committed = lease
                     .used
                     .checked_add(lease.used_delta.map_or(0, NonZeroI64::get))
@@ -2285,13 +2339,13 @@ impl UsageSink for PostgresStore {
                     .ok_or_else(|| {
                         StoreError(format!(
                             "lease accounting overflow for {:#034x}",
-                            id_from(lease_key)
+                            lease_number
                         ))
                     })?;
                 let remaining = lease.granted.checked_sub(committed).ok_or_else(|| {
                     StoreError(format!(
                         "lease accounting exceeds grant for {:#034x}: granted {}, committed {committed}",
-                        id_from(lease_key), lease.granted
+                        lease_number, lease.granted
                     ))
                 })?;
                 if units > remaining {
@@ -2305,7 +2359,7 @@ impl UsageSink for PostgresStore {
                     .ok_or_else(|| {
                         StoreError(format!(
                             "lease usage delta overflow for {:#034x}",
-                            id_from(lease_key)
+                            lease_number
                         ))
                     })?;
                 lease.used_delta = NonZeroI64::new(used_delta);
@@ -2498,16 +2552,17 @@ impl UsageSink for PostgresStore {
                 to_units(usage_recorded, "account usage_recorded")?;
                 to_units(settlement_loss, "account settlement_loss")?;
                 to_units(overage_recorded, "account overage_recorded")?;
+                let account_number = stored_id(&account_id, "account identifier")?;
                 let delta = account_deltas.get(&account_id).ok_or_else(|| {
                     StoreError(format!(
                         "ingest locked unexpected account {:#034x}",
-                        id_from(&account_id)
+                        account_number
                     ))
                 })?;
                 usage_recorded.checked_add(delta.usage).ok_or_else(|| {
                     IngestError::Refused(StoreError(format!(
                         "usage_recorded overflow for account {:#034x}",
-                        id_from(&account_id)
+                        account_number
                     )))
                 })?;
                 // The funding half of the same units. Both terms must be
@@ -2516,14 +2571,14 @@ impl UsageSink for PostgresStore {
                 overage_recorded.checked_add(delta.overage).ok_or_else(|| {
                     IngestError::Refused(StoreError(format!(
                         "overage_recorded overflow for account {:#034x}",
-                        id_from(&account_id)
+                        account_number
                     )))
                 })?;
                 if settlement_loss < delta.loss {
                     return Err(IngestError::Unavailable(StoreError(format!(
                         "settlement_loss underflow for account {:#034x}: settled straggler \
                          usage {} exceeds recorded loss",
-                        id_from(&account_id),
+                        account_number,
                         delta.loss
                     ))));
                 }
@@ -2891,11 +2946,24 @@ impl SnapshotSource for PostgresStore {
             .fetch_all(&self.pool)
             .await
             .map_err(storage)?;
-        Ok(Some(
-            rows.iter()
-                .map(|row| Principal(id_from(row.get::<Vec<u8>, _>(0).as_slice())))
-                .collect(),
-        ))
+        let mut principals = Vec::with_capacity(rows.len());
+        let mut unnameable = 0_usize;
+        for row in &rows {
+            // A row of another width names no principal anyone can ask for, so
+            // leaving it out withdraws nothing; failing here would stop
+            // discovery of every other principal.
+            match stored_id(&row.get::<Vec<u8>, _>(0), "snapshot principal") {
+                Ok(principal) => principals.push(Principal(principal)),
+                Err(_) => unnameable += 1,
+            }
+        }
+        if unnameable > 0 {
+            tracing::error!(
+                rows = unnameable,
+                "stored snapshot principals are not 16 bytes; they are left out of the enumeration"
+            );
+        }
+        Ok(Some(principals))
     }
 }
 
@@ -2910,9 +2978,19 @@ impl StoreHealth for PostgresStore {
     }
 }
 
+/// What a restamp changed.
+struct Restamped {
+    /// The push owed to each principal that can be named, in principal order.
+    pushes: Vec<SnapshotPush>,
+    /// Rows that changed durably.
+    republished: usize,
+    /// Those of them that do not decode, including any with no nameable
+    /// principal.
+    unreadable: usize,
+}
+
 /// Re-stamp every live snapshot of `account`, patching one JSON key, and
-/// report the push owed to each principal and how many rows could not be
-/// decoded.
+/// report what changed.
 ///
 /// Shared by the two account-owned facts that republish — status (GL-51) and
 /// execution-capacity class (GL-99). They differ in their precondition and their
@@ -2945,7 +3023,7 @@ async fn republish_patched_snapshots(
     account: AccountId,
     json_path: &'static str,
     value: &str,
-) -> Result<(Vec<SnapshotPush>, usize), SetStatusError> {
+) -> Result<Restamped, SetStatusError> {
     let rows = sqlx::query(
         "UPDATE tollgate_snapshots
             SET generation = generation + 1,
@@ -2962,10 +3040,20 @@ async fn republish_patched_snapshots(
     .await
     .map_err(storage)?;
 
+    let republished = rows.len();
     let mut pushes = Vec::with_capacity(rows.len());
     let mut unreadable = 0usize;
     for row in rows {
-        let principal = Principal(id_from(row.get::<Vec<u8>, _>(0).as_slice()));
+        // There is nobody to push an unnameable row to, and it must not block
+        // the change to the account's other snapshots.
+        let principal = match stored_id(&row.get::<Vec<u8>, _>(0), "snapshot principal") {
+            Ok(principal) => Principal(principal),
+            Err(error) => {
+                unreadable += 1;
+                tracing::warn!(%account, %error, "restamped snapshot names no principal");
+                continue;
+            }
+        };
         // A negative generation cannot arise here: the CHECK of migration 0007
         // refuses the update that would write one.
         let generation = generation_from(row.get::<i64, _>(1))?;
@@ -2997,7 +3085,11 @@ async fn republish_patched_snapshots(
     // Ordered, so both backends emit the same sequence and a mirrored test
     // need not assert on incidental ordering.
     pushes.sort_unstable_by_key(|push| push.principal);
-    Ok((pushes, unreadable))
+    Ok(Restamped {
+        pushes,
+        republished,
+        unreadable,
+    })
 }
 #[async_trait]
 impl AdminStore for PostgresStore {
@@ -3247,7 +3339,7 @@ impl AdminStore for PostgresStore {
             let page = i64::try_from(rows.len())
                 .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
             for row in &rows {
-                rolled.push(rolled_account(row)?);
+                rolled.extend(rolled_account(row)?);
             }
             if page >= remaining {
                 continue;
@@ -3288,7 +3380,17 @@ impl AdminStore for PostgresStore {
                     deferred += 1;
                     continue;
                 }
-                let statement = queued_crossing_sql(*period, boundary_us, id_from(&account), wait);
+                let account = match stored_id(&account, "account identifier") {
+                    Ok(account) => account,
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            "an account due to cross its budget boundary is held and cannot be named"
+                        );
+                        continue;
+                    }
+                };
+                let statement = queued_crossing_sql(*period, boundary_us, account, wait);
                 // Every result is read, so success is reported only after the
                 // implicit transaction has committed.
                 // Safe to send as text: see `queued_crossing_sql`.
@@ -3299,8 +3401,10 @@ impl AdminStore for PostgresStore {
                     // No row: another pass crossed it while this one waited.
                     Ok(rows) => {
                         for row in &rows {
-                            rolled.push(rolled_account(row)?);
-                            room -= 1;
+                            if let Some(crossed) = rolled_account(row)? {
+                                rolled.push(crossed);
+                                room -= 1;
+                            }
                         }
                     }
                     Err(error) if gave_up_waiting(&error) => deferred += 1,
@@ -3379,13 +3483,20 @@ impl AdminStore for PostgresStore {
                 .await
                 .map_err(storage)?;
 
-            let (pushes, unreadable) =
+            let restamped =
                 republish_patched_snapshots(&mut tx, account, "{capacity_class}", class.as_str()).await?;
-            Ok((before, pushes, unreadable))
+            Ok((before, restamped))
         }
         .await;
 
-        let (before, pushes, unreadable) = finish_transaction(tx, result).await?;
+        let (
+            before,
+            Restamped {
+                pushes,
+                republished,
+                unreadable,
+            },
+        ) = finish_transaction(tx, result).await?;
         if pushes_exceed_capacity(pushes.len()) {
             tracing::warn!(
                 %account,
@@ -3395,7 +3506,6 @@ impl AdminStore for PostgresStore {
                  subscribers will resync"
             );
         }
-        let republished = pushes.len();
         for push in pushes {
             self.push_to_subscribers(push);
         }
@@ -3488,10 +3598,8 @@ async fn lock_account_key(
     .map_err(storage)?
     .ok_or(KeySnapshotError::UnknownCredential)?;
     let principal: Vec<u8> = row.get(0);
-    let principal: [u8; 16] = principal
-        .try_into()
-        .map_err(|_| StoreError("credential principal is not 16 bytes".into()))?;
-    Ok((Principal(u128::from_be_bytes(principal)), row.get(1)))
+    let principal = stored_id(&principal, "credential principal")?;
+    Ok((Principal(principal), row.get(1)))
 }
 
 /// A publication's checks and write inside the caller's transaction: the
