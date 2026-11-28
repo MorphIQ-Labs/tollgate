@@ -2654,12 +2654,12 @@ mod tests {
             store.ingest(&[overage(1, 11)], t(1)).await,
             Err(IngestError::Refused(_))
         ));
-        assert!(
-            store
-                .roll_due_periods(t(40 * 86_400), NonZeroUsize::new(8).unwrap())
-                .await
-                .is_err()
-        );
+        let pass = store
+            .roll_due_periods(t(40 * 86_400), NonZeroUsize::new(8).unwrap())
+            .await
+            .expect("the pass completes");
+        assert!(pass.rolled().is_empty());
+        assert_eq!(pass.refused(), &[ACCOUNT]);
         assert_eq!(store.conservation(ACCOUNT).expect("the account"), before);
 
         // What fits beside the restored units is still accepted, to the unit.
