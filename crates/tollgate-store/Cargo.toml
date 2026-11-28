@@ -20,6 +20,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Path only: a self dev-dependency that turns on test-support for this crate's
+# own tests. `cargo publish` strips it; a versioned one would have to exist on
+# crates.io first.
+tollgate-store = { path = ".", default-features = false, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 # Wire-contract tests only: `wire.rs` decides what goes on the network, so what
 # it serializes is checked rather than asserted (GL-20).
@@ -32,6 +36,8 @@ tracing-subscriber = { workspace = true }
 proptest = { workspace = true }
 
 [features]
+# Lets tests damage stored state that no API can write.
+test-support = []
 # The HTTP wire contract shared by tollgate-server and tollgate-client's HTTP
 # transport. Feature-gated so store-only consumers skip serde entirely.
 wire = ["dep:serde", "tollgate-core/serde"]

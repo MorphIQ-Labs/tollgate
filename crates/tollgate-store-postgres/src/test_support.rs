@@ -168,3 +168,23 @@ pub mod issuance_sql {
 pub fn pool(store: &PostgresStore) -> sqlx::PgPool {
     store.pool.clone()
 }
+
+/// Rewrite a stored credential's principal, as damage to its row would. No API
+/// stores such a record; tests of the readers plant one.
+pub async fn damage_credential_principal(
+    store: &PostgresStore,
+    key: tollgate_core::KeyId,
+    principal: tollgate_core::Principal,
+) -> Result<(), StoreError> {
+    let changed =
+        sqlx::query("UPDATE tollgate_credential_keys SET principal = $2 WHERE key_id = $1")
+            .bind(id_bytes(key.0))
+            .bind(id_bytes(principal.0))
+            .execute(&store.pool)
+            .await
+            .map_err(storage)?;
+    if changed.rows_affected() != 1 {
+        return Err(StoreError("no credential to damage".into()));
+    }
+    Ok(())
+}

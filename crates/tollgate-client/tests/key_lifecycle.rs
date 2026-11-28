@@ -348,15 +348,13 @@ async fn an_unreadable_credential_does_not_hold_back_the_others() {
     let manager = project(&store, &clock).await;
     assert_eq!(manager.monitor().report(t(0)).projected_keys, 3);
 
-    // The damaged record, as a faulty issuer would write it.
+    // A stored row that stops matching its digest.
     let broken = registry.mint(KeyId(4)).unwrap();
-    store
-        .insert_key(KeyRecord {
-            principal: tollgate_core::Principal(broken.principal.0 ^ 1),
-            ..record(&broken)
-        })
-        .await
-        .unwrap();
+    store.insert_key(record(&broken)).await.unwrap();
+    store.damage_credential_principal(
+        broken.key_id,
+        tollgate_core::Principal(broken.principal.0 ^ 1),
+    );
     store.revoke_key(KeyId(1), t(1)).await.unwrap();
     let issued = registry.mint(KeyId(5)).unwrap();
     store.insert_key(record(&issued)).await.unwrap();

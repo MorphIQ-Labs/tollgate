@@ -2680,9 +2680,16 @@ fn key(id: u128, principal: u128, digest_byte: u8, not_after: Option<Timestamp>)
         key_id: KeyId(id),
         account_id: ACCOUNT,
         principal: Principal(principal),
-        digest: [digest_byte; 32],
+        digest: digest_naming(principal, digest_byte),
         not_after,
     }
+}
+
+/// A digest whose leading 128 bits are `principal`, as issuance requires.
+fn digest_naming(principal: u128, digest_byte: u8) -> [u8; 32] {
+    let mut digest = [digest_byte; 32];
+    digest[..16].copy_from_slice(&principal.to_be_bytes());
+    digest
 }
 
 #[tokio::test]
@@ -2694,7 +2701,7 @@ async fn a_recorded_credential_is_active_until_it_is_revoked() {
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].key_id, KeyId(1));
     assert_eq!(active[0].principal, Principal(11));
-    assert_eq!(active[0].digest, [0xa1; 32]);
+    assert_eq!(active[0].digest, digest_naming(11, 0xa1));
 
     assert_eq!(
         store.revoke_key(KeyId(1), t(10)).await,
@@ -2760,7 +2767,8 @@ async fn issuance_is_never_destructive() {
     let active = store.active_keys(t(0)).await.unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(
-        active[0].digest, [0xa1; 32],
+        active[0].digest,
+        digest_naming(11, 0xa1),
         "the refused insert changed nothing"
     );
 }
@@ -4642,16 +4650,8 @@ async fn credential_projection_preserves_lifecycle_truth_and_withholds_corrupt_i
             .is_empty()
     );
     // Corrupt identity evidence is withheld and named, and never verifies.
-    store
-        .insert_key(KeyRecord {
-            key_id: KeyId(4),
-            account_id: ACCOUNT,
-            principal: Principal(4),
-            digest: [0; 32],
-            not_after: None,
-        })
-        .await
-        .unwrap();
+    store.insert_key(key(4, 4, 0, None)).await.unwrap();
+    store.damage_credential_principal(KeyId(4), Principal(5));
     let withheld = store
         .active_keys_page(t(100), None, tollgate_store::DEFAULT_KEY_PAGE_LIMIT)
         .await
@@ -4974,8 +4974,14 @@ mod credential_unreadable;
 #[tokio::test]
 async fn unreadable_credentials_are_withheld_from_every_page() {
     let store = store_with_balance(full_grant_policy(), 100).await;
-    credential_unreadable::unreadable_credentials_are_withheld(&*store, &*store, ACCOUNT, t(100))
-        .await;
+    credential_unreadable::unreadable_credentials_are_withheld(
+        &*store,
+        &*store,
+        ACCOUNT,
+        t(100),
+        async |key, principal| store.damage_credential_principal(key, principal),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -5786,6 +5792,55 @@ async fn an_over_claim_of_any_size_is_an_invalid_release() {
     // Nothing settled: the lease still releases its whole grant.
     store
         .release(lease.lease_id, lease.fencing_token, CostUnits(500), t(2))
+        .await
+        .unwrap();
+}
+
+/// A record whose principal is not its digest's could never verify. Both
+/// issuance routes refuse it and leave nothing behind (INVARIANTS.md 34).
+#[tokio::test]
+async fn a_principal_its_digest_does_not_name_is_refused_at_issuance() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let mut digest = [0x34; 32];
+    digest[..16].copy_from_slice(&120_u128.to_be_bytes());
+    let record = || KeyRecord {
+        key_id: KeyId(120),
+        account_id: ACCOUNT,
+        principal: Principal(121),
+        digest,
+        not_after: None,
+    };
+    let limit = NonZeroUsize::new(4).unwrap();
+    let before = tollgate_store::KeySource::active_keys_page(&*store, t(0), None, limit)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.insert_key(record()).await.unwrap_err(),
+        KeyError::PrincipalMismatch
+    );
+    assert_eq!(
+        store
+            .insert_key_within(record(), limit, t(0))
+            .await
+            .unwrap_err(),
+        KeyError::PrincipalMismatch
+    );
+    assert!(
+        store
+            .account_keys(ACCOUNT, None, limit)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let after = tollgate_store::KeySource::active_keys_page(&*store, t(0), None, limit)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "no record and no revision change");
+    store
+        .insert_key(KeyRecord {
+            principal: Principal(120),
+            ..record()
+        })
         .await
         .unwrap();
 }

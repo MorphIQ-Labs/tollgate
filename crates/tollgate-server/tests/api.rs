@@ -1898,7 +1898,7 @@ async fn key_snapshot_audits_name_the_key_and_never_the_principal() {
 #[tokio::test]
 async fn an_issuer_minting_an_unpresentable_secret_is_refused_before_storage() {
     use tollgate_store::KeyDirectory;
-    struct Minting(&'static [u8]);
+    struct Minting(&'static [u8], Principal);
     impl tollgate_auth::CredentialIssuer for Minting {
         fn mint(
             &self,
@@ -1906,26 +1906,29 @@ async fn an_issuer_minting_an_unpresentable_secret_is_refused_before_storage() {
         ) -> Result<tollgate_auth::MintedKey, tollgate_auth::EntropyUnavailable> {
             Ok(tollgate_auth::MintedKey {
                 key_id,
-                principal: Principal(7),
+                principal: self.1,
                 digest: [7; 32],
                 secret: self.0.to_vec().into(),
             })
         }
     }
-    // Not text; empty; text a header cannot carry verbatim. Then one that is
-    // presentable, so the refusals are about the secret and nothing else.
-    for (secret, presentable) in [
-        (&[0x00, 0xff, 0x10][..], false),
-        (b"", false),
-        (b"two words", false),
-        (b"presentable-fixture-credential", true),
+    let named = Principal(u128::from_be_bytes([7; 16]));
+    // Not text; empty; text a header cannot carry verbatim; a principal the
+    // digest does not name. Then a good one, so each refusal is about its own
+    // defect and nothing else.
+    for (secret, principal, usable) in [
+        (&[0x00, 0xff, 0x10][..], named, false),
+        (b"", named, false),
+        (b"two words", named, false),
+        (b"presentable-fixture-credential", Principal(7), false),
+        (b"presentable-fixture-credential", named, true),
     ] {
         let store = MemoryStore::new(GrantPolicy::default()).unwrap();
         let app = router(ServerState {
             security: common::security(),
             store: Arc::clone(&store),
             clock: Arc::new(ManualClock::new(t(0))),
-            issuer: Some(Arc::new(Minting(secret))),
+            issuer: Some(Arc::new(Minting(secret, principal))),
         });
         make_account(&store, 1).await;
         let (status, body) = call(
@@ -1936,7 +1939,7 @@ async fn an_issuer_minting_an_unpresentable_secret_is_refused_before_storage() {
         )
         .await;
         let stored = store.active_keys(t(0)).await.unwrap();
-        if presentable {
+        if usable {
             assert_eq!(status, StatusCode::CREATED);
             assert_eq!(body["secret"], "presentable-fixture-credential");
             assert_eq!(stored.len(), 1);

@@ -52,7 +52,10 @@ fn record(key: &MintedKey) -> KeyRecord {
 
 /// The shared scenario read over HTTP, then one instance's key manager running
 /// against the same server.
-async fn over_http<S: Backend + KeyDirectory>(store: Arc<S>) {
+async fn over_http<S: Backend + KeyDirectory>(
+    store: Arc<S>,
+    damage: impl AsyncFn(KeyId, Principal),
+) {
     account(&*store).await;
     let clock = Arc::new(ManualClock::new(t(100)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -71,8 +74,14 @@ async fn over_http<S: Backend + KeyDirectory>(store: Arc<S>) {
             stopped.await.unwrap_or_default();
         },
     ));
-    credential_unreadable::unreadable_credentials_are_withheld(&*store, &*http, ACCOUNT, t(100))
-        .await;
+    credential_unreadable::unreadable_credentials_are_withheld(
+        &*store,
+        &*http,
+        ACCOUNT,
+        t(100),
+        &damage,
+    )
+    .await;
 
     let issuer = HmacRegistry::new(SECRET);
     let mint = |id| issuer.mint(KeyId(id)).unwrap();
@@ -106,13 +115,8 @@ async fn over_http<S: Backend + KeyDirectory>(store: Arc<S>) {
     };
     until(&|| verifier.verify(&retired.secret).is_some()).await;
 
-    store
-        .insert_key(KeyRecord {
-            principal: Principal(broken.principal.0 ^ 1),
-            ..record(&broken)
-        })
-        .await
-        .unwrap();
+    store.insert_key(record(&broken)).await.unwrap();
+    damage(broken.key_id, Principal(broken.principal.0 ^ 1)).await;
     store.revoke_key(KeyId(20), t(100)).await.unwrap();
     until(&|| verifier.verify(&retired.secret).is_none()).await;
     until(&|| monitor.report(t(100)).stats.unreadable_credentials > 0).await;
@@ -146,7 +150,11 @@ async fn over_http<S: Backend + KeyDirectory>(store: Arc<S>) {
 
 #[tokio::test]
 async fn memory_unreadable_credentials_cross_http_without_stalling_the_projection() {
-    over_http(MemoryStore::new(GrantPolicy::default()).unwrap()).await;
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    over_http(store.clone(), async |key, principal| {
+        store.damage_credential_principal(key, principal);
+    })
+    .await;
 }
 
 #[cfg(feature = "postgres")]
@@ -166,5 +174,10 @@ async fn postgres_unreadable_credentials_cross_http_without_stalling_the_project
     tollgate_store_postgres::test_support::truncate_all(&store)
         .await
         .unwrap();
-    over_http(store).await;
+    over_http(store.clone(), async |key, principal| {
+        tollgate_store_postgres::test_support::damage_credential_principal(&store, key, principal)
+            .await
+            .unwrap();
+    })
+    .await;
 }
