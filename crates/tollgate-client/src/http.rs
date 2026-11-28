@@ -23,12 +23,13 @@ use tollgate_core::{
     PublishableSnapshot, UsageEvent,
 };
 use tollgate_store::wire::{
-    API_PREFIX, AcquireRequest, ConsolidateRequest, IngestRequestRef, LeaseTtl, PrincipalsResponse,
-    Problem, ReleaseRequest,
+    API_PREFIX, AcquireRequest, ConsolidateRequest, IngestRequestRef, IngestResponse, LeaseTtl,
+    PrincipalsResponse, Problem, ReleaseRequest,
 };
 use tollgate_store::{
-    AllocateError, Allocation, IngestError, IngestReport, LeaseAllocator, ReclaimBatch,
-    ReclaimError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError, UsageSink,
+    AllocateError, Allocation, IngestError, IngestOutcome, IngestReport, LeaseAllocator,
+    ReclaimBatch, ReclaimError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError,
+    UsageSink,
 };
 
 /// A `tollgate-server` client implementing [`LeaseAllocator`],
@@ -433,9 +434,48 @@ impl UsageSink for HttpStore {
         events: &[UsageEvent],
         _now: Timestamp,
     ) -> Result<IngestReport, IngestError> {
+        let bytes = self
+            .post_usage(events, false, tollgate_store::wire::MAX_INGEST_REPORT_BYTES)
+            .await?;
+        let report: IngestReport = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError("invalid usage acknowledgement JSON".into()))?;
+        report.validate(events.len())?;
+        Ok(report)
+    }
+
+    /// Asks the server to defer. One that predates deferral ignores the
+    /// request and answers with a report alone, which reads as nothing
+    /// deferred.
+    async fn ingest_deferring(
+        &self,
+        events: &[UsageEvent],
+        _now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        let bytes = self
+            .post_usage(
+                events,
+                true,
+                tollgate_store::wire::MAX_INGEST_RESPONSE_BYTES,
+            )
+            .await?;
+        let response: IngestResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError("invalid usage acknowledgement JSON".into()))?;
+        Ok(response.into())
+    }
+}
+
+impl HttpStore {
+    /// Send one usage batch and return the body of a successful answer, read up
+    /// to `limit` bytes.
+    async fn post_usage(
+        &self,
+        events: &[UsageEvent],
+        defer_held: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>, IngestError> {
         let response = self
             .request(reqwest::Method::POST, "/usage/ingest")
-            .json(&IngestRequestRef { events })
+            .json(&IngestRequestRef { events, defer_held })
             .send()
             .await?;
         let status = response.status();
@@ -461,15 +501,7 @@ impl UsageSink for HttpStore {
                 IngestError::Unavailable(error)
             });
         }
-        let bytes = bounded_body(
-            require_complete(response)?,
-            tollgate_store::wire::MAX_INGEST_REPORT_BYTES,
-        )
-        .await?;
-        let report: IngestReport = serde_json::from_slice(&bytes)
-            .map_err(|_| StoreError("invalid usage acknowledgement JSON".into()))?;
-        report.validate(events.len())?;
-        Ok(report)
+        Ok(bounded_body(require_complete(response)?, limit).await?)
     }
 }
 

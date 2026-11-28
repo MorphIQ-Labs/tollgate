@@ -72,6 +72,12 @@ pub const MAX_INGEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Pinned by the maximal acknowledgement serialization witness.
 pub const MAX_INGEST_REPORT_BYTES: usize = 134;
 
+/// The largest [`IngestResponse`], in bytes: a report that also defers a
+/// full batch's worth of accounts, each 34 bytes and a comma, beside the field
+/// name. Pinned by the maximal acknowledgement serialization witness.
+pub const MAX_INGEST_RESPONSE_BYTES: usize =
+    MAX_INGEST_REPORT_BYTES + 23 + crate::MAX_INGEST_BATCH * 35;
+
 /// The body limit `PUT /v1/admin/snapshots/{principal}` is served with, in
 /// bytes.
 ///
@@ -265,6 +271,13 @@ pub struct IngestRequest {
     /// The usage batch. The route's body limit, [`MAX_INGEST_BODY_BYTES`], admits
     /// [`MAX_INGEST_BATCH`](crate::MAX_INGEST_BATCH) of the widest events.
     pub events: Vec<UsageEvent>,
+    /// The sender accepts an [`IngestResponse`] that defers accounts
+    /// ([`UsageSink::ingest_deferring`](crate::UsageSink::ingest_deferring)).
+    /// A request without the field is never answered with a deferral, so a
+    /// client that has not heard of it cannot be. Omitted when `false`. A
+    /// server that predates it ignores it and defers nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_held: bool,
 }
 
 /// The sending form. `UsageSink::ingest` hands the transport a `&[UsageEvent]`
@@ -280,6 +293,42 @@ pub struct IngestRequest {
 pub struct IngestRequestRef<'a> {
     /// The usage batch to send.
     pub events: &'a [UsageEvent],
+    /// See [`IngestRequest::defer_held`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub defer_held: bool,
+}
+
+/// Response to `POST /v1/usage/ingest`: the fields of an
+/// [`IngestReport`](crate::IngestReport) and, beside them, the accounts whose
+/// events were deferred.
+///
+/// Opaque, because the report alone does not describe a batch with a deferral:
+/// it converts to and from [`IngestOutcome`](crate::IngestOutcome), which hands
+/// the report out only with the deferred events.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IngestResponse {
+    #[serde(flatten)]
+    report: crate::IngestReport,
+    /// Omitted when nothing was deferred, so a caller that did not ask for
+    /// deferral receives the report alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deferred_accounts: Vec<AccountId>,
+}
+
+impl From<crate::IngestOutcome> for IngestResponse {
+    fn from(outcome: crate::IngestOutcome) -> Self {
+        let (report, deferred) = outcome.into_parts();
+        IngestResponse {
+            report,
+            deferred_accounts: deferred.into_iter().collect(),
+        }
+    }
+}
+
+impl From<IngestResponse> for crate::IngestOutcome {
+    fn from(response: IngestResponse) -> Self {
+        crate::IngestOutcome::deferring(response.report, response.deferred_accounts)
+    }
 }
 
 /// Body of `POST /v1/admin/accounts`. The server creates the account with
@@ -488,11 +537,16 @@ mod tests {
     /// a claim about what leaves the process.
     #[test]
     fn borrowed_and_owned_ingest_requests_serialize_identically() {
-        for count in [0, 1, 256] {
+        for (count, defer_held) in [(0, false), (1, true), (256, false), (256, true)] {
             let events: Vec<UsageEvent> = (0..count).map(event).collect();
-            let borrowed = serde_json::to_string(&IngestRequestRef { events: &events }).unwrap();
+            let borrowed = serde_json::to_string(&IngestRequestRef {
+                events: &events,
+                defer_held,
+            })
+            .unwrap();
             let owned = serde_json::to_string(&IngestRequest {
                 events: events.clone(),
+                defer_held,
             })
             .unwrap();
             assert_eq!(
@@ -503,6 +557,22 @@ mod tests {
         }
     }
 
+    /// Deferral is asked for explicitly: a request that does not name it, as
+    /// every earlier client sends, reads as not asking.
+    #[test]
+    fn deferral_is_requested_only_by_naming_it() {
+        let silent: IngestRequest = serde_json::from_str(r#"{"events":[]}"#).unwrap();
+        assert!(!silent.defer_held);
+        let body = serde_json::to_string(&IngestRequestRef {
+            events: &[],
+            defer_held: true,
+        })
+        .unwrap();
+        assert_eq!(body, r#"{"events":[],"defer_held":true}"#);
+        let asked: IngestRequest = serde_json::from_str(&body).unwrap();
+        assert!(asked.defer_held);
+    }
+
     /// The client→server path in one fast test: the transport serializes the
     /// borrowed form and the server deserializes the owned one. A field added
     /// to one type and not the other fails here in milliseconds instead of
@@ -510,7 +580,11 @@ mod tests {
     #[test]
     fn a_borrowed_request_deserializes_as_the_owned_one() {
         let events: Vec<UsageEvent> = (0..3).map(event).collect();
-        let body = serde_json::to_string(&IngestRequestRef { events: &events }).unwrap();
+        let body = serde_json::to_string(&IngestRequestRef {
+            events: &events,
+            defer_held: false,
+        })
+        .unwrap();
         let received: IngestRequest = serde_json::from_str(&body).unwrap();
         assert_eq!(received.events, events);
     }
@@ -519,7 +593,11 @@ mod tests {
     /// — and must not become a malformed body or a missing field.
     #[test]
     fn an_empty_batch_stays_an_empty_list() {
-        let body = serde_json::to_string(&IngestRequestRef { events: &[] }).unwrap();
+        let body = serde_json::to_string(&IngestRequestRef {
+            events: &[],
+            defer_held: false,
+        })
+        .unwrap();
         assert_eq!(body, r#"{"events":[]}"#);
         let received: IngestRequest = serde_json::from_str(&body).unwrap();
         assert!(received.events.is_empty());
@@ -535,7 +613,11 @@ mod tests {
             fencing_token: FencingToken(3),
         };
         let events = [event];
-        let value = serde_json::to_value(IngestRequestRef { events: &events }).unwrap();
+        let value = serde_json::to_value(IngestRequestRef {
+            events: &events,
+            defer_held: false,
+        })
+        .unwrap();
         let event = &value["events"][0];
         let leased = &event["source"]["Leased"];
 

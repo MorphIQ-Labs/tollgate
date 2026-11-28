@@ -1,5 +1,6 @@
 //! The storage traits and their shared vocabulary.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
 use async_trait::async_trait;
@@ -1679,6 +1680,74 @@ impl IngestReport {
     }
 }
 
+/// The answer of [`UsageSink::ingest_deferring`]: the report of the events the
+/// sink classified, and the accounts whose events it left unrecorded.
+///
+/// A deferred event is none of accepted, duplicate or rejected: nothing was
+/// recorded for it, its request id is unclaimed, and the caller still owes it
+/// to the ledger (INVARIANTS.md 7). The report is therefore reachable only
+/// through [`settle`](Self::settle), which takes the submitted events and
+/// leaves the deferred ones in the caller's hands.
+#[must_use = "a deferred event stays unbilled until the caller sends it again"]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestOutcome {
+    report: IngestReport,
+    deferred: BTreeSet<AccountId>,
+}
+
+impl IngestOutcome {
+    /// Every submitted event was classified.
+    pub fn complete(report: IngestReport) -> Self {
+        Self::deferring(report, [])
+    }
+
+    /// `report` classifies every submitted event except those of `accounts`,
+    /// none of which was recorded. A sink defers whole accounts: when it defers
+    /// one event of an account, it defers all of that account's events in the
+    /// call.
+    pub fn deferring(report: IngestReport, accounts: impl IntoIterator<Item = AccountId>) -> Self {
+        IngestOutcome {
+            report,
+            deferred: accounts.into_iter().collect(),
+        }
+    }
+
+    /// Resolve the answer against the events that were submitted: remove the
+    /// classified ones from `batch`, which leaves exactly the deferred ones in
+    /// their original order, and return the report of those removed.
+    ///
+    /// # Errors
+    ///
+    /// An acknowledgement that does not describe this batch: a deferred account
+    /// with no event in it, or counts that do not partition the events that
+    /// were not deferred (see [`IngestReport::validate`]). `batch` is then
+    /// unchanged, so every event is still the caller's to send again.
+    pub fn settle(self, batch: &mut Vec<UsageEvent>) -> Result<IngestReport, StoreError> {
+        let mut named = BTreeSet::new();
+        let mut deferred = 0;
+        for event in batch.iter() {
+            if self.deferred.contains(&event.account_id) {
+                named.insert(event.account_id);
+                deferred += 1;
+            }
+        }
+        if named != self.deferred {
+            return Err(StoreError(
+                "usage acknowledgement defers an account the batch does not name".into(),
+            ));
+        }
+        self.report.validate(batch.len() - deferred)?;
+        batch.retain(|event| self.deferred.contains(&event.account_id));
+        Ok(self.report)
+    }
+
+    /// The two halves, for the wire form that carries them.
+    #[cfg(feature = "wire")]
+    pub(crate) fn into_parts(self) -> (IngestReport, BTreeSet<AccountId>) {
+        (self.report, self.deferred)
+    }
+}
+
 /// The billing ledger's write side.
 #[async_trait]
 pub trait UsageSink: Send + Sync {
@@ -1693,11 +1762,37 @@ pub trait UsageSink: Send + Sync {
     /// MemoryStore supports `u64` units; PostgreSQL supports nonnegative
     /// `BIGINT` units (`0..=i64::MAX`). A representable event that overflows an
     /// accumulated accounting total refuses the entire batch atomically.
+    ///
+    /// All or nothing: a success classifies every event of the batch and a
+    /// failure records none of it. A sink that has to wait for something
+    /// another party holds waits within a bound of its own, then fails.
     async fn ingest(
         &self,
         events: &[UsageEvent],
         now: Timestamp,
     ) -> Result<IngestReport, IngestError>;
+
+    /// [`ingest`](Self::ingest) for a caller that accepts a partial answer: a
+    /// sink that cannot reach some accounts' records within its bound records
+    /// the other accounts' events and defers those, instead of failing the
+    /// whole batch. A failure still records nothing, and a refusal still
+    /// refuses everything the call would have recorded.
+    ///
+    /// The caller owns the deferred events and must send them again. A record
+    /// that ordinary traffic keeps busy is reached by waiting for it, so a
+    /// caller retries deferred events through [`ingest`](Self::ingest), one
+    /// account at a time.
+    ///
+    /// The default defers nothing: it is [`ingest`](Self::ingest). A wrapper
+    /// around another sink forwards this method; one that does not loses its
+    /// deferral, never an event.
+    async fn ingest_deferring(
+        &self,
+        events: &[UsageEvent],
+        now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        self.ingest(events, now).await.map(IngestOutcome::complete)
+    }
 }
 
 /// One credential's durable record.

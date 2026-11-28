@@ -1488,3 +1488,143 @@ async fn consolidation_needed_round_trips_over_http() {
     let _ = stop_tx.send(());
     server.await.unwrap().unwrap();
 }
+
+// --- Deferred ingest (#131) ----------------------------------------------------
+
+/// Serve `app` on a loopback port until the returned task is aborted.
+async fn listening(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{address}"), server)
+}
+
+fn charge(account: AccountId, request: u128) -> UsageEvent {
+    UsageEvent::new(
+        RequestId(request),
+        account,
+        UsageSource::Overage,
+        CostUnits(1),
+        at(0),
+        PolicyRevision::UNSTATED,
+        None,
+    )
+}
+
+/// A client that never asked for deferral, which every earlier release is, is
+/// served by the all-or-nothing call and never reads a success that left events
+/// out. One that asks receives the accounts deferred, in a body larger than a
+/// report alone may be.
+#[tokio::test]
+async fn deferral_is_answered_only_to_a_caller_that_asks_for_it() {
+    const HELD: u128 = 40;
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    store.create_account(AccountConfig {
+        account_id: ACCOUNT,
+        initial_balance: CostUnits::ZERO,
+        status: AccountStatus::Active,
+        capacity_class: CapacityClass::Assured,
+    });
+    // Every account but `ACCOUNT` stands for a held one: the all-or-nothing
+    // call fails on it, and the deferring call leaves it out.
+    let sink = DelegatingStore::wrapping(Arc::clone(&store))
+        .on_ingest(|inner, events, now| async move {
+            if events.iter().any(|event| event.account_id != ACCOUNT) {
+                return Err(tollgate_store::StoreError("row held".into()).into());
+            }
+            inner.ingest(&events, now).await
+        })
+        .on_ingest_deferring(|inner, mut events, now| async move {
+            let held: Vec<AccountId> = events
+                .iter()
+                .map(|event| event.account_id)
+                .filter(|account| *account != ACCOUNT)
+                .collect();
+            events.retain(|event| event.account_id == ACCOUNT);
+            let report = inner.ingest(&events, now).await?;
+            Ok(tollgate_store::IngestOutcome::deferring(report, held))
+        });
+    let (base, server) = listening(router(ServerState {
+        security: common::security(),
+        issuer: None,
+        store: Arc::new(sink),
+        clock: Arc::new(tollgate_client::ManualClock::new(at(0))),
+    }))
+    .await;
+    let mut events = vec![charge(ACCOUNT, 1)];
+    events.extend((1..=HELD).map(|n| charge(AccountId(n), n + 1)));
+
+    // As an earlier client writes it.
+    let silent = reqwest::Client::new()
+        .post(format!("{base}{API_PREFIX}/usage/ingest"))
+        .bearer_auth(common::INSTANCE)
+        .json(&serde_json::json!({ "events": events }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(silent.status(), 503);
+    let http = common::http(base);
+    let refused = UsageSink::ingest(&*http, &events, at(0))
+        .await
+        .expect_err("all or nothing");
+    assert!(refused.is_retryable());
+    assert_eq!(store.usage_recorded(ACCOUNT), CostUnits::ZERO);
+
+    let outcome = UsageSink::ingest_deferring(&*http, &events, at(0))
+        .await
+        .unwrap();
+    let mut left = events.clone();
+    let report = outcome.settle(&mut left).unwrap();
+    assert_eq!(report.accepted, 1);
+    assert_eq!(left, events[1..]);
+    assert_eq!(store.usage_recorded(ACCOUNT), CostUnits(1));
+
+    let replay = UsageSink::ingest(&*http, &events[..1], at(0))
+        .await
+        .unwrap();
+    assert_eq!(replay.duplicate, 1);
+    server.abort();
+}
+
+/// A server that predates deferral ignores the request for it and answers with
+/// a report alone: the new client reads every event as classified.
+#[tokio::test]
+async fn a_deferring_caller_is_answered_completely_by_an_earlier_server() {
+    use axum::routing::post;
+
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let app = axum::Router::new().route(
+        &format!("{API_PREFIX}/usage/ingest"),
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().unwrap().push(body["defer_held"].clone());
+                axum::Json(serde_json::json!({"accepted": 1, "duplicate": 0, "rejected": 0}))
+            }
+        }),
+    );
+    let (base, server) = listening(app).await;
+    let http = common::http(base);
+    let events = [charge(ACCOUNT, 1)];
+
+    let outcome = UsageSink::ingest_deferring(&*http, &events, at(0))
+        .await
+        .unwrap();
+    UsageSink::ingest(&*http, &events, at(0)).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        tollgate_store::IngestOutcome::complete(tollgate_store::IngestReport {
+            accepted: 1,
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [serde_json::json!(true), serde_json::Value::Null]
+    );
+    server.abort();
+}

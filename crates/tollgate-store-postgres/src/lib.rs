@@ -38,6 +38,7 @@ mod migration;
 pub mod test_support;
 
 use instant::StoredInstant;
+use std::collections::BTreeSet;
 use std::num::{NonZeroI64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,11 +61,11 @@ use tollgate_core::{
 use tollgate_store::{
     AccountConfig, AccountView, AdminAuthority, AdminReceipt, AdminState, AdminStore,
     AllocateError, Allocation, BudgetError, Conservation, CreateAccountError, GrantPolicy,
-    IngestError, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError, KeySummary,
-    LeaseAllocator, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimError,
-    ReclaimedLease, Revocation, RolledAccount, RolloverBatch, RolloverError, SetStatusError,
-    SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
-    UsageSink, pushes_exceed_capacity, validate_key_page_limit,
+    IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError,
+    KeySummary, LeaseAllocator, PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch,
+    ReclaimError, ReclaimedLease, Revocation, RolledAccount, RolloverBatch, RolloverError,
+    SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError,
+    StoreHealth, UsageSink, pushes_exceed_capacity, validate_key_page_limit,
 };
 
 const STATE_ACTIVE: i16 = 0;
@@ -1084,6 +1085,22 @@ const ACCOUNT_DUE_LEASES: NameableSelection = due_selection!(
      LIMIT $3 FOR UPDATE SKIP LOCKED"
 );
 
+/// The leases a batch names, in the one order every ingest locks them in.
+macro_rules! ingest_leases {
+    ($lock:literal) => {
+        concat!(
+            "SELECT lease_id, account_id, fencing_token, granted, used, credited, state
+                 FROM tollgate_leases
+                 WHERE lease_id = ANY($1)
+                 ORDER BY account_id, lease_id FOR UPDATE",
+            $lock
+        )
+    };
+}
+
+const INGEST_LEASES_SQL: &str = ingest_leases!("");
+const INGEST_FREE_LEASES_SQL: &str = ingest_leases!(" SKIP LOCKED");
+
 /// Which of the given accounts another session holds. Free rows are locked only
 /// for the length of this statement.
 const HELD_ACCOUNTS_SQL: &str = "WITH free AS MATERIALIZED (
@@ -1093,6 +1110,45 @@ const HELD_ACCOUNTS_SQL: &str = "WITH free AS MATERIALIZED (
  SELECT account_id FROM tollgate_accounts
  WHERE account_id = ANY($1) AND account_id NOT IN (SELECT account_id FROM free)
  ORDER BY account_id";
+
+/// Which of the given leases exist, with the account each belongs to. A plain
+/// read: it names the leases a skipping selection left out because another
+/// session holds them.
+const LEASE_ACCOUNTS_SQL: &str =
+    "SELECT lease_id, account_id FROM tollgate_leases WHERE lease_id = ANY($1)";
+
+/// The accounts among `$1` whose rows exist and could not be locked now. The
+/// free ones stay locked until the transaction ends.
+const LOCK_FREE_ACCOUNTS_SQL: &str = "WITH free AS MATERIALIZED (
+     SELECT account_id FROM tollgate_accounts
+     WHERE account_id = ANY($1) ORDER BY account_id FOR UPDATE SKIP LOCKED
+ )
+ SELECT account_id FROM tollgate_accounts
+ WHERE account_id = ANY($1) AND account_id NOT IN (SELECT account_id FROM free)";
+
+/// The accounts, among the `(key_id, account_id)` pairs `($1, $2)`, whose
+/// activity insert would wait: the credential row it references or the activity
+/// row it updates cannot be locked now. The free rows stay locked, in the modes
+/// the insert itself takes, until the transaction ends.
+const LOCK_FREE_CREDENTIALS_SQL: &str = "WITH wanted AS (
+     SELECT DISTINCT key_id, account_id
+     FROM UNNEST($1::bytea[], $2::bytea[]) AS batch(key_id, account_id)
+     WHERE key_id IS NOT NULL
+ ), keys AS MATERIALIZED (
+     SELECT key.key_id FROM tollgate_credential_keys AS key
+     JOIN wanted USING (key_id, account_id)
+     FOR KEY SHARE OF key SKIP LOCKED
+ ), activity AS MATERIALIZED (
+     SELECT activity.key_id FROM tollgate_credential_activity AS activity
+     JOIN keys USING (key_id)
+     FOR NO KEY UPDATE OF activity SKIP LOCKED
+ )
+ SELECT DISTINCT wanted.account_id FROM wanted
+ JOIN tollgate_credential_keys AS key USING (key_id, account_id)
+ WHERE wanted.key_id NOT IN (SELECT key_id FROM keys)
+    OR (wanted.key_id NOT IN (SELECT key_id FROM activity)
+        AND EXISTS (SELECT 1 FROM tollgate_credential_activity AS existing
+                    WHERE existing.key_id = wanted.key_id))";
 
 /// Set a timeout for the rest of the transaction to `$2` milliseconds, or keep
 /// the one already in force when that is shorter. `$1` names the setting; zero,
@@ -2739,13 +2795,31 @@ impl PostgresStore {
     }
 }
 
-#[async_trait]
-impl UsageSink for PostgresStore {
-    async fn ingest(
+/// What an ingest transaction does with a row another session holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldRows {
+    /// Wait for it, within the held-row bound.
+    Wait,
+    /// Take only free rows, and leave the events of a held account unrecorded.
+    Skip,
+}
+
+/// Why an ingest transaction changed nothing.
+struct IngestFailure {
+    error: IngestError,
+    /// The database ended one of the transaction's waits.
+    gave_up: bool,
+}
+
+impl PostgresStore {
+    /// One ingest transaction over `events`: the report of what it recorded,
+    /// and the accounts whose events it left out because a row of theirs was
+    /// held, which is none under [`HeldRows::Wait`].
+    async fn record_batch(
         &self,
         events: &[UsageEvent],
-        _now: Timestamp,
-    ) -> Result<IngestReport, IngestError> {
+        held_rows: HeldRows,
+    ) -> Result<(IngestReport, BTreeSet<AccountId>), IngestFailure> {
         // One transaction per *batch* (review finding GL-8): leases are locked
         // in a single sorted ANY() query (sorted to keep concurrent batches
         // deadlock-free), duplicates are detected with one lookup, events are
@@ -2757,8 +2831,9 @@ impl UsageSink for PostgresStore {
             unattributed: Some(0),
             ..IngestReport::default()
         };
+        let mut held: BTreeSet<AccountId> = BTreeSet::new();
         if events.is_empty() {
-            return Ok(report);
+            return Ok((report, held));
         }
 
         // Encode each ID and timestamp exactly once before opening the
@@ -2777,7 +2852,7 @@ impl UsageSink for PostgresStore {
             lease_id: Option<Vec<u8>>,
             occurred_at_us: i64,
         }
-        let prepared: Vec<PreparedEvent<'_>> = events
+        let mut prepared: Vec<PreparedEvent<'_>> = events
             .iter()
             .map(|event| {
                 Ok(PreparedEvent {
@@ -2789,9 +2864,14 @@ impl UsageSink for PostgresStore {
                     occurred_at_us: ts_micros(event.occurred_at),
                 })
             })
-            .collect::<Result<_, StoreError>>()?;
+            .collect::<Result<_, StoreError>>()
+            .map_err(IngestFailure::from)?;
 
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| IngestFailure::from(storage(error)))?;
         // Set when the database ends one of this transaction's waits.
         let mut gave_up = false;
         let result: Result<_, IngestError> = async {
@@ -2825,12 +2905,13 @@ impl UsageSink for PostgresStore {
                 credited: i64,
                 settled: bool,
             }
-            let selection = sqlx::query(
-                "SELECT lease_id, account_id, fencing_token, granted, used, credited, state
-                 FROM tollgate_leases
-                 WHERE lease_id = ANY($1)
-                 ORDER BY account_id, lease_id FOR UPDATE",
-            )
+            // A skipping selection leaves a held lease out, so below it reads
+            // as unknown: its account's events are removed first, and what is
+            // left naming it claims another account and is a mismatch anyway.
+            let selection = sqlx::query(match held_rows {
+                HeldRows::Wait => INGEST_LEASES_SQL,
+                HeldRows::Skip => INGEST_FREE_LEASES_SQL,
+            })
             .bind(&lease_ids);
             let rows = lock_rows_bounded(&mut tx, selection, self.waits.row)
                 .await
@@ -2855,6 +2936,62 @@ impl UsageSink for PostgresStore {
                         settled: row.get::<i16, _>(6) != STATE_ACTIVE,
                     },
                 );
+            }
+
+            if held_rows == HeldRows::Skip {
+                let mut accounts: BTreeSet<Vec<u8>> = BTreeSet::new();
+                // The leases the selection left out that exist are held.
+                let missing: Vec<&Vec<u8>> = lease_ids
+                    .iter()
+                    .filter(|id| !leases.contains_key(*id))
+                    .collect();
+                if !missing.is_empty() {
+                    let owners: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+                        sqlx::query(LEASE_ACCOUNTS_SQL)
+                            .bind(&missing)
+                            .fetch_all(&mut *tx)
+                            .await
+                            .map_err(storage)?
+                            .into_iter()
+                            .map(|row| (row.get(0), row.get(1)))
+                            .collect();
+                    accounts.extend(
+                        prepared
+                            .iter()
+                            .filter(|event| {
+                                event.lease_id.as_ref().and_then(|id| owners.get(id))
+                                    == Some(&event.account_id)
+                            })
+                            .map(|event| event.account_id.clone()),
+                    );
+                }
+                let named: Vec<&Vec<u8>> = prepared.iter().map(|event| &event.account_id).collect();
+                let rows = sqlx::query(LOCK_FREE_ACCOUNTS_SQL)
+                    .bind(&named)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(noting_waits(&mut gave_up))?;
+                accounts.extend(rows.iter().map(|row| row.get::<Vec<u8>, _>(0)));
+                if prepared.iter().any(|event| event.key_id.is_some()) {
+                    let keys: Vec<&Option<Vec<u8>>> =
+                        prepared.iter().map(|event| &event.key_id).collect();
+                    let rows = sqlx::query(LOCK_FREE_CREDENTIALS_SQL)
+                        .bind(&keys)
+                        .bind(&named)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(noting_waits(&mut gave_up))?;
+                    accounts.extend(rows.iter().map(|row| row.get::<Vec<u8>, _>(0)));
+                }
+                // A deferred event takes no further part: it is not looked up,
+                // classified or written, and its request id stays unclaimed.
+                prepared.retain(|event| {
+                    let defer = accounts.contains(&event.account_id);
+                    if defer {
+                        held.insert(event.event.account_id);
+                    }
+                    !defer
+                });
             }
 
             // Existing request ids in one lookup.
@@ -3307,16 +3444,81 @@ impl UsageSink for PostgresStore {
         // and stored-corruption errors remain retryable, and rollback must
         // complete before either outcome becomes observable.
         match finish_transaction(tx, result).await {
-            Err(error) if gave_up => {
-                let accounts: Vec<Vec<u8>> = prepared
-                    .iter()
-                    .map(|event| event.account_id.clone())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                Err(self.gave_up_ingest(error, &accounts).await)
+            Ok(report) => Ok((report, held)),
+            Err(error) => Err(IngestFailure { error, gave_up }),
+        }
+    }
+
+    /// The error a caller sees for `failure`, naming the held accounts when it
+    /// was a wait that ran out.
+    async fn ingest_error(&self, failure: IngestFailure, events: &[UsageEvent]) -> IngestError {
+        if !failure.gave_up {
+            return failure.error;
+        }
+        let accounts: Vec<Vec<u8>> = events
+            .iter()
+            .map(|event| id_bytes(event.account_id.0))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.gave_up_ingest(failure.error, &accounts).await
+    }
+}
+
+impl From<StoreError> for IngestFailure {
+    fn from(error: StoreError) -> Self {
+        IngestFailure {
+            error: error.into(),
+            gave_up: false,
+        }
+    }
+}
+
+#[async_trait]
+impl UsageSink for PostgresStore {
+    async fn ingest(
+        &self,
+        events: &[UsageEvent],
+        _now: Timestamp,
+    ) -> Result<IngestReport, IngestError> {
+        match self.record_batch(events, HeldRows::Wait).await {
+            Ok((report, _)) => Ok(report),
+            Err(failure) => Err(self.ingest_error(failure, events).await),
+        }
+    }
+
+    /// Waits first, exactly as [`ingest`](UsageSink::ingest) does, so ordinary
+    /// contention defers nothing. A batch whose wait runs out is recorded a
+    /// second time without the accounts whose rows are held at that moment.
+    async fn ingest_deferring(
+        &self,
+        events: &[UsageEvent],
+        _now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        match self.record_batch(events, HeldRows::Wait).await {
+            Ok((report, _)) => return Ok(IngestOutcome::complete(report)),
+            Err(failure) if !failure.gave_up => return Err(failure.error),
+            Err(_) => {}
+        }
+        match self.record_batch(events, HeldRows::Skip).await {
+            Ok((report, held)) => {
+                if !held.is_empty() {
+                    let held_accounts = held.len();
+                    let account_ids = held
+                        .iter()
+                        .map(AccountId::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    tracing::warn!(
+                        operation = "ingest",
+                        held_accounts,
+                        %account_ids,
+                        "ingest deferred the events of accounts whose rows another session holds"
+                    );
+                }
+                Ok(IngestOutcome::deferring(report, held))
             }
-            outcome => outcome,
+            Err(failure) => Err(self.ingest_error(failure, events).await),
         }
     }
 }

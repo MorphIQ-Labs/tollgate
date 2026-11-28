@@ -677,10 +677,79 @@ pub const CATALOG: &[Mutant] = &[
         id: "usage-ingest-timeout",
         disables: "abandoning a hung ingest while running",
         file: CLIENT_USAGE_WRITER,
-        find: "tokio::time::timeout(config.ingest_timeout, ingest_checked(&**sink, batch, now));",
-        replace: "tokio::time::timeout(std::time::Duration::from_secs(86_400), ingest_checked(&**sink, batch, now));",
+        find: "tokio::time::timeout(config.ingest_timeout, deliver(&**sink, batch, now));",
+        replace: "tokio::time::timeout(std::time::Duration::from_secs(86_400), deliver(&**sink, batch, now));",
         witnesses: &[
             client(Target::Test("runtime"), "a_hung_ingest_is_abandoned_and_delivered_while_the_writer_runs"),
+        ],
+    },
+    Mutant {
+        id: "usage-deferred-retry",
+        disables: "retrying a deferred account while the writer runs",
+        file: CLIENT_USAGE_WRITER,
+        find: "        self.finish(writer).await;
+        std::future::pending().await",
+        replace: "        if false {
+            self.finish(writer).await;
+        }
+        std::future::pending().await",
+        witnesses: &[
+            client(Target::Test("usage_deferral"), "a_held_account_delays_no_other_accounts_billing"),
+            client(Target::Test("usage_deferral"), "held_accounts_are_retried_while_a_fresh_batch_waits"),
+            client(Target::Test("usage_deferral"), "a_hung_retry_is_abandoned_and_the_account_retried"),
+        ],
+    },
+    Mutant {
+        id: "usage-deferred-backoff",
+        disables: "waiting between retries of a deferred account",
+        file: CLIENT_USAGE_WRITER,
+        find: "backlog.due = tokio::time::Instant::now() + writer.config.retry_backoff;",
+        replace: "backlog.due = tokio::time::Instant::now() + std::time::Duration::from_millis(1);",
+        witnesses: &[
+            client(Target::Test("usage_deferral"), "a_held_account_is_retried_alone_once_per_backoff"),
+        ],
+    },
+    Mutant {
+        id: "usage-deferred-diversion",
+        disables: "keeping a deferred account's later events out of fresh batches",
+        file: CLIENT_USAGE_WRITER,
+        find: "let Some(backlog) = self.backlogs.get_mut(&event.account_id) else {",
+        replace: "let Some(backlog) = self.backlogs.get_mut(&event.account_id).filter(|_| false) else {",
+        witnesses: &[
+            client(Target::Test("usage_deferral"), "a_held_account_delays_no_other_accounts_billing"),
+        ],
+    },
+    Mutant {
+        id: "usage-deferred-bound",
+        disables: "leaving the queue to fill once held events reach their bound",
+        file: CLIENT_USAGE_WRITER,
+        find: "let full = !self.draining && self.events >= self.limit;",
+        replace: "let full = false;",
+        witnesses: &[
+            client(Target::Test("usage_deferral"), "held_events_at_their_bound_leave_the_queue_to_fill_and_shed"),
+            client(Target::Test("events"), "deferred_accounts_and_the_held_bound_are_reported_once_per_episode"),
+        ],
+    },
+    Mutant {
+        id: "usage-deferred-timeout",
+        disables: "abandoning a hung retry of a deferred account",
+        file: CLIENT_USAGE_WRITER,
+        find: "tokio::time::timeout(timeout, ingest_checked(&*sink, &events, now)).await",
+        replace: "tokio::time::timeout(timeout.max(std::time::Duration::from_secs(86_400)), ingest_checked(&*sink, &events, now)).await",
+        witnesses: &[
+            client(Target::Test("usage_deferral"), "a_hung_retry_is_abandoned_and_the_account_retried"),
+        ],
+    },
+    Mutant {
+        id: "usage-deferred-drain",
+        disables: "retrying deferred accounts once the final flush has drained the queue",
+        file: CLIENT_USAGE_WRITER,
+        find: "timeout_at(deadline, held.finish(writer))",
+        replace: "timeout_at(deadline, std::future::ready(()))",
+        witnesses: &[
+            client(Target::Test("usage_deferral"), "the_final_flush_holds_what_the_sink_defers_until_it_is_free"),
+            client(Target::Test("usage_deferral"), "the_drain_retries_a_held_account_without_waiting_out_its_backoff"),
+            client(Target::Test("usage_deferral"), "the_drain_gives_a_held_account_three_attempts_then_counts_it_lost"),
         ],
     },
     // ---- Key manager ----
@@ -1226,6 +1295,18 @@ pub const CATALOG: &[Mutant] = &[
         witnesses: &[
             store_postgres(Target::Test("postgres_suite"), "ingest_gives_up_on_a_held_account_and_records_nothing"),
             store_postgres(Target::Test("postgres_suite"), "ingest_gives_up_on_rows_its_inserts_wait_for"),
+        ],
+    },
+    Mutant {
+        id: "postgres-ingest-deferral",
+        disables: "recording the free accounts of a batch whose wait ran out",
+        file: STORE_POSTGRES_LIB,
+        find: "Err(failure) if !failure.gave_up => return Err(failure.error),",
+        replace: "Err(failure) if { true } => return Err(failure.error),",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_deferring_ingest_records_the_free_accounts_and_defers_a_held_one"),
+            store_postgres(Target::Test("postgres_suite"), "a_deferring_ingest_defers_the_account_of_a_held_lease"),
+            store_postgres(Target::Test("postgres_suite"), "the_usage_writer_bills_free_accounts_while_a_row_is_held_and_the_rest_after"),
         ],
     },
     // ---- Example service ----

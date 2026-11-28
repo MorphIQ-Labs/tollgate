@@ -5875,3 +5875,48 @@ async fn a_principal_its_digest_does_not_name_is_refused_at_issuance() {
         .await
         .unwrap();
 }
+
+/// Deferral is an answer only a held row can cause: with none held, the
+/// deferring call records exactly what `ingest` records, and refuses a batch it
+/// would refuse, whole.
+#[tokio::test]
+async fn a_deferring_ingest_with_nothing_held_records_what_ingest_records() {
+    let store = store_with_balance(full_grant_policy(), 1_000).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let overflowing = [
+        usage(&lease, 1, 10, 0),
+        overage_usage(ACCOUNT, 2, i64::MAX as u64, 0),
+        overage_usage(ACCOUNT, 3, i64::MAX as u64, 0),
+    ];
+    let refused = UsageSink::ingest_deferring(&*store, &overflowing, t(1)).await;
+    assert!(
+        matches!(refused, Err(tollgate_store::IngestError::Refused(_))),
+        "{refused:?}"
+    );
+
+    let batch = [
+        usage(&lease, 1, 10, 0),
+        overage_usage(ACCOUNT, 2, 5, 0),
+        usage(&lease, 1, 10, 0),
+        overage_usage(AccountId(u128::MAX), 3, 1, 0),
+    ];
+    let outcome = UsageSink::ingest_deferring(&*store, &batch, t(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        tollgate_store::IngestOutcome::complete(tollgate_store::IngestReport {
+            accepted: 2,
+            duplicate: 1,
+            rejected: 1,
+            unattributed: Some(2),
+        })
+    );
+    let replay = UsageSink::ingest(&*store, &batch[..2], t(2)).await.unwrap();
+    assert_eq!(replay.duplicate, 2);
+    assert_conserved(&store);
+}

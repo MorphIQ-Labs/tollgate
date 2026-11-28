@@ -40,6 +40,9 @@ uuid = { workspace = true }
 # crates.io first.
 tollgate-store-postgres = { path = ".", default-features = false, features = ["test-support"] }
 criterion = { workspace = true }
+# The production usage writer over this store, for the witness that a held
+# account's billing converges. Path only, so `cargo publish` strips it.
+tollgate-client = { path = "../tollgate-client" }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 tracing-subscriber = { workspace = true }

@@ -36,8 +36,8 @@ use tollgate_core::{
 };
 use tollgate_store::{
     AccountConfig, AccountView, AdminReceipt, AdminStore, AllocateError, Allocation, BudgetError,
-    CreateAccountError, CredentialActivity, IngestError, IngestReport, KeyDirectory, KeyError,
-    KeyPage, KeyRecord, KeySnapshotError, KeySource, KeySummary, LeaseAllocator,
+    CreateAccountError, CredentialActivity, IngestError, IngestOutcome, IngestReport, KeyDirectory,
+    KeyError, KeyPage, KeyRecord, KeySnapshotError, KeySource, KeySummary, LeaseAllocator,
     PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolloverBatch,
     RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange,
     StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
@@ -88,6 +88,8 @@ type SnapshotHook<S> = Hook<S, Principal, Result<SnapshotResolution, StoreError>
 type SubscribeHook<S> = SyncHook<S, broadcast::Receiver<SnapshotPush>>;
 type PrincipalsHook<S> = Hook<S, (), Result<Option<Vec<Principal>>, StoreError>>;
 type IngestHook<S> = Hook<S, (Vec<UsageEvent>, Timestamp), Result<IngestReport, IngestError>>;
+type IngestDeferringHook<S> =
+    Hook<S, (Vec<UsageEvent>, Timestamp), Result<IngestOutcome, IngestError>>;
 type CreateAccountHook<S> = Hook<S, AccountConfig, Result<AdminReceipt<()>, CreateAccountError>>;
 type DepositHook<S> = Hook<S, (AccountId, CostUnits), Result<AdminReceipt<()>, AllocateError>>;
 type SetAccountStatusHook<S> =
@@ -131,6 +133,7 @@ pub struct DelegatingStore<S> {
     principals: Option<PrincipalsHook<S>>,
     // UsageSink
     ingest: Option<IngestHook<S>>,
+    ingest_deferring: Option<IngestDeferringHook<S>>,
     // AdminStore
     create_account: Option<CreateAccountHook<S>>,
     deposit: Option<DepositHook<S>>,
@@ -170,6 +173,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
             subscribe: None,
             principals: None,
             ingest: None,
+            ingest_deferring: None,
             create_account: None,
             deposit: None,
             set_account_status: None,
@@ -321,6 +325,18 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
         Fut: Future<Output = Result<IngestReport, IngestError>> + Send + 'static,
     {
         self.ingest = Some(Arc::new(move |inner, (events, now)| {
+            Box::pin(f(inner, events, now))
+        }));
+        self
+    }
+
+    /// Replace [`UsageSink::ingest_deferring`].
+    pub fn on_ingest_deferring<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Arc<S>, Vec<UsageEvent>, Timestamp) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<IngestOutcome, IngestError>> + Send + 'static,
+    {
+        self.ingest_deferring = Some(Arc::new(move |inner, (events, now)| {
             Box::pin(f(inner, events, now))
         }));
         self
@@ -697,6 +713,22 @@ where
             None => UsageSink::ingest(&*self.inner, events, now).await,
         }
     }
+
+    // A replaced `ingest` also answers a deferring caller, deferring nothing,
+    // as the trait default would. Otherwise the inner store's own answer.
+    async fn ingest_deferring(
+        &self,
+        events: &[UsageEvent],
+        now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        match (&self.ingest_deferring, &self.ingest) {
+            (Some(hook), _) => hook(Arc::clone(&self.inner), (events.to_vec(), now)).await,
+            (None, Some(hook)) => hook(Arc::clone(&self.inner), (events.to_vec(), now))
+                .await
+                .map(IngestOutcome::complete),
+            (None, None) => UsageSink::ingest_deferring(&*self.inner, events, now).await,
+        }
+    }
 }
 
 #[async_trait]
@@ -1046,6 +1078,14 @@ impl UsageSink for RejectingStore {
         _now: Timestamp,
     ) -> Result<IngestReport, IngestError> {
         unreachable!("{}: UsageSink::ingest", self.reason)
+    }
+
+    async fn ingest_deferring(
+        &self,
+        _events: &[UsageEvent],
+        _now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        unreachable!("{}: UsageSink::ingest_deferring", self.reason)
     }
 }
 
