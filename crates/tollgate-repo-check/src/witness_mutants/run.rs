@@ -79,6 +79,11 @@ impl Runner<'_> {
             .env("CARGO_INCREMENTAL", "1")
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env("CARGO_PROFILE_TEST_DEBUG", "0")
+            // With debug info off, cargo strips it from what it builds, and
+            // macOS cannot load a proc-macro library stripped that way
+            // ("mis-aligned LINKEDIT string pool").
+            .env("CARGO_PROFILE_DEV_STRIP", "false")
+            .env("CARGO_PROFILE_TEST_STRIP", "false")
             .env("CARGO_TERM_COLOR", "never")
             // A database that is configured but unusable must fail a witness,
             // not skip it.
