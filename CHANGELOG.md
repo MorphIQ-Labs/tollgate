@@ -10,14 +10,37 @@ and the GitHub release from that section.
 
 ## [0.34.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.33.0...v0.34.0) - 2026-11-28
 
+### Upgrading
+
+- The minimum Rust version of every published crate is now 1.94 (was 1.89).
+- Forward PostgreSQL migrations 0021–0024 add four defaulted counters and an empty usage-credit table.
+- Upgrade the control plane before instances.
+- This release reads compensating credits and writes none. The release that writes them must follow a published and deployed 0.34.0.
+- Ingest bounds its wait for a locked row. A usage writer then records the other accounts' events and retries the held account's; over HTTP this needs both sides on 0.34.0. `ingest_timeout` and the HTTP request timeout must exceed that wait.
+- A writer holds at most `queue_capacity` deferred events. Past that it stops draining and the instance sheds every account without charge.
+- No recorded performance baseline was enforced for this release (#85).
+
 ### Added
 
+- *(postgres)* #100 TLS to PostgreSQL over rustls, with a warning for a non-loopback database that is not authenticated (#132)
+- *(store)* [**breaking**] #98 reader support for compensating credits: `Conservation` gains `restored`, `AccountView` gains `overage_forgiven`, with matching wire fields (#132)
 - *(axum)* #81 read the budget estimate without abandoning an admission context (#97)
 
 ### Fixed
 
-- [**breaking**] #131 defer only held accounts in ingest and withhold bad credential rows (#133)
-- [**breaking**] #102 harden fail-closed behaviour, PostgreSQL and accounting for 0.34 (#132)
+- [**breaking**] #102 withdraw a principal whose stored snapshot does not decode; `SnapshotResolution` gains `Unreadable` and `SnapshotStats` gains `unreadable_snapshots` (#132)
+- *(client)* #106 one unanswered principal no longer delays refresh, discovery or pushes for the others (#132)
+- [**breaking**] #107 withhold an unreadable credential instead of stalling the feed; `KeysResponse` and `KeyManagerStats` gain fields (#132)
+- *(store)* [**breaking**] #120 refuse a credential whose principal its digest does not name; `KeyError` gains a variant (#132)
+- *(store)* #110 refuse a funding total that does not fit instead of panicking a later budget read (#132)
+- *(store)* #125 refuse an unfundable allowance for its account alone, so the others still cross (#132)
+- *(store)* [**breaking**] #126 refuse values outside PostgreSQL's range for good; `CreateAccountError`, `BudgetError` and `PublishSnapshotError` gain variants (#132)
+- *(store)* [**breaking**] #113 a failed rollover or reclaim reports what it had committed, through `RolloverError` and `ReclaimError` (#132)
+- *(postgres)* #112 instances starting together migrate without deadlocking (#132)
+- *(postgres)* #109 reclaim passes over held accounts and reports them, and ingest bounds its row waits (#132)
+- *(ingest)* [**breaking**] #131 one held account no longer delays other accounts' billing; `WriterHealth`, `IngestRequest` and `IngestRequestRef` gain fields (#133)
+- *(store)* [**breaking**] #120 bad credential rows are withheld and named instead of failing listings or the refresh, including every key sharing a principal; `active_keys` and `account_keys` return new types, `AccountKeysResponse` gains fields and `CredentialActivityState` gains `Unreadable` (#133)
+- *(postgres)* #119 report a malformed stored identifier instead of panicking (#132)
 - *(postgres)* [**breaking**] #101 keep a cancelled begin from stranding later writes, on sqlx 0.9 (#99)
 - *(store)* #91 cross a memory rollover batch whole or not at all, and kill the sweep survivors (#116)
 - *(postgres)* #80 cross a budget boundary on an account that is in use (#108)
