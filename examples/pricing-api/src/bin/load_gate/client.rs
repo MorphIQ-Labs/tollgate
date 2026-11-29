@@ -604,10 +604,20 @@ mod tests {
         );
     }
 
-    struct FailedIo;
+    /// Fails its first read and then reports a closed peer, so that a reader
+    /// which wrongly retries the failure ends with the wrong error instead of
+    /// spinning.
+    #[derive(Default)]
+    struct FailedIo {
+        failed: bool,
+    }
     impl Read for FailedIo {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::TimedOut.into())
+            if std::mem::replace(&mut self.failed, true) {
+                Ok(0)
+            } else {
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
         }
     }
     impl Write for FailedIo {
@@ -621,16 +631,6 @@ mod tests {
 
     #[test]
     fn socket_failures_are_returned_at_the_io_boundary() {
-        assert!(
-            read_response(&mut FailedIo, &mut [0; 100])
-                .unwrap_err()
-                .contains("read response")
-        );
-        assert!(
-            exchange(&mut FailedIo, "request", &mut [0; 100])
-                .unwrap_err()
-                .contains("write request")
-        );
         struct Interrupted(bool);
         impl Read for Interrupted {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -642,29 +642,53 @@ mod tests {
                 }
             }
         }
+        // First, because every assertion below reads in a loop that only
+        // ends once this reports progress or an error.
         let mut byte = [0];
         assert_eq!(read_more(&mut Interrupted(true), &mut byte).unwrap(), 1);
         assert_eq!(byte, [b'x']);
+
+        assert!(
+            read_response(&mut FailedIo::default(), &mut [0; 100])
+                .unwrap_err()
+                .contains("read response")
+        );
+        assert!(
+            exchange(&mut FailedIo::default(), "request", &mut [0; 100])
+                .unwrap_err()
+                .contains("write request")
+        );
+    }
+
+    /// Wait on the gate from another thread, giving up inside the mutation
+    /// gate's per-test limit so that a waiter nobody wakes fails by assertion
+    /// (GH-114).
+    fn waiting(gate: MeasurementGate) -> impl FnOnce() -> Result<bool, String> {
+        let (decided, decision) = std::sync::mpsc::channel();
+        std::thread::spawn(move || decided.send(gate.wait()));
+        move || {
+            decision
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the gate never released its waiter")
+        }
     }
 
     #[test]
     fn measurement_gate_publishes_run_and_abort_decisions() {
         for decision in [true, false] {
             let coordinator = Coordinator::new();
-            let waiter = coordinator.0.clone();
-            let thread = std::thread::spawn(move || waiter.wait());
+            let decided = waiting(coordinator.0.clone());
             coordinator.0.release(decision).unwrap();
-            assert_eq!(thread.join().unwrap(), Ok(decision));
+            assert_eq!(decided(), Ok(decision));
         }
     }
 
     #[test]
     fn coordinator_drop_releases_waiters_and_poison_is_an_error() {
         let coordinator = Coordinator::new();
-        let waiter = coordinator.0.clone();
-        let thread = std::thread::spawn(move || waiter.wait());
+        let decided = waiting(coordinator.0.clone());
         drop(coordinator);
-        assert_eq!(thread.join().unwrap(), Ok(false));
+        assert_eq!(decided(), Ok(false));
 
         let coordinator = Coordinator::new();
         let poisoned = coordinator.0.clone();
