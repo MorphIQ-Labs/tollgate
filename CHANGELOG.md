@@ -8,6 +8,12 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.34.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.0...v0.34.1) - 2026-11-29
+
+### Fixed
+
+- #121 hold readiness until enumeration, and close the assurance gaps (#114, #115) (#134)
+
 ## [0.34.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.33.0...v0.34.0) - 2026-11-28
 
 ### Upgrading
