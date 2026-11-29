@@ -934,7 +934,16 @@ async fn a_dead_usage_writer_stops_the_runtime_and_releases_its_leases() {
     charge(&handle, 11, 1, 7);
     wait(|| store.balance(AccountId(1)) == CostUnits(993)).await;
     assert!(!handle.readiness(t(100)).background_healthy);
-    assert!(runtime.shutdown().await.unwrap().background_failed);
+    let report = runtime.shutdown().await.unwrap();
+    assert!(report.background_failed);
+    assert!(
+        matches!(
+            report.usage,
+            Err(tollgate_client::RuntimeWriterError::Task(_))
+        ),
+        "a dead writer has no drain result: {:?}",
+        report.usage
+    );
 }
 
 #[tokio::test(start_paused = true)]
