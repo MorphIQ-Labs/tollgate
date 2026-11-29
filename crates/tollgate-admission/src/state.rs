@@ -1012,6 +1012,10 @@ struct LimiterConfig {
     /// still supply quote evidence for another admitting principal and tighten
     /// the split. A rejected replay never reaches this update.
     ///
+    /// A ceiling divides one burst, so it is bounded again by whichever burst
+    /// is installed: a newer policy that lowers the burst would otherwise
+    /// leave every shard smaller than a quote the burst still holds.
+    ///
     /// It never widens again. Doing so would need per-principal evidence with
     /// its own eviction story for churned credentials, and the whole cost of
     /// holding the floor is a coarser split — less cache isolation for an
@@ -1019,6 +1023,9 @@ struct LimiterConfig {
     /// decision. A limiter is dropped with its last principal, so the floor
     /// does not outlive the account's presence in the map.
     shard_ceiling: usize,
+    /// The heaviest quote any accepted principal has presented, which every
+    /// burst installed later is divided against.
+    heaviest_quote: std::num::NonZeroU32,
 }
 
 impl AccountLimiter {
@@ -1044,6 +1051,7 @@ impl AccountLimiter {
                 max_concurrent_requests,
                 installed: params,
                 shard_ceiling,
+                heaviest_quote: quote_weight(maximum_quote),
             }),
             concurrency: ConcurrencyGauge::new(sharding, max_concurrent_requests.is_some()),
         }
@@ -1057,9 +1065,24 @@ impl AccountLimiter {
         sharding: LocalSharding,
     ) -> Arc<AccountPolicyState> {
         let mut config = self.config.lock().expect("limiter config poisoned");
+        config.heaviest_quote = config.heaviest_quote.max(quote_weight(maximum_quote));
+        // The burst about to be divided: the incoming policy's when it
+        // installs, otherwise the one already installed.
+        let burst = if generation > config.generation {
+            limits
+                .weighted_rate()
+                .map(|weighted| narrow(weighted.burst_units()))
+        } else {
+            config.installed.weighted.map(|params| params.burst)
+        };
         config.shard_ceiling = config
             .shard_ceiling
             .min(shard_ceiling(limits, maximum_quote));
+        if let Some(burst) = burst {
+            config.shard_ceiling = config
+                .shard_ceiling
+                .min(shard_ceiling_for(burst, config.heaviest_quote));
+        }
         // Strictly newer, so the first accepted snapshot installed at a
         // generation owns its account policy. If another principal at that
         // generation differs, one stable account answer beats oscillating
@@ -1374,14 +1397,21 @@ fn shard_count(rate: u32, sharding: LocalSharding, ceiling: usize) -> usize {
 /// shard able to hold one maximum quote. Without a publication proof there is
 /// no bound on the quote, and the only defensible split is none at all.
 fn shard_ceiling(limits: &ResolvedLimits, maximum_quote: Option<CostUnits>) -> usize {
-    let Some(maximum_quote) = maximum_quote else {
+    if maximum_quote.is_none() {
         return 1;
-    };
+    }
     shard_ceiling_for(
         narrow(limits.legacy_weighted_rate().burst_units()),
-        std::num::NonZeroU32::new(narrow(maximum_quote.get()))
-            .expect("narrow always returns nonzero"),
+        quote_weight(maximum_quote),
     )
+}
+
+/// The weight a shard must hold for a principal whose largest quote is
+/// `maximum_quote`. Without a publication proof nothing bounds it.
+fn quote_weight(maximum_quote: Option<CostUnits>) -> std::num::NonZeroU32 {
+    maximum_quote.map_or(std::num::NonZeroU32::MAX, |quote| {
+        std::num::NonZeroU32::new(narrow(quote.get())).expect("narrow always returns nonzero")
+    })
 }
 
 fn shard_ceiling_for(burst: u32, maximum_weight: std::num::NonZeroU32) -> usize {
@@ -2960,10 +2990,10 @@ mod tests {
         let eight = LocalSharding::new(NonZeroUsize::new(8).unwrap());
         let limiter = AccountLimiter::new(Generation(9), &limits, Some(CostUnits(10)), eight);
 
-        // Ten times the burst, but a quote so heavy that only two shards of
-        // it could hold one: stale limits, binding evidence.
+        // Ten times the burst, and a quote only two shards of the installed
+        // burst could hold: stale limits, binding evidence.
         let stale = ResolvedLimits::new(1).with_weighted_rate(800, 8_000);
-        limiter.update(Generation(4), &stale, Some(CostUnits(4_000)), eight);
+        limiter.update(Generation(4), &stale, Some(CostUnits(400)), eight);
 
         let config = limiter.config.lock().unwrap();
         assert_eq!(config.generation, Generation(9), "older limits stay out");

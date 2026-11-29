@@ -4406,6 +4406,69 @@ mod tests {
         );
     }
 
+    /// A split is safe only against the burst it divides. A sibling's newer
+    /// policy that lowers the account burst must re-bound the split by the
+    /// heaviest quote any accepted principal presented, or a principal still
+    /// admitting under its own snapshot is refused for good although the new
+    /// burst holds its request (INVARIANTS.md GL-5).
+    #[test]
+    fn lowering_the_account_burst_never_wedges_a_heavier_principal() {
+        let sharding = LocalSharding::new(std::num::NonZeroUsize::new(8).unwrap());
+        for heavy_published_first in [true, false] {
+            let engine = AdmissionEngine::new(ArcSwapSnapshotMap::with_sharding(sharding));
+            let slot = LeaseSlot::with_sharding(AccountId(1), sharding);
+            drop(slot.replace(lease(1_000_000)));
+            let priced = |generation: u64, burst: u64, quote: u64| {
+                let mut snapshot = (*snapshot(AccountStatus::Active)).clone();
+                snapshot.generation = Generation(generation);
+                snapshot.limits = ResolvedLimits::new(1).with_weighted_rate(800, burst);
+                snapshot.cost_table = Arc::new(
+                    CostTable::builder(CostUnits(quote), CostUnits(quote))
+                        .weight(&Op::Price, CostUnits::ZERO)
+                        .build(),
+                );
+                PublishableSnapshot::try_new(Arc::new(snapshot)).unwrap()
+            };
+            // The heavy principal's snapshot states the wide burst; the light
+            // one's is newer and lowers the account's burst.
+            let mut installs = [
+                (Principal(1), priced(1, 800, 100)),
+                (Principal(2), priced(2, 400, 50)),
+            ];
+            if !heavy_published_first {
+                // The narrow policy is installed first, and the older heavy
+                // snapshot contributes only its quote evidence.
+                installs.reverse();
+            }
+            for (principal, snapshot) in installs {
+                engine
+                    .map()
+                    .install_publishable(principal, snapshot, Arc::clone(&slot))
+                    .unwrap();
+            }
+
+            for admitted in 0..4 {
+                drop(
+                    engine
+                        .admit_one(request_for(Principal(1), 1), t(0))
+                        .unwrap_or_else(|denied| {
+                            panic!(
+                                "a 400-unit burst holds four 100-unit requests; \
+                                 heavy first: {heavy_published_first}, after {admitted}: {denied:?}"
+                            )
+                        }),
+                );
+            }
+            assert_eq!(
+                engine
+                    .admit_one(request_for(Principal(1), 1), t(0))
+                    .unwrap_err(),
+                DenyReason::RateLimited,
+                "the lowered burst binds, and it is throttling rather than a permanent refusal"
+            );
+        }
+    }
+
     /// The account's rate bucket is shared by every principal, but the split
     /// is sized from a *snapshot's* largest quote. Sizing it from whichever
     /// principal installed first left a sibling with a heavier cost table

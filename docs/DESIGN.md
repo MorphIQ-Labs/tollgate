@@ -260,8 +260,11 @@ components use it:
   maximum quote into the map; the effective shard count is capped so every
   bucket can admit that largest legitimate request. The account-wide cap is
   the tightest ceiling supplied by accepted principals. An older account-policy
-  generation can still tighten it, and it never widens. A rejected principal
-  replay cannot affect that ceiling. A local denial tries each sibling and calls a
+  generation can still tighten it, and it never widens. A ceiling divides one
+  burst, so the limiter also keeps the heaviest quote presented and divides
+  every later installed burst against it: a sibling's lower burst narrows the
+  split instead of leaving each shard smaller than a quote the burst holds. A
+  rejected principal replay cannot affect that ceiling. A local denial tries each sibling and calls a
   request unpriceable only when no bucket can hold its weight. If a bucket can
   hold it but none admits now, the weighted refusal is `RateLimited`. Both rate
   refusal variants classify as `Retry::Transient` and expose no retry instant
@@ -341,6 +344,12 @@ or one snapshot, restated unchanged over N of them.
   and never widened; the alternative, per-principal evidence, would need its
   own eviction story for churned credentials, and holding the floor costs only
   a coarser split.
+  The same shape recurred in time rather than across principals (GH-115): the
+  floor was kept as a shard count, which is safe only against the burst it was
+  computed from. A newer policy lowering the burst kept the count and refused
+  the heavy principal for good. The witnesses varied the cost table at one
+  burst and never the burst, so the limiter now keeps the quote the count was
+  derived from and re-derives against whichever burst it installs.
 - **A publication documented as atomic was N swaps.** `LeaseSlot::take` said it
   "atomically" removed every view; `install`, `replace`, and `clear` were
   equally multi-step. Two mutators — an embedder clearing on revocation while

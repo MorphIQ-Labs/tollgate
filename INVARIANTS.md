@@ -429,9 +429,11 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    tightest ceiling accepted publications from principals sharing the account
    have presented. An accepted principal snapshot can tighten it even when its
    account-policy generation is older; a rejected replay cannot affect it. The
-   ceiling never widens, so a key with a heavier cost table is never wedged by
-   a split its sibling sized. Raw snapshot installs retain one defensive bucket
-   because they do not carry that proof. A shard that cannot hold a request is
+   ceiling never widens, and every burst installed later is divided against the
+   heaviest quote presented so far, so a key with a heavier cost table is never
+   wedged by a split its sibling sized, including one a sibling's lower burst
+   would otherwise cut too finely. Raw snapshot installs retain one defensive
+   bucket because they do not carry that proof. A shard that cannot hold a request is
    not the account's answer: siblings are tried. If none admits now but at least
    one can hold the weight, the weighted refusal is `RateLimited`;
    `UnpriceableUnderLimits` applies only when no bucket can hold it.
@@ -448,8 +450,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    `publishable_install_carries_maximum_quote_into_rate_sharding`,
    `a_heavier_principal_resplits_the_account_bucket_it_shares`,
    `an_unproven_principal_collapses_the_account_split`,
-   `a_stale_snapshot_still_narrows_the_split_it_cannot_widen`, and
-   `a_shared_split_bucket_never_wedges_a_principal_the_burst_can_hold`.
+   `a_stale_snapshot_still_narrows_the_split_it_cannot_widen`,
+   `a_shared_split_bucket_never_wedges_a_principal_the_burst_can_hold`, and
+   `lowering_the_account_burst_never_wedges_a_heavier_principal`.
    Tightening that safe split publishes one replacement through the account's
    single `AccountPolicyState` indirection. Every subsequent request, from
    every principal, loads that one current authority; no installed principal
