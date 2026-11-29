@@ -334,6 +334,10 @@ fn the_binary_handles_information_flags_and_refuses_bad_arguments() {
         (vec!["--expect", "no/such", "."], "cannot read"),
         (vec!["--", "--help"], "no mutation report at --help"),
         (vec!["--", "--"], "no mutation report at --"),
+        // After the marker an option's spelling is only a path.
+        (vec!["--", "--allow"], "no mutation report at --allow"),
+        (vec!["--", "--expect"], "no mutation report at --expect"),
+        (vec!["--", "--unproven"], "no mutation report at --unproven"),
     ] {
         let args: Vec<&std::ffi::OsStr> = args.iter().map(AsRef::as_ref).collect();
         let (code, _, err) = run(&args);
