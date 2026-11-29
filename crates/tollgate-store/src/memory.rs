@@ -2886,6 +2886,41 @@ mod tests {
         assert_eq!((report.accepted, report.rejected), (1, 0));
     }
 
+    /// A ledger whose lease sums cannot be formed or subtracted answers with an
+    /// error naming the discrepancy, never a view (INVARIANTS.md 11). No
+    /// operation produces one, so this corrupts a sound ledger.
+    #[tokio::test]
+    async fn an_account_view_over_corrupt_lease_sums_is_an_error() {
+        let store = store_with(1_000);
+        let mut leases = Vec::new();
+        for _ in 0..2 {
+            leases.push(
+                store
+                    .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+                    .await
+                    .expect("funded")
+                    .grant
+                    .lease_id,
+            );
+        }
+        for (granted, used, named) in [
+            ([u64::MAX, 1], [0, 0], "grant sum overflow"),
+            ([100, 100], [u64::MAX, 1], "used sum overflow"),
+            ([100, 100], [1, 0], "active usage exceeds recorded"),
+        ] {
+            for ((&lease, granted), used) in leases.iter().zip(granted).zip(used) {
+                let mut inner = store.lock();
+                let record = inner.leases.get_mut(lease).expect("the lease");
+                record.granted = CostUnits(granted);
+                record.used = CostUnits(used);
+            }
+            let error = AdminStore::account_view(&*store, ACCOUNT)
+                .await
+                .expect_err(named);
+            assert!(error.0.contains(named), "got: {error}");
+        }
+    }
+
     /// Build a store holding `settled` long-settled leases plus one that is
     /// due for reclaim, sweep it, and report how many lease records the sweep
     /// had to look at.
