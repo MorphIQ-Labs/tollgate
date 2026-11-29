@@ -280,6 +280,35 @@ async fn an_unstructured_route_404_is_not_a_confirmed_unknown_principal() {
     server.await.unwrap();
 }
 
+/// A revocation orders itself by its generation. A 410 that omits it, or
+/// carries another code, is a failed read: never a revocation at an invented
+/// generation, and never an unknown principal (INVARIANTS.md GL-15).
+#[tokio::test]
+async fn a_410_that_cannot_order_a_revocation_is_a_failed_read() {
+    for (problem, named) in [
+        (
+            r#"{"status":410,"code":"revoked-principal","title":"revoked"}"#,
+            "omitted generation",
+        ),
+        (
+            r#"{"status":410,"code":"gone","title":"retired route","generation":7}"#,
+            "retired route",
+        ),
+    ] {
+        let (base, server) = listening(axum::Router::new().fallback(move || async move {
+            (
+                axum::http::StatusCode::GONE,
+                [("content-type", "application/problem+json")],
+                problem,
+            )
+        }))
+        .await;
+        let error = common::http(base).snapshot(PRINCIPAL).await.unwrap_err();
+        assert!(error.0.contains(named), "unexpected error: {error}");
+        server.abort();
+    }
+}
+
 #[tokio::test]
 async fn http_negative_ttl_refetches_without_push() {
     let store = MemoryStore::new(GrantPolicy::default()).unwrap();

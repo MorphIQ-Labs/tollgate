@@ -732,6 +732,30 @@ mod tests {
         }
     }
 
+    /// An empty subject would map whatever hashes to it, so it is refused by
+    /// name rather than installed.
+    #[tokio::test]
+    async fn an_empty_google_subject_is_refused() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/google-tokens.json")).unwrap();
+        let keys = serde_json::to_vec(&fixture["jwks"]).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("security.json");
+        std::fs::write(
+            &path,
+            r#"{"google":{"audience":"https://control.example.test","subjects":[{"subject":"","identity":"ops","role":"operator"}]}}"#,
+        )
+        .unwrap();
+        let error = SecurityLoader::new(path)
+            .load_with_keys(Timestamp::from_second(1_700_000_100).unwrap(), || async {
+                Ok((keys, Duration::from_secs(60)))
+            })
+            .await
+            .err()
+            .expect("an empty subject must be refused");
+        assert_eq!(error.0, "Google subject must not be empty");
+    }
+
     #[tokio::test]
     async fn initial_signing_key_failure_preserves_the_dependency_error() {
         let directory = tempfile::tempdir().unwrap();

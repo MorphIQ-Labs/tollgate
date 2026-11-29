@@ -1998,6 +1998,108 @@ async fn an_issuer_minting_an_unpresentable_secret_is_refused_before_storage() {
     }
 }
 
+/// A backend that cannot enumerate is told apart from one that has nobody:
+/// instances keep their configured set on the first and forget it on an empty
+/// list.
+#[tokio::test]
+async fn a_backend_that_cannot_enumerate_answers_501_not_an_empty_catalogue() {
+    let store =
+        delegating::DelegatingStore::wrapping(MemoryStore::new(GrantPolicy::default()).unwrap())
+            .on_principals(|_| async { Ok(None) });
+    let app = router(ServerState {
+        security: common::security(),
+        issuer: None,
+        store: Arc::new(store),
+        clock: Arc::new(ManualClock::new(t(0))),
+    });
+    let (status, body) = call(&app, "GET", &api("/snapshots"), None).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["code"], "enumeration-unsupported");
+    assert!(body.get("principals").is_none());
+}
+
+/// A credential feed the server cannot read, or one whose page answers another
+/// request, is unavailable as a whole: no partial or misplaced page is served,
+/// and no backend text with it.
+#[tokio::test]
+async fn an_unusable_credential_page_is_unavailable_and_serves_no_keys() {
+    for misplaced in [false, true] {
+        let store = delegating::DelegatingStore::wrapping(
+            MemoryStore::new(GrantPolicy::default()).unwrap(),
+        )
+        .on_active_keys_page(move |_, now, _, limit| async move {
+            if misplaced {
+                // A complete page, but for a cursor nobody asked from.
+                return tollgate_store::KeyPage::try_new(
+                    1,
+                    now,
+                    Some(tollgate_core::KeyId(9)),
+                    limit,
+                    vec![],
+                    None,
+                );
+            }
+            Err(tollgate_store::StoreError(
+                "private-fixture-credential-source-115".into(),
+            ))
+        });
+        let app = router(ServerState {
+            security: common::security(),
+            issuer: None,
+            store: Arc::new(store),
+            clock: Arc::new(ManualClock::new(t(0))),
+        });
+        let (status, body) = call(&app, "GET", &api("/keys"), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{misplaced}");
+        assert_eq!(body["code"], "credential-source-unavailable");
+        assert!(body.get("keys").is_none());
+        assert!(!body.to_string().contains("private-fixture"));
+    }
+}
+
+/// A mint without entropy is a retryable outage: nothing is stored, and the
+/// same `key_id` issues once the source recovers.
+#[tokio::test]
+async fn issuance_without_entropy_is_retryable_and_stores_nothing() {
+    use tollgate_store::KeyDirectory;
+    struct Flaky(std::sync::atomic::AtomicBool, tollgate_auth::HmacRegistry);
+    impl tollgate_auth::CredentialIssuer for Flaky {
+        fn mint(
+            &self,
+            key_id: tollgate_core::KeyId,
+        ) -> Result<tollgate_auth::MintedKey, tollgate_auth::EntropyUnavailable> {
+            if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(tollgate_auth::EntropyUnavailable);
+            }
+            self.1.mint(key_id)
+        }
+    }
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    let app = router(ServerState {
+        security: common::security(),
+        store: Arc::clone(&store),
+        clock: Arc::new(ManualClock::new(t(0))),
+        issuer: Some(Arc::new(Flaky(
+            true.into(),
+            tollgate_auth::HmacRegistry::new(b"fixture-entropy-issuer-secret-115"),
+        ))),
+    });
+    make_account(&store, 1).await;
+    let path = api(&format!("/admin/accounts/{}/keys", id(1)));
+    let request = json!({"key_id": id(7), "max_active_keys": 1});
+
+    let (status, body) = call(&app, "POST", &path, Some(request.clone())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "entropy-unavailable");
+    assert!(body.get("secret").is_none());
+    assert!(store.active_keys(t(0)).await.unwrap().keys.is_empty());
+
+    let (status, body) = call(&app, "POST", &path, Some(request)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(body["secret"].is_string());
+    assert_eq!(store.active_keys(t(0)).await.unwrap().keys.len(), 1);
+}
+
 #[tokio::test]
 async fn account_key_listing_distinguishes_unknown_from_empty() {
     let (store, app) = state();
