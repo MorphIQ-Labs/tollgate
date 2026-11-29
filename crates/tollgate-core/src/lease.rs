@@ -1662,6 +1662,46 @@ mod tests {
         assert_eq!(l.refill_due_or_rearm(), RefillVerdict::Draining);
     }
 
+    /// A debit that crosses the low-water mark while the plane is re-arming an
+    /// early shard signal is never lost: that check reports `Draining`, or the
+    /// debit rings the doorbell again (INVARIANTS.md GL-6).
+    #[test]
+    fn a_crossing_that_races_the_rearm_is_never_lost() {
+        for round in 0..20_000_u64 {
+            let signal = Arc::new(CountingSignal::default());
+            let l = sharded_lease(100, 20, 2).with_refill(signal.clone());
+            // One shard has signalled and its flag is set; the aggregate has not
+            // crossed.
+            l.try_debit(CostUnits(40), t(0)).unwrap();
+            assert_eq!(signal.count(), 1);
+            let arrived = AtomicU64::new(0);
+            // Both sides leave together, then one is held back by a varying
+            // amount so the debit lands at every point of the check.
+            let start = |delay: u64| {
+                arrived.fetch_add(1, Ordering::AcqRel);
+                while arrived.load(Ordering::Acquire) < 2 {
+                    std::thread::yield_now();
+                }
+                for _ in 0..delay {
+                    std::hint::spin_loop();
+                }
+            };
+            let verdict = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start(round % 64);
+                    l.try_debit(CostUnits(41), t(0)).unwrap();
+                });
+                start(0);
+                l.refill_due_or_rearm()
+            });
+            assert!(
+                verdict == RefillVerdict::Draining || signal.count() > 1,
+                "the plane saw {verdict:?} and nothing will wake it again"
+            );
+            assert_eq!(l.refill_due_or_rearm(), RefillVerdict::Draining);
+        }
+    }
+
     #[test]
     fn debit_decrements_and_credit_restores() {
         let l = lease(100, 1_000, 25);

@@ -2723,6 +2723,41 @@ mod tests {
         ));
     }
 
+    /// A weight no shard can ever hold is reported as such, from every
+    /// starting shard, and takes no token from any of them. A weight only some
+    /// shards can hold is served by those, and refused as refillable once they
+    /// are spent (INVARIANTS.md GL-5).
+    #[test]
+    fn a_weight_no_shard_can_hold_is_insufficient_and_consumes_nothing() {
+        // Shares of [3, 3, 2, 2].
+        let buckets = build_buckets(BucketParams {
+            rate: 4,
+            burst: 10,
+            shards: 4,
+        });
+        let weight = |n| NonZeroU32::new(n).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    assert!(
+                        buckets.check_n_at(weight(4), Locality::current()).is_err(),
+                        "four units exceed every share"
+                    );
+                });
+            }
+        });
+        let check = |n| {
+            buckets
+                .check_n_at(weight(n), Locality::current())
+                .expect("some shard can hold this weight")
+        };
+        assert!(check(3).is_ok());
+        assert!(check(3).is_ok());
+        assert!(check(3).is_err(), "both three-unit shards are spent");
+        assert!(check(2).is_ok());
+        assert!(check(2).is_ok());
+    }
+
     #[test]
     fn rate_partition_preserves_quotient_and_remainder_exactly() {
         let shares: Vec<_> = (0..4).map(|index| partition(10, 4, index)).collect();
@@ -3041,6 +3076,22 @@ mod tests {
                 .is_none()
         );
         assert_eq!(gauge.in_flight(), u32::MAX);
+    }
+
+    #[test]
+    fn an_unbounded_shard_fails_closed_at_its_representation_limit() {
+        let sharding = LocalSharding::new(std::num::NonZeroUsize::new(8).unwrap());
+        let gauge = ConcurrencyGauge::new(sharding, false);
+        let locality = Locality::current();
+        let (_, counter) = gauge.shards.select(locality);
+        counter.0.store(u32::MAX, Ordering::Relaxed);
+
+        assert!(gauge.try_acquire(None, locality, &mut 0).is_none());
+        assert_eq!(
+            gauge.in_flight(),
+            u32::MAX,
+            "a refused permit counts nowhere"
+        );
     }
 
     #[test]

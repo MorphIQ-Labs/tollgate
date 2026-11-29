@@ -157,6 +157,63 @@ fn the_default_batch_writes_dispatch_every_update_variant() {
     }
 }
 
+/// The inherited bulk write keeps each update's meaning: a revocation keeps its
+/// generation watermark, so replaying that generation cannot restore the
+/// principal, while an unknown answer leaves none (INVARIANTS.md GL-15).
+#[test]
+fn the_default_publishable_batch_writes_keep_the_revocation_watermark() {
+    let publishable =
+        |generation| tollgate_core::PublishableSnapshot::try_new(snapshot(generation)).unwrap();
+    for at in [false, true] {
+        let map = defaults_map();
+        let apply = |updates: Vec<PublishableSnapshotUpdate>| {
+            if at {
+                map.apply_publishable_many_at(updates, t(0)).unwrap();
+            } else {
+                map.apply_publishable_many(updates).unwrap();
+            }
+        };
+        apply(vec![
+            PublishableSnapshotUpdate::Present {
+                principal: Principal(1),
+                snapshot: publishable(1),
+                lease: lease(),
+            },
+            PublishableSnapshotUpdate::Revoked {
+                principal: Principal(2),
+                until: t(60),
+                generation: Generation(3),
+            },
+            PublishableSnapshotUpdate::Unknown {
+                principal: Principal(3),
+                until: t(60),
+            },
+        ]);
+        assert!(matches!(map.get(&Principal(1)), Some(MapEntry::Present(_))));
+        for principal in [Principal(2), Principal(3)] {
+            assert!(matches!(
+                map.get(&principal),
+                Some(MapEntry::NegativeUntil { .. })
+            ));
+        }
+
+        apply(
+            [Principal(2), Principal(3)]
+                .map(|principal| PublishableSnapshotUpdate::Present {
+                    principal,
+                    snapshot: publishable(3),
+                    lease: lease(),
+                })
+                .into(),
+        );
+        assert!(matches!(
+            map.get(&Principal(2)),
+            Some(MapEntry::NegativeUntil { .. })
+        ));
+        assert!(matches!(map.get(&Principal(3)), Some(MapEntry::Present(_))));
+    }
+}
+
 #[test]
 fn the_default_install_many_publishes_the_whole_batch() {
     let map = defaults_map();

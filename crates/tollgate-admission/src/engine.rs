@@ -2868,6 +2868,88 @@ mod tests {
         }
     }
 
+    /// `Elastic` admits past the three refusals that say this instance cannot
+    /// fund the quote, and hands every other one back untouched with no credit
+    /// claimed (INVARIANTS.md GL-5). The lease step produces only the three
+    /// today, so the overage step is asked directly: a refusal added to the
+    /// lease step later must not become admissible by default.
+    #[test]
+    fn the_overage_step_admits_only_funding_refusals() {
+        let engine = elastic_engine(1_000, None);
+        let Some(MapEntry::Present(state)) = engine.map().get(&Principal(1)) else {
+            panic!("the fixture installs the principal");
+        };
+        for denied in [
+            DenyReason::UnknownPrincipal,
+            DenyReason::MissingPermission,
+            DenyReason::RateLimited,
+            DenyReason::CostOverflow,
+            DenyReason::AccountingBackpressure,
+            DenyReason::FundingExpiredAtStart,
+            DenyReason::BalanceExhausted,
+        ] {
+            assert_eq!(
+                reserve_from_overage(&state, CostUnits(10), denied).unwrap_err(),
+                denied
+            );
+            assert_eq!(state.lease.overage().spent(), CostUnits::ZERO, "{denied:?}");
+        }
+        let mut held = Vec::new();
+        for denied in [
+            DenyReason::LeaseUnavailable,
+            DenyReason::LeaseExpired,
+            DenyReason::LeaseExhausted {
+                remaining: CostUnits::ZERO,
+            },
+        ] {
+            let reservation = reserve_from_overage(&state, CostUnits(10), denied).unwrap();
+            assert!(reservation.admitted_as_overage(), "{denied:?}");
+            held.push(reservation);
+        }
+        assert_eq!(state.lease.overage().spent(), CostUnits(30));
+    }
+
+    /// A class priced at zero, in a table with no floor, costs no units and so
+    /// draws nothing from the cost-weighted bucket: it admits while that bucket
+    /// is empty, and charges nothing.
+    #[test]
+    fn a_zero_cost_request_draws_no_weighted_token() {
+        let mut free = (*snapshot(AccountStatus::Active)).clone();
+        free.limits = ResolvedLimits::new(1).with_weighted_rate(1, 1);
+        free.cost_table = Arc::new(
+            CostTable::builder(CostUnits::ZERO, CostUnits::ZERO)
+                .weight(&Op::Price, CostUnits(1))
+                .weight(&Op::Unpriced, CostUnits::ZERO)
+                .build(),
+        );
+        let engine = AdmissionEngine::new(ArcSwapSnapshotMap::new());
+        let slot = LeaseSlot::for_account(AccountId(1));
+        let funding = lease(10);
+        drop(slot.replace(Arc::clone(&funding)));
+        engine
+            .map()
+            .install_publishable(
+                Principal(1),
+                PublishableSnapshot::try_new(Arc::new(free)).unwrap(),
+                slot,
+            )
+            .unwrap();
+        let admit = |op: Op| {
+            engine
+                .begin(Principal(1), PermissionBits::bit(0), t(0))
+                .unwrap()
+                .admit(&[(op, 1)], DiscardedUsage::new().slot(), t(0))
+        };
+
+        drop(admit(Op::Price).expect("the one-unit burst holds one unit"));
+        assert_eq!(admit(Op::Price).unwrap_err(), DenyReason::RateLimited);
+        for _ in 0..3 {
+            let pending = admit(Op::Unpriced).expect("a free request draws no token");
+            assert_eq!(pending.quote().total, CostUnits::ZERO);
+            assert_eq!(funding.remaining(), CostUnits(10));
+        }
+    }
+
     #[test]
     fn full_pipeline_admits_and_commits() {
         let engine = engine_with(AccountStatus::Active, Some(10_000));
