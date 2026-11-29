@@ -712,6 +712,11 @@ struct Resolutions {
     /// and a count alone cannot answer "is this one still ours?" when a push
     /// arrives or an enumeration drops someone.
     tracked: HashSet<Principal>,
+    /// Whether the source has said what it knows: an enumeration answered,
+    /// with a catalogue or with "cannot enumerate". Until then an empty
+    /// `tracked` set means nothing is known, not that there is nobody to
+    /// serve (GH-121).
+    catalogue_answered: bool,
     /// Resolution and deadline state for retained histories. Expiry keeps the
     /// watermark; a reported history reclamation removes the whole resolution
     /// before reconstruction starts. Source-catalogue membership is separate.
@@ -749,6 +754,7 @@ impl Resolutions {
             publication: None,
             by_principal: HashMap::new(),
             tracked,
+            catalogue_answered: false,
             present: BTreeSet::new(),
             negative: BTreeSet::new(),
             refetch: BTreeSet::new(),
@@ -1052,6 +1058,13 @@ impl Resolutions {
             publication.slots.retain(&discovered);
         }
         self.tracked = discovered;
+        self.catalogue_answered = true;
+    }
+
+    /// The source cannot enumerate, which is an answer: the tracked set stays
+    /// as configured, permanently.
+    fn catalogue_unsupported(&mut self) {
+        self.catalogue_answered = true;
     }
 
     /// The durable watermark, if this principal has ever been resolved.
@@ -1380,14 +1393,22 @@ fn until(deadline: jiff::Timestamp, now: jiff::Timestamp) -> std::time::Duration
 /// the point at which the instance can serve nobody and belongs out of
 /// rotation. That still catches the case that matters (a source unreachable
 /// long enough for snapshots to lapse), and it degenerates correctly for an
-/// empty catalogue: an instance tracking nobody is healthy, not broken.
+/// empty catalogue: an instance tracking nobody is healthy, not broken. That
+/// is true only once the source has answered an enumeration. Before then an
+/// empty set is the failure itself, and the instance stays unready (GH-121).
 ///
 /// Both readings come from the same pass that sets the `unresolved` gauge, so
 /// the bit and the number cannot drift.
-fn ready_now(mode: &TrackedPrincipals, outstanding: usize, tracked: usize) -> bool {
+fn ready_now(
+    mode: &TrackedPrincipals,
+    outstanding: usize,
+    tracked: usize,
+    catalogue_answered: bool,
+) -> bool {
     match mode {
         TrackedPrincipals::Fixed(_) => outstanding == 0,
-        TrackedPrincipals::All { .. } => tracked == 0 || outstanding < tracked,
+        TrackedPrincipals::All { .. } if tracked == 0 => catalogue_answered,
+        TrackedPrincipals::All { .. } => outstanding < tracked,
     }
 }
 
@@ -1400,7 +1421,12 @@ fn update_ready(
 ) {
     let outstanding = resolutions.unresolved(clock.now());
     counters.set_unresolved(outstanding as u64);
-    let now_ready = ready_now(mode, outstanding, resolutions.tracked.len());
+    let now_ready = ready_now(
+        mode,
+        outstanding,
+        resolutions.tracked.len(),
+        resolutions.catalogue_answered,
+    );
     // Readiness transitions are the operator-visible half of INVARIANTS GL-10;
     // report the edges, not every recomputation.
     if ready.borrow().ne(&now_ready) {
@@ -2159,7 +2185,7 @@ async fn discover(
         Ok(Some(discovered)) => resolutions.retain(discovered.into_iter().collect()),
         // Cannot enumerate: keep the configured set. Deliberately not the same
         // as an empty catalogue, which would mean "forget everyone".
-        Ok(None) => {}
+        Ok(None) => resolutions.catalogue_unsupported(),
         Err(error) => {
             counters.record_discovery_failure();
             tracing::warn!(%error, "principal enumeration failed; keeping the current set");

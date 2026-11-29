@@ -2096,6 +2096,87 @@ async fn a_failing_enumeration_is_counted_and_keeps_the_current_set() {
     );
 }
 
+fn empty_seed_config() -> SnapshotManagerConfig {
+    SnapshotManagerConfig {
+        principals: TrackedPrincipals::All { seed: Vec::new() },
+        ..discovering_config(20)
+    }
+}
+
+/// GH-121: until an enumeration answers, an empty tracked set means nothing is
+/// known, so a failing first one leaves the instance out of rotation. The next
+/// successful one restores it, including when the catalogue is truly empty.
+#[tokio::test(start_paused = true)]
+async fn a_discovering_instance_that_tracks_nobody_is_unready_until_an_enumeration_answers() {
+    let available = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let source = {
+        let (available, attempts) = (Arc::clone(&available), Arc::clone(&attempts));
+        pull_only(Arc::new(
+            rejecting("a recovering-catalogue fixture answers enumeration").on_principals(
+                move |_| {
+                    let (available, attempts) = (Arc::clone(&available), Arc::clone(&attempts));
+                    async move {
+                        attempts.fetch_add(1, Ordering::AcqRel);
+                        if available.load(Ordering::Acquire) {
+                            Ok(Some(Vec::new()))
+                        } else {
+                            Err(StoreError("injected catalogue outage".into()))
+                        }
+                    }
+                },
+            ),
+        ))
+    };
+    let fixture = spawn_with(source, empty_seed_config());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    assert!(attempts.load(Ordering::Acquire) > 1, "it keeps trying");
+    assert!(
+        !*fixture.manager.ready().borrow(),
+        "no enumeration has answered, so nobody can be served"
+    );
+
+    available.store(true, Ordering::Release);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        *fixture.manager.ready().borrow(),
+        "an empty catalogue that was actually read is healthy"
+    );
+    fixture.manager.shutdown().await;
+}
+
+/// An abandoned enumeration is not an answer either.
+#[tokio::test(start_paused = true)]
+async fn a_hung_first_enumeration_leaves_an_empty_instance_unready() {
+    let fixture = spawn_with(
+        hanging_catalogue_source(snapshot(1, PermissionBits::bit(0))),
+        SnapshotManagerConfig {
+            enumeration_timeout: std::time::Duration::from_millis(10),
+            ..empty_seed_config()
+        },
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    assert!(fixture.manager.counters().snapshot().discovery_failures > 0);
+    assert!(!*fixture.manager.ready().borrow());
+    fixture.manager.shutdown().await;
+}
+
+/// "Cannot enumerate" is an answer: the configured set is permanent, and an
+/// empty one is what the operator asked for.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_cannot_enumerate_leaves_an_empty_instance_ready() {
+    let fixture = spawn_with(
+        Arc::new(NoCatalogue(snapshot(1, PermissionBits::bit(0)))),
+        empty_seed_config(),
+    );
+    settle().await;
+
+    assert!(*fixture.manager.ready().borrow());
+    fixture.manager.shutdown().await;
+}
+
 /// A push is discovery in its own right: the principal it names is tracked and
 /// installed without waiting for the next enumeration. The refresh interval
 /// here is longer than the test, so only the push can explain the result.

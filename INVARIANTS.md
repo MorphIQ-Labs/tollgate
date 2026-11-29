@@ -950,7 +950,15 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     ready requires only that **some** tracked principal is resolved, falling
     when none is; per-principal admissibility needs no help from readiness,
     because the map already denies fail-closed for anything unresolved. An
-    instance tracking nobody is healthy, not broken.
+    instance tracking nobody is healthy, not broken, once its source has
+    answered an enumeration with an empty catalogue or with "cannot
+    enumerate". Until it has, an empty set is unready: a failed or abandoned
+    first enumeration says nothing about who there is to serve, and the next
+    successful one restores readiness.
+    Tests:
+    `a_discovering_instance_that_tracks_nobody_is_unready_until_an_enumeration_answers`,
+    `a_hung_first_enumeration_leaves_an_empty_instance_unready`, and
+    `a_source_that_cannot_enumerate_leaves_an_empty_instance_ready`.
 
     `InstanceRuntime` applies the same split to funding: `All` requires some
     fresh active account with usable lease units or elastic headroom; `Fixed`
