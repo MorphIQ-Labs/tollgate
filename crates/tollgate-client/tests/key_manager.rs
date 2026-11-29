@@ -901,3 +901,36 @@ async fn repairing_source_expiry_requires_resetting_preupgrade_cached_proofs() {
     );
     manager.shutdown().await;
 }
+
+/// `changed` waits for news. One that answered without any would turn every
+/// monitoring loop into a spin (GH-114).
+#[tokio::test(start_paused = true)]
+async fn a_monitor_waits_when_nothing_has_changed() {
+    let (_source, keys) = Source::new(Vec::new());
+    let manager = KeyManager::spawn(
+        keys,
+        SECRET,
+        Arc::new(ManualClock::new(t(100))),
+        KeyManagerConfig {
+            refresh_interval: Duration::from_secs(60),
+            max_age: Duration::from_secs(600),
+            ..paged_config(4)
+        },
+    )
+    .unwrap();
+    let mut monitor = manager.monitor();
+    wait_for(&mut monitor, t(100), |report| report.stats.refreshes > 0).await;
+
+    // Whatever the first pass published is read once; then there is nothing.
+    let mut waited = false;
+    for _ in 0..16 {
+        if tokio::time::timeout(Duration::ZERO, monitor.changed())
+            .await
+            .is_err()
+        {
+            waited = true;
+            break;
+        }
+    }
+    assert!(waited, "`changed` kept answering with nothing published");
+}

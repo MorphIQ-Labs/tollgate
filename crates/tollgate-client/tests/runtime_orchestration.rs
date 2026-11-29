@@ -1,7 +1,7 @@
 use jiff::{SignedDuration, Timestamp};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use tollgate_admission::NoGate;
@@ -1726,4 +1726,53 @@ async fn a_runtime_report_carries_the_effective_shard_layout() {
     assert_eq!(crowded.affinities_assigned, spread.affinities_assigned + 16);
     assert_eq!(crowded.crowded_shards(), shards);
     drop(runtime.shutdown().await.unwrap());
+}
+
+/// A business clock that counts how often it is read.
+struct CountingClock(AtomicUsize);
+
+impl tollgate_store::Clock for CountingClock {
+    fn now(&self) -> Timestamp {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        t(100)
+    }
+}
+
+/// Between events the supervisor sleeps: until the next snapshot expiry or
+/// timer, or an hour when it has neither. A wake placed in the past instead
+/// spins it, which only real time shows, and which the clock it reads on each
+/// pass counts (GH-114).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_supervisor_sleeps_until_it_has_something_to_do() {
+    for accounts in [0, 1] {
+        let store = store();
+        if accounts == 1 {
+            account(&store, 1, 10_000);
+            publish(&store, 1, 1, 1, EnforcementMode::Strict);
+        }
+        let clock = Arc::new(CountingClock(AtomicUsize::new(0)));
+        let mut quiet = config();
+        quiet.snapshots.refresh_interval = Duration::from_secs(60);
+        quiet.leases.poll_interval = Duration::from_secs(60);
+        quiet.usage.flush_interval = Duration::from_secs(60);
+        let (runtime, _handle) = InstanceRuntime::spawn(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            clock.clone(),
+            quiet,
+        )
+        .unwrap();
+        // Startup settles, then nothing happens.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let settled = clock.0.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let reads = clock.0.load(Ordering::Relaxed) - settled;
+
+        assert!(
+            reads < 100,
+            "an idle instance with {accounts} accounts read its clock {reads} times"
+        );
+        drop(runtime);
+    }
 }

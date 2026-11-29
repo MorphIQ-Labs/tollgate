@@ -3094,6 +3094,25 @@ mod tests {
         );
     }
 
+    /// `try_acquire` retries until it reads a settled phase. With nothing
+    /// changing the phase it settles at once, so a bound on another thread
+    /// turns a retry that never ends into an assertion (GH-114).
+    #[test]
+    fn an_unlimited_caller_is_admitted_without_retrying_forever() {
+        let (decided, decision) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sharding = LocalSharding::new(std::num::NonZeroUsize::new(8).unwrap());
+            let gauge = ConcurrencyGauge::new(sharding, false);
+            let permit = gauge.try_acquire(None, Locality::current(), &mut 0);
+            decided.send(permit.is_some())
+        });
+
+        assert_eq!(
+            decision.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true)
+        );
+    }
+
     #[test]
     fn activation_drains_shard_permits_before_using_the_central_counter() {
         let sharding = LocalSharding::new(std::num::NonZeroUsize::new(8).unwrap());
