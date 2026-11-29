@@ -487,6 +487,80 @@ async fn shutdown_with_an_unresolved_permit_still_obeys_the_total_deadline() {
     assert_eq!(store.balance(AccountId(1)), CostUnits(1_000));
 }
 
+/// A backend call that blocks its thread, so no cancellation can end it. It
+/// returns once the test drops the sender.
+struct Stall {
+    entered: AtomicBool,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Stall {
+    fn new() -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (release, resume) = std::sync::mpsc::channel();
+        let stall = Self {
+            entered: AtomicBool::new(false),
+            resume: std::sync::Mutex::new(resume),
+        };
+        (Arc::new(stall), release)
+    }
+
+    fn block(&self) {
+        self.entered.store(true, Ordering::Release);
+        let resume = self.resume.lock().expect("stall poisoned");
+        // Bounded so a failure cannot hang the suite.
+        let waited = resume.recv_timeout(Duration::from_secs(10));
+        assert!(waited.is_err(), "nothing is ever sent");
+    }
+}
+
+/// The total shutdown deadline holds against a backend that blocks its thread:
+/// shutdown answers at the deadline and names the account whose release never
+/// finished, rather than waiting for it or reporting it returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_reports_an_account_whose_release_blocks_past_the_deadline() {
+    let store = store();
+    account(&store, 1, 1_000);
+    publish(&store, 11, 1, 1, EnforcementMode::Strict);
+    let (stall, release) = Stall::new();
+    let allocator = {
+        let stall = Arc::clone(&stall);
+        Arc::new(DelegatingStore::wrapping(Arc::clone(&store)).on_release(
+            move |inner, lease, fence, unspent, now| {
+                let stall = Arc::clone(&stall);
+                async move {
+                    stall.block();
+                    inner.release(lease, fence, unspent, now).await
+                }
+            },
+        ))
+    };
+    let (runtime, handle) = InstanceRuntime::spawn(
+        store.clone(),
+        allocator,
+        store.clone(),
+        Arc::new(ManualClock::new(t(100))),
+        config(),
+    )
+    .unwrap();
+    wait(|| handle.readiness(t(100)).is_ready()).await;
+
+    let report = tokio::time::timeout(Duration::from_secs(5), runtime.shutdown())
+        .await
+        .expect("shutdown answers while the release is still blocked")
+        .unwrap();
+
+    assert!(stall.entered.load(Ordering::Acquire));
+    assert!(report.deadline_expired);
+    assert_eq!(report.unfinished_accounts, vec![AccountId(1)]);
+    assert!(report.accounts.is_empty());
+    assert_eq!(
+        store.balance(AccountId(1)),
+        CostUnits(500),
+        "the grant was not returned"
+    );
+    drop(release);
+}
+
 /// A fixed set larger than the generation history could not keep every
 /// principal's revocation floor, so it is refused before anything starts.
 #[test]

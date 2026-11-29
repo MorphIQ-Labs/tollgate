@@ -2581,6 +2581,79 @@ mod tests {
         assert_eq!(counters.snapshot().publication_failures, 0);
     }
 
+    /// Reclaiming history removes a principal from the map before any source is
+    /// asked about it, so a registry that funds accounts from membership learns
+    /// at the same moment that the account has no member left.
+    #[test]
+    fn a_reclaimed_principal_leaves_the_observed_membership() {
+        use std::num::NonZeroUsize;
+        use tollgate_admission::ArcSwapSnapshotMap;
+        use tollgate_core::{
+            AccountId, AccountSnapshot, AccountStatus, CostTable, CostUnits, LocalSharding,
+            PermissionBits, PublishableSnapshot, ResolvedLimits,
+        };
+        let map = Arc::new(ArcSwapSnapshotMap::with_capacities(
+            LocalSharding::SINGLE,
+            1,
+            NonZeroUsize::new(1).unwrap(),
+        ));
+        let (slots, mut changed) = SlotRegistry::observed(LocalSharding::SINGLE);
+        let mut resolutions =
+            Resolutions::publishing([Principal(1), Principal(2)], map.clone(), slots.clone());
+        let counters = SnapshotCounters::new();
+        let read = resolutions
+            .prepare_refreshes(&[Principal(1)], &counters)
+            .unwrap()
+            .reads
+            .pop()
+            .unwrap();
+        let snapshot = PublishableSnapshot::try_new(Arc::new(
+            AccountSnapshot::builder(
+                AccountId(1),
+                Generation(1),
+                AccountStatus::Active,
+                t(3_600),
+                PermissionBits::bit(0),
+                ResolvedLimits::new(16),
+                Arc::new(CostTable::builder(CostUnits(1), CostUnits(1)).build()),
+            )
+            .build(),
+        ))
+        .unwrap();
+        resolutions.insert(
+            Principal(1),
+            Resolution::Present {
+                deadline: t(3_600),
+                generation: Generation(1),
+            },
+        );
+        assert!(resolutions.publish(
+            Publications::Refreshed(vec![read.read(|| PublishableSnapshotUpdate::Present {
+                principal: Principal(1),
+                snapshot,
+                lease: slots.slot(AccountId(1)),
+            })]),
+            t(0),
+            &counters
+        ));
+        assert_eq!(slots.bindings().len(), 1);
+        changed.borrow_and_update();
+        slots.drain_changes(t(0));
+
+        resolutions
+            .prepare_refreshes(&[Principal(2)], &counters)
+            .unwrap();
+
+        assert!(map.get(&Principal(1)).is_none());
+        assert!(slots.bindings().is_empty());
+        assert!(changed.has_changed().unwrap(), "the supervisor is woken");
+        let retired = slots.drain_changes(t(0));
+        assert_eq!(retired.len(), 1);
+        assert!(!retired[0].eligible(t(0)));
+        assert_eq!(resolutions.unresolved(t(0)), 2);
+        assert_eq!(counters.snapshot().history_evictions, 1);
+    }
+
     #[test]
     fn a_superseded_publication_cannot_claim_a_resolved_deadline() {
         use std::num::NonZeroUsize;

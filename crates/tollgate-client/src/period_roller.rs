@@ -742,4 +742,89 @@ mod tests {
         .expect("deadline expiry must abort the owned task");
         assert_eq!(monitor.report(), stopped.report);
     }
+
+    /// Run one pass directly against a store holding one due account, and report
+    /// how it ended, what it recorded, and whether the account was crossed.
+    async fn one_pass(
+        mut state: State,
+        pass_timeout: Duration,
+        stop_requested: bool,
+    ) -> (PassEnd, PeriodRollerReport, bool) {
+        use tollgate_core::{AccountId, AccountStatus, BudgetSchedule, CapacityClass, CostUnits};
+        use tollgate_store::{AccountConfig, GrantPolicy, MemoryStore};
+        let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+        let account = AccountId(1);
+        AdminStore::create_account(
+            &*store,
+            AccountConfig {
+                account_id: account,
+                initial_balance: CostUnits(7),
+                status: AccountStatus::Active,
+                capacity_class: CapacityClass::Assured,
+            },
+        )
+        .await
+        .unwrap();
+        AdminStore::set_budget_schedule(
+            &*store,
+            account,
+            Some(BudgetSchedule::monthly(CostUnits(100))),
+        )
+        .await
+        .unwrap();
+        state.report.health = PeriodRollerHealth::Healthy;
+        let (publisher, _receiver) = watch::channel(state);
+        let mut progress = Progress { state, publisher };
+        let (_signal, mut stopping) = watch::channel(stop_requested);
+        let config = PeriodRollerConfig {
+            pass_timeout,
+            ..PeriodRollerConfig::default()
+        };
+        let cutoff: Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
+        let end = pass(&*store, cutoff, &config, &mut stopping, &mut progress).await;
+        // The 100-unit allowance joins the 7-unit top-up when the pass crosses.
+        let crossed = store.balance(account) == CostUnits(107);
+        (end, progress.state.report, crossed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_cannot_be_counted_or_started_asks_the_store_for_nothing() {
+        let minute = Duration::from_secs(60);
+
+        let mut exhausted = state();
+        exhausted.report.stats.passes_started = u64::MAX;
+        let (end, report, crossed) = one_pass(exhausted, minute, false).await;
+        assert!(matches!(end, PassEnd::Failed));
+        assert!(report.counter_overflow);
+        assert_eq!(report.health, PeriodRollerHealth::Degraded);
+        assert!(!crossed);
+
+        let (end, report, crossed) = one_pass(state(), minute, true).await;
+        assert!(matches!(end, PassEnd::Stop));
+        assert_eq!(report.stats.passes_started, 1);
+        assert_eq!(report.stats.uncertain_calls, 0);
+        assert!(!crossed);
+
+        // The budget is already spent when the first call would be made.
+        let (end, report, crossed) = one_pass(state(), Duration::ZERO, false).await;
+        assert!(matches!(end, PassEnd::Failed));
+        assert_eq!(report.stats.pass_timeouts, 1);
+        assert_eq!(report.stats.call_timeouts, 0);
+        assert_eq!(report.stats.uncertain_calls, 0);
+        assert!(!crossed);
+    }
+
+    /// A confirmed crossing that no longer fits the totals stays committed, and
+    /// the pass is reported incomplete rather than successful.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_overflows_the_totals_fails_the_pass() {
+        let mut full = state();
+        full.report.stats.accounts_rolled = u64::MAX;
+        let (end, report, crossed) = one_pass(full, Duration::from_secs(60), false).await;
+        assert!(matches!(end, PassEnd::Failed));
+        assert!(report.counter_overflow);
+        assert_eq!(report.stats.accounts_rolled, u64::MAX);
+        assert_eq!(report.stats.deposited_units, 0, "no partial total");
+        assert!(crossed);
+    }
 }
