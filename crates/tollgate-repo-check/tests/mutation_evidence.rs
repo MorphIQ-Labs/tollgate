@@ -157,6 +157,11 @@ fn a_position_is_dropped_and_nothing_else() {
         "src/a.rs: replace a::b with c: d"
     );
     assert_eq!(without_position("no position"), "no position");
+    // Only numbers are positions.
+    assert_eq!(
+        without_position("dir:a.rs: delete ! in f"),
+        "dir:a.rs: delete ! in f"
+    );
 }
 
 #[test]
