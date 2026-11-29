@@ -7,6 +7,7 @@ pub mod excerpts;
 pub mod guarantees;
 pub mod http_routes;
 pub mod lean_mutants;
+pub mod mutation_evidence;
 pub mod parity;
 pub mod required_checks;
 pub mod seam;
@@ -326,7 +327,9 @@ fn references(document: &str) -> Result<Vec<(usize, String)>, String> {
     while let Some(start) = remaining.find('`') {
         line += remaining[..start].bytes().filter(|b| *b == b'\n').count();
         remaining = &remaining[start..];
-        let width = remaining.bytes().take_while(|b| *b == b'`').count();
+        // The run of backticks just found: never empty, so the scan always
+        // advances.
+        let width = remaining.len() - remaining.trim_start_matches('`').len();
         let delimiter = "`".repeat(width);
         remaining = &remaining[width..];
         let end = remaining

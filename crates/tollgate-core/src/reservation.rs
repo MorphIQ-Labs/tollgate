@@ -665,6 +665,7 @@ mod tests {
     use crate::ids::{AccountId, FencingToken, LeaseId};
     use crate::lease::LeaseGrant;
     use crate::usage::UsageSource;
+    use std::sync::atomic::AtomicUsize;
 
     fn t(secs: i64) -> Timestamp {
         Timestamp::from_second(secs).unwrap()
@@ -1344,6 +1345,65 @@ mod tests {
         // Every loser released its lease for zero; every winner returned it.
         for (l, _) in &reservations {
             assert_eq!(l.remaining(), CostUnits(100));
+        }
+    }
+
+    /// A commit inside the lease's window and a commit-time fallback race for
+    /// the one pending phase. Exactly one wins, the loser learns the charge was
+    /// committed, and the units are funded once, by the winner's source
+    /// (INVARIANTS.md GL-3).
+    #[test]
+    fn a_leased_commit_and_a_fallback_commit_have_exactly_one_winner() {
+        for round in 0..20_000_u32 {
+            let l = lease(100);
+            let o = overage();
+            let r = Reservation::reserve(&l, CostUnits(10), t(999)).unwrap();
+            let arrived = AtomicUsize::new(0);
+            // Both sides leave together, then one is held back by a varying
+            // amount so the claims interleave at every offset.
+            let start = |delay: u32| {
+                arrived.fetch_add(1, Ordering::AcqRel);
+                while arrived.load(Ordering::Acquire) < 2 {
+                    std::thread::yield_now();
+                }
+                for _ in 0..delay {
+                    std::hint::spin_loop();
+                }
+            };
+            let (leased, fallback) = std::thread::scope(|scope| {
+                let leased = scope.spawn(|| {
+                    start(round % 64);
+                    r.commit_at_execution_start(t(999), CommitFunding::LeaseOnly)
+                });
+                start(0);
+                let fallback = r.commit_at_execution_start(
+                    t(1_000),
+                    CommitFunding::OverageFallback {
+                        overage: &o,
+                        cap: CostUnits(100),
+                    },
+                );
+                (leased.join().unwrap(), fallback)
+            });
+            let source = r
+                .usage_event(RequestId(1), t(1_000), PolicyRevision::UNSTATED, None)
+                .expect("one commit won")
+                .source;
+            match (leased, fallback) {
+                (Ok(units), Err(CommitError::AlreadyCommitted)) => {
+                    assert_eq!(units, CostUnits(10));
+                    assert!(matches!(source, UsageSource::Leased { .. }));
+                    assert_eq!(l.remaining(), CostUnits(90));
+                    assert_eq!(o.spent(), CostUnits::ZERO);
+                }
+                (Err(CommitError::AlreadyCommitted), Ok(units)) => {
+                    assert_eq!(units, CostUnits(10));
+                    assert_eq!(source, UsageSource::Overage);
+                    assert_eq!(l.remaining(), CostUnits(100));
+                    assert_eq!(o.spent(), CostUnits(10));
+                }
+                other => panic!("impossible commit race outcome: {other:?}"),
+            }
         }
     }
 

@@ -2868,6 +2868,88 @@ mod tests {
         }
     }
 
+    /// `Elastic` admits past the three refusals that say this instance cannot
+    /// fund the quote, and hands every other one back untouched with no credit
+    /// claimed (INVARIANTS.md GL-5). The lease step produces only the three
+    /// today, so the overage step is asked directly: a refusal added to the
+    /// lease step later must not become admissible by default.
+    #[test]
+    fn the_overage_step_admits_only_funding_refusals() {
+        let engine = elastic_engine(1_000, None);
+        let Some(MapEntry::Present(state)) = engine.map().get(&Principal(1)) else {
+            panic!("the fixture installs the principal");
+        };
+        for denied in [
+            DenyReason::UnknownPrincipal,
+            DenyReason::MissingPermission,
+            DenyReason::RateLimited,
+            DenyReason::CostOverflow,
+            DenyReason::AccountingBackpressure,
+            DenyReason::FundingExpiredAtStart,
+            DenyReason::BalanceExhausted,
+        ] {
+            assert_eq!(
+                reserve_from_overage(&state, CostUnits(10), denied).unwrap_err(),
+                denied
+            );
+            assert_eq!(state.lease.overage().spent(), CostUnits::ZERO, "{denied:?}");
+        }
+        let mut held = Vec::new();
+        for denied in [
+            DenyReason::LeaseUnavailable,
+            DenyReason::LeaseExpired,
+            DenyReason::LeaseExhausted {
+                remaining: CostUnits::ZERO,
+            },
+        ] {
+            let reservation = reserve_from_overage(&state, CostUnits(10), denied).unwrap();
+            assert!(reservation.admitted_as_overage(), "{denied:?}");
+            held.push(reservation);
+        }
+        assert_eq!(state.lease.overage().spent(), CostUnits(30));
+    }
+
+    /// A class priced at zero, in a table with no floor, costs no units and so
+    /// draws nothing from the cost-weighted bucket: it admits while that bucket
+    /// is empty, and charges nothing.
+    #[test]
+    fn a_zero_cost_request_draws_no_weighted_token() {
+        let mut free = (*snapshot(AccountStatus::Active)).clone();
+        free.limits = ResolvedLimits::new(1).with_weighted_rate(1, 1);
+        free.cost_table = Arc::new(
+            CostTable::builder(CostUnits::ZERO, CostUnits::ZERO)
+                .weight(&Op::Price, CostUnits(1))
+                .weight(&Op::Unpriced, CostUnits::ZERO)
+                .build(),
+        );
+        let engine = AdmissionEngine::new(ArcSwapSnapshotMap::new());
+        let slot = LeaseSlot::for_account(AccountId(1));
+        let funding = lease(10);
+        drop(slot.replace(Arc::clone(&funding)));
+        engine
+            .map()
+            .install_publishable(
+                Principal(1),
+                PublishableSnapshot::try_new(Arc::new(free)).unwrap(),
+                slot,
+            )
+            .unwrap();
+        let admit = |op: Op| {
+            engine
+                .begin(Principal(1), PermissionBits::bit(0), t(0))
+                .unwrap()
+                .admit(&[(op, 1)], DiscardedUsage::new().slot(), t(0))
+        };
+
+        drop(admit(Op::Price).expect("the one-unit burst holds one unit"));
+        assert_eq!(admit(Op::Price).unwrap_err(), DenyReason::RateLimited);
+        for _ in 0..3 {
+            let pending = admit(Op::Unpriced).expect("a free request draws no token");
+            assert_eq!(pending.quote().total, CostUnits::ZERO);
+            assert_eq!(funding.remaining(), CostUnits(10));
+        }
+    }
+
     #[test]
     fn full_pipeline_admits_and_commits() {
         let engine = engine_with(AccountStatus::Active, Some(10_000));
@@ -4404,6 +4486,73 @@ mod tests {
                 burst_units: CostUnits(u64::from(u32::MAX)),
             }
         );
+    }
+
+    /// A split is safe only against the burst it divides. A sibling's policy
+    /// that lowers the account burst must re-bound the split by the
+    /// heaviest quote any accepted principal presented, or a principal still
+    /// admitting under its own snapshot is refused for good although the new
+    /// burst holds its request (INVARIANTS.md GL-5).
+    #[test]
+    fn lowering_the_account_burst_never_wedges_a_heavier_principal() {
+        let sharding = LocalSharding::new(std::num::NonZeroUsize::new(8).unwrap());
+        // The second case installs the narrow policy first, so the heavy
+        // snapshot contributes only its quote evidence; it is older in one
+        // case and of the same generation in the other.
+        for (heavy_published_first, light_generation) in [(true, 2), (false, 2), (false, 1)] {
+            let engine = AdmissionEngine::new(ArcSwapSnapshotMap::with_sharding(sharding));
+            let slot = LeaseSlot::with_sharding(AccountId(1), sharding);
+            drop(slot.replace(lease(1_000_000)));
+            let priced = |generation: u64, burst: u64, quote: u64| {
+                let mut snapshot = (*snapshot(AccountStatus::Active)).clone();
+                snapshot.generation = Generation(generation);
+                snapshot.limits = ResolvedLimits::new(1).with_weighted_rate(800, burst);
+                snapshot.cost_table = Arc::new(
+                    CostTable::builder(CostUnits(quote), CostUnits(quote))
+                        .weight(&Op::Price, CostUnits::ZERO)
+                        .build(),
+                );
+                PublishableSnapshot::try_new(Arc::new(snapshot)).unwrap()
+            };
+            // The heavy principal's snapshot states the wide burst; the light
+            // one's is newer and lowers the account's burst.
+            let mut installs = [
+                (Principal(1), priced(1, 800, 100)),
+                (Principal(2), priced(light_generation, 400, 50)),
+            ];
+            if !heavy_published_first {
+                // The narrow policy is installed first, and the older heavy
+                // snapshot contributes only its quote evidence.
+                installs.reverse();
+            }
+            for (principal, snapshot) in installs {
+                engine
+                    .map()
+                    .install_publishable(principal, snapshot, Arc::clone(&slot))
+                    .unwrap();
+            }
+
+            for admitted in 0..4 {
+                drop(
+                    engine
+                        .admit_one(request_for(Principal(1), 1), t(0))
+                        .unwrap_or_else(|denied| {
+                            panic!(
+                                "a 400-unit burst holds four 100-unit requests; \
+                                 heavy first: {heavy_published_first}, light generation: {light_generation}, \
+                                 after {admitted}: {denied:?}"
+                            )
+                        }),
+                );
+            }
+            assert_eq!(
+                engine
+                    .admit_one(request_for(Principal(1), 1), t(0))
+                    .unwrap_err(),
+                DenyReason::RateLimited,
+                "the lowered burst binds, and it is throttling rather than a permanent refusal"
+            );
+        }
     }
 
     /// The account's rate bucket is shared by every principal, but the split

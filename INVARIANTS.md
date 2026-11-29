@@ -429,9 +429,11 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    tightest ceiling accepted publications from principals sharing the account
    have presented. An accepted principal snapshot can tighten it even when its
    account-policy generation is older; a rejected replay cannot affect it. The
-   ceiling never widens, so a key with a heavier cost table is never wedged by
-   a split its sibling sized. Raw snapshot installs retain one defensive bucket
-   because they do not carry that proof. A shard that cannot hold a request is
+   ceiling never widens, and every burst installed later is divided against the
+   heaviest quote presented so far, so a key with a heavier cost table is never
+   wedged by a split its sibling sized, including one a sibling's lower burst
+   would otherwise cut too finely. Raw snapshot installs retain one defensive
+   bucket because they do not carry that proof. A shard that cannot hold a request is
    not the account's answer: siblings are tried. If none admits now but at least
    one can hold the weight, the weighted refusal is `RateLimited`;
    `UnpriceableUnderLimits` applies only when no bucket can hold it.
@@ -448,8 +450,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    `publishable_install_carries_maximum_quote_into_rate_sharding`,
    `a_heavier_principal_resplits_the_account_bucket_it_shares`,
    `an_unproven_principal_collapses_the_account_split`,
-   `a_stale_snapshot_still_narrows_the_split_it_cannot_widen`, and
-   `a_shared_split_bucket_never_wedges_a_principal_the_burst_can_hold`.
+   `a_stale_snapshot_still_narrows_the_split_it_cannot_widen`,
+   `a_shared_split_bucket_never_wedges_a_principal_the_burst_can_hold`, and
+   `lowering_the_account_burst_never_wedges_a_heavier_principal`.
    Tightening that safe split publishes one replacement through the account's
    single `AccountPolicyState` indirection. Every subsequent request, from
    every principal, loads that one current authority; no installed principal
@@ -950,7 +953,15 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     ready requires only that **some** tracked principal is resolved, falling
     when none is; per-principal admissibility needs no help from readiness,
     because the map already denies fail-closed for anything unresolved. An
-    instance tracking nobody is healthy, not broken.
+    instance tracking nobody is healthy, not broken, once its source has
+    answered an enumeration with an empty catalogue or with "cannot
+    enumerate". Until it has, an empty set is unready: a failed or abandoned
+    first enumeration says nothing about who there is to serve, and the next
+    successful one restores readiness.
+    Tests:
+    `a_discovering_instance_that_tracks_nobody_is_unready_until_an_enumeration_answers`,
+    `a_hung_first_enumeration_leaves_an_empty_instance_unready`, and
+    `a_source_that_cannot_enumerate_leaves_an_empty_instance_ready`.
 
     `InstanceRuntime` applies the same split to funding: `All` requires some
     fresh active account with usable lease units or elastic headroom; `Fixed`
@@ -1056,7 +1067,10 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     error, never clamped to zero — clamping would let the conservation
     equation pass over the corruption it exists to detect. The Postgres
     schema additionally CHECK-constrains unit columns non-negative, including
-    billing-event units, and every persisted fence strictly positive.
+    billing-event units, and every persisted fence strictly positive. Usage
+    naming a lease whose recorded consumption cannot fit its grant fails the
+    batch as a retryable store error in both backends: rejecting the event is
+    terminal and would discard its charge.
     *Tests:* `tollgate-core` proptests; all seven of
     `negative_account_column_fails_conservation_read`,
     `negative_account_column_fails_balance_and_usage_reads`,
@@ -1069,7 +1083,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     no counterpart to any of them);
     `usage_guard_upgrade_preserves_legacy_rows_and_refuses_an_old_catalogue` and
     `invalid_history_blocks_validation_but_leaves_write_guards_and_can_be_repaired`
-    (Postgres migration suite).
+    (Postgres migration suite);
+    `corrupt_lease_consumption_fails_ingest_without_rejecting` (both backend
+    suites).
 
 12. **No commit outside the usability window.** A lease is locally usable
     until `expires_at - safety margin`; both debits and commits stop there,

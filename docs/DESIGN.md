@@ -260,8 +260,11 @@ components use it:
   maximum quote into the map; the effective shard count is capped so every
   bucket can admit that largest legitimate request. The account-wide cap is
   the tightest ceiling supplied by accepted principals. An older account-policy
-  generation can still tighten it, and it never widens. A rejected principal
-  replay cannot affect that ceiling. A local denial tries each sibling and calls a
+  generation can still tighten it, and it never widens. A ceiling divides one
+  burst, so the limiter also keeps the heaviest quote presented and divides
+  every later installed burst against it: a sibling's lower burst narrows the
+  split instead of leaving each shard smaller than a quote the burst holds. A
+  rejected principal replay cannot affect that ceiling. A local denial tries each sibling and calls a
   request unpriceable only when no bucket can hold its weight. If a bucket can
   hold it but none admits now, the weighted refusal is `RateLimited`. Both rate
   refusal variants classify as `Retry::Transient` and expose no retry instant
@@ -341,6 +344,12 @@ or one snapshot, restated unchanged over N of them.
   and never widened; the alternative, per-principal evidence, would need its
   own eviction story for churned credentials, and holding the floor costs only
   a coarser split.
+  The same shape recurred in time rather than across principals (GH-115): the
+  floor was kept as a shard count, which is safe only against the burst it was
+  computed from. A newer policy lowering the burst kept the count and refused
+  the heavy principal for good. The witnesses varied the cost table at one
+  burst and never the burst, so the limiter now keeps the quote the count was
+  derived from and re-derives against whichever burst it installs.
 - **A publication documented as atomic was N swaps.** `LeaseSlot::take` said it
   "atomically" removed every view; `install`, `replace`, and `clear` were
   equally multi-step. Two mutators — an embedder clearing on revocation while
@@ -4281,6 +4290,26 @@ or test failure caused by the edit is indistinguishable from the mutant being
 detected. The first `tollgate-core` baseline undercounted its survivors exactly
 this way, and the same wrong-reason hazard is why the wrapper permits only one
 worker when PostgreSQL is enabled.
+
+### A timeout is not a catch (GH-114, 2026-11-29)
+
+cargo-mutants reports any failed test run as a catch, and nextest's 10-second
+cap makes a slow test a failure. Fail-fast then cancels the run: in one case 24
+of 1,664 tests started, so the tests asserting the mutated behaviour never ran.
+38 of 3,441 catches in one full sweep rested only on such timeouts.
+
+`check_mutation_evidence` reads the logs and accepts a catch only when a test
+finished and failed. The rest are rerun with `--no-fail-fast`. Running every
+mutant that way was rejected: each catch would then cost a whole suite, and the
+shards already run close to their limit. Raising the cap was rejected too,
+because it moves the load at which a pass becomes false without removing it.
+
+The audit reran the 48 mutants those catches still correspond to, with every
+test allowed to finish. A test failed for 21; 27 had only hangs behind them.
+Where a test was waiting without a bound of its own it now has one, and loops
+that a one-operator change left spinning now advance by construction. One
+mutant, a supervisor that never removes a due timer, starves its own runtime
+and is the only entry in the allowlist.
 
 ## Zero-allocation embedding gates (GL-90, 2026-08-28)
 

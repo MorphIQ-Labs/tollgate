@@ -692,14 +692,13 @@ fn parse_args<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<Command, String> 
     let mut history_path = None;
     let mut run_history_path = None;
     let mut positional = Vec::new();
-    let mut index = 0;
-    while index < option_end {
+    let mut options = args[..option_end].iter();
+    while let Some(arg) = options.next() {
         // Each path option is `--name <path>`; the slot it fills is what
         // differs, so the arity and the "once only" rule live in one place.
-        let slot = match args[index].as_str() {
+        let slot = match arg.as_str() {
             "--ratios-only" if mode == GateMode::Full => {
                 mode = GateMode::RatiosOnly;
-                index += 1;
                 continue;
             }
             "--ratios-only" => {
@@ -712,21 +711,18 @@ fn parse_args<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<Command, String> 
             "--run-history" => &mut run_history_path,
             value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
             _ => {
-                positional.push(args[index].clone());
-                index += 1;
+                positional.push(arg.clone());
                 continue;
             }
         };
-        let name = args[index].clone();
         if slot.is_some() {
-            return Err(format!("{name} may be specified only once"));
+            return Err(format!("{arg} may be specified only once"));
         }
-        index += 1;
-        if index >= option_end || args[index].starts_with('-') {
-            return Err(format!("{name} requires a path"));
-        }
-        *slot = Some(PathBuf::from(&args[index]));
-        index += 1;
+        let path = options
+            .next()
+            .filter(|value| !value.starts_with('-'))
+            .ok_or_else(|| format!("{arg} requires a path"))?;
+        *slot = Some(PathBuf::from(path));
     }
     if let Some(separator) = separator {
         positional.extend_from_slice(&args[separator + 1..]);

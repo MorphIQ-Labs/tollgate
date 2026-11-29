@@ -315,6 +315,61 @@ mod tests {
         ServerSecurity::new(SecurityPolicy::new(), Some(tls)).unwrap()
     }
 
+    /// A failing `accept` is reported and retried behind a pause, and never
+    /// surfaces as a connection. A socket that is not listening fails every
+    /// call, which is the shape of a persistent fault such as descriptor
+    /// exhaustion.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failing_accept_backs_off_and_yields_no_connection() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct Failures(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Failures {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let failures = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Failures(Arc::clone(&failures))),
+        );
+
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connected = std::net::TcpStream::connect(peer.local_addr().unwrap()).unwrap();
+        // Pending data makes the descriptor readable, so `accept` is attempted.
+        peer.accept().unwrap().0.write_all(b"x").unwrap();
+        connected.set_nonblocking(true).unwrap();
+        let socket = std::net::TcpListener::from(std::os::fd::OwnedFd::from(connected));
+        let mut listener = SecureListener::new(
+            TcpListener::from_std(socket).unwrap(),
+            ServerSecurity::new(SecurityPolicy::new(), None).unwrap(),
+        )
+        .unwrap();
+
+        let began = tokio::time::Instant::now();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                .await
+                .is_err(),
+            "a failed accept is never handed to the server"
+        );
+        let seen = failures.load(Ordering::SeqCst) as u128;
+        let at_most = began.elapsed().as_millis() / 100 + 1;
+        assert!(
+            (2..=at_most).contains(&seen),
+            "retried, at most once per 100 ms: {seen} of {at_most}"
+        );
+    }
+
     #[tokio::test]
     async fn pending_tls_handshakes_are_bounded_expire_and_drop_with_the_listener() {
         use tokio::io::AsyncReadExt;

@@ -1,6 +1,7 @@
 # Mutation testing deliberately creates non-terminating scheduler behavior.
-# Isolate tests and convert hangs into killed mutants instead of unresolved
-# cargo-mutants command timeouts.
+# Isolate tests and stop hung ones, so that one is named in the log instead of
+# running into cargo-mutants' own command timeout. Stopping a test is not
+# evidence: scripts/check_mutations.sh reruns a catch that rests only on that.
 [profile.mutants]
 test-threads = 4
 slow-timeout = { period = "10s", terminate-after = 1, grace-period = "1s" }

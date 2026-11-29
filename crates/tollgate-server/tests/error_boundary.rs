@@ -7,7 +7,7 @@ use axum::response::IntoResponse;
 use http_body_util::BodyExt;
 use tollgate_server::error::ApiError;
 use tollgate_store::{
-    AllocateError, BudgetError, CreateAccountError, IngestError, KeySnapshotError,
+    AllocateError, BudgetError, CreateAccountError, IngestError, KeyError, KeySnapshotError,
     PublishSnapshotError, SetStatusError, StoreError,
 };
 
@@ -19,7 +19,7 @@ async fn every_backend_error_conversion_keeps_opaque_details_out_of_responses_an
     // This current-thread test never spawns; conversions and response decoding
     // remain inside this dispatcher, including any accidental diagnostic log.
     let _guard = capture.on_this_thread();
-    let conversions: [(Conversion, u16, &str, &str); 7] = [
+    let conversions: [(Conversion, u16, &str, &str); 10] = [
         (ApiError::from, 503, "storage", "backend unavailable"),
         (
             |error| AllocateError::Storage(error).into(),
@@ -41,6 +41,24 @@ async fn every_backend_error_conversion_keeps_opaque_details_out_of_responses_an
         ),
         (
             |error| PublishSnapshotError::Storage(error).into(),
+            503,
+            "storage",
+            "backend unavailable",
+        ),
+        (
+            |error| KeyError::Storage(error).into(),
+            503,
+            "storage",
+            "backend unavailable",
+        ),
+        (
+            |error| KeySnapshotError::Storage(error).into(),
+            503,
+            "storage",
+            "backend unavailable",
+        ),
+        (
+            |error| BudgetError::Storage(error).into(),
             503,
             "storage",
             "backend unavailable",

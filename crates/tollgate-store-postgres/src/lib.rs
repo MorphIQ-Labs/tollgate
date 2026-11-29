@@ -3217,12 +3217,18 @@ impl PostgresStore {
                             lease_number
                         ))
                     })?;
-                let remaining = lease.granted.checked_sub(committed).ok_or_else(|| {
-                    StoreError(format!(
-                        "lease accounting exceeds grant for {:#034x}: granted {}, committed {committed}",
-                        lease_number, lease.granted
-                    ))
-                })?;
+                // A negative remainder is corruption: rejecting the event
+                // instead would discard its charge for good.
+                let remaining = lease
+                    .granted
+                    .checked_sub(committed)
+                    .filter(|remaining| *remaining >= 0)
+                    .ok_or_else(|| {
+                        StoreError(format!(
+                            "lease accounting exceeds grant for {:#034x}: granted {}, committed {committed}",
+                            lease_number, lease.granted
+                        ))
+                    })?;
                 if units > remaining {
                     report.rejected += 1;
                     continue;

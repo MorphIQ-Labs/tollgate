@@ -8,7 +8,9 @@ fn run(command: &mut Command) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Inside the mutation gate's per-test limit, so that a process which
+    // serves instead of refusing fails here, by assertion (GH-114).
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if child.try_wait().unwrap().is_some() {
             return child.wait_with_output().unwrap();

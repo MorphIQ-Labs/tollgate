@@ -761,6 +761,55 @@ async fn per_call_progress_does_not_reset_the_pass_deadline() {
     manager.shutdown().await;
 }
 
+/// A page that arrives exactly as the pass budget ends is read, but the pass
+/// publishes nothing and asks for nothing further: not when more pages remain,
+/// and not when that page completed the drain.
+#[tokio::test(start_paused = true)]
+async fn a_pass_whose_budget_ends_with_a_page_publishes_nothing() {
+    let (_, a) = minted(1, None);
+    let (_, b) = minted(2, None);
+    // Each page takes 1500 ms.
+    for (budget, pages) in [(1_500, 1), (3_000, 2)] {
+        let (script, _) = scripted(vec![
+            one_page(1, None, a, true),
+            one_page(1, Some(a.key_id), b, false),
+        ]);
+        let manager = KeyManager::spawn(
+            slow_pages(&script),
+            SECRET,
+            Arc::new(ManualClock::new(t(100))),
+            KeyManagerConfig {
+                pass_timeout: Duration::from_millis(budget),
+                fetch_timeout: Duration::from_millis(budget),
+                ..paged_config(4)
+            },
+        )
+        .unwrap();
+        let mut monitor = manager.monitor();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while monitor.report(t(100)).stats.failures == 0 {
+                monitor.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let report = monitor.report(t(100));
+        assert_eq!(report.stats.pages, pages, "{budget}");
+        assert_eq!(report.stats.pass_timeouts, 1, "{budget}");
+        assert_eq!(report.stats.timeouts, 0, "{budget}");
+        assert_eq!(report.stats.page_budget_exceeded, 0, "{budget}");
+        assert_eq!(report.stats.refreshes, 0, "{budget}");
+        assert!(!report.ready, "{budget}");
+        assert_eq!(report.projected_keys, 0, "{budget}");
+        assert_eq!(
+            script.cursors.lock().unwrap().len() as u64,
+            pages,
+            "{budget}"
+        );
+        manager.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn a_32_byte_hmac_secret_is_accepted_and_31_bytes_are_refused() {
     let (_source, pages) = Source::new(vec![]);
@@ -851,4 +900,42 @@ async fn repairing_source_expiry_requires_resetting_preupgrade_cached_proofs() {
         Some(old.principal)
     );
     manager.shutdown().await;
+}
+
+/// `changed` waits for news. One that answered without any would turn every
+/// monitoring loop into a spin (GH-114).
+#[tokio::test(start_paused = true)]
+async fn a_monitor_waits_when_nothing_has_changed() {
+    let (_source, keys) = Source::new(Vec::new());
+    let manager = KeyManager::spawn(
+        keys,
+        SECRET,
+        Arc::new(ManualClock::new(t(100))),
+        KeyManagerConfig {
+            refresh_interval: Duration::from_secs(60),
+            max_age: Duration::from_secs(600),
+            ..paged_config(4)
+        },
+    )
+    .unwrap();
+    let mut monitor = manager.monitor();
+    // Not `wait_for`: it relies on `changed` waiting, and would spin here.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        monitor.report(t(100)).stats.refreshes > 0,
+        "a pass published"
+    );
+
+    // Whatever the first pass published is read once; then there is nothing.
+    let mut waited = false;
+    for _ in 0..16 {
+        if tokio::time::timeout(Duration::ZERO, monitor.changed())
+            .await
+            .is_err()
+        {
+            waited = true;
+            break;
+        }
+    }
+    assert!(waited, "`changed` kept answering with nothing published");
 }

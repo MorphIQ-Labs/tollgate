@@ -1012,6 +1012,10 @@ struct LimiterConfig {
     /// still supply quote evidence for another admitting principal and tighten
     /// the split. A rejected replay never reaches this update.
     ///
+    /// A ceiling divides one burst, so it is bounded again by whichever burst
+    /// is installed: a newer policy that lowers the burst would otherwise
+    /// leave every shard smaller than a quote the burst still holds.
+    ///
     /// It never widens again. Doing so would need per-principal evidence with
     /// its own eviction story for churned credentials, and the whole cost of
     /// holding the floor is a coarser split — less cache isolation for an
@@ -1019,6 +1023,9 @@ struct LimiterConfig {
     /// decision. A limiter is dropped with its last principal, so the floor
     /// does not outlive the account's presence in the map.
     shard_ceiling: usize,
+    /// The heaviest quote any accepted principal has presented, which every
+    /// burst installed later is divided against.
+    heaviest_quote: std::num::NonZeroU32,
 }
 
 impl AccountLimiter {
@@ -1044,6 +1051,7 @@ impl AccountLimiter {
                 max_concurrent_requests,
                 installed: params,
                 shard_ceiling,
+                heaviest_quote: quote_weight(maximum_quote),
             }),
             concurrency: ConcurrencyGauge::new(sharding, max_concurrent_requests.is_some()),
         }
@@ -1057,9 +1065,24 @@ impl AccountLimiter {
         sharding: LocalSharding,
     ) -> Arc<AccountPolicyState> {
         let mut config = self.config.lock().expect("limiter config poisoned");
+        config.heaviest_quote = config.heaviest_quote.max(quote_weight(maximum_quote));
+        // The burst about to be divided: the incoming policy's when it
+        // installs, otherwise the one already installed.
+        let burst = if generation > config.generation {
+            limits
+                .weighted_rate()
+                .map(|weighted| narrow(weighted.burst_units()))
+        } else {
+            config.installed.weighted.map(|params| params.burst)
+        };
         config.shard_ceiling = config
             .shard_ceiling
             .min(shard_ceiling(limits, maximum_quote));
+        if let Some(burst) = burst {
+            config.shard_ceiling = config
+                .shard_ceiling
+                .min(shard_ceiling_for(burst, config.heaviest_quote));
+        }
         // Strictly newer, so the first accepted snapshot installed at a
         // generation owns its account policy. If another principal at that
         // generation differs, one stable account answer beats oscillating
@@ -1374,14 +1397,21 @@ fn shard_count(rate: u32, sharding: LocalSharding, ceiling: usize) -> usize {
 /// shard able to hold one maximum quote. Without a publication proof there is
 /// no bound on the quote, and the only defensible split is none at all.
 fn shard_ceiling(limits: &ResolvedLimits, maximum_quote: Option<CostUnits>) -> usize {
-    let Some(maximum_quote) = maximum_quote else {
+    if maximum_quote.is_none() {
         return 1;
-    };
+    }
     shard_ceiling_for(
         narrow(limits.legacy_weighted_rate().burst_units()),
-        std::num::NonZeroU32::new(narrow(maximum_quote.get()))
-            .expect("narrow always returns nonzero"),
+        quote_weight(maximum_quote),
     )
+}
+
+/// The weight a shard must hold for a principal whose largest quote is
+/// `maximum_quote`. Without a publication proof nothing bounds it.
+fn quote_weight(maximum_quote: Option<CostUnits>) -> std::num::NonZeroU32 {
+    maximum_quote.map_or(std::num::NonZeroU32::MAX, |quote| {
+        std::num::NonZeroU32::new(narrow(quote.get())).expect("narrow always returns nonzero")
+    })
 }
 
 fn shard_ceiling_for(burst: u32, maximum_weight: std::num::NonZeroU32) -> usize {
@@ -2693,6 +2723,41 @@ mod tests {
         ));
     }
 
+    /// A weight no shard can ever hold is reported as such, from every
+    /// starting shard, and takes no token from any of them. A weight only some
+    /// shards can hold is served by those, and refused as refillable once they
+    /// are spent (INVARIANTS.md GL-5).
+    #[test]
+    fn a_weight_no_shard_can_hold_is_insufficient_and_consumes_nothing() {
+        // Shares of [3, 3, 2, 2].
+        let buckets = build_buckets(BucketParams {
+            rate: 4,
+            burst: 10,
+            shards: 4,
+        });
+        let weight = |n| NonZeroU32::new(n).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    assert!(
+                        buckets.check_n_at(weight(4), Locality::current()).is_err(),
+                        "four units exceed every share"
+                    );
+                });
+            }
+        });
+        let check = |n| {
+            buckets
+                .check_n_at(weight(n), Locality::current())
+                .expect("some shard can hold this weight")
+        };
+        assert!(check(3).is_ok());
+        assert!(check(3).is_ok());
+        assert!(check(3).is_err(), "both three-unit shards are spent");
+        assert!(check(2).is_ok());
+        assert!(check(2).is_ok());
+    }
+
     #[test]
     fn rate_partition_preserves_quotient_and_remainder_exactly() {
         let shares: Vec<_> = (0..4).map(|index| partition(10, 4, index)).collect();
@@ -2960,10 +3025,10 @@ mod tests {
         let eight = LocalSharding::new(NonZeroUsize::new(8).unwrap());
         let limiter = AccountLimiter::new(Generation(9), &limits, Some(CostUnits(10)), eight);
 
-        // Ten times the burst, but a quote so heavy that only two shards of
-        // it could hold one: stale limits, binding evidence.
+        // Ten times the burst, and a quote only two shards of the installed
+        // burst could hold: stale limits, binding evidence.
         let stale = ResolvedLimits::new(1).with_weighted_rate(800, 8_000);
-        limiter.update(Generation(4), &stale, Some(CostUnits(4_000)), eight);
+        limiter.update(Generation(4), &stale, Some(CostUnits(400)), eight);
 
         let config = limiter.config.lock().unwrap();
         assert_eq!(config.generation, Generation(9), "older limits stay out");
@@ -3011,6 +3076,41 @@ mod tests {
                 .is_none()
         );
         assert_eq!(gauge.in_flight(), u32::MAX);
+    }
+
+    #[test]
+    fn an_unbounded_shard_fails_closed_at_its_representation_limit() {
+        let sharding = LocalSharding::new(std::num::NonZeroUsize::new(8).unwrap());
+        let gauge = ConcurrencyGauge::new(sharding, false);
+        let locality = Locality::current();
+        let (_, counter) = gauge.shards.select(locality);
+        counter.0.store(u32::MAX, Ordering::Relaxed);
+
+        assert!(gauge.try_acquire(None, locality, &mut 0).is_none());
+        assert_eq!(
+            gauge.in_flight(),
+            u32::MAX,
+            "a refused permit counts nowhere"
+        );
+    }
+
+    /// `try_acquire` retries until it reads a settled phase. With nothing
+    /// changing the phase it settles at once, so a bound on another thread
+    /// turns a retry that never ends into an assertion (GH-114).
+    #[test]
+    fn an_unlimited_caller_is_admitted_without_retrying_forever() {
+        let (decided, decision) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sharding = LocalSharding::new(std::num::NonZeroUsize::new(8).unwrap());
+            let gauge = ConcurrencyGauge::new(sharding, false);
+            let permit = gauge.try_acquire(None, Locality::current(), &mut 0);
+            decided.send(permit.is_some())
+        });
+
+        assert_eq!(
+            decision.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true)
+        );
     }
 
     #[test]

@@ -36,6 +36,15 @@ fn an_identity_name_is_a_bounded_identifier() {
     }
 }
 
+/// A provisioner's authority is its limits, so no identity holds the role
+/// without them.
+#[test]
+fn a_provisioner_identity_cannot_be_built_without_limits() {
+    let error = ControlIdentity::new("signup", Role::Provisioner)
+        .expect_err("an unbounded provisioner must be refused");
+    assert!(error.0.contains("provisioner"), "{error}");
+}
+
 #[tokio::test]
 async fn security_reload_stages_validates_and_only_then_replaces() {
     let directory = tempfile::tempdir().unwrap();
@@ -727,4 +736,150 @@ async fn manifest_policy_allowlists_fail_closed_for_bearers_and_certificates() {
                 .is_err()
         );
     }
+}
+
+/// The manifest's TLS material rotates under a running server, and a
+/// replacement the loader cannot read, or one the server refuses to install,
+/// leaves the previous certificate and credentials serving. The test only edits
+/// files, lets the owned reloader's interval pass, and connects.
+#[tokio::test]
+async fn the_reloader_rotates_tls_and_keeps_the_previous_material_when_refused() {
+    use tollgate_client::{BearerToken, HttpStore, HttpStoreConfig, StaticBearer};
+    use tollgate_server::config::SecurityReloader;
+    use tollgate_store::SnapshotSource;
+
+    let capture = common::EventCapture::default();
+    let _subscriber = capture.on_this_thread();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("security.json");
+    std::fs::write(directory.path().join("instance.token"), common::INSTANCE).unwrap();
+    let write = |name: &str, contents: &str| {
+        std::fs::write(directory.path().join(name), contents).unwrap();
+    };
+    let bearers =
+        json!([{"identity": "instance", "role": "instance", "token_file": "instance.token"}]);
+    let manifest = json!({
+        "bearers": bearers,
+        "certificates": [{"identity": "peer", "role": "instance", "certificate": "client.pem"}],
+        "tls": {"certificate": "server.pem", "private_key": "server.key", "client_ca": "ca.pem"},
+    });
+    let install = |certificates: &common::Certificates| {
+        write("server.pem", &certificates.server);
+        write("server.key", &certificates.server_key);
+        write("ca.pem", &certificates.ca);
+        write("client.pem", &certificates.client);
+    };
+    let first = common::certificates();
+    install(&first);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    let mut loader = SecurityLoader::new(&path);
+    let loaded = loader.load(SystemClock.now()).await.unwrap().unwrap();
+    let security = loader.start(loaded).unwrap();
+    assert!(security.encrypted());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(tollgate_server::serve(
+        listener,
+        ServerState {
+            store: MemoryStore::new(GrantPolicy::default()).unwrap(),
+            clock: Arc::new(SystemClock),
+            security: Arc::clone(&security),
+            issuer: None,
+        },
+        std::time::Duration::from_secs(3_600),
+        async {
+            drop(stopped.await);
+        },
+    ));
+    // A new client, so every probe handshakes against the live material. The
+    // certificate identity exercises the client CA, the bearer the token.
+    let reaches = async |certificates: &common::Certificates, bearer: bool| {
+        let mut config = HttpStoreConfig {
+            root_ca_pem: Some(certificates.ca.clone().into_bytes()),
+            ..Default::default()
+        };
+        if bearer {
+            config.bearer = Some(StaticBearer::new(
+                BearerToken::new(common::INSTANCE).unwrap(),
+            ));
+        } else {
+            config.identity_pem = Some(
+                format!("{}{}", certificates.client, certificates.client_key)
+                    .into_bytes()
+                    .into(),
+            );
+        }
+        HttpStore::with_config(format!("https://{address}"), config)
+            .unwrap()
+            .principals()
+            .await
+            .is_ok()
+    };
+    assert!(reaches(&first, false).await);
+
+    let _reloader = SecurityReloader::spawn(loader, Arc::clone(&security), Arc::new(SystemClock));
+    // Move the reloader's five-second timer forward, then give its file reads
+    // real time, until `done` holds.
+    let reload_until = async |done: &dyn Fn() -> bool| {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+            tokio::time::resume();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the reloader made no expected progress");
+    };
+    let logged = |message: &str| {
+        capture
+            .events()
+            .iter()
+            .filter(|event| {
+                event
+                    .fields
+                    .get("message")
+                    .is_some_and(|logged| logged.contains(message))
+            })
+            .count()
+    };
+
+    let second = common::certificates();
+    install(&second);
+    // A pass may observe the files half written, so wait for the whole set.
+    let mut rotated = false;
+    for _ in 0..100 {
+        reload_until(&{
+            let seen = logged("security configuration replaced");
+            move || logged("security configuration replaced") > seen
+        })
+        .await;
+        if reaches(&second, false).await {
+            rotated = true;
+            break;
+        }
+    }
+    assert!(rotated, "the new certificate and client CA serve");
+    assert!(!reaches(&first, true).await, "the old certificate is gone");
+
+    // Unreadable replacement: a key that does not match its certificate.
+    write("server.key", &first.server_key);
+    reload_until(&|| logged("security reload failed") > 0).await;
+    assert!(reaches(&second, false).await);
+    write("server.key", &second.server_key);
+
+    // Readable but refused: a reload cannot remove TLS.
+    std::fs::write(&path, json!({"bearers": bearers}).to_string()).unwrap();
+    reload_until(&|| logged("security replacement refused") > 0).await;
+    assert!(security.encrypted());
+    assert!(
+        reaches(&second, false).await,
+        "the previous policy still maps the peer"
+    );
+
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }

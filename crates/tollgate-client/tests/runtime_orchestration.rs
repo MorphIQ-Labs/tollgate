@@ -1,7 +1,7 @@
 use jiff::{SignedDuration, Timestamp};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use tollgate_admission::NoGate;
@@ -487,6 +487,80 @@ async fn shutdown_with_an_unresolved_permit_still_obeys_the_total_deadline() {
     assert_eq!(store.balance(AccountId(1)), CostUnits(1_000));
 }
 
+/// A backend call that blocks its thread, so no cancellation can end it. It
+/// returns once the test drops the sender.
+struct Stall {
+    entered: AtomicBool,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Stall {
+    fn new() -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (release, resume) = std::sync::mpsc::channel();
+        let stall = Self {
+            entered: AtomicBool::new(false),
+            resume: std::sync::Mutex::new(resume),
+        };
+        (Arc::new(stall), release)
+    }
+
+    fn block(&self) {
+        self.entered.store(true, Ordering::Release);
+        let resume = self.resume.lock().expect("stall poisoned");
+        // Bounded so a failure cannot hang the suite.
+        let waited = resume.recv_timeout(Duration::from_secs(10));
+        assert!(waited.is_err(), "nothing is ever sent");
+    }
+}
+
+/// The total shutdown deadline holds against a backend that blocks its thread:
+/// shutdown answers at the deadline and names the account whose release never
+/// finished, rather than waiting for it or reporting it returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_reports_an_account_whose_release_blocks_past_the_deadline() {
+    let store = store();
+    account(&store, 1, 1_000);
+    publish(&store, 11, 1, 1, EnforcementMode::Strict);
+    let (stall, release) = Stall::new();
+    let allocator = {
+        let stall = Arc::clone(&stall);
+        Arc::new(DelegatingStore::wrapping(Arc::clone(&store)).on_release(
+            move |inner, lease, fence, unspent, now| {
+                let stall = Arc::clone(&stall);
+                async move {
+                    stall.block();
+                    inner.release(lease, fence, unspent, now).await
+                }
+            },
+        ))
+    };
+    let (runtime, handle) = InstanceRuntime::spawn(
+        store.clone(),
+        allocator,
+        store.clone(),
+        Arc::new(ManualClock::new(t(100))),
+        config(),
+    )
+    .unwrap();
+    wait(|| handle.readiness(t(100)).is_ready()).await;
+
+    let report = tokio::time::timeout(Duration::from_secs(5), runtime.shutdown())
+        .await
+        .expect("shutdown answers while the release is still blocked")
+        .unwrap();
+
+    assert!(stall.entered.load(Ordering::Acquire));
+    assert!(report.deadline_expired);
+    assert_eq!(report.unfinished_accounts, vec![AccountId(1)]);
+    assert!(report.accounts.is_empty());
+    assert_eq!(
+        store.balance(AccountId(1)),
+        CostUnits(500),
+        "the grant was not returned"
+    );
+    drop(release);
+}
+
 /// A fixed set larger than the generation history could not keep every
 /// principal's revocation floor, so it is refused before anything starts.
 #[test]
@@ -860,7 +934,16 @@ async fn a_dead_usage_writer_stops_the_runtime_and_releases_its_leases() {
     charge(&handle, 11, 1, 7);
     wait(|| store.balance(AccountId(1)) == CostUnits(993)).await;
     assert!(!handle.readiness(t(100)).background_healthy);
-    assert!(runtime.shutdown().await.unwrap().background_failed);
+    let report = runtime.shutdown().await.unwrap();
+    assert!(report.background_failed);
+    assert!(
+        matches!(
+            report.usage,
+            Err(tollgate_client::RuntimeWriterError::Task(_))
+        ),
+        "a dead writer has no drain result: {:?}",
+        report.usage
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1643,4 +1726,53 @@ async fn a_runtime_report_carries_the_effective_shard_layout() {
     assert_eq!(crowded.affinities_assigned, spread.affinities_assigned + 16);
     assert_eq!(crowded.crowded_shards(), shards);
     drop(runtime.shutdown().await.unwrap());
+}
+
+/// A business clock that counts how often it is read.
+struct CountingClock(AtomicUsize);
+
+impl tollgate_store::Clock for CountingClock {
+    fn now(&self) -> Timestamp {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        t(100)
+    }
+}
+
+/// Between events the supervisor sleeps: until the next snapshot expiry or
+/// timer, or an hour when it has neither. A wake placed in the past instead
+/// spins it, which only real time shows, and which the clock it reads on each
+/// pass counts (GH-114).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_supervisor_sleeps_until_it_has_something_to_do() {
+    for accounts in [0, 1] {
+        let store = store();
+        if accounts == 1 {
+            account(&store, 1, 10_000);
+            publish(&store, 1, 1, 1, EnforcementMode::Strict);
+        }
+        let clock = Arc::new(CountingClock(AtomicUsize::new(0)));
+        let mut quiet = config();
+        quiet.snapshots.refresh_interval = Duration::from_secs(60);
+        quiet.leases.poll_interval = Duration::from_secs(60);
+        quiet.usage.flush_interval = Duration::from_secs(60);
+        let (runtime, _handle) = InstanceRuntime::spawn(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            clock.clone(),
+            quiet,
+        )
+        .unwrap();
+        // Startup settles, then nothing happens.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let settled = clock.0.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let reads = clock.0.load(Ordering::Relaxed) - settled;
+
+        assert!(
+            reads < 100,
+            "an idle instance with {accounts} accounts read its clock {reads} times"
+        );
+        drop(runtime);
+    }
 }

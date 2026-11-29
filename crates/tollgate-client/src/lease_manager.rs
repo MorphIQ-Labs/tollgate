@@ -2078,6 +2078,36 @@ mod tests {
         assert_eq!(harness.stats().consolidations_deferred, 1);
     }
 
+    /// A slot another writer emptied after the refusal verdict holds nothing to
+    /// fold in: the tick takes the ordinary acquire path, asks the store for no
+    /// exchange, and parks nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_consolidation_of_an_emptied_slot_acquires_instead() {
+        let harness = Harness::new();
+        let allocator = ConsolidatingAllocator::new(Ok(allocation(2, 500)));
+        let mut parked = Vec::new();
+        let (_tx, mut shutdown) = watch::channel(false);
+        let outcome = consolidate_live_lease(
+            &(Arc::clone(&allocator) as Arc<dyn LeaseAllocator>),
+            &mut parked,
+            &clock(),
+            &harness.config,
+            &harness.slot,
+            &Arc::new(RefillRequests::default()),
+            &harness.health,
+            &harness.counters,
+            &mut shutdown,
+        )
+        .await;
+
+        assert_eq!(outcome, Consolidation::AcquireInstead);
+        assert_eq!(allocator.calls.load(Ordering::SeqCst), 0);
+        assert!(parked.is_empty());
+        assert!(harness.slot.load().is_none());
+        assert!(!harness.counters.acquire_pending());
+        assert!(harness.is_healthy());
+    }
+
     /// `release_quiesced`'s collaborators, with the parts these tests do not
     /// vary held at sensible defaults.
     struct Harness {
@@ -2498,5 +2528,51 @@ mod tests {
             [LeaseId(2), LeaseId(3), LeaseId(1)],
             "the lease that did not answer yields to the ones never asked"
         );
+    }
+
+    /// A release in flight at shutdown is finished inside the shutdown budget,
+    /// which can be shorter than what remains of the call's own timeout. When
+    /// that budget ends first, the lease is unconfirmed: it stays parked for the
+    /// release phase and is not counted as released (INVARIANTS.md GL-18).
+    #[tokio::test(start_paused = true)]
+    async fn a_release_outlasting_the_shutdown_budget_stays_parked() {
+        let scripted = ScriptedAllocator::new([(LeaseId(1), Refusal::Hang)]);
+        let allocator: Arc<dyn LeaseAllocator> = Arc::clone(&scripted) as _;
+        let mut harness = Harness::new();
+        harness.config.shutdown_release_deadline = std::time::Duration::from_millis(5);
+        let mut parked = vec![parked_lease(1), parked_lease(2)];
+        let (tx, mut shutdown) = watch::channel(false);
+        let clock = clock();
+        let deadline = crate::ShutdownDeadline::default();
+        let began = tokio::time::Instant::now();
+
+        let pass = release_quiesced(
+            &allocator,
+            &mut parked,
+            &clock,
+            &harness.config,
+            &harness.slot,
+            &harness.health,
+            &harness.counters,
+            &mut shutdown,
+            &deadline,
+            began + std::time::Duration::from_secs(3_600),
+        );
+        let signal = async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tx.send(true).unwrap();
+        };
+        let (outcome, ()) = tokio::join!(pass, signal);
+
+        assert_eq!(outcome, ReleasePass::ShutdownObserved);
+        assert_eq!(
+            began.elapsed(),
+            std::time::Duration::from_millis(15),
+            "the signal plus the shutdown budget, not the call's own timeout"
+        );
+        let order: Vec<_> = parked.iter().map(|l| l.grant().lease_id).collect();
+        assert_eq!(order, [LeaseId(2), LeaseId(1)]);
+        assert_eq!(harness.stats().released, 0);
+        assert!(scripted.released().is_empty());
     }
 }

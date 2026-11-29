@@ -159,8 +159,12 @@ fn price() -> Request<Body> {
         .unwrap()
 }
 
+/// Inside the mutation gate's per-test limit, so that work which never
+/// completes fails by assertion (GH-114).
+const PATIENCE: Duration = Duration::from_secs(5);
+
 async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         while !check().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -171,6 +175,12 @@ async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
 
 #[tokio::test]
 async fn a_remote_control_plane_funds_prices_reports_and_bills() {
+    tokio::time::timeout(PATIENCE, funds_prices_reports_and_bills())
+        .await
+        .expect("the remote deployment never finished serving and draining");
+}
+
+async fn funds_prices_reports_and_bills() {
     let (store, url) = control_plane().await;
     let (router, runtime) = build_remote_app(config(url)).await.unwrap();
     let router = router.layer(MockConnectInfo(PricingConnection::default()));

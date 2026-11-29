@@ -248,22 +248,16 @@ pub fn body_spans(source: &str) -> Vec<Option<usize>> {
     let kinds = line_kinds(source);
     let lines: Vec<&str> = source.lines().collect();
     let mut spans = vec![None; lines.len()];
-    let mut index = 0;
-    while index < lines.len() {
-        let starts_definition = kinds[index] == Kind::Definition
-            && !lines[index].starts_with(' ')
-            && !lines[index].is_empty();
-        if !starts_definition {
-            index += 1;
+    // A line that is neither indented nor empty. Inside a definition's range
+    // there is none after the first, so each definition is visited once.
+    let flush = |line: usize| !lines[line].starts_with(' ') && !lines[line].is_empty();
+    for index in 0..lines.len() {
+        if !(kinds[index] == Kind::Definition && flush(index)) {
             continue;
         }
-        let mut end = index + 1;
-        while end < lines.len()
-            && !(kinds[end] != Kind::Definition
-                || (!lines[end].starts_with(' ') && !lines[end].is_empty()))
-        {
-            end += 1;
-        }
+        let end = (index + 1..lines.len())
+            .find(|&next| kinds[next] != Kind::Definition || flush(next))
+            .unwrap_or(lines.len());
         // Find where the body begins, collecting the signature text before it.
         let mut signature = String::new();
         let mut body_start: Option<(usize, usize)> = None;
@@ -288,7 +282,6 @@ pub fn body_spans(source: &str) -> Vec<Option<usize>> {
                 *span = Some(0);
             }
         }
-        index = end;
     }
     spans
 }

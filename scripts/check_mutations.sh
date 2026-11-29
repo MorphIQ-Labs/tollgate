@@ -125,6 +125,47 @@ case "${1:-}" in
     ;;
 esac
 
+# A catch must be evidence (GH-114). A test stopped at nextest's time limit
+# fails the run and cancels the tests still to come, so the catches resting on
+# that alone are run again on their own with every test allowed to finish. One
+# that still has no test's own failure behind it fails the gate unless
+# .cargo/mutation-hangs.json names the hang as the witnessed behaviour.
+evidence() {
+  cargo run --locked --quiet -p tollgate-repo-check --bin check_mutation_evidence -- \
+    --allow "$ROOT/.cargo/mutation-hangs.json" "$@"
+}
+
+# cargo-mutants exits 2 for a missed mutant and 3 for one that outran its own
+# timeout; the catches beside either are still judged. It writes no report when
+# there is nothing to mutate.
+verdict=0
+if [ -d "$OUTPUT/mutants.out" ]; then
+  case $status in
+    0 | 2 | 3)
+      evidence --unproven "$OUTPUT/unproven.txt" "$OUTPUT/mutants.out" || verdict=$?
+      ;;
+  esac
+fi
+if [ "$verdict" -eq 3 ]; then
+  echo "mutation gate: running the unproven catches again with every test allowed to finish"
+  set --
+  while IFS= read -r pattern; do
+    set -- "$@" --re "$pattern"
+  done < "$OUTPUT/unproven.txt"
+  rerun=0
+  # The floor covers a whole suite in which several tests reach their limit.
+  cargo mutants --workspace -j "$JOBS" --line-col true --output "$OUTPUT/rerun" "$@" \
+    --minimum-test-timeout 900 --cargo-test-arg=--no-fail-fast || rerun=$?
+  verdict=0
+  evidence --expect "$OUTPUT/unproven.txt" "$OUTPUT/rerun/mutants.out" || verdict=$?
+  if [ "$rerun" -ne 0 ]; then
+    verdict=$rerun
+  fi
+fi
+if [ "$status" -eq 0 ]; then
+  status=$verdict
+fi
+
 # State the verdict, not only the evidence. cargo-mutants' own last line is
 # "N mutants tested: 2 missed, 34 caught, 11 unviable" — which reads as a
 # result unless you already know that a missed mutant is fatal. Letting
@@ -134,7 +175,7 @@ esac
 # print PASS or FAIL explicitly; this one now does too, and exits with the
 # status it was given.
 if [ "$status" -ne 0 ]; then
-  echo "mutation gate: FAILED (cargo-mutants exit $status; report: $OUTPUT)" >&2
+  echo "mutation gate: FAILED (exit $status; report: $OUTPUT)" >&2
   exit "$status"
 fi
 

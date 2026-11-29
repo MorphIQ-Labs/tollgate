@@ -2065,11 +2065,21 @@ impl UsageSink for MemoryStore {
             }
             let was_settled = !lease.is_active();
             let used = *lease_used.get(&lease_id).unwrap_or(&lease.used);
-            let capacity = used
-                .checked_add(lease.credited())
-                .and_then(|committed| lease.granted.checked_sub(committed));
-            let fits = matches!(capacity, Some(cap) if event.units <= cap);
-            if !fits {
+            // Consumption that cannot fit the grant is corruption: rejecting
+            // the event instead would discard its charge for good.
+            let committed = used.checked_add(lease.credited()).ok_or_else(|| {
+                IngestError::Unavailable(StoreError(format!(
+                    "lease accounting overflow for {:#034x}",
+                    lease_id.0
+                )))
+            })?;
+            let remaining = lease.granted.checked_sub(committed).ok_or_else(|| {
+                IngestError::Unavailable(StoreError(format!(
+                    "lease accounting exceeds grant for {:#034x}: granted {}, committed {committed}",
+                    lease_id.0, lease.granted
+                )))
+            })?;
+            if event.units > remaining {
                 report.rejected += 1;
                 continue;
             }
@@ -2813,6 +2823,102 @@ mod tests {
         expired(sound);
         let batch = store.roll_due_periods(next, limit).await.expect("sound");
         assert_eq!(batch.len(), 2);
+    }
+
+    /// Mirrors `corrupt_lease_consumption_fails_ingest_without_rejecting` in
+    /// the Postgres suite: consumption that cannot fit the grant is corruption,
+    /// never a terminal rejection of the work (INVARIANTS.md 11). No operation
+    /// produces such a lease, so this corrupts one.
+    #[tokio::test]
+    async fn corrupt_lease_consumption_fails_ingest_without_rejecting() {
+        let store = store_with(1_000);
+        let lease = store
+            .acquire(ACCOUNT, CostUnits(500), TTL, t(0))
+            .await
+            .expect("funded")
+            .grant;
+        // Released with 100 unspent, so the lease holds a nonzero credit.
+        store
+            .release(lease.lease_id, lease.fencing_token, CostUnits(100), t(1))
+            .await
+            .expect("active");
+        let events = [UsageEvent::new(
+            tollgate_core::RequestId(1),
+            ACCOUNT,
+            UsageSource::Leased {
+                lease_id: lease.lease_id,
+                fencing_token: lease.fencing_token,
+            },
+            CostUnits(30),
+            t(1),
+            tollgate_core::PolicyRevision::UNSTATED,
+            None,
+        )];
+        let set_used = |used| {
+            store
+                .lock()
+                .leases
+                .get_mut(lease.lease_id)
+                .expect("the lease")
+                .used = CostUnits(used);
+        };
+
+        for (used, named) in [
+            (401, "lease accounting exceeds grant"),
+            (u64::MAX, "lease accounting overflow"),
+        ] {
+            set_used(used);
+            let error = store.ingest(&events, t(2)).await.unwrap_err();
+            assert!(error.to_string().contains(named), "got: {error}");
+            assert!(
+                error.is_retryable(),
+                "a repaired ledger accepts it: {error}"
+            );
+            assert_eq!(store.usage_recorded(ACCOUNT), CostUnits::ZERO);
+        }
+
+        // Exactly full is not corrupt: the event is the one that does not fit.
+        set_used(400);
+        let report = store.ingest(&events, t(3)).await.expect("sound");
+        assert_eq!((report.accepted, report.rejected), (0, 1));
+        set_used(0);
+        let report = store.ingest(&events, t(4)).await.expect("sound");
+        assert_eq!((report.accepted, report.rejected), (1, 0));
+    }
+
+    /// A ledger whose lease sums cannot be formed or subtracted answers with an
+    /// error naming the discrepancy, never a view (INVARIANTS.md 11). No
+    /// operation produces one, so this corrupts a sound ledger.
+    #[tokio::test]
+    async fn an_account_view_over_corrupt_lease_sums_is_an_error() {
+        let store = store_with(1_000);
+        let mut leases = Vec::new();
+        for _ in 0..2 {
+            leases.push(
+                store
+                    .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+                    .await
+                    .expect("funded")
+                    .grant
+                    .lease_id,
+            );
+        }
+        for (granted, used, named) in [
+            ([u64::MAX, 1], [0, 0], "grant sum overflow"),
+            ([100, 100], [u64::MAX, 1], "used sum overflow"),
+            ([100, 100], [1, 0], "active usage exceeds recorded"),
+        ] {
+            for ((&lease, granted), used) in leases.iter().zip(granted).zip(used) {
+                let mut inner = store.lock();
+                let record = inner.leases.get_mut(lease).expect("the lease");
+                record.granted = CostUnits(granted);
+                record.used = CostUnits(used);
+            }
+            let error = AdminStore::account_view(&*store, ACCOUNT)
+                .await
+                .expect_err(named);
+            assert!(error.0.contains(named), "got: {error}");
+        }
     }
 
     /// Build a store holding `settled` long-settled leases plus one that is

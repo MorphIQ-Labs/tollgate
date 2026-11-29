@@ -2979,6 +2979,285 @@ async fn straggler_exceeding_recorded_loss_fails_ingest() {
     );
 }
 
+/// A lease whose recorded consumption cannot fit its grant is corruption, not
+/// an event that does not fit: a rejection is terminal, so answering one would
+/// discard the charge for work that ran (INVARIANTS.md 11). Mirrors
+/// `corrupt_lease_consumption_fails_ingest_without_rejecting` in the memory
+/// backend.
+#[tokio::test]
+async fn corrupt_lease_consumption_fails_ingest_without_rejecting() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 1_000).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(500), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let pool = corruption_pool().await;
+    let events = [usage(&lease, 1, 30, 5)];
+
+    for (used, credited, named) in [
+        (501, 0, "lease accounting exceeds grant"),
+        (400, 101, "lease accounting exceeds grant"),
+        (i64::MAX, 1, "lease accounting overflow"),
+    ] {
+        set_lease_column(&pool, lease.lease_id.0, "used", used).await;
+        set_lease_column(&pool, lease.lease_id.0, "credited", credited).await;
+        let error = store.ingest(&events, t(11)).await.unwrap_err();
+        assert!(error.to_string().contains(named), "got: {error}");
+        assert!(
+            error.is_retryable(),
+            "a repaired ledger accepts it: {error}"
+        );
+        assert_eq!(
+            store.usage_recorded(ACCOUNT).await.unwrap(),
+            CostUnits::ZERO
+        );
+    }
+
+    // Exactly full is not corrupt: the event is the one that does not fit.
+    set_lease_column(&pool, lease.lease_id.0, "credited", 0).await;
+    set_lease_column(&pool, lease.lease_id.0, "used", 500).await;
+    let report = store.ingest(&events, t(12)).await.unwrap();
+    assert_eq!((report.accepted, report.rejected), (0, 1));
+
+    // Repaired, the same event is billed: nothing claimed its request id.
+    set_lease_column(&pool, lease.lease_id.0, "used", 0).await;
+    let report = store.ingest(&events, t(12)).await.unwrap();
+    assert_eq!((report.accepted, report.rejected), (1, 0));
+}
+
+/// Ingest refuses to add to a negative stored column, naming it, and records
+/// nothing (INVARIANTS.md 11).
+#[tokio::test]
+async fn ingest_refuses_negative_stored_columns() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 1_000).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(500), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let pool = corruption_pool().await;
+    let leased = [usage(&lease, 1, 30, 5)];
+    let overage = [overage_usage(ACCOUNT, 2, 40, 5)];
+
+    for (column, restore) in [("granted", 500), ("used", 0), ("credited", 0)] {
+        set_lease_column(&pool, lease.lease_id.0, column, -1).await;
+        let error = store.ingest(&leased, t(11)).await.unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("lease {column}")),
+            "got: {error}"
+        );
+        assert!(error.is_retryable(), "{error}");
+        set_lease_column(&pool, lease.lease_id.0, column, restore).await;
+    }
+    for column in ["usage_recorded", "settlement_loss", "overage_recorded"] {
+        set_account_column(&pool, column, -1).await;
+        let error = store.ingest(&overage, t(11)).await.unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("account {column}")),
+            "got: {error}"
+        );
+        assert!(error.is_retryable(), "{error}");
+        set_account_column(&pool, column, 0).await;
+    }
+
+    let report = store.ingest(&[leased[0], overage[0]], t(12)).await.unwrap();
+    assert_eq!((report.accepted, report.duplicate), (2, 0));
+    assert_conserved(&store).await;
+}
+
+/// The funding half of an overage charge overflows on its own only when the
+/// stored column is already ahead of recorded usage. The batch is refused and
+/// neither column moves.
+#[tokio::test]
+async fn an_overage_funding_overflow_alone_refuses_the_batch() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let pool = corruption_pool().await;
+    set_account_column(&pool, "overage_recorded", i64::MAX).await;
+
+    let error = store
+        .ingest(&[overage_usage(ACCOUNT, 1, 1, 1)], t(1))
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("overage_recorded overflow"),
+        "got: {error}"
+    );
+    assert!(!error.is_retryable());
+    assert_eq!(
+        store.usage_recorded(ACCOUNT).await.unwrap(),
+        CostUnits::ZERO
+    );
+    set_account_column(&pool, "overage_recorded", 0).await;
+    assert_conserved(&store).await;
+}
+
+/// Make the database silently skip every `operation` on `table`, which is what
+/// a rule added outside this store's migrations can do, or stop doing so.
+async fn skip_writes(pool: &sqlx::PgPool, table: &str, operation: &str, skip: bool) {
+    let statement = if skip {
+        format!(
+            "CREATE OR REPLACE FUNCTION tollgate_test_skip() RETURNS trigger
+                 LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+             DROP TRIGGER IF EXISTS tollgate_test_skip ON {table};
+             CREATE TRIGGER tollgate_test_skip BEFORE {operation} ON {table}
+                 FOR EACH ROW EXECUTE FUNCTION tollgate_test_skip()"
+        )
+    } else {
+        format!("DROP TRIGGER tollgate_test_skip ON {table}")
+    };
+    sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A write the database accepts but does not perform is never reported as done:
+/// ingest rolls the whole batch back as retryable, and a publication fails.
+#[tokio::test]
+async fn a_silently_skipped_write_is_never_reported_as_done() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 1_000).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(500), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let pool = corruption_pool().await;
+    let events = [usage(&lease, 1, 30, 5)];
+    let before = store.conservation(ACCOUNT).await.unwrap().unwrap();
+
+    for (table, operation, named) in [
+        (
+            "tollgate_usage_events",
+            "INSERT",
+            "inserted 0 of 1 accepted usage rows",
+        ),
+        (
+            "tollgate_leases",
+            "UPDATE",
+            "updated 0 of 1 locked lease rows",
+        ),
+        (
+            "tollgate_accounts",
+            "UPDATE",
+            "updated 0 of 1 locked account rows",
+        ),
+    ] {
+        skip_writes(&pool, table, operation, true).await;
+        let outcome = store.ingest(&events, t(11)).await;
+        skip_writes(&pool, table, operation, false).await;
+        let error = outcome.unwrap_err();
+        assert!(error.to_string().contains(named), "got: {error}");
+        assert!(error.is_retryable(), "{error}");
+        assert_eq!(
+            store.conservation(ACCOUNT).await.unwrap().unwrap(),
+            before,
+            "{table}"
+        );
+    }
+    let report = store.ingest(&events, t(12)).await.unwrap();
+    assert_eq!((report.accepted, report.duplicate), (1, 0));
+
+    let principal = Principal(115);
+    skip_writes(&pool, "tollgate_snapshots", "INSERT", true).await;
+    let outcome = AdminStore::publish_snapshot(
+        &*store,
+        principal,
+        publishable(Arc::new(account_snapshot(
+            ACCOUNT,
+            1,
+            AccountStatus::Active,
+        ))),
+    )
+    .await;
+    skip_writes(&pool, "tollgate_snapshots", "INSERT", false).await;
+    assert!(
+        matches!(&outcome, Err(PublishSnapshotError::Storage(error))
+            if error.0.contains("disappeared during publication")),
+        "got: {outcome:?}"
+    );
+    assert!(matches!(
+        store.snapshot(principal).await.unwrap(),
+        SnapshotResolution::Unknown
+    ));
+}
+
+/// A stored digest of the wrong length is never padded or truncated into one:
+/// the row is withheld from the feed and the others are served. A negative
+/// feed revision orders nothing, so the whole page is an error.
+#[tokio::test]
+async fn a_wrong_length_digest_is_withheld_and_a_negative_revision_refused() {
+    use tollgate_store::KeySource;
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    for id in 1..=2_u128 {
+        store.insert_key(key(id, id, id as u8, None)).await.unwrap();
+    }
+    let pool = corruption_pool().await;
+    let limit = NonZeroUsize::new(8).unwrap();
+    let healthy = store.active_keys_page(t(100), None, limit).await.unwrap();
+
+    for length in [31_usize, 33] {
+        let dropped = suspend_checks(&pool, "tollgate_credential_keys", "digest", None).await;
+        let mut digest = vec![0_u8; length];
+        digest[..16].copy_from_slice(&1_u128.to_be_bytes());
+        sqlx::query("UPDATE tollgate_credential_keys SET digest = $1 WHERE key_id = $2")
+            .bind(digest)
+            .bind(1_u128.to_be_bytes().to_vec())
+            .execute(&pool)
+            .await
+            .unwrap();
+        restore_checks(&pool, "tollgate_credential_keys", dropped).await;
+
+        let page = store.active_keys_page(t(100), None, limit).await.unwrap();
+        assert_eq!(
+            page.records().iter().map(|k| k.key_id).collect::<Vec<_>>(),
+            vec![KeyId(2)],
+            "{length}"
+        );
+        assert_eq!(page.unreadable().key_ids, vec![KeyId(1)], "{length}");
+    }
+
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM tollgate_credential_revision WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(revision > healthy.revision() as i64);
+    let dropped = suspend_checks(&pool, "tollgate_credential_revision", "revision", None).await;
+    sqlx::query("UPDATE tollgate_credential_revision SET revision = -1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let outcome = store.active_keys_page(t(100), None, limit).await;
+    sqlx::query("UPDATE tollgate_credential_revision SET revision = $1")
+        .bind(revision)
+        .execute(&pool)
+        .await
+        .unwrap();
+    restore_checks(&pool, "tollgate_credential_revision", dropped).await;
+    let error = outcome.unwrap_err();
+    assert!(
+        error.0.contains("credential revision is negative"),
+        "got: {error}"
+    );
+}
+
 #[tokio::test]
 async fn acquire_surfaces_nonpositive_stored_fence() {
     for invalid in [-1, 0] {

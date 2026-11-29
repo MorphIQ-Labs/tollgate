@@ -1,0 +1,7 @@
+[
+  {
+    "mutant": "crates/tollgate-client/src/runtime.rs: replace Supervisor::disarm with ()",
+    "test": "tollgate-client::runtime_orchestration a_dead_manager_is_joined_then_restarted_with_backoff",
+    "reason": "A due timer that is never removed is handled again at once, so the supervisor loops without yielding and no test on its runtime can reach an assertion."
+  }
+]

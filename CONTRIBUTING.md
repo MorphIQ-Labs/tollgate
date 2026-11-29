@@ -76,6 +76,7 @@ A backend behavior change must update both the memory and PostgreSQL implementat
 
 - A **missed** mutant is killed by a test of the contract the code owes, or removed with the dead code it sits in. One that no input can distinguish from the original is excluded in [`.cargo/mutants.toml`](.cargo/mutants.toml), narrowly, with the argument or invariant that proves it. A survivor that exposes a defect gets a reproducing test and a fix.
 - A **timeout** is not a pass. Read the mutant's log: a test that cannot terminate gets a bound, and a run that was merely still passing is a missed mutant.
+- A **catch** needs a test that finished and failed. One resting only on tests stopped at their time limit is run again with every test allowed to finish, and then fails the gate. Give the waiting test an assertion with its own bound. Where the hang is the behaviour the test witnesses, add the mutant (its name without line and column), that test and the reason to [`.cargo/mutation-hangs.json`](.cargo/mutation-hangs.json).
 - An **uncovered line** that enforces an invariant gets a test, or is filed with its location.
 
 ## Background mechanisms and their witnesses
