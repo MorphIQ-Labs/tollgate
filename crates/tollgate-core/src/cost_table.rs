@@ -293,9 +293,12 @@ impl CostTableBuilder {
         // Canonical form: trailing `NONE` carries no information, and leaving
         // it in would make a table built with `.weight` unequal to the same
         // table decoded from JSON that predates the field.
-        while self.permissions.last() == Some(&PermissionBits::NONE) {
-            self.permissions.pop();
-        }
+        let stated = self
+            .permissions
+            .iter()
+            .rposition(|bits| *bits != PermissionBits::NONE)
+            .map_or(0, |last| last + 1);
+        self.permissions.truncate(stated);
         CostTable {
             fixed_request: self.fixed_request,
             minimum_charge: self.minimum_charge,

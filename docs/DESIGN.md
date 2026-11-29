@@ -4304,6 +4304,13 @@ mutant that way was rejected: each catch would then cost a whole suite, and the
 shards already run close to their limit. Raising the cap was rejected too,
 because it moves the load at which a pass becomes false without removing it.
 
+The audit reran the 48 mutants those catches still correspond to, with every
+test allowed to finish. A test failed for 21; 27 had only hangs behind them.
+Where a test was waiting without a bound of its own it now has one, and loops
+that a one-operator change left spinning now advance by construction. One
+mutant, a supervisor that never removes a due timer, starves its own runtime
+and is the only entry in the allowlist.
+
 ## Zero-allocation embedding gates (GL-90, 2026-08-28)
 
 **Allocation is attributed by a scope, not inferred from a process total.**

@@ -66,14 +66,14 @@ const fn validate_hex_digits(value: &str, expected_digits: usize) -> Result<(), 
     if value.len() != expected_digits {
         return Err(ParseIdError::new(expected_digits));
     }
-    let bytes = value.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if !(byte.is_ascii_digit() || (byte >= b'a' && byte <= b'f')) {
+    // A slice pattern rather than an index: `const fn` has no iterators, and
+    // this loop cannot fail to advance.
+    let mut rest = value.as_bytes();
+    while let [byte, tail @ ..] = rest {
+        if !(byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')) {
             return Err(ParseIdError::new(expected_digits));
         }
-        index += 1;
+        rest = tail;
     }
     Ok(())
 }
@@ -273,12 +273,12 @@ impl PolicyRevision {
     /// Whether this is the unstated revision.
     #[must_use]
     pub const fn is_unstated(self) -> bool {
-        let mut index = 0;
-        while index < self.0.len() {
-            if self.0[index] != 0 {
+        let mut rest: &[u8] = &self.0;
+        while let [byte, tail @ ..] = rest {
+            if *byte != 0 {
                 return false;
             }
-            index += 1;
+            rest = tail;
         }
         true
     }
