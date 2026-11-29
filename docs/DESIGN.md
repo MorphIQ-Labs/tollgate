@@ -4282,6 +4282,19 @@ detected. The first `tollgate-core` baseline undercounted its survivors exactly
 this way, and the same wrong-reason hazard is why the wrapper permits only one
 worker when PostgreSQL is enabled.
 
+### A timeout is not a catch (GH-114, 2026-11-29)
+
+cargo-mutants reports any failed test run as a catch, and nextest's 10-second
+cap makes a slow test a failure. Fail-fast then cancels the run: in one case 24
+of 1,664 tests started, so the tests asserting the mutated behaviour never ran.
+38 of 3,441 catches in one full sweep rested only on such timeouts.
+
+`check_mutation_evidence` reads the logs and accepts a catch only when a test
+finished and failed. The rest are rerun with `--no-fail-fast`. Running every
+mutant that way was rejected: each catch would then cost a whole suite, and the
+shards already run close to their limit. Raising the cap was rejected too,
+because it moves the load at which a pass becomes false without removing it.
+
 ## Zero-allocation embedding gates (GL-90, 2026-08-28)
 
 **Allocation is attributed by a scope, not inferred from a process total.**

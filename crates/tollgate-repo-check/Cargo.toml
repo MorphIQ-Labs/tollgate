@@ -56,3 +56,7 @@ path = "src/bin/check_lean_mutants.rs"
 [[bin]]
 name = "check_witness_mutants"
 path = "src/bin/check_witness_mutants.rs"
+
+[[bin]]
+name = "check_mutation_evidence"
+path = "src/bin/check_mutation_evidence.rs"

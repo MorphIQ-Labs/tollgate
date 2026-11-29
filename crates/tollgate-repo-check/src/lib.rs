@@ -7,6 +7,7 @@ pub mod excerpts;
 pub mod guarantees;
 pub mod http_routes;
 pub mod lean_mutants;
+pub mod mutation_evidence;
 pub mod parity;
 pub mod required_checks;
 pub mod seam;
