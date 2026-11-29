@@ -919,7 +919,12 @@ async fn a_monitor_waits_when_nothing_has_changed() {
     )
     .unwrap();
     let mut monitor = manager.monitor();
-    wait_for(&mut monitor, t(100), |report| report.stats.refreshes > 0).await;
+    // Not `wait_for`: it relies on `changed` waiting, and would spin here.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        monitor.report(t(100)).stats.refreshes > 0,
+        "a pass published"
+    );
 
     // Whatever the first pass published is read once; then there is nothing.
     let mut waited = false;
