@@ -8607,9 +8607,10 @@ async fn mixed_issuers_report_duplicates() {
 #[tokio::test]
 async fn mixed_issuers_waiting_on_an_account_report_duplicates() {
     let _guard = DB_LOCK.lock().await;
-    let Some(store) = store_with_balance(GrantPolicy::default(), 1_000).await else {
+    let Some(mut store) = store_with_balance(GrantPolicy::default(), 1_000).await else {
         return;
     };
+    wait_patiently(&mut store);
     let pool = tollgate_store_postgres::test_support::pool(&store);
     for same_key in [true, false] {
         let id = if same_key { 10 } else { 20 };
@@ -9706,8 +9707,318 @@ async fn bounded_waits_end_before_the_work_that_follows_them() {
             vec![setting("1h", "100ms")],
         ]
     );
-    assert_eq!(queued, [setting("1h", "1h")]);
+    assert_eq!(queued, [setting("1h", "1min")]);
     assert_eq!(left, [setting("1h", "1h"), setting("1h", "100ms")]);
+}
+
+// --- Writes behind held rows (GH-130, INVARIANTS.md GL-18) ---------------------
+
+type Attempt = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+fn attempt<T, E: std::fmt::Display>(
+    call: impl std::future::Future<Output = Result<T, E>> + Send + 'static,
+) -> Attempt {
+    Box::pin(async move { call.await.map(drop).map_err(|error| error.to_string()) })
+}
+
+/// Which of the database's two bounds a write is expected to end by: a
+/// statement that locks a row has one for all of its waiting, and any other
+/// wait is a single lock wait.
+const SELECTION: &str = "statement timeout";
+const LOCK_WAIT: &str = "lock timeout";
+
+/// Longer than any bounded write takes, and short enough that a parked one
+/// fails the test rather than timing it out.
+const UNBOUNDED: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Every write other than reclaim and ingest, each behind a row it needs, ends
+/// within the store's own bound, with no caller deadline and nothing changed.
+#[tokio::test]
+async fn every_write_gives_up_on_a_held_row_and_changes_nothing() {
+    let _guard = DB_LOCK.lock().await;
+    if empty_store(full_grant_policy()).await.is_none() {
+        return;
+    }
+    // A connection per write, so that none waits on the pool instead.
+    let store = store_with_options("", 40).await;
+    let pool = corruption_pool().await;
+
+    // 1: its account row is held. 2: a lease row and a credential row are held.
+    // 3: a snapshot row is held. 4: only the account row behind a lease is held.
+    // 5: a snapshot row only a status change reaches is held.
+    for id in 1..=5 {
+        AdminStore::create_account(
+            &*store,
+            AccountConfig {
+                account_id: AccountId(id),
+                initial_balance: CostUnits(100),
+                status: AccountStatus::Active,
+                capacity_class: CapacityClass::Assured,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mut leases = Vec::new();
+    for id in [2, 4] {
+        leases.push(
+            store
+                .acquire(AccountId(id), CostUnits(10), TTL, t(1))
+                .await
+                .unwrap()
+                .grant,
+        );
+    }
+    let [held_lease, behind_account] = leases.try_into().unwrap();
+    let credential = |id: u128, account: u128| KeyRecord {
+        account_id: AccountId(account),
+        ..key(id, id, 0xa1, None)
+    };
+    store.insert_key(credential(20, 2)).await.unwrap();
+    for (principal, account) in [(30, 3), (50, 5)] {
+        publish(
+            &store,
+            Principal(principal),
+            account_snapshot(AccountId(account), 1, AccountStatus::Active),
+        )
+        .await;
+    }
+
+    let mut blockers = vec![hold(&pool, &[1, 4]).await.0];
+    for (table, column, id) in [
+        ("tollgate_leases", "lease_id", held_lease.lease_id.0),
+        ("tollgate_credential_keys", "key_id", 20),
+        ("tollgate_snapshots", "principal", 30),
+        ("tollgate_snapshots", "principal", 50),
+    ] {
+        blockers.push(hold_row(&pool, table, column, id).await.0);
+    }
+    // An account another session has created and not committed.
+    let mut creator = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO tollgate_accounts
+         (account_id, balance, deposited, status, capacity_class, next_fence,
+          usage_recorded, settlement_loss, overage_recorded)
+         VALUES ($1, 0, 0, 'Active', 'Assured', 1, 0, 0, 0)",
+    )
+    .bind(9u128.to_be_bytes().to_vec())
+    .execute(&mut *creator)
+    .await
+    .unwrap();
+    blockers.push(creator);
+
+    macro_rules! write {
+        ($name:literal, $bound:expr, |$store:ident| $call:expr) => {{
+            let $store = Arc::clone(&store);
+            ($name, $bound, attempt(async move { $call.await }))
+        }};
+    }
+    let writes: Vec<(&str, &str, Attempt)> = vec![
+        write!("acquire", SELECTION, |s| s.acquire(
+            AccountId(1),
+            CostUnits(1),
+            TTL,
+            t(2)
+        )),
+        write!("release, lease held", SELECTION, |s| s.release(
+            held_lease.lease_id,
+            held_lease.fencing_token,
+            CostUnits(10),
+            t(2)
+        )),
+        write!("release, account held", SELECTION, |s| s.release(
+            behind_account.lease_id,
+            behind_account.fencing_token,
+            CostUnits(10),
+            t(2)
+        )),
+        write!("consolidate, lease held", SELECTION, |s| s.consolidate(
+            held_lease.lease_id,
+            held_lease.fencing_token,
+            CostUnits(10),
+            CostUnits(10),
+            CostUnits::ZERO,
+            TTL,
+            t(2)
+        )),
+        write!("deposit", SELECTION, |s| AdminStore::deposit(
+            &*s,
+            AccountId(1),
+            CostUnits(1)
+        )),
+        write!("create account", LOCK_WAIT, |s| AdminStore::create_account(
+            &*s,
+            AccountConfig {
+                account_id: AccountId(9),
+                initial_balance: CostUnits(1),
+                status: AccountStatus::Active,
+                capacity_class: CapacityClass::Assured,
+            }
+        )),
+        write!("account status", SELECTION, |s| {
+            AdminStore::set_account_status(&*s, AccountId(1), AccountStatus::Suspended)
+        }),
+        write!("capacity class", SELECTION, |s| {
+            AdminStore::set_capacity_class(&*s, AccountId(1), CapacityClass::BestEffort)
+        }),
+        write!("budget schedule", SELECTION, |s| {
+            AdminStore::set_budget_schedule(&*s, AccountId(1), Some(monthly(5)))
+        }),
+        write!("issue credential", SELECTION, |s| s
+            .insert_key(credential(10, 1))),
+        write!("issue bounded credential", SELECTION, |s| s
+            .insert_key_within(credential(11, 1), NonZeroUsize::MIN, t(2))),
+        write!("publish, account held", SELECTION, |s| {
+            AdminStore::publish_snapshot(
+                &*s,
+                Principal(40),
+                publishable(Arc::new(account_snapshot(
+                    AccountId(1),
+                    1,
+                    AccountStatus::Active,
+                ))),
+            )
+        }),
+        write!("publish, snapshot held", SELECTION, |s| {
+            AdminStore::publish_snapshot(
+                &*s,
+                Principal(30),
+                publishable(Arc::new(account_snapshot(
+                    AccountId(3),
+                    2,
+                    AccountStatus::Active,
+                ))),
+            )
+        }),
+        write!("remove snapshot", SELECTION, |s| {
+            AdminStore::remove_snapshot(&*s, Principal(30))
+        }),
+        write!("status restamp", LOCK_WAIT, |s| {
+            AdminStore::set_account_status(&*s, AccountId(5), AccountStatus::Suspended)
+        }),
+        write!("revoke credential", SELECTION, |s| s
+            .revoke_key(KeyId(20), t(2))),
+        write!("publish for credential", SELECTION, |s| s
+            .publish_key_snapshot_next(
+                AccountId(2),
+                KeyId(20),
+                publishable(Arc::new(account_snapshot(
+                    AccountId(2),
+                    1,
+                    AccountStatus::Active
+                )))
+            )),
+        write!("remove for credential", SELECTION, |s| s
+            .remove_key_snapshot(AccountId(2), KeyId(20))),
+    ];
+    let running: Vec<_> = writes
+        .into_iter()
+        .map(|(name, bound, call)| {
+            (
+                name,
+                bound,
+                tokio::spawn(tokio::time::timeout(UNBOUNDED, call)),
+            )
+        })
+        .collect();
+    for (name, bound, call) in running {
+        let error = call
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("{name}: a held row parked the write"))
+            .expect_err(name);
+        assert!(error.contains(bound), "{name}: {error}");
+    }
+
+    for blocker in blockers {
+        blocker.rollback().await.unwrap();
+    }
+    for id in 1..=5 {
+        let view = AdminStore::account_view(&*store, AccountId(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.status, AccountStatus::Active, "account {id}");
+        assert_eq!(view.capacity_class, CapacityClass::Assured, "account {id}");
+        assert_eq!(view.schedule, None, "account {id}");
+    }
+    assert_eq!(store.balance(AccountId(1)).await.unwrap(), CostUnits(100));
+    assert_eq!(store.balance(AccountId(2)).await.unwrap(), CostUnits(90));
+    assert_eq!(store.balance(AccountId(4)).await.unwrap(), CostUnits(90));
+    assert!(store.conservation(AccountId(9)).await.unwrap().is_none());
+    assert_eq!(store.active_keys(t(2)).await.unwrap().keys.len(), 1);
+    for principal in [30, 50] {
+        assert_eq!(
+            status_of(&store, Principal(principal)).await,
+            (AccountStatus::Active, Generation(1))
+        );
+    }
+    assert_all_conserved(&store, 5).await;
+    // Each lease the held rows kept from settling settles now.
+    for lease in [held_lease, behind_account] {
+        store
+            .release(lease.lease_id, lease.fencing_token, CostUnits(10), t(2))
+            .await
+            .unwrap();
+    }
+    assert_all_conserved(&store, 5).await;
+}
+
+/// A caller that stops waiting leaves its statement running on the pooled
+/// connection, so only the store's own bound hands the connection back. More
+/// abandoned calls than the pool has connections must not stop another
+/// account's work.
+#[tokio::test]
+async fn abandoned_calls_on_a_held_account_do_not_exhaust_the_pool() {
+    let _guard = DB_LOCK.lock().await;
+    if leased_accounts(2).await.is_none() {
+        return;
+    }
+    let store = store_with_options("", 2).await;
+    let pool = corruption_pool().await;
+    let (blocker, _) = hold(&pool, &[1]).await;
+
+    for _ in 0..4 {
+        let abandoned = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            store.acquire(AccountId(1), CostUnits(1), TTL, t(2)),
+        )
+        .await;
+        assert!(!matches!(abandoned, Ok(Ok(_))), "the account is held");
+    }
+    tokio::time::timeout(
+        UNBOUNDED,
+        store.acquire(AccountId(2), CostUnits(1), TTL, t(2)),
+    )
+    .await
+    .expect("abandoned calls must hand their connections back")
+    .expect("a free account is granted while another is held");
+
+    blocker.rollback().await.unwrap();
+    assert_all_conserved(&store, 2).await;
+}
+
+/// A shorter `lock_timeout` the operator configured still ends a write's wait.
+#[tokio::test]
+async fn a_configured_lock_timeout_ends_a_write_sooner() {
+    let _guard = DB_LOCK.lock().await;
+    if leased_accounts(1).await.is_none() {
+        return;
+    }
+    let store = store_with_options("-c%20lock_timeout%3D100ms", 1).await;
+    let pool = corruption_pool().await;
+    let (blocker, _) = hold(&pool, &[1]).await;
+
+    let error = tokio::time::timeout(
+        UNBOUNDED,
+        AdminStore::set_budget_schedule(&*store, AccountId(1), Some(monthly(5))),
+    )
+    .await
+    .expect("a held row must not park the write")
+    .expect_err("the account is held")
+    .to_string();
+    assert!(error.contains(LOCK_WAIT), "{error}");
+    blocker.rollback().await.unwrap();
 }
 
 #[path = "../../tollgate-store/tests/support/account_view.rs"]
@@ -9777,9 +10088,10 @@ async fn credential_receipts_identify_issuance_and_concurrent_revocation() {
 async fn queued_budget_updates_report_the_locked_predecessor() {
     use tollgate_store::AdminState;
     let _guard = DB_LOCK.lock().await;
-    let Some(store) = store_with_balance(GrantPolicy::default(), 1_000).await else {
+    let Some(mut store) = store_with_balance(GrantPolicy::default(), 1_000).await else {
         return;
     };
+    wait_patiently(&mut store);
     store
         .set_budget_schedule(ACCOUNT, Some(admin_receipts::schedule(100)))
         .await

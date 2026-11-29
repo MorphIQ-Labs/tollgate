@@ -62,6 +62,19 @@ reads together with the `PG*` environment variables and the password file.
 - Values given as `options[name]=value` are escaped for the server, so write
   them unescaped. A raw `options=` value is passed through.
 
+## Rows another session holds
+
+No write waits for a row another session holds for more than two seconds, or a
+shorter `lock_timeout` or `statement_timeout` the connection sets. A write that
+gives up changes nothing and fails with a storage error, which is safe to retry.
+A long transaction run beside the store, such as a bulk correction, therefore
+makes the writes that need its rows fail until it ends, and no others. The same
+limit covers table locks, so a write fails rather than waits behind a schema
+change. Reclaim
+and ingest report which accounts were held; see
+[usage accounting](https://github.com/MorphIQ-Labs/tollgate/blob/main/docs/USAGE_ACCOUNTING.md).
+Reads and migrations follow the connection's own settings.
+
 ## Features
 
 - `test-support`: destructive fixture reset and query-plan inspection, for

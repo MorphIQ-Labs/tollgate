@@ -209,17 +209,20 @@ impl KeyDirectory for PostgresStore {
         key_id: KeyId,
         now: Timestamp,
     ) -> Result<AdminReceipt<Revocation>, KeyError> {
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             // The row lock captures the actual predecessor, including a prior
             // retirement committed while this call waited. No account lock is
             // acquired after the credential lock.
-            let row = sqlx::query(
-                "SELECT account_id, revoked_at_us IS NOT NULL
+            let row = lock_row(
+                &mut tx,
+                sqlx::query(
+                    "SELECT account_id, revoked_at_us IS NOT NULL
                  FROM tollgate_credential_keys WHERE key_id = $1 FOR UPDATE",
+                )
+                .bind(id_bytes(key_id.0)),
+                self.waits.row,
             )
-            .bind(id_bytes(key_id.0))
-            .fetch_optional(&mut *tx)
             .await
             .map_err(storage)?
             .ok_or(KeyError::UnknownKey)?;
@@ -283,10 +286,14 @@ impl KeyDirectory for PostgresStore {
         account: AccountId,
         key: KeyId,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
-            let (principal, _revoked) = lock_account_key(&mut tx, account, key).await?;
-            Ok::<_, KeySnapshotError>((principal, remove_in_tx(&mut tx, principal).await?))
+            let (principal, _revoked) =
+                lock_account_key(&mut tx, account, key, self.waits.row).await?;
+            Ok::<_, KeySnapshotError>((
+                principal,
+                remove_in_tx(&mut tx, principal, self.waits.row).await?,
+            ))
         }
         .await;
         let (principal, receipt) = finish_transaction(tx, result).await?;
@@ -436,16 +443,18 @@ impl PostgresStore {
         } else {
             Some(submitted_generation(snapshot.generation)?)
         };
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
-            let (principal, revoked) = lock_account_key(&mut tx, account, key).await?;
+            let (principal, revoked) =
+                lock_account_key(&mut tx, account, key, self.waits.row).await?;
             if revoked {
                 return Err(KeySnapshotError::Retired { key_id: key });
             }
             if snapshot.key_id != Some(key) {
                 return Err(PublishSnapshotError::CredentialMismatch { key_id: key }.into());
             }
-            let published = publish_in_tx(&mut tx, principal, generation, snapshot).await?;
+            let published =
+                publish_in_tx(&mut tx, principal, generation, snapshot, self.waits.row).await?;
             Ok((principal, published))
         }
         .await;
@@ -467,7 +476,11 @@ impl PostgresStore {
         config: AccountConfig,
         origin: AdminAuthority,
     ) -> Result<tollgate_store::AdminReceipt<()>, CreateAccountError> {
-        let result = sqlx::query(
+        let mut tx = self
+            .begin_write()
+            .await
+            .map_err(|e| CreateAccountError::Storage(storage(e)))?;
+        let inserted = sqlx::query(
             "INSERT INTO tollgate_accounts
              (account_id, balance, deposited, status, capacity_class, next_fence,
               usage_recorded, settlement_loss, overage_recorded, origin, status_set_by)
@@ -482,10 +495,13 @@ impl PostgresStore {
         .bind(config.status.as_str())
         .bind(config.capacity_class.as_str())
         .bind(origin.as_str())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| CreateAccountError::Storage(storage(e)))?;
-        if result.rows_affected() == 0 {
+        tx.commit()
+            .await
+            .map_err(|e| CreateAccountError::Storage(storage(e)))?;
+        if inserted.rows_affected() == 0 {
             return Err(CreateAccountError::AlreadyExists);
         }
         Ok(AdminReceipt::new(
@@ -509,19 +525,17 @@ impl PostgresStore {
         status: AccountStatus,
         authority: AdminAuthority,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             // The account row first, and its lock is the serialization point:
             // two concurrent status changes cannot interleave their snapshot
             // updates, so "ledger says Active, snapshots say Suspended" is
             // unrepresentable rather than merely unlikely.
-            let row = sqlx::query(
+            let row = lock_row(&mut tx, sqlx::query(
                 "SELECT status, origin, status_set_by
                  FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
             )
-            .bind(id_bytes(account.0))
-            .fetch_optional(&mut *tx)
-            .await
+            .bind(id_bytes(account.0)), self.waits.row).await
             .map_err(storage)?
             .ok_or(SetStatusError::UnknownAccount)?;
 
@@ -615,8 +629,7 @@ impl PostgresStore {
             .validate()
             .map_err(|_| KeyError::PrincipalMismatch)?;
         let mut tx = self
-            .pool
-            .begin()
+            .begin_write()
             .await
             .map_err(|e| KeyError::Storage(storage(e)))?;
         // Take the account row first. Counting and inserting without it is the
@@ -626,11 +639,13 @@ impl PostgresStore {
         // bound with no error raised anywhere. This is the same row
         // `set_account_status` and `acquire` serialise on, so an issuance in
         // flight also orders against a suspension.
-        let account = sqlx::query(ACCOUNT_LOCK_SQL)
-            .bind(id_bytes(record.account_id.0))
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| KeyError::Storage(storage(e)))?;
+        let account = lock_row(
+            &mut tx,
+            sqlx::query(ACCOUNT_LOCK_SQL).bind(id_bytes(record.account_id.0)),
+            self.waits.row,
+        )
+        .await
+        .map_err(|e| KeyError::Storage(storage(e)))?;
         if account.is_none() {
             return Err(KeyError::UnknownAccount);
         }
@@ -1234,12 +1249,28 @@ const LOCK_FREE_CREDENTIALS_SQL: &str = "WITH wanted AS (
         AND EXISTS (SELECT 1 FROM tollgate_credential_activity AS existing
                     WHERE existing.key_id = wanted.key_id))";
 
+/// The rule both [`TIGHTEN_TIMEOUT_SQL`] and [`bounded_begin_sql`] apply:
+/// `$setting` and `$millis` are how the statement spells its two values.
+macro_rules! tighten_timeout_sql {
+    ($setting:literal, $millis:literal) => {
+        concat!(
+            "SELECT set_config(",
+            $setting,
+            ", LEAST(
+     NULLIF(EXTRACT(EPOCH FROM current_setting(",
+            $setting,
+            ")::interval) * 1000, 0),
+     ",
+            $millis,
+            ")::bigint::text, true)"
+        )
+    };
+}
+
 /// Set a timeout for the rest of the transaction to `$2` milliseconds, or keep
 /// the one already in force when that is shorter. `$1` names the setting; zero,
 /// which PostgreSQL reads as disabled, counts as longer than any bound.
-const TIGHTEN_TIMEOUT_SQL: &str = "SELECT set_config($1, LEAST(
-     NULLIF(EXTRACT(EPOCH FROM current_setting($1)::interval) * 1000, 0),
-     $2)::bigint::text, true)";
+const TIGHTEN_TIMEOUT_SQL: &str = tighten_timeout_sql!("$1", "$2");
 
 /// Put the statement timeout back to what the session started with.
 const RESTORE_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout TO DEFAULT";
@@ -1447,9 +1478,9 @@ const REFUSED_CROSSINGS: NameableSelection = NameableSelection {
     nameable: refused_crossings!(" AND octet_length(account_id) = 16"),
 };
 
-/// The longest a background pass waits for a row another session holds: one
-/// queued rollover crossing, waiting included; one queued reclaim's account
-/// lock; and each wait ingest makes (INVARIANTS.md GL-18).
+/// The longest the store waits for a row another session holds: each wait a
+/// write makes, one row-locking selection's waits together, one queued rollover
+/// crossing, and one queued reclaim's account lock (INVARIANTS.md GL-18).
 const HELD_ROW_WAIT: Duration = Duration::from_secs(2);
 
 /// The longest one `roll_due_periods` or `reclaim_expired_batch` call spends
@@ -1460,7 +1491,7 @@ const HELD_ROW_WAIT: Duration = Duration::from_secs(2);
 /// [`PeriodRollerConfig`]: https://docs.rs/tollgate-client/latest/tollgate_client/struct.PeriodRollerConfig.html
 const QUEUE_BUDGET: Duration = Duration::from_secs(3);
 
-/// How long a store's background passes wait for held rows. Every store has
+/// How long a store's calls wait for held rows. Every store has
 /// [`HeldRowWaits::STANDARD`]; only `test_support` sets another, so that a test
 /// which releases a row mid-wait does not race the bound.
 #[derive(Debug, Clone, Copy)]
@@ -1503,6 +1534,33 @@ async fn tighten_timeout(
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// The `BEGIN` of a transaction that writes: no wait it makes for a lock
+/// outlasts `millis`, or a shorter `lock_timeout` the session carries. Both
+/// statements travel in the one message that opens the transaction, so the
+/// bound costs no round trip and ends with the transaction. Only a number is
+/// written in, which is what justifies the [`AssertSqlSafe`] at the one call.
+fn bounded_begin_sql(millis: u128) -> String {
+    format!(
+        concat!(
+            "BEGIN; ",
+            tighten_timeout_sql!("'lock_timeout'", "{millis}")
+        ),
+        millis = millis,
+    )
+}
+
+/// [`lock_rows_bounded`] for a statement that locks at most one row.
+async fn lock_row(
+    tx: &mut Transaction<'_, Postgres>,
+    selection: Query<'_, Postgres, PgArguments>,
+    wait: Duration,
+) -> Result<Option<PgRow>, sqlx::Error> {
+    Ok(lock_rows_bounded(tx, selection, wait)
+        .await?
+        .into_iter()
+        .next())
 }
 
 /// Run a row-locking selection under a statement timeout of at most `wait`,
@@ -1769,6 +1827,15 @@ impl PoolConfig {
 }
 
 impl PostgresStore {
+    /// Open a transaction that writes. Every write goes through here, so that
+    /// none waits for a row another session holds for longer than
+    /// `HELD_ROW_WAIT` (INVARIANTS.md GL-18). A transaction that only reads
+    /// takes no row lock and begins plainly.
+    async fn begin_write(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        let begin = bounded_begin_sql(self.waits.row.as_millis());
+        self.pool.begin_with(AssertSqlSafe(begin)).await
+    }
+
     /// Connect with default pool bounds and run pending migrations.
     pub async fn connect(url: &str, policy: GrantPolicy) -> Result<Arc<Self>, StoreError> {
         Self::connect_with(url, policy, PoolConfig::default()).await
@@ -1789,11 +1856,16 @@ impl PostgresStore {
     /// not `verify-full` is connected to as configured, and reported with a
     /// warning (INVARIANTS.md 43).
     ///
-    /// Note the limits of what a pool bound can promise: `acquire_timeout`
-    /// covers waiting for a connection, including establishing one, but a
-    /// query already in flight on a healthy connection is bounded only by a
-    /// server-side `statement_timeout`. Callers must still bound their own
-    /// calls (INVARIANTS.md GL-18).
+    /// No write waits for a row another session holds for more than two
+    /// seconds, or a shorter `lock_timeout` or `statement_timeout` the session
+    /// carries; one that gives up changes nothing and fails with a
+    /// [`StoreError`] to retry.
+    ///
+    /// Note the limits of what these bounds can promise: `acquire_timeout`
+    /// covers waiting for a connection, including establishing one, but a read,
+    /// or work that is not waiting for a lock, is bounded only by a server-side
+    /// `statement_timeout`. Callers must still bound their own calls
+    /// (INVARIANTS.md GL-18).
     pub async fn connect_with(
         url: &str,
         policy: GrantPolicy,
@@ -2005,14 +2077,18 @@ struct ReleasedCredit {
 async fn lock_lease(
     tx: &mut Transaction<'_, Postgres>,
     lease_id: LeaseId,
+    wait: Duration,
 ) -> Result<Option<LockedLeaseRow>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT account_id, fencing_token, granted, used, credited, expires_at_floor_us, state,
+    let row = lock_row(
+        tx,
+        sqlx::query(
+            "SELECT account_id, fencing_token, granted, used, credited, expires_at_floor_us, state,
                 from_allowance, period_start_us, expires_at_submicro_ns
          FROM tollgate_leases WHERE lease_id = $1 FOR UPDATE",
+        )
+        .bind(id_bytes(lease_id.0)),
+        wait,
     )
-    .bind(id_bytes(lease_id.0))
-    .fetch_optional(&mut **tx)
     .await?;
     Ok(row.map(|row| LockedLeaseRow {
         account_id: row.get(0),
@@ -2068,12 +2144,15 @@ impl PostgresStore {
             needed,
             preserves_funding: settlement_preserves_funding,
         } = exchange;
-        let row = sqlx::query(
-            "SELECT balance, status, next_fence, allowance_balance, period_start_us
+        let row = lock_row(
+            tx,
+            sqlx::query(
+                "SELECT balance, status, next_fence, allowance_balance, period_start_us
              FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
+            )
+            .bind(id_bytes(account.0)),
+            self.waits.row,
         )
-        .bind(id_bytes(account.0))
-        .fetch_optional(&mut **tx)
         .await
         .map_err(alloc_storage)?
         .ok_or(AllocateError::UnknownAccount)?;
@@ -2194,7 +2273,7 @@ impl PostgresStore {
             state,
             from_allowance,
             period_start_us,
-        } = lock_lease(tx, lease_id)
+        } = lock_lease(tx, lease_id, self.waits.row)
             .await
             .map_err(alloc_storage)?
             .ok_or(AllocateError::UnknownLease)?;
@@ -2259,7 +2338,7 @@ impl PostgresStore {
         // row's own `period_start_us` keeps the read and the write in one
         // atomic step, so a rollover committing between them cannot make
         // this credit an allowance the account no longer has.
-        let restored: i64 = sqlx::query_scalar(
+        let credit = sqlx::query(
             "UPDATE tollgate_accounts SET
                  balance = balance + $2
                      + CASE WHEN period_start_us > $5 THEN 0 ELSE $3 END,
@@ -2274,10 +2353,11 @@ impl PostgresStore {
         .bind(to_topup)
         .bind(to_allowance)
         .bind(loss)
-        .bind(period_start_us)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(alloc_storage)?;
+        .bind(period_start_us);
+        let restored: i64 = lock_row(tx, credit, self.waits.row)
+            .await
+            .and_then(|row| row.ok_or(sqlx::Error::RowNotFound)?.try_get(0))
+            .map_err(alloc_storage)?;
         Ok(ReleasedCredit {
             account,
             preserves_funding: loss == 0 && restored == unspent_i,
@@ -2312,7 +2392,7 @@ impl LeaseAllocator for PostgresStore {
         now: Timestamp,
     ) -> Result<Allocation, AllocateError> {
         let expires_at = self.grant_expiry(ttl, now)?;
-        let mut tx = self.pool.begin().await.map_err(alloc_storage)?;
+        let mut tx = self.begin_write().await.map_err(alloc_storage)?;
         let result = self
             .acquire_in_tx(&mut tx, account, requested, expires_at, Exchange::ACQUIRE)
             .await;
@@ -2326,7 +2406,7 @@ impl LeaseAllocator for PostgresStore {
         unspent: CostUnits,
         now: Timestamp,
     ) -> Result<(), AllocateError> {
-        let mut tx = self.pool.begin().await.map_err(alloc_storage)?;
+        let mut tx = self.begin_write().await.map_err(alloc_storage)?;
         let result = self
             .release_in_tx(&mut tx, lease_id, fencing_token, unspent, now)
             .await
@@ -2345,7 +2425,7 @@ impl LeaseAllocator for PostgresStore {
         now: Timestamp,
     ) -> Result<Allocation, AllocateError> {
         let expires_at = self.grant_expiry(ttl, now)?;
-        let mut tx = self.pool.begin().await.map_err(alloc_storage)?;
+        let mut tx = self.begin_write().await.map_err(alloc_storage)?;
         // One transaction for both halves is the whole point. Lease row first
         // and account row second, which is the order `release` already takes,
         // so a consolidation cannot invert the lock order against a concurrent
@@ -2722,7 +2802,7 @@ impl PostgresStore {
         // free, so it never waits and a held account does not fill it. SKIP
         // LOCKED also lets concurrent sweepers cooperate, and the limit keeps
         // both the locks and the transaction's row work bounded.
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             let rows = due_leases(&mut tx, &RECLAIM_DUE_LEASES, |sql| {
                 sqlx::query(sql)
@@ -2809,7 +2889,7 @@ impl PostgresStore {
     ) -> Result<Option<Vec<ReclaimedLease>>, StoreError> {
         let room = i64::try_from(room)
             .map_err(|_| StoreError("reclaim batch room exceeds i64 range".into()))?;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
         let locked = async {
             tighten_timeout(&mut tx, "statement_timeout", wait_ms).await?;
             sqlx::query(ACCOUNT_LOCK_SQL)
@@ -2952,21 +3032,12 @@ impl PostgresStore {
             .map_err(IngestFailure::from)?;
 
         let mut tx = self
-            .pool
-            .begin()
+            .begin_write()
             .await
             .map_err(|error| IngestFailure::from(storage(error)))?;
         // Set when the database ends one of this transaction's waits.
         let mut gave_up = false;
         let result: Result<_, IngestError> = async {
-            // No wait in this transaction outlasts `HELD_ROW_WAIT`: for a
-            // lease or account row, a conflicting insert, or the credential
-            // row an activity insert references. While it waits it holds
-            // locks other accounts' work needs, and a pooled connection.
-            tighten_timeout(&mut tx, "lock_timeout", self.waits.row.as_millis())
-                .await
-                .map_err(storage)?;
-
             // Lock every referenced lease in one global account/lease order.
             // A cycle needs two waiters that each hold a row: release touches
             // a single lease, and reclaim never waits for a row while holding
@@ -4087,44 +4158,53 @@ impl AdminStore for PostgresStore {
         account: AccountId,
         units: CostUnits,
     ) -> Result<AdminReceipt<()>, AllocateError> {
-        let row = sqlx::query(
-            "UPDATE tollgate_accounts
+        let units = i64::try_from(units.get()).map_err(|_| AllocateError::BalanceOverflow)?;
+        let mut tx = self.begin_write().await.map_err(alloc_storage)?;
+        let result = async {
+            let row = lock_row(
+                &mut tx,
+                sqlx::query(
+                    "UPDATE tollgate_accounts
              SET balance = balance + $2, deposited = deposited + $2
              WHERE account_id = $1
              RETURNING balance - $2 AS old_topup, deposited - $2 AS old_deposited,
                        balance AS new_topup, deposited AS new_deposited",
-        )
-        .bind(id_bytes(account.0))
-        .bind(i64::try_from(units.get()).map_err(|_| AllocateError::BalanceOverflow)?)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|error| {
-            // Only this deposit's arithmetic refusal is permanent. Connection,
-            // constraint and other database failures retain Storage semantics.
-            // The single UPDATE rolls back both counters on numeric overflow.
-            if error
-                .as_database_error()
-                .and_then(|db| db.code())
-                .as_deref()
-                == Some("22003")
-            {
-                AllocateError::BalanceOverflow
-            } else {
-                alloc_storage(error)
-            }
-        })?
-        .ok_or(AllocateError::UnknownAccount)?;
-        let state = |topup: &str, deposited: &str| -> Result<AdminState, StoreError> {
-            Ok(AdminState::Funding {
-                topup: to_units(row.get(topup), "audit topup")?,
-                deposited: to_units(row.get(deposited), "audit deposited")?,
-            })
-        };
-        Ok(AdminReceipt::new(
-            (),
-            state("old_topup", "old_deposited")?,
-            state("new_topup", "new_deposited")?,
-        ))
+                )
+                .bind(id_bytes(account.0))
+                .bind(units),
+                self.waits.row,
+            )
+            .await
+            .map_err(|error| {
+                // Only this deposit's arithmetic refusal is permanent. Connection,
+                // constraint and other database failures retain Storage semantics.
+                // The single UPDATE rolls back both counters on numeric overflow.
+                if error
+                    .as_database_error()
+                    .and_then(|db| db.code())
+                    .as_deref()
+                    == Some("22003")
+                {
+                    AllocateError::BalanceOverflow
+                } else {
+                    alloc_storage(error)
+                }
+            })?
+            .ok_or(AllocateError::UnknownAccount)?;
+            let state = |topup: &str, deposited: &str| -> Result<AdminState, StoreError> {
+                Ok(AdminState::Funding {
+                    topup: to_units(row.get(topup), "audit topup")?,
+                    deposited: to_units(row.get(deposited), "audit deposited")?,
+                })
+            };
+            Ok::<_, AllocateError>(AdminReceipt::new(
+                (),
+                state("old_topup", "old_deposited")?,
+                state("new_topup", "new_deposited")?,
+            ))
+        }
+        .await;
+        finish_transaction(tx, result).await
     }
 
     async fn set_budget_schedule(
@@ -4145,17 +4225,20 @@ impl AdminStore for PostgresStore {
             .map(|s| i64::try_from(s.allowance.get()))
             .transpose()
             .map_err(|_| BudgetError::UnitsOutOfRange)?;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             // A self-join's `previous` alias retains its statement snapshot
             // after waiting for a writer. Lock first so the receipt observes
             // the committed predecessor, then update under that same lock.
-            let row = sqlx::query(
-                "SELECT budget_allowance, budget_period, budget_rollover
+            let row = lock_row(
+                &mut tx,
+                sqlx::query(
+                    "SELECT budget_allowance, budget_period, budget_rollover
                  FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
+                )
+                .bind(id_bytes(account.0)),
+                self.waits.row,
             )
-            .bind(id_bytes(account.0))
-            .fetch_optional(&mut *tx)
             .await
             .map_err(storage)?
             .ok_or(BudgetError::UnknownAccount)?;
@@ -4305,7 +4388,7 @@ impl AdminStore for PostgresStore {
         account: AccountId,
         class: CapacityClass,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             // `FOR UPDATE` for the reason `set_account_status` takes it: the
             // account row's lock is the serialization point, so two concurrent
@@ -4314,12 +4397,10 @@ impl AdminStore for PostgresStore {
             // It also serialises against a concurrent status change, which is
             // what keeps the two account-owned facts from racing each other's
             // republications.
-            let row = sqlx::query(
+            let row = lock_row(&mut tx, sqlx::query(
                 "SELECT status, capacity_class FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
             )
-            .bind(id_bytes(account.0))
-            .fetch_optional(&mut *tx)
-            .await
+            .bind(id_bytes(account.0)), self.waits.row).await
             .map_err(storage)?
             .ok_or(SetStatusError::UnknownAccount)?;
 
@@ -4388,8 +4469,15 @@ impl AdminStore for PostgresStore {
     ) -> Result<tollgate_store::AdminReceipt<()>, PublishSnapshotError> {
         let generation = submitted_generation(snapshot.generation)?;
 
-        let mut tx = self.pool.begin().await.map_err(storage)?;
-        let result = publish_in_tx(&mut tx, principal, Some(generation), snapshot).await;
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = publish_in_tx(
+            &mut tx,
+            principal,
+            Some(generation),
+            snapshot,
+            self.waits.row,
+        )
+        .await;
 
         let (written, published, before, after) = finish_transaction(tx, result).await?;
         if written {
@@ -4405,8 +4493,8 @@ impl AdminStore for PostgresStore {
     }
 
     async fn remove_snapshot(&self, principal: Principal) -> Result<AdminReceipt<()>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(storage)?;
-        let result = remove_in_tx(&mut tx, principal).await;
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = remove_in_tx(&mut tx, principal, self.waits.row).await;
         let receipt = finish_transaction(tx, result).await?;
         self.announce_removal(principal, &receipt);
         Ok(receipt)
@@ -4440,14 +4528,18 @@ async fn lock_account_key(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,
     key: KeyId,
+    wait: Duration,
 ) -> Result<(Principal, bool), KeySnapshotError> {
-    let row = sqlx::query(
-        "SELECT principal, revoked_at_us IS NOT NULL
+    let row = lock_row(
+        tx,
+        sqlx::query(
+            "SELECT principal, revoked_at_us IS NOT NULL
          FROM tollgate_credential_keys WHERE key_id = $1 AND account_id = $2 FOR SHARE",
+        )
+        .bind(id_bytes(key.0))
+        .bind(id_bytes(account.0)),
+        wait,
     )
-    .bind(id_bytes(key.0))
-    .bind(id_bytes(account.0))
-    .fetch_optional(&mut **tx)
     .await
     .map_err(storage)?
     .ok_or(KeySnapshotError::UnknownCredential)?;
@@ -4468,6 +4560,7 @@ async fn publish_in_tx(
     principal: Principal,
     generation: Option<i64>,
     snapshot: PublishableSnapshot,
+    wait: Duration,
 ) -> Result<(bool, PublishableSnapshot, AdminState, AdminState), PublishSnapshotError> {
     if let Some(key_id) = snapshot.key_id {
         let matches: bool = sqlx::query_scalar(
@@ -4495,14 +4588,17 @@ async fn publish_in_tx(
     // taken, under the same lock, so the view stamped below is the
     // ledger as of this publication rather than a second read that
     // could straddle a lease or a rollover (GL-97).
-    let ledger = sqlx::query(
-        "SELECT status, deposited, overage_recorded, usage_recorded, settlement_loss,
+    let ledger = lock_row(
+        tx,
+        sqlx::query(
+            "SELECT status, deposited, overage_recorded, usage_recorded, settlement_loss,
                     expired, budget_allowance, budget_period, budget_rollover, period_start_us,
                     capacity_class, restored
              FROM tollgate_accounts WHERE account_id = $1 FOR SHARE",
+        )
+        .bind(id_bytes(snapshot.account_id.0)),
+        wait,
     )
-    .bind(id_bytes(snapshot.account_id.0))
-    .fetch_optional(&mut **tx)
     .await
     .map_err(storage)?;
 
@@ -4540,7 +4636,8 @@ async fn publish_in_tx(
     let value = serde_json::to_value(StoredSnapshotRef::from(published.as_snapshot()))
         .map_err(|e| StoreError(format!("snapshot encode: {e}")))?;
 
-    let (written, before, after) = write_snapshot_audited(tx, principal, generation, value).await?;
+    let (written, before, after) =
+        write_snapshot_audited(tx, principal, generation, value, wait).await?;
     let published = if generation.is_none() {
         let AdminState::Snapshot { generation, .. } = after else {
             return Err(StoreError("published snapshot has no generation".into()).into());
@@ -4557,8 +4654,9 @@ async fn publish_in_tx(
 async fn remove_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     principal: Principal,
+    wait: Duration,
 ) -> Result<AdminReceipt<()>, StoreError> {
-    let before = snapshot_audit_row(tx, principal).await?;
+    let before = snapshot_audit_row(tx, principal, wait).await?;
     let after = match before {
         AdminState::Snapshot {
             generation,
@@ -4584,12 +4682,16 @@ async fn remove_in_tx(
 async fn snapshot_audit_row(
     tx: &mut Transaction<'_, Postgres>,
     principal: Principal,
+    wait: Duration,
 ) -> Result<AdminState, StoreError> {
-    let row = sqlx::query(
-        "SELECT generation, deleted FROM tollgate_snapshots WHERE principal = $1 FOR UPDATE",
+    let row = lock_row(
+        tx,
+        sqlx::query(
+            "SELECT generation, deleted FROM tollgate_snapshots WHERE principal = $1 FOR UPDATE",
+        )
+        .bind(id_bytes(principal.0)),
+        wait,
     )
-    .bind(id_bytes(principal.0))
-    .fetch_optional(&mut **tx)
     .await
     .map_err(storage)?;
     row.map(|row| {
@@ -4606,8 +4708,9 @@ async fn write_snapshot_audited(
     principal: Principal,
     generation: Option<i64>,
     value: serde_json::Value,
+    wait: Duration,
 ) -> Result<(bool, AdminState, AdminState), StoreError> {
-    let mut before = snapshot_audit_row(tx, principal).await?;
+    let mut before = snapshot_audit_row(tx, principal, wait).await?;
     if before == AdminState::Absent {
         let initial = generation.unwrap_or(1);
         let after = AdminState::Snapshot {
@@ -4629,7 +4732,7 @@ async fn write_snapshot_audited(
         }
         // Another creator won the unique constraint. READ COMMITTED sees its
         // row here; lock and observe that actual predecessor before replacing.
-        before = snapshot_audit_row(tx, principal).await?;
+        before = snapshot_audit_row(tx, principal, wait).await?;
     }
     let AdminState::Snapshot {
         generation: previous,
