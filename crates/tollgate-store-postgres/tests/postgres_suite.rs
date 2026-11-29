@@ -3017,8 +3017,13 @@ async fn corrupt_lease_consumption_fails_ingest_without_rejecting() {
         );
     }
 
-    // Repaired, the same event is billed: nothing claimed its request id.
+    // Exactly full is not corrupt: the event is the one that does not fit.
     set_lease_column(&pool, lease.lease_id.0, "credited", 0).await;
+    set_lease_column(&pool, lease.lease_id.0, "used", 500).await;
+    let report = store.ingest(&events, t(12)).await.unwrap();
+    assert_eq!((report.accepted, report.rejected), (0, 1));
+
+    // Repaired, the same event is billed: nothing claimed its request id.
     set_lease_column(&pool, lease.lease_id.0, "used", 0).await;
     let report = store.ingest(&events, t(12)).await.unwrap();
     assert_eq!((report.accepted, report.rejected), (1, 0));

@@ -4488,15 +4488,18 @@ mod tests {
         );
     }
 
-    /// A split is safe only against the burst it divides. A sibling's newer
-    /// policy that lowers the account burst must re-bound the split by the
+    /// A split is safe only against the burst it divides. A sibling's policy
+    /// that lowers the account burst must re-bound the split by the
     /// heaviest quote any accepted principal presented, or a principal still
     /// admitting under its own snapshot is refused for good although the new
     /// burst holds its request (INVARIANTS.md GL-5).
     #[test]
     fn lowering_the_account_burst_never_wedges_a_heavier_principal() {
         let sharding = LocalSharding::new(std::num::NonZeroUsize::new(8).unwrap());
-        for heavy_published_first in [true, false] {
+        // The second case installs the narrow policy first, so the heavy
+        // snapshot contributes only its quote evidence; it is older in one
+        // case and of the same generation in the other.
+        for (heavy_published_first, light_generation) in [(true, 2), (false, 2), (false, 1)] {
             let engine = AdmissionEngine::new(ArcSwapSnapshotMap::with_sharding(sharding));
             let slot = LeaseSlot::with_sharding(AccountId(1), sharding);
             drop(slot.replace(lease(1_000_000)));
@@ -4515,7 +4518,7 @@ mod tests {
             // one's is newer and lowers the account's burst.
             let mut installs = [
                 (Principal(1), priced(1, 800, 100)),
-                (Principal(2), priced(2, 400, 50)),
+                (Principal(2), priced(light_generation, 400, 50)),
             ];
             if !heavy_published_first {
                 // The narrow policy is installed first, and the older heavy
@@ -4536,7 +4539,8 @@ mod tests {
                         .unwrap_or_else(|denied| {
                             panic!(
                                 "a 400-unit burst holds four 100-unit requests; \
-                                 heavy first: {heavy_published_first}, after {admitted}: {denied:?}"
+                                 heavy first: {heavy_published_first}, light generation: {light_generation}, \
+                                 after {admitted}: {denied:?}"
                             )
                         }),
                 );
