@@ -21,7 +21,9 @@ or a monotonic accounting counter. Both backends then return
 credential activity. This is terminal for the unchanged batch: the usage writer
 accounts for undelivered events through its existing loss reporting instead of
 retrying forever. Operational errors and stored corruption remain retryable;
-corruption needs explicit repair before retries can succeed.
+corruption needs explicit repair before retries can succeed. A lease whose
+recorded consumption cannot fit its grant is stored corruption: neither backend
+answers it by rejecting the event.
 
 The request path, wire DTOs and accepted-event ledger equations are unchanged.
 PostgreSQL's oversized-event outcome changes from a failed batch to an individual

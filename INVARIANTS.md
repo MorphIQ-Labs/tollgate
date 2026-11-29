@@ -1067,7 +1067,10 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     error, never clamped to zero — clamping would let the conservation
     equation pass over the corruption it exists to detect. The Postgres
     schema additionally CHECK-constrains unit columns non-negative, including
-    billing-event units, and every persisted fence strictly positive.
+    billing-event units, and every persisted fence strictly positive. Usage
+    naming a lease whose recorded consumption cannot fit its grant fails the
+    batch as a retryable store error in both backends: rejecting the event is
+    terminal and would discard its charge.
     *Tests:* `tollgate-core` proptests; all seven of
     `negative_account_column_fails_conservation_read`,
     `negative_account_column_fails_balance_and_usage_reads`,
@@ -1080,7 +1083,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     no counterpart to any of them);
     `usage_guard_upgrade_preserves_legacy_rows_and_refuses_an_old_catalogue` and
     `invalid_history_blocks_validation_but_leaves_write_guards_and_can_be_repaired`
-    (Postgres migration suite).
+    (Postgres migration suite);
+    `corrupt_lease_consumption_fails_ingest_without_rejecting` (both backend
+    suites).
 
 12. **No commit outside the usability window.** A lease is locally usable
     until `expires_at - safety margin`; both debits and commits stop there,

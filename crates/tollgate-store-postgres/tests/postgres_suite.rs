@@ -2979,6 +2979,51 @@ async fn straggler_exceeding_recorded_loss_fails_ingest() {
     );
 }
 
+/// A lease whose recorded consumption cannot fit its grant is corruption, not
+/// an event that does not fit: a rejection is terminal, so answering one would
+/// discard the charge for work that ran (INVARIANTS.md 11). Mirrors
+/// `corrupt_lease_consumption_fails_ingest_without_rejecting` in the memory
+/// backend.
+#[tokio::test]
+async fn corrupt_lease_consumption_fails_ingest_without_rejecting() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 1_000).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(500), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let pool = corruption_pool().await;
+    let events = [usage(&lease, 1, 30, 5)];
+
+    for (used, credited, named) in [
+        (501, 0, "lease accounting exceeds grant"),
+        (400, 101, "lease accounting exceeds grant"),
+        (i64::MAX, 1, "lease accounting overflow"),
+    ] {
+        set_lease_column(&pool, lease.lease_id.0, "used", used).await;
+        set_lease_column(&pool, lease.lease_id.0, "credited", credited).await;
+        let error = store.ingest(&events, t(11)).await.unwrap_err();
+        assert!(error.to_string().contains(named), "got: {error}");
+        assert!(
+            error.is_retryable(),
+            "a repaired ledger accepts it: {error}"
+        );
+        assert_eq!(
+            store.usage_recorded(ACCOUNT).await.unwrap(),
+            CostUnits::ZERO
+        );
+    }
+
+    // Repaired, the same event is billed: nothing claimed its request id.
+    set_lease_column(&pool, lease.lease_id.0, "credited", 0).await;
+    set_lease_column(&pool, lease.lease_id.0, "used", 0).await;
+    let report = store.ingest(&events, t(12)).await.unwrap();
+    assert_eq!((report.accepted, report.rejected), (1, 0));
+}
+
 #[tokio::test]
 async fn acquire_surfaces_nonpositive_stored_fence() {
     for invalid in [-1, 0] {
