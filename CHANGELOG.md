@@ -8,6 +8,12 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.34.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.1...v0.34.2) - 2026-11-29
+
+### Fixed
+
+- *(store-postgres)* #130 bound every write's wait for a held row (#136)
+
 ## [0.34.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.0...v0.34.1) - 2026-11-29
 
 ### Upgrading
