@@ -9660,3 +9660,50 @@ nothing to defer; `HttpStore` and the server carry the outcome; `PostgresStore`
 implements it. Every writer path that ingests: the steady flush, the retry after
 an outage, the final flush and the held retry. The store's other writes still
 wait without a bound of their own, as recorded under GH-109.
+
+## Every write bounds its own waiting (GH-130, 2026-11-29)
+
+GH-109 bounded reclaim and ingest and left the other writes to the session's
+settings, on the reasoning that each serves one caller who can stop waiting.
+Stopping does not help. A dropped call leaves its statement waiting on the
+server, and sqlx pings a connection before pooling it again, so the connection
+stays out until the lock is granted. A client that retries an acquire against one
+held account takes another connection each time; once the pool is empty, every
+account's database work fails. A test with a pool of two and four abandoned
+acquires reproduced it.
+
+**A constant, in the store.** The bound is the two seconds ingest already used,
+applied to every write, so no deployment is exposed for lack of configuration. A
+`PoolConfig` field would have broken exhaustive construction, and any default
+that protects would change behaviour just the same. A shorter timeout the
+session carries still applies. A longer one does not lengthen the bound.
+
+**One way to begin a write.** `begin_write` sends `BEGIN` and the lock timeout in
+one message, so the bound costs no round trip, ends with the transaction, works
+through a transaction-pooling proxy, and leaves the migration connection alone. A
+session setting applied when a connection opens would have covered writes by
+construction, but needs a session that stays the store's own and would have had
+to be reset for migrations, whose concurrent index builds wait without a bound on
+purpose. Deposit and account creation, single statements before, are
+transactions now, which adds a commit round trip to each. Transactions that only
+read keep a plain `BEGIN`.
+
+**Locked selections.** A lock timeout restarts each time a waiter follows an
+updated row to its next version, so each statement that locks a named row also
+runs under a statement timeout for the same period, restored afterwards: two
+further round trips for each. Release's account credit is such a statement.
+Statement timeouts are not applied to whole transactions, because restamping a
+large account's snapshots may legitimately run longer than a wait should.
+
+**Compatibility.** No schema, wire or API change. A write that waited more than
+two seconds for a row, behind a long transaction of an operator's for instance,
+now fails with the retryable storage error. So does one that waited that long
+for a table lock, such as an index built or a column added by a newer instance's
+migration. No request-path change. The added
+round trips are on control-plane writes; their latency is not measured.
+
+**Siblings searched.** Every statement on the pool: the remaining autocommit
+statements are reads, the health ping and rollover's page and queued crossing,
+which skip held rows or carry their own bound. `MemoryStore` has no row another
+session can hold.
+

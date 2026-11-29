@@ -1298,6 +1298,17 @@ pub const CATALOG: &[Mutant] = &[
         ],
     },
     Mutant {
+        id: "postgres-write-bound",
+        disables: "bounding the lock waits of a write's transaction",
+        file: STORE_POSTGRES_LIB,
+        find: "        self.pool.begin_with(AssertSqlSafe(begin)).await",
+        replace: "        let _ = begin;
+        self.pool.begin().await",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "every_write_gives_up_on_a_held_row_and_changes_nothing"),
+        ],
+    },
+    Mutant {
         id: "postgres-ingest-deferral",
         disables: "recording the free accounts of a batch whose wait ran out",
         file: STORE_POSTGRES_LIB,

@@ -253,7 +253,7 @@ async fn a_call_cancelled_during_begin_leaves_no_open_transaction() {
     let Some(mut fixture) = Fixture::new().await else {
         return;
     };
-    fixture.cancel_a_change_after(b"BEGIN\0").await;
+    fixture.cancel_a_change_after(b"BEGIN;").await;
     fixture.the_connection_is_clean().await;
     assert_eq!(
         fixture.stored_class().await,

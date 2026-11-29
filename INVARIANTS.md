@@ -1467,13 +1467,27 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     `invalid_pool_config_is_rejected_before_connecting`.
 
     `PostgresStore` bounds its own waiting for rows other sessions hold in
-    rollover, reclaim and ingest, for callers that set no deadline of their own,
-    as the server's maintenance sweep and handlers do not. Each bound is a
+    every write, for callers that set no deadline of their own and for calls
+    their callers abandon: a statement waiting for a row keeps its pooled
+    connection until the wait ends, whatever its caller does. Each bound is a
     transaction-local timeout; a shorter one the operator configured still
     applies, and nothing stays on the pooled connection. These bounds cover
-    waiting for rows only: not a table lock, a statement a healthy connection
-    never finishes, or the store's other writes, which wait as long as the
-    session's settings allow.
+    waiting only: not a statement a healthy connection never finishes, or a
+    read, which waits for a table lock as long as the session's settings allow.
+    Migrations are not writes in this sense (42).
+
+    Every write opens its transaction with a lock timeout of two seconds, set in
+    the same message as its `BEGIN`, so no single wait outlasts it: for a row,
+    a conflicting uncommitted insert, or a table. Rollover's page and its queued
+    crossings are autocommitted: the page skips held rows, and 28 bounds the
+    queue. Outside reclaim and ingest, each statement that locks one named row
+    also has two seconds for all of its waiting together, since a lock timeout
+    restarts when a waiter follows an updated row to its next version. A write
+    that gives up changes nothing and fails as the retryable storage error.
+    Witnesses (PostgreSQL):
+    `every_write_gives_up_on_a_held_row_and_changes_nothing`,
+    `abandoned_calls_on_a_held_account_do_not_exhaust_the_pool` and
+    `a_configured_lock_timeout_ends_a_write_sooner`.
 
     Rollover waits as described in 28. Reclaim takes the due leases whose lease
     and account rows are both free without waiting, so a held account neither
