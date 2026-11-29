@@ -10,6 +10,12 @@ and the GitHub release from that section.
 
 ## [0.34.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.0...v0.34.1) - 2026-11-29
 
+### Upgrading
+
+- An instance tracking all principals, with none yet tracked, now reports not ready until its source has answered an enumeration. A failed or timed-out first enumeration used to report ready. A source that cannot enumerate still counts as an answer.
+- Usage naming a lease whose recorded consumption exceeds its grant now fails the ingest batch with a retryable error, in both backends. It used to be rejected, which lost the charge. The writer keeps retrying that batch until the lease record is repaired.
+- Lowering an account's rate burst no longer leaves a principal with a heavier quote refused although the new burst holds its request.
+
 ### Fixed
 
 - #121 hold readiness until enumeration, and close the assurance gaps (#114, #115) (#134)
