@@ -10,6 +10,12 @@ and the GitHub release from that section.
 
 ## [0.34.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.1...v0.34.2) - 2026-11-29
 
+### Upgrading
+
+- A PostgreSQL write now waits at most two seconds for a row or table another session holds, or a shorter `lock_timeout` or `statement_timeout` the connection sets. It then changes nothing and fails with a retryable storage error, where it used to wait. This applies to administrative writes too, such as deposits and key, status and budget changes.
+- Writes that need rows held by a long transaction run beside the store fail until it ends. So can writes made while a schema change, including a newer instance's migration, holds a table.
+- Reads and migrations still follow the connection's own settings. There is no schema, wire or API change.
+
 ### Fixed
 
 - *(store-postgres)* #130 bound every write's wait for a held row (#136)
