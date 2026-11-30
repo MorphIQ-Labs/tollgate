@@ -16,7 +16,8 @@ use tollgate_core::{Generation, SnapshotValidationError};
 use tollgate_store::IngestError;
 use tollgate_store::wire::Problem;
 use tollgate_store::{
-    AllocateError, CreateAccountError, PublishSnapshotError, SetStatusError, StoreError,
+    AllocateError, CreateAccountError, CreditError, CreditTextError, PublishSnapshotError,
+    SetStatusError, StoreError,
 };
 
 /// A refused control-plane request, rendered as an RFC-7807
@@ -311,6 +312,42 @@ impl From<AllocateError> for ApiError {
             generation: None,
             balance_exhaustion,
             balance_shortfall,
+        }
+    }
+}
+
+impl From<CreditError> for ApiError {
+    fn from(e: CreditError) -> Self {
+        let (status, code) = match e {
+            CreditError::UnknownAccount => (StatusCode::NOT_FOUND, "unknown-account"),
+            // Retryable: usage is ingested after the work runs.
+            CreditError::NotRecorded => (StatusCode::CONFLICT, "usage-not-recorded"),
+            CreditError::OtherAccount => (StatusCode::NOT_FOUND, "unknown-usage"),
+            CreditError::FundingOverflow => (StatusCode::UNPROCESSABLE_ENTITY, "balance-overflow"),
+            CreditError::Storage(inner) => return ApiError::from(inner),
+        };
+        ApiError {
+            status,
+            code,
+            title: e.to_string(),
+            generation: None,
+            balance_exhaustion: None,
+            balance_shortfall: None,
+        }
+    }
+}
+
+/// `422 invalid-reason`: the only text of a credit a caller supplies is its
+/// reason, since the actor is the verified identity's own name.
+impl From<CreditTextError> for ApiError {
+    fn from(e: CreditTextError) -> Self {
+        ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "invalid-reason",
+            title: format!("credit reason {e}"),
+            generation: None,
+            balance_exhaustion: None,
+            balance_shortfall: None,
         }
     }
 }

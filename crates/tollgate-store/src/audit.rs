@@ -66,6 +66,16 @@ pub enum AdminState {
         /// Every unit ever deposited, the monotonic [`Conservation::deposited`](crate::Conservation::deposited) term.
         deposited: CostUnits,
     },
+    /// An account's two credit counters around a compensating credit
+    /// (INVARIANTS.md 44). Equal when the event was already credited. The
+    /// credit's own record, with its amounts and reason, is the operation's
+    /// result and is durable in the store.
+    Credits {
+        /// [`Conservation::restored`](crate::Conservation::restored).
+        restored: CostUnits,
+        /// [`AccountView::overage_forgiven`](crate::AccountView::overage_forgiven).
+        overage_forgiven: CostUnits,
+    },
     /// An account's administrative status around a status change.
     Status {
         /// The status the ledger holds.

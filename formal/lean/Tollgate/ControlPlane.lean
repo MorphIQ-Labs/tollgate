@@ -78,6 +78,16 @@ theorem admission_requires_a_listed_role
 theorem a_provisioner_cannot_fund_or_publish_principals (name : Nat) :
     admitted (some ⟨name, .provisioner⟩) none operatorOnly = false := by rfl
 
+/-- A compensating credit is funding (#98), so its routes are operator-only:
+whatever evidence is presented, only an operator is admitted. -/
+theorem only_an_operator_is_admitted_to_credit
+    (bearer certificate : Option Identity)
+    (accepted : admitted bearer certificate operatorOnly = true) :
+    ∃ identity, select bearer certificate = some identity ∧ identity.role = .operator := by
+  obtain ⟨identity, selected, listed⟩ :=
+    admission_requires_a_listed_role bearer certificate operatorOnly accepted
+  exact ⟨identity, selected, by simpa [operatorOnly] using listed⟩
+
 theorem a_provisioner_reaches_the_shared_routes (name : Nat) :
     admitted (some ⟨name, .provisioner⟩) none sharedAdmin = true := by rfl
 

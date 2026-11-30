@@ -101,14 +101,14 @@ Use separate instance, operator and provisioner identities. Roles are disjoint:
 | Role | Routes under `/v1` |
 | --- | --- |
 | `instance` | `POST /leases/{acquire,release,consolidate,reclaim}`, `GET /snapshots`, `GET /snapshots/{principal}`, `GET /keys`, `POST /usage/ingest` |
-| `operator` | `POST /admin/accounts`, `GET /admin/accounts/{id}`, `POST /admin/accounts/{id}/{deposit,status,capacity-class}`, `PUT /admin/accounts/{id}/budget`, `POST`/`GET /admin/accounts/{id}/keys`, `DELETE /admin/accounts/{id}/keys/{key}`, `PUT`/`DELETE /admin/accounts/{id}/keys/{key}/snapshot`, `PUT /admin/snapshots/{principal}`, `DELETE /admin/snapshots/{principal}` |
-| `provisioner` | every `operator` route except `POST /admin/accounts/{id}/deposit` and `/admin/snapshots/{principal}`, within the [provisioner scope](HTTP_API.md#the-provisioner-scope) |
+| `operator` | `POST /admin/accounts`, `GET /admin/accounts/{id}`, `POST /admin/accounts/{id}/{deposit,status,capacity-class}`, `GET /admin/accounts/{id}/usage/{request}`, `POST /admin/accounts/{id}/usage/{request}/credit`, `PUT /admin/accounts/{id}/budget`, `POST`/`GET /admin/accounts/{id}/keys`, `DELETE /admin/accounts/{id}/keys/{key}`, `PUT`/`DELETE /admin/accounts/{id}/keys/{key}/snapshot`, `PUT /admin/snapshots/{principal}`, `DELETE /admin/snapshots/{principal}` |
+| `provisioner` | every `operator` route except `POST /admin/accounts/{id}/deposit`, the two `/admin/accounts/{id}/usage/…` routes and `/admin/snapshots/{principal}`, within the [provisioner scope](HTTP_API.md#the-provisioner-scope) |
 
 **Give an internet-facing account service a `provisioner`, never an
 `operator`.** A provisioner creates only unfunded, suspended, best-effort
 accounts; activates them; sets budgets up to its `max_budget_allowance`; and
 manages credentials and strict key snapshots — all on accounts a provisioner
-created. It cannot deposit, suspend, close, grant `Assured`, publish a
+created. It cannot deposit, credit a charge, suspend, close, grant `Assured`, publish a
 principal snapshot, reach an account an operator created, or lift a status an
 operator set. Compromising it therefore cannot fund an account or undo an abuse
 suspension. Keep `operator` for people and trusted tooling.
@@ -528,7 +528,8 @@ separate read that could describe somebody else's concurrent write.
 
 Receipts identify changed fields: creation balance/status/class/origin,
 deposited and top-up totals, status and the authority that set it, capacity
-class, or snapshot generation plus revocation state. The resource identifies the account or principal. Snapshot receipts name
+class, an account's restored and forgiven counters around a
+[credit](USAGE_CREDITS.md), or snapshot generation plus revocation state. The resource identifies the account or principal, and a credit's names the request too. Snapshot receipts name
 the immutable publication generation; they do not copy its full policy graph.
 No-op operations report equal states. `failed` carries a stable code/status;
 `cancelled_unknown` marks an interrupted operation. Neither invents a before/after

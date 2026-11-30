@@ -14,6 +14,9 @@
 //! - `GET /v1/snapshots` — the principal catalogue (GL-48).
 //! - `GET /v1/snapshots/{principal}` — compiled snapshot fetch.
 //! - `POST /v1/usage/ingest` — idempotent usage batches.
+//! - `GET /v1/admin/accounts/{id}/usage/{request}`,
+//!   `POST /v1/admin/accounts/{id}/usage/{request}/credit` — one committed charge
+//!   and its compensating credit (#98).
 //! - `POST /v1/admin/accounts`, `POST /v1/admin/accounts/{id}/deposit`,
 //!   `POST /v1/admin/accounts/{id}/status`,
 //!   `POST /v1/admin/accounts/{id}/capacity-class`,
@@ -49,17 +52,18 @@ use tracing::Instrument as _;
 use tollgate_auth::CredentialIssuer;
 use tollgate_core::{
     AccountId, AccountStatus, CapacityClass, CostUnits, KeyId, Principal, PublishableSnapshot,
+    RequestId,
 };
 use tollgate_store::wire::{
     API_PREFIX, AccountKeyResponse, AccountKeysResponse, AccountResponse, AcquireRequest,
-    AcquireResponse, ConsolidateRequest, ConsolidateResponse, CreateAccountRequest, DepositRequest,
-    IngestRequest, IngestResponse, IssueKeyRequest, IssuedKeyResponse, MAX_INGEST_BODY_BYTES,
-    MAX_SNAPSHOT_BODY_BYTES, PrincipalsResponse, PublishSnapshotRequest, ReleaseRequest,
-    RevokeKeyResponse, SetBudgetRequest, SetBudgetResponse, SetCapacityClassRequest,
-    SetStatusRequest, SetStatusResponse,
+    AcquireResponse, ConsolidateRequest, ConsolidateResponse, CreateAccountRequest, CreditRequest,
+    CreditResponse, DepositRequest, IngestRequest, IngestResponse, IssueKeyRequest,
+    IssuedKeyResponse, MAX_INGEST_BODY_BYTES, MAX_SNAPSHOT_BODY_BYTES, PrincipalsResponse,
+    PublishSnapshotRequest, ReleaseRequest, RevokeKeyResponse, SetBudgetRequest, SetBudgetResponse,
+    SetCapacityClassRequest, SetStatusRequest, SetStatusResponse, UsageResponse,
 };
 use tollgate_store::{
-    AccountConfig, AdminState, AdminStore, Clock, DEFAULT_KEY_PAGE_LIMIT,
+    AccountConfig, AdminState, AdminStore, Clock, CreditNote, DEFAULT_KEY_PAGE_LIMIT,
     DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, IngestOutcome, KeyDirectory,
     KeyRecord, KeySource, LeaseAllocator, ReclaimBatch, ReclaimedLease, RolloverBatch,
     SnapshotResolution, SnapshotSource, StoreError, StoreHealth, UsageSink,
@@ -169,12 +173,21 @@ fn router_with_maintenance<S: Backend>(
             security::authorize,
         ));
     // Two admin routers, split by who may call them rather than by what
-    // they touch. Funding and principal-level publication are operator-only
+    // they touch. Funding, recorded charges and principal-level publication are
+    // operator-only
     // at the router, so a provisioner is refused before any extractor runs;
     // every other admin route is shared, and its handler narrows what a
     // provisioner may send (#39).
     let operator = Router::new()
         .route("/accounts/{account}/deposit", post(deposit::<S>))
+        .route(
+            "/accounts/{account}/usage/{request_id}",
+            get(recorded_usage::<S>),
+        )
+        .route(
+            "/accounts/{account}/usage/{request_id}/credit",
+            post(credit_usage::<S>),
+        )
         .route(
             "/snapshots/{principal}",
             put(publish_snapshot::<S>)
@@ -917,6 +930,46 @@ async fn deposit<S: Backend>(
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// One recorded charge and its credit, if any. Operator only, as the credit
+/// is; a read, so it takes no audit receipt.
+async fn recorded_usage<S: Backend>(
+    _: OperatorIdentity,
+    State(state): State<ServerState<S>>,
+    ApiPath((account, request_id)): ApiPath<(AccountId, RequestId)>,
+) -> Result<Json<UsageResponse>, ApiError> {
+    let charge = state.store.recorded_charge(account, request_id).await?;
+    Ok(Json(charge.into()))
+}
+
+/// Credit one committed charge back to its account, once (INVARIANTS.md 44).
+///
+/// Operator only: a credit is funding. The actor recorded with the credit is the
+/// verified identity's name, never anything the request states. A repeat is a
+/// `200` with `applied: false` and the original record, which is also how a
+/// caller learns the outcome of a call whose response it lost.
+async fn credit_usage<S: Backend>(
+    operator: OperatorIdentity,
+    State(state): State<ServerState<S>>,
+    ApiPath((account, request_id)): ApiPath<(AccountId, RequestId)>,
+    ApiJson(request): ApiJson<CreditRequest>,
+) -> Result<Json<CreditResponse>, ApiError> {
+    let note = CreditNote::operator(operator.0.name(), request.reason)?;
+    let outcome = operator
+        .run(
+            "credit_usage",
+            format!("{account}/usage/{request_id}"),
+            state.clock.as_ref(),
+            state
+                .store
+                .credit_usage(account, request_id, &note, state.clock.now()),
+        )
+        .await?;
+    Ok(Json(CreditResponse {
+        applied: outcome.applied,
+        credit: outcome.credit.into(),
+    }))
 }
 
 async fn set_status<S: Backend>(

@@ -30,18 +30,30 @@ struct Release {
     /// Whether it carries GH-77: budget figures ordered by ledger totals and
     /// refreshed on every read.
     orders_budget_figures: bool,
+    /// Whether its server reads a credited ledger, so a deployment that has
+    /// recorded a credit may be rolled back to it (INVARIANTS.md 44).
+    reads_credits: bool,
 }
+
+const V0_34_2: Release = Release {
+    tag: "v0.34.2",
+    version: "0.34.2",
+    orders_budget_figures: true,
+    reads_credits: true,
+};
 
 const V0_33_0: Release = Release {
     tag: "v0.33.0",
     version: "0.33.0",
     orders_budget_figures: true,
+    reads_credits: false,
 };
 
 const V0_32_2: Release = Release {
     tag: "v0.32.2",
     version: "0.32.2",
     orders_budget_figures: false,
+    reads_credits: false,
 };
 
 /// Short enough to be renewed many times, small enough that instances keep
@@ -263,6 +275,13 @@ async fn upgrade_from(release: &Release) {
         spend(&instance.app, &doomed, &doomed_tally, 5).await;
         fleet.push(instance);
     }
+    // A charge the earlier release made and recorded, to credit once nothing of
+    // that release is left. Its units are counted with the rest of the tally.
+    let early = fleet[0]
+        .app
+        .charge(&doomed.secret)
+        .await
+        .expect("a funded, authorized request is served");
     watched.served_by_this_server(&plane, &mut fleet).await;
 
     // The control plane first, over the database the old one migrated. Old
@@ -323,8 +342,70 @@ async fn upgrade_from(release: &Release) {
         instance.retire().await;
     }
     reconciled(&plane, &customer, watched.charged()).await;
-    reconciled(&plane, &doomed, doomed_tally.charged()).await;
+    let doomed_charged = doomed_tally.charged() + early.units;
+    reconciled(&plane, &doomed, doomed_charged).await;
     reconciled(&plane, &newcomer, newcomer_tally.charged()).await;
+
+    // Credits begin only once every instance is upgraded
+    // (docs/USAGE_CREDITS.md). Usage recorded before the schema had credit
+    // counters is creditable like any other.
+    plane.recorded(doomed.account, early.request_id).await;
+    assert!(plane.credit(doomed.account, early.request_id).await.applied);
+    let closed = plane.ledger(doomed.account).await;
+    assert_eq!(closed.restored.get(), early.units, "{closed:?}");
+    assert_eq!(closed.settled_usage.get(), doomed_charged, "{closed:?}");
+    assert_eq!(
+        closed.balance.get(),
+        BALANCE - doomed_charged + early.units,
+        "{closed:?}"
+    );
+    if release.reads_credits {
+        rolled_back_with_a_credit(&mut plane, &old, &newcomer, newcomer_tally.charged()).await;
+    }
+}
+
+/// Roll the server and an instance back to `old` once a credit is recorded for
+/// `customer`, who has been charged `charged` so far: the credited ledger still
+/// conserves, and the account is still funded and billed.
+async fn rolled_back_with_a_credit(
+    plane: &mut ControlPlane,
+    old: &Build,
+    customer: &Customer,
+    charged: u64,
+) {
+    let app = plane.start_app("new-c", options()).await;
+    let charge = app
+        .charge(&customer.secret)
+        .await
+        .expect("a funded, authorized request is served");
+    plane.recorded(customer.account, charge.request_id).await;
+    app.terminate().await;
+    assert!(
+        plane
+            .credit(customer.account, charge.request_id)
+            .await
+            .applied
+    );
+
+    plane.replace_server(old).await;
+    let credited = plane.ledger(customer.account).await;
+    assert_eq!(credited.restored.get(), charge.units, "{credited:?}");
+
+    let app = plane.start_app_from(old, "old-again", options()).await;
+    let tally = Tally::default();
+    spend(&app, customer, &tally, 20).await;
+    app.terminate().await;
+    let closed = plane.ledger(customer.account).await;
+    let settled = charged + charge.units + tally.charged();
+    assert_eq!(closed.restored.get(), charge.units, "{closed:?}");
+    assert_eq!(closed.settled_usage.get(), settled, "{closed:?}");
+    assert_eq!(closed.outstanding_lease_grants.get(), 0, "{closed:?}");
+    assert_eq!(closed.settlement_loss.get(), 0, "{closed:?}");
+    assert_eq!(
+        closed.balance.get(),
+        BALANCE - settled + charge.units,
+        "{closed:?}"
+    );
 }
 
 /// Wait until every instance has delivered the usage of everything it served.
@@ -449,6 +530,12 @@ async fn new_instances_against(release: &Release) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds earlier releases: ./scripts/check_e2e_upgrade.sh"]
+async fn a_rolling_upgrade_from_0_34_2_loses_and_repeats_nothing() {
+    upgrade_from(&V0_34_2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "builds earlier releases: ./scripts/check_e2e_upgrade.sh"]
 async fn a_rolling_upgrade_from_0_33_0_loses_and_repeats_nothing() {
     upgrade_from(&V0_33_0).await;
 }
@@ -457,6 +544,12 @@ async fn a_rolling_upgrade_from_0_33_0_loses_and_repeats_nothing() {
 #[ignore = "builds earlier releases: ./scripts/check_e2e_upgrade.sh"]
 async fn a_rolling_upgrade_from_0_32_2_loses_and_repeats_nothing() {
     upgrade_from(&V0_32_2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "builds earlier releases: ./scripts/check_e2e_upgrade.sh"]
+async fn new_instances_serve_correctly_against_a_0_34_2_server() {
+    new_instances_against(&V0_34_2).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

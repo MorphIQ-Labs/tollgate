@@ -59,6 +59,11 @@ pub(crate) struct LeaseRecord {
     /// a balance: those units were funded by an allowance that no longer
     /// exists, and returning them would resurrect it.
     pub(crate) period_start: Timestamp,
+    /// Units of `used` that compensating credits have returned, and the part
+    /// of them that went to the top-up bucket (#98). They bound what a later
+    /// credit may take from each bucket.
+    pub(crate) restored: CostUnits,
+    pub(crate) restored_topup: CostUnits,
     state: LeaseState,
 }
 
@@ -80,6 +85,8 @@ impl LeaseRecord {
             credited: CostUnits::ZERO,
             funding: crate::memory::Drawn::default(),
             period_start: Timestamp::UNIX_EPOCH,
+            restored: CostUnits::ZERO,
+            restored_topup: CostUnits::ZERO,
             state: LeaseState::Active,
         }
     }

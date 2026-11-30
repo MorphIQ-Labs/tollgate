@@ -11,7 +11,7 @@
 set -eu
 
 # The releases crates/tollgate-e2e/tests/upgrade.rs names.
-RELEASES="v0.33.0 v0.32.2"
+RELEASES="v0.34.2 v0.33.0 v0.32.2"
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"

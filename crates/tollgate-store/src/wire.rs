@@ -716,6 +716,115 @@ pub struct AccountResponse {
     pub overage_forgiven: tollgate_core::CostUnits,
 }
 
+/// Credit one committed charge back to its account (INVARIANTS.md 44).
+///
+/// The account and the usage event are named by the path. There is no amount:
+/// it is the event's recorded units, and a request naming one is refused rather
+/// than ignored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditRequest {
+    /// Why the charge is being credited, recorded with the credit: not blank, no
+    /// control characters, at most
+    /// [`MAX_CREDIT_REASON_BYTES`](crate::MAX_CREDIT_REASON_BYTES) bytes.
+    pub reason: String,
+}
+
+/// The durable record of one credit; see [`UsageCredit`](crate::UsageCredit).
+/// `units` is the event's recorded amount, and `to_topup`, `to_allowance`,
+/// `expired` and `forgiven` add up to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditRecord {
+    /// The credited event.
+    pub request_id: tollgate_core::RequestId,
+    /// The account credited.
+    pub account_id: tollgate_core::AccountId,
+    /// The event's recorded units.
+    pub units: tollgate_core::CostUnits,
+    /// Returned to the top-up balance.
+    pub to_topup: tollgate_core::CostUnits,
+    /// Returned to the current period's allowance.
+    pub to_allowance: tollgate_core::CostUnits,
+    /// Allowance of a closed period, restored and expired at once.
+    pub expired: tollgate_core::CostUnits,
+    /// Overage no longer owed.
+    pub forgiven: tollgate_core::CostUnits,
+    /// The authority that issued the credit.
+    pub authority: crate::AdminAuthority,
+    /// The name of the identity that issued it.
+    pub actor: String,
+    /// Why.
+    pub reason: String,
+    /// When.
+    pub credited_at: jiff::Timestamp,
+}
+
+impl From<crate::UsageCredit> for CreditRecord {
+    fn from(credit: crate::UsageCredit) -> Self {
+        CreditRecord {
+            request_id: credit.request_id,
+            account_id: credit.account_id,
+            units: credit.units,
+            to_topup: credit.amounts.to_topup,
+            to_allowance: credit.amounts.to_allowance,
+            expired: credit.amounts.expired,
+            forgiven: credit.amounts.forgiven,
+            authority: credit.authority,
+            actor: credit.actor,
+            reason: credit.reason,
+            credited_at: credit.credited_at,
+        }
+    }
+}
+
+/// What a credit call did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditResponse {
+    /// `true` if this call applied the credit; `false` if the event was already
+    /// credited, in which case nothing moved and `credit` is the original.
+    pub applied: bool,
+    /// The event's one credit.
+    pub credit: CreditRecord,
+}
+
+/// One committed charge and its credit, if it has one; see
+/// [`RecordedCharge`](crate::RecordedCharge). The charge is never changed by a
+/// credit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageResponse {
+    /// The event's idempotency key.
+    pub request_id: tollgate_core::RequestId,
+    /// The account billed.
+    pub account_id: tollgate_core::AccountId,
+    /// The units charged.
+    pub units: tollgate_core::CostUnits,
+    /// When the charge committed, at microsecond precision.
+    pub occurred_at: jiff::Timestamp,
+    /// The lease that funded it, or `null` for overage.
+    pub lease_id: Option<tollgate_core::LeaseId>,
+    /// The policy that priced it.
+    pub policy_revision: tollgate_core::PolicyRevision,
+    /// The credential it names, or `null`.
+    pub key_id: Option<tollgate_core::KeyId>,
+    /// The compensating credit against this charge, or `null`.
+    pub credit: Option<CreditRecord>,
+}
+
+impl From<crate::RecordedCharge> for UsageResponse {
+    fn from(charge: crate::RecordedCharge) -> Self {
+        UsageResponse {
+            request_id: charge.request_id,
+            account_id: charge.account_id,
+            units: charge.units,
+            occurred_at: charge.occurred_at,
+            lease_id: charge.lease_id,
+            policy_revision: charge.policy_revision,
+            key_id: charge.key_id,
+            credit: charge.credit.map(CreditRecord::from),
+        }
+    }
+}
+
 /// Set or clear an account's periodic allowance (GL-121).
 ///
 /// `budget: null` clears the schedule, which is a different request from one

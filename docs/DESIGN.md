@@ -9707,3 +9707,29 @@ statements are reads, the health ping and rollover's page and queued crossing,
 which skip held rows or carry their own bound. `MemoryStore` has no row another
 session can hold.
 
+
+## One credit per charge, derived from the record (GH-98)
+
+A deposit could not correct a charge: it named no event, took the caller's
+amount, credited twice when retried and gave back durable funding for expiring
+spend. The credit names the event and the store does the rest.
+
+**The split is top-up first, bounded by proof.** A lease remembers how much of
+its grant was allowance and spends that first, but usage events do not say which
+bucket funded them. Returning each credit to the top-up first, never past
+`used - allowance funded`, is the most that can be proven to have come from the
+durable bucket, and it needs one counter per lease. A later straggler widens the
+proof and later credits may use it; earlier credits are not re-split.
+
+**The account lock serializes it.** PostgreSQL takes the lease row and then the
+account row, as release and ingest do, and looks for an existing credit only
+after the account lock, so a racing call sees the committed one. The primary key
+makes a second row impossible whatever the code does.
+
+**Operator only, in two layers.** The routes sit on the operator-only router,
+and the store's input type has no way to name another authority. Automatic
+service credits would need their own narrow role and ceiling.
+
+**No pending credits.** An event that has not been ingested is refused and
+nothing is remembered. A recorded intention would need expiry, ownership checks
+against an event that does not exist yet, and a second writer on the ingest path.

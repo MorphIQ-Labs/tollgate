@@ -55,17 +55,18 @@ use tokio::sync::broadcast;
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, BudgetSchedule, BudgetView, CapacityClass,
     CostTable, CostUnits, EnforcementMode, FencingToken, Generation, KeyId, LeaseGrant, LeaseId,
-    Period, PermissionBits, PolicyRevision, Principal, PublishableSnapshot, ResolvedLimits,
-    Rollover, UsageEvent,
+    Period, PermissionBits, PolicyRevision, Principal, PublishableSnapshot, RequestId,
+    ResolvedLimits, Rollover, UsageEvent,
 };
 use tollgate_store::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt,
     AdminState, AdminStore, AllocateError, Allocation, BudgetError, Conservation,
-    CreateAccountError, GrantPolicy, IngestError, IngestOutcome, IngestReport, KeyDirectory,
-    KeyError, KeyRecord, KeySnapshotError, KeySummary, LeaseAllocator, PUSH_CHANNEL_CAPACITY,
-    PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolledAccount,
+    CreateAccountError, CreditAmounts, CreditError, CreditNote, CreditOutcome, GrantPolicy,
+    IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError,
+    KeySummary, LeaseAllocator, LeaseCredits, PUSH_CHANNEL_CAPACITY, PublishSnapshotError,
+    ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Revocation, RolledAccount,
     RolloverBatch, RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource,
-    StatusChange, StoreError, StoreHealth, UsageSink, pushes_exceed_capacity,
+    StatusChange, StoreError, StoreHealth, UsageCredit, UsageSink, pushes_exceed_capacity,
     validate_key_page_limit,
 };
 
@@ -3773,6 +3774,241 @@ fn decode_schedule(
     }))
 }
 
+/// A recorded charge beside its credit. The event's columns are aliased where
+/// the credit's share a name; the credit's are all `NULL` when there is none.
+const CHARGE_SQL: &str = "SELECT e.account_id AS event_account, e.units AS event_units,
+            e.lease_id, e.occurred_at_us, e.policy_revision, e.key_id,
+            c.account_id, c.units, c.to_topup, c.to_allowance, c.expired, c.forgiven,
+            c.authority, c.actor, c.reason, c.credited_at_floor_us, c.credited_at_submicro_ns
+     FROM tollgate_usage_events e
+     LEFT JOIN tollgate_usage_credits c USING (request_id)
+     WHERE e.request_id = $1";
+
+/// Decode the credit columns of a [`CHARGE_SQL`] row, or of the credit table.
+fn decode_credit(
+    request_id: RequestId,
+    row: &sqlx::postgres::PgRow,
+) -> Result<UsageCredit, StoreError> {
+    let units = |column: &'static str| to_units(row.get::<i64, _>(column), column);
+    Ok(UsageCredit {
+        request_id,
+        account_id: AccountId(stored_id(
+            &row.get::<Vec<u8>, _>("account_id"),
+            "stored credit account",
+        )?),
+        units: units("units")?,
+        amounts: CreditAmounts {
+            to_topup: units("to_topup")?,
+            to_allowance: units("to_allowance")?,
+            expired: units("expired")?,
+            forgiven: units("forgiven")?,
+        },
+        authority: decode_authority(row.get("authority"))?,
+        actor: row.get("actor"),
+        reason: row.get("reason"),
+        credited_at: StoredInstant {
+            micros: row.get("credited_at_floor_us"),
+            submicro_nanos: row.get("credited_at_submicro_ns"),
+        }
+        .timestamp()?,
+    })
+}
+
+/// One compensating credit, inside a caller-owned transaction (#98).
+///
+/// Locks the lease row and then the account row, the order `release` and
+/// `ingest` take. The account lock is what serializes credits of one account's
+/// events, so the check for an existing credit made under it sees any that
+/// committed first; the table's primary key is the backstop.
+async fn credit_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    request_id: RequestId,
+    note: &CreditNote,
+    now: Timestamp,
+    wait: Duration,
+) -> Result<AdminReceipt<CreditOutcome>, CreditError> {
+    let known = sqlx::query("SELECT 1 FROM tollgate_accounts WHERE account_id = $1")
+        .bind(id_bytes(account.0))
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(storage)?;
+    if known.is_none() {
+        return Err(CreditError::UnknownAccount);
+    }
+    // Usage events are immutable and never deleted, so no lock is needed.
+    let event = sqlx::query(
+        "SELECT account_id, units, lease_id FROM tollgate_usage_events WHERE request_id = $1",
+    )
+    .bind(id_bytes(request_id.0))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(storage)?
+    .ok_or(CreditError::NotRecorded)?;
+    let charged = stored_id(
+        &event.get::<Vec<u8>, _>("account_id"),
+        "stored usage account",
+    )?;
+    if AccountId(charged) != account {
+        return Err(CreditError::OtherAccount);
+    }
+    let units = to_units(event.get("units"), "usage units")?;
+    let lease_id: Option<Vec<u8>> = event.get("lease_id");
+    let lease = match &lease_id {
+        Some(lease_id) => Some(
+            lock_row(
+                tx,
+                sqlx::query(
+                    "SELECT used, from_allowance, restored, restored_topup, period_start_us
+                     FROM tollgate_leases WHERE lease_id = $1 FOR UPDATE",
+                )
+                .bind(lease_id),
+                wait,
+            )
+            .await
+            .map_err(storage)?
+            .ok_or_else(|| StoreError("a recorded charge names a missing lease".into()))?,
+        ),
+        None => None,
+    };
+    let ledger = lock_row(
+        tx,
+        sqlx::query(
+            "SELECT period_start_us, restored, overage_forgiven
+             FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
+        )
+        .bind(id_bytes(account.0)),
+        wait,
+    )
+    .await
+    .map_err(storage)?
+    // Accounts are never deleted, and this one was found above.
+    .ok_or_else(|| StoreError("a known account has no row to lock".into()))?;
+    let state = |row: &sqlx::postgres::PgRow| -> Result<AdminState, StoreError> {
+        Ok(AdminState::Credits {
+            restored: to_units(row.get("restored"), "restored")?,
+            overage_forgiven: to_units(row.get("overage_forgiven"), "overage_forgiven")?,
+        })
+    };
+    let before = state(&ledger)?;
+    let earlier = sqlx::query(
+        "SELECT account_id, units, to_topup, to_allowance, expired, forgiven, authority,
+                actor, reason, credited_at_floor_us, credited_at_submicro_ns
+         FROM tollgate_usage_credits WHERE request_id = $1",
+    )
+    .bind(id_bytes(request_id.0))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(storage)?;
+    if let Some(row) = earlier {
+        let outcome = CreditOutcome {
+            credit: decode_credit(request_id, &row)?,
+            applied: false,
+        };
+        return Ok(AdminReceipt::new(outcome, before, before));
+    }
+
+    let mut amounts = CreditAmounts::default();
+    match &lease {
+        None => amounts.forgiven = units,
+        Some(row) => {
+            let column = |name: &'static str| to_units(row.get::<i64, _>(name), name);
+            let split = LeaseCredits {
+                used: column("used")?,
+                from_allowance: column("from_allowance")?,
+                restored: column("restored")?,
+                restored_topup: column("restored_topup")?,
+            }
+            .split(units)?;
+            amounts.to_topup = split.topup;
+            // The same boundary rule settlement applies, against the account
+            // row this transaction holds.
+            if ledger.get::<i64, _>("period_start_us") > row.get::<i64, _>("period_start_us") {
+                amounts.expired = split.allowance;
+            } else {
+                amounts.to_allowance = split.allowance;
+            }
+        }
+    }
+    let amount = |units: CostUnits| to_i64(units, "credit amount");
+    let to_topup = amount(amounts.to_topup)?;
+    let to_allowance = amount(amounts.to_allowance)?;
+    let expired = amount(amounts.expired)?;
+    let forgiven = amount(amounts.forgiven)?;
+    let units_i = amount(units)?;
+    let at = StoredInstant::from(now);
+    sqlx::query(
+        "INSERT INTO tollgate_usage_credits
+         (request_id, account_id, units, to_topup, to_allowance, expired, forgiven,
+          authority, actor, reason, credited_at_floor_us, credited_at_submicro_ns)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(id_bytes(request_id.0))
+    .bind(id_bytes(account.0))
+    .bind(units_i)
+    .bind(to_topup)
+    .bind(to_allowance)
+    .bind(expired)
+    .bind(forgiven)
+    .bind(note.authority().as_str())
+    .bind(note.actor())
+    .bind(note.reason())
+    .bind(at.micros)
+    .bind(at.submicro_nanos)
+    .execute(&mut **tx)
+    .await
+    .map_err(storage)?;
+    // The restored units are the leased charge's whole amount, and zero for
+    // overage, which is forgiven instead.
+    let restored = units_i - forgiven;
+    if let Some(lease_id) = &lease_id {
+        sqlx::query(
+            "UPDATE tollgate_leases
+             SET restored = restored + $2, restored_topup = restored_topup + $3
+             WHERE lease_id = $1",
+        )
+        .bind(lease_id)
+        .bind(restored)
+        .bind(to_topup)
+        .execute(&mut **tx)
+        .await
+        .map_err(storage)?;
+    }
+    let updated = sqlx::query(
+        "UPDATE tollgate_accounts SET
+             balance = balance + $2 + $3,
+             allowance_balance = allowance_balance + $3,
+             expired = expired + $4,
+             restored = restored + $5,
+             overage_forgiven = overage_forgiven + $6
+         WHERE account_id = $1
+         RETURNING restored, overage_forgiven",
+    )
+    .bind(id_bytes(account.0))
+    .bind(to_topup)
+    .bind(to_allowance)
+    .bind(expired)
+    .bind(restored)
+    .bind(forgiven)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(storage)?;
+    let outcome = CreditOutcome {
+        credit: UsageCredit {
+            request_id,
+            account_id: account,
+            units,
+            amounts,
+            authority: note.authority(),
+            actor: note.actor().to_owned(),
+            reason: note.reason().to_owned(),
+            credited_at: now,
+        },
+        applied: true,
+    };
+    Ok(AdminReceipt::new(outcome, before, state(&updated)?))
+}
+
 /// The ledger row [`budget_view`] decodes, for allocator evidence read inside
 /// the grant's own transaction.
 const BUDGET_VIEW_SQL: &str = "SELECT account_id, deposited, overage_recorded, usage_recorded,
@@ -4263,6 +4499,72 @@ impl AdminStore for PostgresStore {
         }
         .await;
         finish_transaction(tx, result).await
+    }
+
+    async fn credit_usage(
+        &self,
+        account: AccountId,
+        request_id: RequestId,
+        note: &CreditNote,
+        now: Timestamp,
+    ) -> Result<AdminReceipt<CreditOutcome>, CreditError> {
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = credit_in_tx(&mut tx, account, request_id, note, now, self.waits.row).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn recorded_charge(
+        &self,
+        account: AccountId,
+        request_id: RequestId,
+    ) -> Result<RecordedCharge, CreditError> {
+        let known = sqlx::query("SELECT 1 FROM tollgate_accounts WHERE account_id = $1")
+            .bind(id_bytes(account.0))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?;
+        if known.is_none() {
+            return Err(CreditError::UnknownAccount);
+        }
+        // One statement, so the charge and its credit come from one snapshot.
+        let row = sqlx::query(CHARGE_SQL)
+            .bind(id_bytes(request_id.0))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?
+            .ok_or(CreditError::NotRecorded)?;
+        let charged = stored_id(
+            &row.get::<Vec<u8>, _>("event_account"),
+            "stored usage account",
+        )?;
+        if AccountId(charged) != account {
+            return Err(CreditError::OtherAccount);
+        }
+        let revision: Vec<u8> = row.get("policy_revision");
+        let credit = match row.get::<Option<Vec<u8>>, _>("account_id") {
+            Some(_) => Some(decode_credit(request_id, &row)?),
+            None => None,
+        };
+        Ok(RecordedCharge {
+            request_id,
+            account_id: account,
+            units: to_units(row.get("event_units"), "usage units")?,
+            occurred_at: micros_ts(row.get("occurred_at_us"), "occurred_at_us")?,
+            lease_id: row
+                .get::<Option<Vec<u8>>, _>("lease_id")
+                .map(|id| stored_id(&id, "stored usage lease").map(LeaseId))
+                .transpose()?,
+            policy_revision: PolicyRevision(
+                revision
+                    .try_into()
+                    .map_err(|_| StoreError("stored policy revision is not 32 bytes".into()))?,
+            ),
+            key_id: row
+                .get::<Option<Vec<u8>>, _>("key_id")
+                .map(|id| stored_id(&id, "stored usage key").map(KeyId))
+                .transpose()?,
+            credit,
+        })
     }
 
     async fn account_view(&self, account: AccountId) -> Result<Option<AccountView>, StoreError> {

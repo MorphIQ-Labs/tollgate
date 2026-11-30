@@ -150,9 +150,9 @@ the mutation gate; the exact model does not prove SQL locking or overflow behavi
 
 ## Credit accounting schema (0021-0024)
 
-A compensating credit returns the units of one committed charge. These
-migrations and the readers of them ship first, in a release that records no
-credit; the operation that writes follows in a later release.
+A [compensating credit](USAGE_CREDITS.md) returns the units of one committed
+charge. These migrations and the readers of them ship first, in a release that
+records no credit; the operation that writes follows in a later release.
 
 | Migration | Adds |
 | --- | --- |
