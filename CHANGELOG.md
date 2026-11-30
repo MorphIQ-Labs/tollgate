@@ -8,6 +8,20 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.2...v0.35.0) - 2026-11-30
+
+### Upgrading
+
+- Deploy 0.34.0 or later to every server, and every process that opens the store directly, before deploying this release. It writes usage credits, which older releases cannot account for.
+- Once a credit is recorded, never roll back older than 0.34.0. Rolling back to 0.34.x is safe.
+- Breaking for Rust embedders: `AdminStore` gains `credit_usage` and `recorded_charge`, and `AdminState` gains a `Credits` variant.
+- Two operator-only HTTP routes read a recorded charge and credit it, with new error codes. There is no database migration. See [crediting a committed charge](https://github.com/MorphIQ-Labs/tollgate/blob/v0.35.0/docs/USAGE_CREDITS.md).
+- No recorded performance baseline was enforced for this release (#85).
+
+### Added
+
+- *(store)* [**breaking**] #98 credit a committed charge exactly once (#138)
+
 ## [0.34.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.1...v0.34.2) - 2026-11-29
 
 ### Upgrading
