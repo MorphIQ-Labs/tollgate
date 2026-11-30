@@ -8,6 +8,12 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.2...v0.35.0) - 2026-11-30
+
+### Added
+
+- *(store)* [**breaking**] #98 credit a committed charge exactly once (#138)
+
 ## [0.34.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.1...v0.34.2) - 2026-11-29
 
 ### Upgrading
