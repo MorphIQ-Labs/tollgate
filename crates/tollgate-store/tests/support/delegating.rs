@@ -32,15 +32,16 @@ use tokio::sync::broadcast;
 
 use tollgate_core::{
     AccountId, AccountStatus, BudgetSchedule, CapacityClass, CostUnits, FencingToken, KeyId,
-    LeaseId, Principal, PublishableSnapshot, UsageEvent,
+    LeaseId, Principal, PublishableSnapshot, RequestId, UsageEvent,
 };
 use tollgate_store::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminReceipt, AdminStore,
-    AllocateError, Allocation, BudgetError, CreateAccountError, CredentialActivity, IngestError,
-    IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyPage, KeyRecord, KeySnapshotError,
-    KeySource, LeaseAllocator, PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease,
-    Revocation, RolloverBatch, RolloverError, SetStatusError, SnapshotPush, SnapshotResolution,
-    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
+    AllocateError, Allocation, BudgetError, CreateAccountError, CredentialActivity, CreditError,
+    CreditNote, CreditOutcome, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError,
+    KeyPage, KeyRecord, KeySnapshotError, KeySource, LeaseAllocator, PublishSnapshotError,
+    ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Revocation, RolloverBatch,
+    RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange,
+    StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
 };
 
 /// A hook's future. Owned and `'static`: nothing borrowed from the wrapper
@@ -104,6 +105,11 @@ type PublishSnapshotHook<S> =
     Hook<S, (Principal, PublishableSnapshot), Result<AdminReceipt<()>, PublishSnapshotError>>;
 type RemoveSnapshotHook<S> = Hook<S, Principal, Result<AdminReceipt<()>, StoreError>>;
 type AccountViewHook<S> = Hook<S, AccountId, Result<Option<AccountView>, StoreError>>;
+type CreditUsageHook<S> = Hook<
+    S,
+    (AccountId, RequestId, CreditNote, Timestamp),
+    Result<AdminReceipt<CreditOutcome>, CreditError>,
+>;
 type ActiveKeysPageHook<S> =
     Hook<S, (Timestamp, Option<KeyId>, NonZeroUsize), Result<KeyPage, StoreError>>;
 type CredentialActivityHook<S> = Hook<S, Vec<KeyId>, Result<Vec<CredentialActivity>, StoreError>>;
@@ -144,6 +150,7 @@ pub struct DelegatingStore<S> {
     publish_snapshot: Option<PublishSnapshotHook<S>>,
     remove_snapshot: Option<RemoveSnapshotHook<S>>,
     account_view: Option<AccountViewHook<S>>,
+    credit_usage: Option<CreditUsageHook<S>>,
     // KeySource
     active_keys_page: Option<ActiveKeysPageHook<S>>,
     // KeyDirectory
@@ -183,6 +190,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
             publish_snapshot: None,
             remove_snapshot: None,
             account_view: None,
+            credit_usage: None,
             active_keys_page: None,
             credential_activity: None,
             insert_key: None,
@@ -433,6 +441,16 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
         self.remove_snapshot = Some(Arc::new(move |inner, principal| {
             Box::pin(f(inner, principal))
         }));
+        self
+    }
+
+    /// Replace [`AdminStore::credit_usage`].
+    pub fn on_credit_usage<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Arc<S>, (AccountId, RequestId, CreditNote, Timestamp)) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<AdminReceipt<CreditOutcome>, CreditError>> + Send + 'static,
+    {
+        self.credit_usage = Some(Arc::new(move |inner, args| Box::pin(f(inner, args))));
         self
     }
 
@@ -833,6 +851,33 @@ where
         }
     }
 
+    async fn credit_usage(
+        &self,
+        account: AccountId,
+        request_id: RequestId,
+        note: &CreditNote,
+        now: Timestamp,
+    ) -> Result<AdminReceipt<CreditOutcome>, CreditError> {
+        match &self.credit_usage {
+            Some(hook) => {
+                hook(
+                    Arc::clone(&self.inner),
+                    (account, request_id, note.clone(), now),
+                )
+                .await
+            }
+            None => AdminStore::credit_usage(&*self.inner, account, request_id, note, now).await,
+        }
+    }
+
+    async fn recorded_charge(
+        &self,
+        account: AccountId,
+        request_id: RequestId,
+    ) -> Result<RecordedCharge, CreditError> {
+        AdminStore::recorded_charge(&*self.inner, account, request_id).await
+    }
+
     async fn account_view(&self, account: AccountId) -> Result<Option<AccountView>, StoreError> {
         match &self.account_view {
             Some(hook) => hook(Arc::clone(&self.inner), account).await,
@@ -1166,6 +1211,24 @@ impl AdminStore for RejectingStore {
 
     async fn account_view(&self, _account: AccountId) -> Result<Option<AccountView>, StoreError> {
         unreachable!("{}: AdminStore::account_view", self.reason)
+    }
+
+    async fn credit_usage(
+        &self,
+        _account: AccountId,
+        _request_id: RequestId,
+        _note: &CreditNote,
+        _now: Timestamp,
+    ) -> Result<AdminReceipt<CreditOutcome>, CreditError> {
+        unreachable!("{}: AdminStore::credit_usage", self.reason)
+    }
+
+    async fn recorded_charge(
+        &self,
+        _account: AccountId,
+        _request_id: RequestId,
+    ) -> Result<RecordedCharge, CreditError> {
+        unreachable!("{}: AdminStore::recorded_charge", self.reason)
     }
 }
 

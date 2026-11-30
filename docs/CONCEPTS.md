@@ -169,9 +169,10 @@ deposited + overage_recorded + restored
     == balance + active grants + settled usage + settlement loss + expired
 ```
 
-`restored` counts units returned by a compensating credit against a committed
-charge. This release accounts for it and has no operation that writes it, so it
-is zero unless a newer release wrote it.
+`restored` counts units returned by a compensating credit: an operator crediting
+one committed charge, once, for exactly its recorded units, back to the funding
+it came from. The charge itself never changes. Crediting an overage charge
+forgives it instead and grants nothing.
 
 The in-memory store and the PostgreSQL store assert it in the same test
 suite.

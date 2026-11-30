@@ -9,8 +9,10 @@ use tokio::sync::broadcast;
 
 use tollgate_core::{
     AccountId, AccountStatus, BudgetSchedule, CapacityClass, CostUnits, FencingToken, Generation,
-    KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot, UsageEvent,
+    KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot, RequestId, UsageEvent,
 };
+
+use crate::{CreditError, CreditNote, CreditOutcome, RecordedCharge};
 
 /// Backend failure unrelated to domain rules (connection lost, transaction
 /// aborted). Callers treat it as retryable-with-backoff; it must never be
@@ -1623,6 +1625,51 @@ pub trait AdminStore: Send + Sync {
         &self,
         principal: Principal,
     ) -> Result<crate::AdminReceipt<()>, StoreError>;
+
+    /// Credit one committed charge back to its account: once, for exactly the
+    /// recorded units, to the funding it came from (INVARIANTS.md 44).
+    ///
+    /// The event, and every billing total derived from it, never change. A
+    /// leased charge raises [`Conservation::restored`] by its units: the
+    /// top-up share first, bounded by what recorded usage proves the lease drew
+    /// from that bucket, then the allowance share, which returns to the balance
+    /// while the period that funded the lease is current and otherwise expires,
+    /// as settling the lease would. An overage charge is forgiven: it raises
+    /// [`AccountView::overage_forgiven`] and makes nothing spendable.
+    ///
+    /// Rules, decided and applied at one serialization point:
+    /// - A missing account is [`CreditError::UnknownAccount`].
+    /// - An event the ledger has not recorded is [`CreditError::NotRecorded`].
+    ///   Nothing is stored for it: retry once usage has been ingested.
+    /// - Another account's event is [`CreditError::OtherAccount`].
+    /// - A credited event reports its original record with `applied: false`,
+    ///   whatever this call's actor and reason; concurrent first calls apply
+    ///   exactly one.
+    /// - Restored units that do not fit the funding total are
+    ///   [`CreditError::FundingOverflow`].
+    ///
+    /// Account status and the state of the lease are not conditions: a
+    /// suspended or closed account may be credited, as it may be deposited to,
+    /// and so may a charge whose lease is still active.
+    ///
+    /// `now` is recorded as the credit's instant. The receipt carries
+    /// [`AdminState::Credits`](crate::AdminState::Credits) before and after.
+    async fn credit_usage(
+        &self,
+        account: AccountId,
+        request_id: RequestId,
+        note: &CreditNote,
+        now: Timestamp,
+    ) -> Result<crate::AdminReceipt<CreditOutcome>, CreditError>;
+
+    /// One recorded charge of `account` and its credit, if any, from one
+    /// consistent read. Refuses as [`credit_usage`](Self::credit_usage) does
+    /// for an unknown account, an unrecorded event and another account's.
+    async fn recorded_charge(
+        &self,
+        account: AccountId,
+        request_id: RequestId,
+    ) -> Result<RecordedCharge, CreditError>;
 
     /// One account's administrative state, or `None` if no such account (GL-121).
     ///

@@ -29,7 +29,8 @@ authority for deployment; this is a summary.
 - **Three disjoint roles.** `instance` calls the lease, snapshot,
   credential-feed and usage routes. `operator` calls everything under
   `/v1/admin`. `provisioner` calls the self-service subset of `/v1/admin` —
-  every account route except `deposit`, and no principal-snapshot route — and
+  every account route except `deposit` and the usage and credit routes, and no
+  principal-snapshot route — and
   only with the arguments and on the accounts
   [its scope](#the-provisioner-scope) allows. A credential on a route its role
   does not reach answers `403 scope-forbidden`, and the refusal is audited.
@@ -104,6 +105,8 @@ A provisioner's argument and account limits are listed under
 | GET | /v1/admin/accounts/{account} | operator, provisioner |
 | PUT | /v1/admin/accounts/{account}/budget | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/deposit | operator |
+| GET | /v1/admin/accounts/{account}/usage/{request_id} | operator |
+| POST | /v1/admin/accounts/{account}/usage/{request_id}/credit | operator |
 | POST | /v1/admin/accounts/{account}/status | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/capacity-class | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/keys | operator, provisioner |
@@ -327,8 +330,8 @@ it again unchanged; `413 batch-too-large`. See
 
 ## Account administration
 
-Every route in this section admits `operator`; all but `deposit` also admit
-`provisioner`, within [its scope](#the-provisioner-scope). Mutations are
+Every route in this section admits `operator`; all but `deposit` and the usage
+and credit routes also admit `provisioner`, within [its scope](#the-provisioner-scope). Mutations are
 audited with a receipt captured by the backend; see
 [administrative audit](CONTROL_PLANE_SECURITY.md#administrative-audit). The
 [account administration](ACCOUNT_ADMINISTRATION.md) page is the provisioning
@@ -348,7 +351,7 @@ written to the audit log with the actor, the role and the action.
 | `POST …/capacity-class` | `BestEffort` | `Assured` |
 | `PUT …/budget` | an allowance up to its `max_budget_allowance`, or `null` | a larger allowance |
 | `PUT …/keys/{key}/snapshot` | a `Strict` snapshot with a store-allocated generation | `Elastic`, which extends unfunded credit |
-| `POST …/deposit`, `/snapshots/{principal}` | nothing | every call |
+| `POST …/deposit`, `…/usage/{request_id}`, `…/credit`, `/snapshots/{principal}` | nothing | every call |
 
 Every route that names an account also requires that a provisioner created it.
 An account an operator created — every account that predates the role
@@ -448,6 +451,51 @@ overflow the account's balance, deposited total or funding total
 unit domain is refused the same way (`u64` for memory, nonnegative `BIGINT`
 through `i64::MAX` for PostgreSQL). Never retry the unchanged request.
 Backend outages remain `503 storage`.
+
+### `GET /v1/admin/accounts/{account}/usage/{request_id}`
+
+Role `operator` only. One committed charge and its credit, if it has one, from
+one consistent read.
+
+`200` with `UsageResponse`:
+
+```json
+{"request_id": "…", "account_id": "…", "units": 40,
+ "occurred_at": "…", "lease_id": "…", "policy_revision": "…", "key_id": null,
+ "credit": null}
+```
+
+`lease_id` is `null` for overage. `occurred_at` is at microsecond precision.
+Errors, checked in this order: `404 unknown-account`; `409 usage-not-recorded`
+while no event with this request ID has been ingested; `404 unknown-usage` when
+it belongs to another account.
+
+### `POST /v1/admin/accounts/{account}/usage/{request_id}/credit`
+
+Role `operator` only. Credit the charge back to the account, once, for exactly
+its recorded units ([crediting a charge](USAGE_CREDITS.md)).
+
+Request `CreditRequest`: `{"reason": "worker crashed after commit"}` — 1 to 512
+bytes, not blank, no control characters. No other field is accepted, so a body
+naming `units` is `422 invalid-json`.
+
+`200` with `CreditResponse`:
+
+```json
+{"applied": true,
+ "credit": {"request_id": "…", "account_id": "…", "units": 40,
+            "to_topup": 40, "to_allowance": 0, "expired": 0, "forgiven": 0,
+            "authority": "Operator", "actor": "billing-operator",
+            "reason": "worker crashed after commit", "credited_at": "…"}}
+```
+
+A repeat answers `200` with `applied: false` and the original record. The four
+destinations add up to `units`. `actor` is the verified identity's name.
+
+Errors: those of the read above, in the same order; `422 invalid-reason`; and
+`422 balance-overflow` when the restored units do not fit the account's funding
+total, which only the in-memory backend can meet. `503 storage` may conceal a
+commit: repeat the call to learn the outcome.
 
 ### `POST /v1/admin/accounts/{account}/status`
 

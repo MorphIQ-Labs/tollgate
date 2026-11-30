@@ -19,9 +19,11 @@ use tollgate_core::{
     ResolvedLimits, UsageEvent, UsageSource,
 };
 use tollgate_store::{
-    AccountConfig, AdminStore, GrantPolicy, MemoryStore, SetStatusError, SnapshotResolution,
-    SnapshotSource, UsageSink,
+    AccountConfig, AdminStore, AllocateError, CreditNote, GrantPolicy, LeaseAllocator, MemoryStore,
+    SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
 };
+
+const TTL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
 fn snapshot(account: AccountId, status: AccountStatus) -> PublishableSnapshot {
     PublishableSnapshot::try_new(Arc::new(
@@ -277,6 +279,223 @@ proptest! {
                     deposited - expired,
                     "everything funded, less overage consumed and allowance expired"
                 );
+            }
+            Ok(())
+        })?;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Walk {
+    /// Open a lease of this size.
+    Acquire(u64),
+    /// Charge units to a lease that has been opened, settled or not.
+    Charge(usize, u64),
+    Overage(u64),
+    Release(usize),
+    /// Sweep every lease opened so far.
+    Reclaim,
+    Rollover,
+    /// Credit one of the charges recorded so far, perhaps again.
+    Credit(usize),
+}
+
+fn any_walk() -> impl Strategy<Value = Walk> {
+    prop_oneof![
+        3 => (1u64..60).prop_map(Walk::Acquire),
+        4 => (any::<usize>(), 0u64..40).prop_map(|(lease, units)| Walk::Charge(lease, units)),
+        1 => (0u64..20).prop_map(Walk::Overage),
+        2 => any::<usize>().prop_map(Walk::Release),
+        1 => Just(Walk::Reclaim),
+        1 => Just(Walk::Rollover),
+        4 => any::<usize>().prop_map(Walk::Credit),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// #98: over any interleaving of grants, usage, settlement, rollover and
+    /// credits, the ledger balances after every step; the restored and forgiven
+    /// terms are exactly the credited charges, counted once; a repeat moves
+    /// nothing and reports the first record; and recorded usage never changes
+    /// under a credit.
+    #[test]
+    fn credits_conserve_and_count_each_charge_once(
+        steps in prop::collection::vec(any_walk(), 1..60),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime");
+        runtime.block_on(async {
+            let account = AccountId(1);
+            let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+            AdminStore::create_account(
+                &*store,
+                AccountConfig {
+                    account_id: account,
+                    initial_balance: CostUnits(200),
+                    status: AccountStatus::Active,
+                    capacity_class: CapacityClass::Assured,
+                },
+            )
+            .await
+            .unwrap();
+            AdminStore::set_budget_schedule(
+                &*store,
+                account,
+                Some(BudgetSchedule::monthly(CostUnits(100))),
+            )
+            .await
+            .unwrap();
+            let mut month: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+            let mut leases = Vec::new();
+            let mut charges: Vec<(RequestId, u64, bool)> = Vec::new();
+            let mut credited = std::collections::BTreeMap::new();
+            let mut next_request = 0u128;
+            for step in steps {
+                let before = store.conservation(account).unwrap();
+                match step {
+                    Walk::Acquire(units) => {
+                        if let Ok(allocation) = store
+                            .acquire(account, CostUnits(units), TTL, month)
+                            .await
+                        {
+                            leases.push(allocation.grant);
+                        }
+                    }
+                    Walk::Charge(..) | Walk::Overage(_) => {
+                        let (source, units) = match step {
+                            Walk::Charge(lease, units) if !leases.is_empty() => {
+                                let lease = &leases[lease % leases.len()];
+                                (
+                                    UsageSource::Leased {
+                                        lease_id: lease.lease_id,
+                                        fencing_token: lease.fencing_token,
+                                    },
+                                    units,
+                                )
+                            }
+                            Walk::Overage(units) => (UsageSource::Overage, units),
+                            _ => continue,
+                        };
+                        next_request += 1;
+                        let event = UsageEvent::new(
+                            RequestId(next_request),
+                            account,
+                            source,
+                            CostUnits(units),
+                            month,
+                            PolicyRevision::UNSTATED,
+                            None,
+                        );
+                        if store.ingest(&[event], month).await.unwrap().accepted == 1 {
+                            charges.push((
+                                event.request_id,
+                                units,
+                                source == UsageSource::Overage,
+                            ));
+                        }
+                    }
+                    Walk::Release(lease) => {
+                        if !leases.is_empty() {
+                            // Claim nothing unspent beyond what the grant still
+                            // holds; a settled lease refuses, which is fine.
+                            let lease = &leases[lease % leases.len()];
+                            for unspent in (0..=lease.units.get()).rev() {
+                                match store
+                                    .release(
+                                        lease.lease_id,
+                                        lease.fencing_token,
+                                        CostUnits(unspent),
+                                        month,
+                                    )
+                                    .await
+                                {
+                                    Err(AllocateError::InvalidRelease) => {}
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                    Walk::Reclaim => {
+                        let later = month
+                            .checked_add(jiff::SignedDuration::from_secs(3_600))
+                            .unwrap();
+                        store.reclaim_expired(later).await.unwrap();
+                    }
+                    Walk::Rollover => {
+                        month = Period::UtcCalendarMonth.end_after(month);
+                        AdminStore::roll_due_periods(
+                            &*store,
+                            month,
+                            NonZeroUsize::new(8).unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Walk::Credit(charge) => {
+                        if charges.is_empty() {
+                            continue;
+                        }
+                        let (request, units, overage) = charges[charge % charges.len()];
+                        let note = CreditNote::operator("ops", "walk").unwrap();
+                        let outcome = AdminStore::credit_usage(
+                            &*store, account, request, &note, month,
+                        )
+                        .await
+                        .unwrap()
+                        .outcome;
+                        let amounts = outcome.credit.amounts;
+                        prop_assert_eq!(
+                            amounts.to_topup.get()
+                                + amounts.to_allowance.get()
+                                + amounts.expired.get()
+                                + amounts.forgiven.get(),
+                            units
+                        );
+                        prop_assert_eq!(amounts.forgiven.get(), if overage { units } else { 0 });
+                        let after = store.conservation(account).unwrap();
+                        prop_assert_eq!(after.settled_usage, before.settled_usage);
+                        prop_assert_eq!(after.active_lease_grants, before.active_lease_grants);
+                        prop_assert_eq!(after.settlement_loss, before.settlement_loss);
+                        prop_assert_eq!(
+                            after.balance.get(),
+                            before.balance.get()
+                                + if outcome.applied {
+                                    amounts.to_topup.get() + amounts.to_allowance.get()
+                                } else {
+                                    0
+                                }
+                        );
+                        match credited.entry(request) {
+                            std::collections::btree_map::Entry::Vacant(slot) => {
+                                prop_assert!(outcome.applied);
+                                slot.insert((outcome.credit, units, overage));
+                            }
+                            std::collections::btree_map::Entry::Occupied(first) => {
+                                prop_assert!(!outcome.applied);
+                                prop_assert_eq!(&first.get().0, &outcome.credit);
+                                prop_assert_eq!(after, before);
+                            }
+                        }
+                    }
+                }
+                let ledger = store.conservation(account).unwrap();
+                prop_assert!(ledger.holds(), "{:?} after {:?}", ledger, step);
+                let total = |wanted: bool| -> u64 {
+                    credited
+                        .values()
+                        .filter(|(_, _, overage)| *overage == wanted)
+                        .map(|(_, units, _)| *units)
+                        .sum()
+                };
+                let view = AdminStore::account_view(&*store, account)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                prop_assert_eq!(ledger.restored.get(), total(false));
+                prop_assert_eq!(view.overage_forgiven.get(), total(true));
             }
             Ok(())
         })?;

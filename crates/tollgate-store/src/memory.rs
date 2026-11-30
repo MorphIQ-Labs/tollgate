@@ -37,7 +37,11 @@
 //! [`MemoryStore::stored_records`] reports the numbers, and the server logs
 //! them once per sweep.
 
-use crate::{AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt, AdminState};
+use crate::{
+    AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt, AdminState,
+    CreditAmounts, CreditError, CreditNote, CreditOutcome, LeaseCredits, RecordedCharge,
+    UsageCredit,
+};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -50,7 +54,7 @@ use tokio::sync::broadcast;
 
 use tollgate_core::{
     AccountId, AccountStatus, BudgetSchedule, BudgetView, CapacityClass, CostUnits, FencingToken,
-    Generation, KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot, UsageEvent,
+    Generation, KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot, RequestId, UsageEvent,
     UsageSource,
 };
 
@@ -172,9 +176,7 @@ mod funding {
         }
 
         /// These terms after `units` more returned by a credit, or `None` if
-        /// the counter or the total would not fit. No operation in this
-        /// release writes the term; tests use this to state a credited ledger.
-        #[cfg(test)]
+        /// the counter or the total would not fit.
         pub(super) fn restore(self, units: CostUnits) -> Option<Self> {
             Self::bounded(Funding {
                 restored: self.restored.checked_add(units)?,
@@ -411,6 +413,8 @@ struct Inner {
     leases: Leases,
     snapshots: HashMap<Principal, SnapshotRecord>,
     usage: HashMap<tollgate_core::RequestId, UsageEvent>,
+    /// One compensating credit per credited event, never replaced (#98).
+    credits: HashMap<tollgate_core::RequestId, UsageCredit>,
     credential_activity: HashMap<KeyId, Timestamp>,
     /// Credential records, live and retired alike. A revocation sets
     /// `revoked_at` rather than removing the row: the tombstone is what makes
@@ -454,6 +458,120 @@ pub struct StoredRecords {
     /// [`MemoryStore::conservation`] examine. Steady-state, unlike the two
     /// above, which is what makes the sweep's cost independent of them.
     pub active_leases: usize,
+}
+
+/// The event `request_id` names, if `account` may be told about it. The order
+/// of these refusals is the contract's.
+fn charge_of(
+    inner: &Inner,
+    account: AccountId,
+    request_id: RequestId,
+) -> Result<UsageEvent, CreditError> {
+    if !inner.accounts.contains_key(&account) {
+        return Err(CreditError::UnknownAccount);
+    }
+    let event = inner
+        .usage
+        .get(&request_id)
+        .ok_or(CreditError::NotRecorded)?;
+    if event.account_id != account {
+        return Err(CreditError::OtherAccount);
+    }
+    Ok(*event)
+}
+
+/// A credit decided before anything moves. See [`ReleasePlan`].
+struct CreditPlan {
+    amounts: CreditAmounts,
+    funding: Funding,
+    topup: CostUnits,
+    allowance: CostUnits,
+    expired: CostUnits,
+    overage_forgiven: CostUnits,
+    /// The lease and its two credit counters afterwards, for a leased charge.
+    lease: Option<(LeaseId, CostUnits, CostUnits)>,
+}
+
+fn plan_credit(inner: &Inner, event: &UsageEvent) -> Result<CreditPlan, CreditError> {
+    let record = inner
+        .accounts
+        .get(&event.account_id)
+        .expect("the account was found under this same guard");
+    let units = event.units;
+    let unrepresentable = |what: &str| {
+        CreditError::Storage(StoreError(format!(
+            "{what} overflow for account {}",
+            event.account_id
+        )))
+    };
+    let mut plan = CreditPlan {
+        amounts: CreditAmounts::default(),
+        funding: record.funding,
+        topup: record.balance.topup,
+        allowance: record.balance.allowance,
+        expired: record.expired,
+        overage_forgiven: record.overage_forgiven,
+        lease: None,
+    };
+    let UsageSource::Leased { lease_id, .. } = event.source else {
+        plan.amounts.forgiven = units;
+        plan.overage_forgiven = plan
+            .overage_forgiven
+            .checked_add(units)
+            .ok_or_else(|| unrepresentable("forgiven overage"))?;
+        return Ok(plan);
+    };
+    let lease = inner
+        .leases
+        .get(lease_id)
+        .expect("an accepted leased event names a retained lease");
+    let split = LeaseCredits {
+        used: lease.used,
+        from_allowance: lease.funding.from_allowance,
+        restored: lease.restored,
+        restored_topup: lease.restored_topup,
+    }
+    .split(units)?;
+    plan.funding = record
+        .funding
+        .restore(units)
+        .ok_or(CreditError::FundingOverflow)?;
+    plan.amounts.to_topup = split.topup;
+    plan.topup = plan
+        .topup
+        .checked_add(split.topup)
+        .ok_or_else(|| unrepresentable("top-up balance"))?;
+    // The same boundary rule settlement applies: a closed period's allowance
+    // is not resurrected.
+    let bucket = if allowance_lapsed(record, lease.period_start) {
+        plan.amounts.expired = split.allowance;
+        &mut plan.expired
+    } else {
+        plan.amounts.to_allowance = split.allowance;
+        &mut plan.allowance
+    };
+    *bucket = bucket
+        .checked_add(split.allowance)
+        .ok_or_else(|| unrepresentable("allowance"))?;
+    // `split` established `restored + units <= used`, and the top-up share is
+    // part of `units`.
+    let restored = lease
+        .restored
+        .checked_add(units)
+        .ok_or_else(|| unrepresentable("lease credits"))?;
+    let restored_topup = lease
+        .restored_topup
+        .checked_add(split.topup)
+        .ok_or_else(|| unrepresentable("lease credits"))?;
+    plan.lease = Some((lease_id, restored, restored_topup));
+    Ok(plan)
+}
+
+fn credits_audit(record: &AccountRecord) -> AdminState {
+    AdminState::Credits {
+        restored: record.funding.restored(),
+        overage_forgiven: record.overage_forgiven,
+    }
 }
 
 /// The in-memory reference backend: every store trait behind one mutex.
@@ -1848,6 +1966,84 @@ impl AdminStore for MemoryStore {
         Ok(AdminReceipt::new((), before, after))
     }
 
+    async fn credit_usage(
+        &self,
+        account: AccountId,
+        request_id: RequestId,
+        note: &CreditNote,
+        now: Timestamp,
+    ) -> Result<crate::AdminReceipt<CreditOutcome>, CreditError> {
+        // One guard over the whole decision and its application: concurrent
+        // calls for one event apply exactly one.
+        let mut inner = self.lock();
+        let event = charge_of(&inner, account, request_id)?;
+        let before = credits_audit(&inner.accounts[&account]);
+        if let Some(credit) = inner.credits.get(&request_id) {
+            let outcome = CreditOutcome {
+                credit: credit.clone(),
+                applied: false,
+            };
+            return Ok(AdminReceipt::new(outcome, before, before));
+        }
+        // Planned first, applied second; nothing below the plan can fail.
+        let plan = plan_credit(&inner, &event)?;
+        if let Some((lease_id, restored, restored_topup)) = plan.lease {
+            let lease = inner
+                .leases
+                .get_mut(lease_id)
+                .expect("planned against a lease that exists");
+            lease.restored = restored;
+            lease.restored_topup = restored_topup;
+        }
+        let record = inner
+            .accounts
+            .get_mut(&account)
+            .expect("the account was found under this same guard");
+        record.funding = plan.funding;
+        record.balance.topup = plan.topup;
+        record.balance.allowance = plan.allowance;
+        record.expired = plan.expired;
+        record.overage_forgiven = plan.overage_forgiven;
+        let after = credits_audit(record);
+        let credit = UsageCredit {
+            request_id,
+            account_id: account,
+            units: event.units,
+            amounts: plan.amounts,
+            authority: note.authority(),
+            actor: note.actor().to_owned(),
+            reason: note.reason().to_owned(),
+            credited_at: now,
+        };
+        inner.credits.insert(request_id, credit.clone());
+        let outcome = CreditOutcome {
+            credit,
+            applied: true,
+        };
+        Ok(AdminReceipt::new(outcome, before, after))
+    }
+
+    async fn recorded_charge(
+        &self,
+        account: AccountId,
+        request_id: RequestId,
+    ) -> Result<RecordedCharge, CreditError> {
+        let inner = self.lock();
+        let event = charge_of(&inner, account, request_id)?;
+        Ok(RecordedCharge {
+            request_id,
+            account_id: account,
+            units: event.units,
+            // The precision every backend keeps.
+            occurred_at: crate::clock::timestamp_from_micros(event.occurred_at.as_microsecond())
+                .expect("truncating a valid Timestamp to microseconds stays representable"),
+            lease_id: event.source.lease_id(),
+            policy_revision: event.policy_revision,
+            key_id: event.key_id,
+            credit: inner.credits.get(&request_id).cloned(),
+        })
+    }
+
     async fn account_view(&self, account: AccountId) -> Result<Option<AccountView>, StoreError> {
         // One guard over status, schedule and the funding equation. Reading
         // them separately could straddle a rollover or a status change and
@@ -2625,8 +2821,8 @@ mod tests {
     }
 
     /// Move `account`'s ledger as a compensating credit of `units` to its
-    /// top-up bucket would: no operation in this release does, and every read
-    /// has to be right on a ledger one has.
+    /// top-up bucket would, with no charge behind it, to state a total at the
+    /// funding ceiling.
     fn credit_ledger(store: &MemoryStore, units: u64) {
         let mut inner = store.lock();
         let record = inner.accounts.get_mut(&ACCOUNT).expect("the account");

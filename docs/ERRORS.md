@@ -90,7 +90,10 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `account-not-provisioned` | 403 | a `provisioner` addressed an account an operator created | no — an operator administers it |
 | `operator-hold` | 403 | a `provisioner` tried to activate an account whose current status an operator set | no — only an operator lifts the hold |
 | `zero-deposit` | 400 | a deposit of zero units | no — deposit a positive amount |
-| `balance-overflow` | 422 | a deposit exceeds the backend's unit domain or would overflow the top-up balance, the lifetime deposited total or the funding total (`deposited + overage_recorded + restored`); nothing changes | never |
+| `balance-overflow` | 422 | a deposit exceeds the backend's unit domain or would overflow the top-up balance, the lifetime deposited total or the funding total (`deposited + overage_recorded + restored`), or a credit's restored units would overflow that total; nothing changes | never |
+| `usage-not-recorded` | 409 | no usage event with this request ID has been ingested; nothing is remembered | yes, with backoff; an event that was lost or rejected never arrives |
+| `unknown-usage` | 404 | the request ID names another account's charge | no — fix the account or request ID |
+| `invalid-reason` | 422 | a credit's reason is blank, over 512 bytes or contains control characters | no — fix the reason |
 | `unknown-credential` | 404 | no such credential for this account, including another account's key | no |
 | `credential-exists` | 409 | this `key_id` is already recorded | no — the first issuance succeeded; its secret is not disclosed again |
 | `active-key-limit` | 409 | the account already holds `max_active_keys` live credentials | after revoking one |

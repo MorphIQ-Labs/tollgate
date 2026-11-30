@@ -2230,11 +2230,11 @@ balance, or to expiry, are funding of their own. `overage_forgiven`, the part of
 recorded overage a credit has cancelled, is not a term: overage was never funded
 by money, so forgiving it moves nothing in the equation. It never exceeds
 `overage_recorded`, and `restored` never exceeds the leased part of recorded
-usage, `usage_recorded - overage_recorded`. A release that only accounts for credits holds both at zero in its own
-writes and must read a ledger on which they are not.
-`overage_recorded` is a *funding* term, not a bucket: overage usage also lands in settled usage, so without it
-the equation would fail by exactly the overage and reconciliation would report
-corruption on a correctly working ledger. `expired` is the mirror of that on
+usage, `usage_recorded - overage_recorded`. Only a compensating credit (44)
+writes either. `overage_recorded` is a *funding* term, not a bucket: overage
+usage also lands in settled usage, so without it the equation would fail by
+exactly the overage and reconciliation would report corruption on a correctly
+working ledger. `expired` is the mirror of that on
 the sink side: units a closed budget period took away (28) are neither
 spendable nor billable, and without a resting place the equation would fail by
 exactly the units that expired. Both sides use checked arithmetic and an
@@ -3402,7 +3402,8 @@ suites, each at its backend's highest storable total),
     status, exhaust snapshot generations through caller-selected jumps, or
     publish unapproved policy.**
     A `provisioner` identity (#39) reaches every admin route except
-    deposit and principal-snapshot publication. On those it reaches, it may
+    deposit, the usage and credit routes (42) and principal-snapshot
+    publication. On those it reaches, it may
     create only an unfunded, suspended, best-effort account; move status only to
     `Active`; set only `BestEffort`; set an allowance no larger than its
     identity's `max_budget_allowance`; and publish only `Strict` key snapshots
@@ -3578,3 +3579,110 @@ suites, each at its backend's highest storable total),
     `an_unread_parameter_is_reported_without_its_value`,
     `a_malformed_password_file_line_is_reported_without_the_line`, and
     `an_unopenable_password_file_is_reported_with_its_path`.
+44. **A committed charge is credited at most once, for exactly its recorded
+    units, to the funding it came from.** A compensating credit offsets one
+    usage event, named by its account and request ID. It cancels nothing: the
+    event, recorded usage, settled usage and every lease's `used` stay as they
+    were, and the committed charge stays committed (3).
+
+    **Derived, never supplied.** The amount is the event's recorded units. The
+    caller supplies only who is crediting and why, both bounded in bytes and
+    printable, and the authority is operator: no value of the caller's
+    vocabulary states another.
+
+    **At most once.** The event's request ID is the idempotency key and the
+    first credit wins. A later call, with any actor or reason, moves nothing and
+    reports the original record with `applied: false`; concurrent first calls
+    apply exactly one.
+
+    **Ordered answers.** An unknown account, then an event the ledger has not
+    recorded, then another account's event, then an existing credit. Every
+    refusal changes nothing and stores nothing, so an unrecorded event is
+    retried once usage has been ingested. The store cannot tell an event that has
+    not arrived from one that never will.
+
+    **Where the units go.** A leased charge adds its units to `restored` (*Ledger
+    roles*). The top-up share comes first and is bounded by proven top-up spend:
+    a lease spends its allowance first, so of its `used` units only those past
+    the allowance-funded part are proven to have come from the top-up, less what
+    earlier credits returned there. The rest is the allowance share, which never
+    exceeds `min(used, allowance funded)` over all credits; it returns to the
+    allowance while the period that funded the lease is the account's, and
+    otherwise to `expired`, as settlement does (28). An overage charge adds its
+    units to `overage_forgiven` and moves nothing else: nothing becomes
+    spendable. Neither account status nor the lease's state is a condition, so a
+    credit of an active lease's charge raises the balance at once while the
+    lease's later settlement still returns only what it never spent.
+
+    A credit past the funding ceiling is refused whole with
+    `CreditError::FundingOverflow`; only `MemoryStore`'s wider domain can reach
+    it.
+
+    **Audited.** The record -- amounts by destination, authority, actor, instant
+    and reason -- is written atomically with the ledger movement, is never
+    replaced, and is read beside the charge from one snapshot
+    (`AdminStore::recorded_charge`). Its receipt carries the account's two
+    counters before and after (33).
+
+    **Observation.** A credit raises funding, and an expired share raises
+    consumption with it, so budget observations still only grow (28) and
+    refreshed instances adopt them without a publication.
+
+    Enforcement: the store owns the operation. `LeaseCredits::split` is the one
+    split rule both backends call. `MemoryStore` decides and applies under one
+    mutex, planning every sum first; `PostgresStore` locks the lease row and then
+    the account row, the order release and ingest take, checks for an existing
+    credit under the account lock, and has the credit's primary key, its foreign
+    key to the event and the lease and account constraints behind it.
+    *Proof:* `formal/lean/Tollgate/UsageCredit.lean`:
+    `a_charge_is_credited_at_most_once`, `a_repeat_reports_the_first_record`,
+    `a_first_credit_is_applied`, `an_unknown_account_is_answered_first`,
+    `an_unrecorded_event_changes_nothing`,
+    `another_accounts_event_changes_nothing`,
+    `a_move_records_the_credit_and_keeps_the_charges`,
+    `a_record_accounts_for_every_unit`,
+    `overage_is_forgiven_and_grants_nothing`,
+    `a_leased_credit_restores_its_units`,
+    `the_allowance_share_follows_its_period`, `top_up_is_returned_first`,
+    `a_lease_credit_accounts_for_every_unit`,
+    `the_split_stays_within_proven_spend`,
+    `later_usage_keeps_the_split_bounded`, `credited_units_fit`,
+    `an_uncredited_charge_fits` and
+    `a_leased_credit_preserves_conservation`. The model assumes atomic
+    transitions; backend concurrency, SQL and finite widths are test evidence.
+    *Tests:* mirrored in both store suites,
+    `a_charge_is_credited_once_and_the_event_never_changes`,
+    `a_credit_is_refused_in_order_and_stores_nothing`,
+    `concurrent_credits_of_one_charge_apply_exactly_once`,
+    `a_credit_returns_proven_top_up_spend_before_allowance`,
+    `a_credit_after_its_period_closed_expires_the_allowance_share`,
+    `a_credit_on_an_active_lease_never_returns_units_twice`,
+    `a_straggler_after_reclaim_can_be_credited`,
+    `crediting_overage_forgives_it_and_grants_nothing`,
+    `a_suspended_or_closed_account_can_be_credited`,
+    `a_zero_unit_charge_is_credited_once`,
+    `a_credit_supersedes_the_budget_observed_before_it` and
+    `credits_racing_settlement_and_rollover_conserve`; the ceiling in
+    `a_credit_past_the_funding_ceiling_is_refused_and_changes_nothing` (memory)
+    and `a_credit_at_the_highest_storable_funding_is_accepted` (PostgreSQL); the
+    properties `credits_conserve_and_count_each_charge_once` and
+    `any_credit_order_stays_within_proven_spend`, with
+    `a_credit_returns_proven_top_up_spend_first`,
+    `contradictory_lease_counters_are_refused` and
+    `audit_text_is_bounded_in_bytes_and_printable`. Propagation, through two
+    instances' own refill and refresh:
+    `a_credit_lets_every_instance_serve_an_exhausted_account_again`.
+
+    **Over HTTP.** Both routes admit the operator role alone (32), the actor is
+    the verified identity's name, a body naming an amount is refused, and the
+    mutation is audited with its receipt (33).
+    *Tests:* `a_charge_is_credited_and_read_back_over_http`,
+    `credit_refusals_are_stable_and_move_nothing`,
+    `every_control_plane_route_requires_its_own_role_before_decoding` and
+    `every_admin_mutation_logs_its_actor_and_the_backend_receipt`; *proof:*
+    `only_an_operator_is_admitted_to_credit`.
+    Deployed witness, across application processes:
+    `a_credited_charge_is_served_again_by_every_instance`. Across releases, with
+    usage recorded before the schema held credit counters (local):
+    `a_rolling_upgrade_from_0_33_0_loses_and_repeats_nothing` and
+    `a_rolling_upgrade_from_0_32_2_loses_and_repeats_nothing`.

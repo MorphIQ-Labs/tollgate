@@ -38,11 +38,11 @@ use reqwest::{Method, StatusCode};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, BudgetSchedule, CapacityClass, CostTable, CostUnits,
-    EnforcementMode, Generation, KeyId, OpIndex, Period, PermissionBits, ResolvedLimits,
+    EnforcementMode, Generation, KeyId, OpIndex, Period, PermissionBits, RequestId, ResolvedLimits,
 };
 use tollgate_store::wire::{
-    AccountResponse, CreateAccountRequest, IssueKeyRequest, IssuedKeyResponse,
-    PublishSnapshotRequest, SetBudgetRequest,
+    AccountResponse, CreateAccountRequest, CreditResponse, IssueKeyRequest, IssuedKeyResponse,
+    PublishSnapshotRequest, SetBudgetRequest, UsageResponse,
 };
 
 // Public test fixtures. These credentials are never deployment defaults.
@@ -593,6 +593,15 @@ pub struct Refused {
     pub code: Option<String>,
 }
 
+/// One served request's charge, as its response stated it.
+#[derive(Debug, Clone, Copy)]
+pub struct Charge {
+    /// The usage event's idempotency key.
+    pub request_id: RequestId,
+    /// The units charged.
+    pub units: u64,
+}
+
 impl App {
     fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.process.address)
@@ -605,6 +614,16 @@ impl App {
     ///
     /// The service's refusal.
     pub async fn price(&self, secret: &str) -> Result<u64, Refused> {
+        self.charge(secret).await.map(|charge| charge.units)
+    }
+
+    /// As [`Self::price`], with the request ID the response names the charge by:
+    /// what an operator credits.
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal.
+    pub async fn charge(&self, secret: &str) -> Result<Charge, Refused> {
         let body = serde_json::json!({"contracts": [{
             "spot": 100.0, "strike": 105.0, "rate": 0.05, "vol": 0.2, "tte_years": 0.25
         }]});
@@ -619,9 +638,13 @@ impl App {
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or_default();
         if status == StatusCode::OK {
-            Ok(body["metadata"]["units_charged"]
-                .as_u64()
-                .expect("a priced response states its charge"))
+            Ok(Charge {
+                request_id: serde_json::from_value(body["metadata"]["request_id"].clone())
+                    .expect("a priced response names its request"),
+                units: body["metadata"]["units_charged"]
+                    .as_u64()
+                    .expect("a priced response states its charge"),
+            })
         } else {
             Err(Refused {
                 status,
@@ -1299,6 +1322,41 @@ impl ControlPlane {
             tokio::time::timeout(within, request).await,
             Ok(Ok(response)) if response.status() == StatusCode::OK
         )
+    }
+
+    /// Wait until the server has recorded the charge, and return it.
+    pub async fn recorded(&self, account: AccountId, request: RequestId) -> UsageResponse {
+        eventually("the charge to be recorded", DEADLINE, || async {
+            let response = self
+                .client
+                .get(self.url(
+                    &self.bind,
+                    &format!("/v1/admin/accounts/{account}/usage/{request}"),
+                ))
+                .bearer_auth(OPERATOR_TOKEN)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            match response.status() {
+                StatusCode::OK => response.json().await.map_err(|error| error.to_string()),
+                status => Err(status.to_string()),
+            }
+        })
+        .await
+    }
+
+    /// Credit a recorded charge as the operator.
+    pub async fn credit(&self, account: AccountId, request: RequestId) -> CreditResponse {
+        serde_json::from_value(
+            self.operator(
+                Method::POST,
+                &format!("/accounts/{account}/usage/{request}/credit"),
+                Some(serde_json::json!({"reason": "end-to-end scenario"})),
+                StatusCode::OK,
+            )
+            .await,
+        )
+        .expect("a credit response")
     }
 
     /// The ledger's view of the account.

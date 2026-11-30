@@ -15,6 +15,7 @@ use tollgate_server::transport::{TlsConfig, certificate_fingerprint};
 use tollgate_server::{ServerState, router, serve};
 use tollgate_store::{
     AccountConfig, Clock, GrantPolicy, LeaseAllocator, MemoryStore, SnapshotSource, SystemClock,
+    UsageSink,
 };
 use tower::ServiceExt;
 
@@ -44,6 +45,16 @@ async fn every_control_plane_route_requires_its_own_role_before_decoding() {
         ("POST", "/v1/usage/ingest", INSTANCE_ONLY),
         ("POST", "/v1/admin/accounts", ADMIN),
         ("POST", "/v1/admin/accounts/invalid/deposit", OPERATOR_ONLY),
+        (
+            "GET",
+            "/v1/admin/accounts/invalid/usage/invalid",
+            OPERATOR_ONLY,
+        ),
+        (
+            "POST",
+            "/v1/admin/accounts/invalid/usage/invalid/credit",
+            OPERATOR_ONLY,
+        ),
         ("POST", "/v1/admin/accounts/invalid/status", ADMIN),
         ("POST", "/v1/admin/accounts/invalid/capacity-class", ADMIN),
         ("GET", "/v1/admin/accounts/invalid", ADMIN),
@@ -680,9 +691,12 @@ async fn control_plane_redirects_are_not_followed() {
 #[tokio::test]
 async fn every_admin_mutation_logs_its_actor_and_the_backend_receipt() {
     let capture = common::EventCapture::default();
-    let app = router(state(common::security()));
+    let server = state(common::security());
+    let store = Arc::clone(&server.store);
+    let app = router(server);
     let account = AccountId(1).to_string();
     let principal = Principal(1).to_string();
+    let charge = tollgate_core::RequestId(7).to_string();
     let snapshot = tollgate_core::AccountSnapshot::builder(
         AccountId(1),
         tollgate_core::Generation(1),
@@ -727,10 +741,30 @@ async fn every_admin_mutation_logs_its_actor_and_the_backend_receipt() {
             format!("/v1/admin/snapshots/{principal}"),
             Value::Null,
         ),
+        // Overage, recorded below before the requests run.
+        (
+            "POST",
+            format!("/v1/admin/accounts/{account}/usage/{charge}/credit"),
+            json!({"reason": "fixture reason text"}),
+        ),
     ];
     capture
         .during(async {
             for (method, path, body) in requests {
+                if path.ends_with("/credit") {
+                    let event = tollgate_core::UsageEvent::new(
+                        tollgate_core::RequestId(7),
+                        AccountId(1),
+                        tollgate_core::UsageSource::Overage,
+                        CostUnits(3),
+                        SystemClock.now(),
+                        tollgate_core::PolicyRevision::UNSTATED,
+                        None,
+                    );
+                    UsageSink::ingest(&*store, &[event], SystemClock.now())
+                        .await
+                        .unwrap();
+                }
                 let response = app
                     .clone()
                     .oneshot(
@@ -783,7 +817,7 @@ async fn every_admin_mutation_logs_its_actor_and_the_backend_receipt() {
                 .is_some_and(|outcome| outcome == "confirmed")
         })
         .collect();
-    assert_eq!(confirmed.len(), 6);
+    assert_eq!(confirmed.len(), 7);
     for event in &confirmed {
         assert_eq!(event["actor"], "test-operator");
         assert!(
@@ -803,6 +837,16 @@ async fn every_admin_mutation_logs_its_actor_and_the_backend_receipt() {
         .unwrap();
     assert!(deposit["before"].contains("100"));
     assert!(deposit["after"].contains("125"));
+    // The credit's audit event names the charge and the counters it moved; the
+    // reason is kept with the durable record, not in the log.
+    let credit = confirmed
+        .iter()
+        .find(|event| event["action"] == "credit_usage")
+        .unwrap();
+    assert!(credit["resource"].contains(&charge));
+    assert!(credit["before"].contains("overage_forgiven: CostUnits(0)"));
+    assert!(credit["after"].contains("overage_forgiven: CostUnits(3)"));
+    assert!(!format!("{events:?}").contains("fixture reason text"));
     let removed = confirmed
         .iter()
         .find(|event| event["action"] == "remove_snapshot")

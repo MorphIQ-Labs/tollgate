@@ -464,6 +464,102 @@ async fn elastic_overage_is_capped_per_instance_and_recorded() {
     assert_eq!(closed.balance.get(), DEPOSIT - strict_charged.get());
 }
 
+/// An operator's credit makes an exhausted account serve again on every
+/// instance, through their own refill and refresh, and is applied once
+/// (INVARIANTS.md GL-42). A strict account can never be charged more than it
+/// was funded, so charges past the deposit are the credited units being spent.
+#[tokio::test]
+async fn a_credited_charge_is_served_again_by_every_instance() {
+    const DEPOSIT: u64 = 5_000;
+    const CREDITED: usize = 20;
+    let Some(settings) = Settings::from_env() else {
+        return;
+    };
+    let plane = ControlPlane::start(settings).await;
+    let customer = plane.onboard(1, DEPOSIT).await;
+    let options = AppOptions {
+        lease_units: 1_000,
+        ..AppOptions::default()
+    };
+    let apps = [
+        plane.start_app("app-a", options).await,
+        plane.start_app("app-b", options).await,
+    ];
+    let charged = Cell::new(0);
+    let mut early = Vec::new();
+    for index in 0..CREDITED {
+        let app = &apps[index % apps.len()];
+        let charge = eventually("a priced response", DEADLINE, || async {
+            app.charge(&customer.secret)
+                .await
+                .map_err(|refused| format!("{refused:?}"))
+        })
+        .await;
+        charged.set(charged.get() + charge.units);
+        early.push(charge);
+    }
+    const FUNDING_REFUSALS: [&str; 3] = [
+        "quota-exhausted",
+        "balance-exhausted",
+        "balance-insufficient",
+    ];
+    for app in &apps {
+        spend_until(app, &customer, &FUNDING_REFUSALS, &charged).await;
+    }
+    assert!(charged.get() <= DEPOSIT, "a strict account overspent");
+
+    let mut restored = 0;
+    for charge in &early {
+        let recorded = plane.recorded(customer.account, charge.request_id).await;
+        assert_eq!(recorded.units.get(), charge.units);
+        let first = plane.credit(customer.account, charge.request_id).await;
+        assert!(first.applied);
+        assert_eq!(first.credit.units.get(), charge.units);
+        let repeat = plane.credit(customer.account, charge.request_id).await;
+        assert!(!repeat.applied);
+        assert_eq!(repeat.credit, first.credit);
+        restored += charge.units;
+    }
+    let ledger = plane.ledger(customer.account).await;
+    assert_eq!(ledger.restored.get(), restored);
+
+    // Nothing is published, restarted or reset: both serve again by themselves.
+    for app in &apps {
+        let units = eventually("the credit to reach the instance", DEADLINE, || async {
+            app.price(&customer.secret)
+                .await
+                .map_err(|refused| format!("{refused:?}"))
+        })
+        .await;
+        charged.set(charged.get() + units);
+    }
+    eventually("the credited units to be spent", DEADLINE, || async {
+        for app in &apps {
+            if let Ok(units) = app.price(&customer.secret).await {
+                charged.set(charged.get() + units);
+            }
+        }
+        let spent = charged.get();
+        if spent > DEPOSIT {
+            Ok(())
+        } else {
+            Err(format!("{spent} charged of {DEPOSIT} deposited"))
+        }
+    })
+    .await;
+    for app in apps {
+        app.terminate().await;
+    }
+
+    let closed = plane.ledger(customer.account).await;
+    assert!(charged.get() <= DEPOSIT + restored, "{closed:?}");
+    assert_eq!(closed.settled_usage.get(), charged.get());
+    assert_eq!(closed.restored.get(), restored);
+    assert_eq!(closed.outstanding_lease_grants.get(), 0);
+    assert_eq!(closed.settlement_loss.get(), 0);
+    assert_eq!(closed.balance.get(), DEPOSIT + restored - charged.get());
+}
+
 /// With its database unreachable the server cannot grant or ingest, instances
 /// serve from what they hold, and afterwards everything is billed exactly once.
 #[tokio::test]

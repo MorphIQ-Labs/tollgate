@@ -17,18 +17,19 @@ use tollgate_admission::{
     AdmissionEngine, ArcSwapSnapshotMap, LeaseSlot, MokaSnapshotMap, NoGate, SnapshotMap,
 };
 use tollgate_client::{
-    ManualClock, SlotRegistry, SnapshotManager, SnapshotManagerConfig, TrackedPrincipals,
+    LeaseManager, LeaseManagerConfig, ManualClock, SlotRegistry, SnapshotManager,
+    SnapshotManagerConfig, TrackedPrincipals,
 };
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, BudgetView, CapacityClass, CostTable, CostUnits,
-    Generation, LocalLease, OpIndex, PermissionBits, Principal, PublishableSnapshot, RequestId,
-    ResolvedLimits, UsageEvent, UsageSlot,
+    DenyReason, Generation, LocalLease, OpIndex, PermissionBits, PolicyRevision, Principal,
+    PublishableSnapshot, RequestId, ResolvedLimits, UsageEvent, UsageSlot, UsageSource,
 };
 #[path = "../../tollgate-store/tests/support/pull_only.rs"]
 mod pull_only;
 use pull_only::pull_only;
 use tollgate_store::{
-    AccountConfig, AdminStore, GrantPolicy, LeaseAllocator, MemoryStore, SnapshotPush,
+    AccountConfig, AdminStore, CreditNote, GrantPolicy, LeaseAllocator, MemoryStore, SnapshotPush,
     SnapshotResolution, SnapshotSource, StoreError, UsageSink,
 };
 
@@ -477,4 +478,146 @@ async fn failed_and_stale_refreshes_keep_the_newest_observation() {
     one_sweep().await;
     assert_eq!(instance.estimate(), 800);
     instance.manager.shutdown().await;
+}
+
+/// Run one request through `instance`'s own admission path, returning the
+/// refusal if it is not admitted. The charge it commits is dropped unrecorded.
+fn admit_once(instance: &Instance, principal: Principal) -> Result<(), DenyReason> {
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    instance
+        .engine
+        .begin(principal, PermissionBits::bit(0), t(1))?
+        .admit(&[(Price, 1)], Capture(tx), t(1))?
+        .cancel();
+    Ok(())
+}
+
+fn refills(store: &Arc<MemoryStore>, instance: &Instance, account: AccountId) -> LeaseManager {
+    LeaseManager::spawn(
+        store.clone(),
+        instance.slots.slot(account),
+        Arc::new(ManualClock::new(t(1))),
+        LeaseManagerConfig {
+            account,
+            target_grant: CostUnits(CHARGE),
+            low_water: CostUnits(1),
+            lease_ttl: SignedDuration::from_secs(60),
+            expiry_safety_margin: SignedDuration::ZERO,
+            poll_interval: Duration::from_millis(5),
+            store_call_timeout: Duration::from_secs(5),
+            shutdown_release_deadline: Duration::from_secs(10),
+        },
+    )
+    .unwrap()
+}
+
+/// #98: a credit reaches an exhausted account's instances by their own refresh
+/// and refill: both serve it again and both report the restored balance, while
+/// another exhausted account stays exhausted. The credit is the only change
+/// made; nothing is published, installed, reset or restarted for it.
+#[tokio::test(start_paused = true)]
+async fn a_credit_lets_every_instance_serve_an_exhausted_account_again() {
+    let store = setup().await;
+    let (other, other_principal) = (AccountId(2), Principal(8));
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: other,
+            initial_balance: CostUnits(INITIAL),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    AdminStore::publish_snapshot(&*store, other_principal, snapshot(other))
+        .await
+        .unwrap();
+    // Each account's whole balance is one recorded charge, so both start
+    // exhausted.
+    for (account, request) in [(ACCOUNT, RequestId(100)), (other, RequestId(200))] {
+        let lease = store
+            .acquire(
+                account,
+                CostUnits(INITIAL),
+                SignedDuration::from_secs(60),
+                t(0),
+            )
+            .await
+            .unwrap()
+            .grant;
+        assert_eq!(lease.units, CostUnits(INITIAL));
+        let event = UsageEvent::new(
+            request,
+            account,
+            UsageSource::Leased {
+                lease_id: lease.lease_id,
+                fencing_token: lease.fencing_token,
+            },
+            lease.units,
+            t(0),
+            PolicyRevision::UNSTATED,
+            None,
+        );
+        assert_eq!(store.ingest(&[event], t(0)).await.unwrap().accepted, 1);
+        store
+            .release(lease.lease_id, lease.fencing_token, CostUnits::ZERO, t(0))
+            .await
+            .unwrap();
+    }
+    let principals = vec![PRINCIPAL, other_principal];
+    let mut instances = Vec::new();
+    for _ in 0..2 {
+        instances.push(
+            Instance::start_with(store.clone(), ArcSwapSnapshotMap::new(), principals.clone())
+                .await,
+        );
+    }
+    let managers: Vec<_> = instances
+        .iter()
+        .flat_map(|instance| {
+            [
+                refills(&store, instance, ACCOUNT),
+                refills(&store, instance, other),
+            ]
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for instance in &instances {
+        for principal in [PRINCIPAL, other_principal] {
+            assert_eq!(
+                admit_once(instance, principal),
+                Err(DenyReason::BalanceExhausted)
+            );
+            assert_eq!(estimate(&instance.engine, principal), 0);
+        }
+    }
+
+    let note = CreditNote::operator("ops", "the work failed").unwrap();
+    assert!(
+        AdminStore::credit_usage(&*store, ACCOUNT, RequestId(100), &note, t(1))
+            .await
+            .unwrap()
+            .outcome
+            .applied
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    for instance in &instances {
+        assert_eq!(admit_once(instance, PRINCIPAL), Ok(()));
+        assert_eq!(estimate(&instance.engine, PRINCIPAL), INITIAL);
+        assert_eq!(
+            admit_once(instance, other_principal),
+            Err(DenyReason::BalanceExhausted)
+        );
+        assert_eq!(estimate(&instance.engine, other_principal), 0);
+    }
+    let ledger = store.conservation(ACCOUNT).unwrap();
+    assert!(ledger.holds(), "{ledger:?}");
+    for manager in managers {
+        manager.shutdown().await;
+    }
+    for instance in instances {
+        instance.manager.shutdown().await;
+    }
 }

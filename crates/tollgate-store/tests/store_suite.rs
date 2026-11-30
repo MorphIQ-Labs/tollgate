@@ -15,9 +15,10 @@ use tollgate_core::{
 };
 use tollgate_store::{
     AccountConfig, AdminAuthority, AdminState, AdminStore, AllocateError, BudgetError,
-    Conservation, CreateAccountError, GrantPolicy, KeyDirectory, KeyError, KeyRecord,
-    LeaseAllocator, MemoryStore, PublishSnapshotError, ReclaimBatch, ReclaimedLease, Revocation,
-    RolledAccount, SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
+    Conservation, CreateAccountError, CreditAmounts, CreditError, CreditNote, CreditOutcome,
+    GrantPolicy, KeyDirectory, KeyError, KeyRecord, LeaseAllocator, MemoryStore,
+    PublishSnapshotError, ReclaimBatch, ReclaimedLease, RecordedCharge, Revocation, RolledAccount,
+    SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
 };
 
 fn t(secs: i64) -> Timestamp {
@@ -5964,4 +5965,605 @@ async fn a_deferring_ingest_with_nothing_held_records_what_ingest_records() {
     let replay = UsageSink::ingest(&*store, &batch[..2], t(2)).await.unwrap();
     assert_eq!(replay.duplicate, 2);
     assert_conserved(&store);
+}
+
+// ---------------------------------------------------------------------------
+// Compensating credits (#98, INVARIANTS.md 44). Mirrored by name.
+// ---------------------------------------------------------------------------
+
+fn note(actor: &str, reason: &str) -> CreditNote {
+    CreditNote::operator(actor, reason).unwrap()
+}
+
+async fn credit(store: &MemoryStore, request: u128, at: i64) -> CreditOutcome {
+    AdminStore::credit_usage(
+        store,
+        ACCOUNT,
+        RequestId(request),
+        &note("ops", "failed after commit"),
+        t(at),
+    )
+    .await
+    .expect("the charge is recorded")
+    .outcome
+}
+
+fn amounts(topup: u64, allowance: u64, expired: u64, forgiven: u64) -> CreditAmounts {
+    CreditAmounts {
+        to_topup: CostUnits(topup),
+        to_allowance: CostUnits(allowance),
+        expired: CostUnits(expired),
+        forgiven: CostUnits(forgiven),
+    }
+}
+
+/// The account's ledger, asserted to balance.
+async fn credited_ledger(store: &MemoryStore) -> Conservation {
+    let ledger = AdminStore::account_view(store, ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap()
+        .conservation;
+    assert!(ledger.holds(), "{ledger:?}");
+    ledger
+}
+
+/// One settled lease of `units`, wholly spent by request `request`.
+async fn spend(store: &MemoryStore, request: u128, units: u64, at: i64) {
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(units), TTL, t(at))
+        .await
+        .unwrap()
+        .grant;
+    assert_eq!(lease.units, CostUnits(units));
+    store
+        .ingest(&[usage(&lease, request, units, at)], t(at))
+        .await
+        .unwrap();
+    store
+        .release(lease.lease_id, lease.fencing_token, CostUnits::ZERO, t(at))
+        .await
+        .unwrap();
+}
+
+/// The whole contract on its plainest charge: the amount comes from the event,
+/// the event stays, the units are spendable again, and a repeat — whatever it
+/// says about itself — reports the first credit and moves nothing.
+#[tokio::test]
+async fn a_charge_is_credited_once_and_the_event_never_changes() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    spend(&store, 1, 100, 1).await;
+    assert!(matches!(
+        store.acquire(ACCOUNT, CostUnits(1), TTL, t(2)).await,
+        Err(AllocateError::BalanceExhausted(_))
+    ));
+    let unrecorded = AdminStore::recorded_charge(&*store, ACCOUNT, RequestId(1))
+        .await
+        .unwrap();
+    assert_eq!(unrecorded.units, CostUnits(100));
+    assert_eq!(unrecorded.credit, None);
+    let before = credited_ledger(&store).await;
+
+    let receipt = AdminStore::credit_usage(
+        &*store,
+        ACCOUNT,
+        RequestId(1),
+        &note("alice", "worker crashed"),
+        t(3),
+    )
+    .await
+    .unwrap();
+    let first = receipt.outcome.clone();
+    assert!(first.applied);
+    assert_eq!(first.credit.request_id, RequestId(1));
+    assert_eq!(first.credit.account_id, ACCOUNT);
+    assert_eq!(first.credit.units, CostUnits(100));
+    assert_eq!(first.credit.amounts, amounts(100, 0, 0, 0));
+    assert_eq!(first.credit.authority, AdminAuthority::Operator);
+    assert_eq!(first.credit.actor, "alice");
+    assert_eq!(first.credit.reason, "worker crashed");
+    assert_eq!(first.credit.credited_at, t(3));
+    let credits = |restored| AdminState::Credits {
+        restored: CostUnits(restored),
+        overage_forgiven: CostUnits::ZERO,
+    };
+    assert_eq!((receipt.before, receipt.after), (credits(0), credits(100)));
+
+    let after = credited_ledger(&store).await;
+    assert_eq!(
+        after,
+        Conservation {
+            restored: CostUnits(100),
+            balance: CostUnits(100),
+            ..before
+        }
+    );
+
+    let repeat =
+        AdminStore::credit_usage(&*store, ACCOUNT, RequestId(1), &note("bob", "again"), t(9))
+            .await
+            .unwrap();
+    assert!(!repeat.outcome.applied);
+    assert_eq!(repeat.outcome.credit, first.credit);
+    assert_eq!((repeat.before, repeat.after), (credits(100), credits(100)));
+    assert_eq!(credited_ledger(&store).await, after);
+
+    let read = AdminStore::recorded_charge(&*store, ACCOUNT, RequestId(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        read,
+        RecordedCharge {
+            credit: Some(first.credit),
+            ..unrecorded
+        }
+    );
+
+    // The restored units are spendable.
+    spend(&store, 2, 100, 10).await;
+    credited_ledger(&store).await;
+}
+
+/// Unknown account, then unrecorded event, then another account's event: each
+/// refused in that order, storing nothing, so the same call succeeds once the
+/// event has been ingested.
+#[tokio::test]
+async fn a_credit_is_refused_in_order_and_stores_nothing() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    const OTHER: AccountId = AccountId(2);
+    const NOBODY: AccountId = AccountId(3);
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: OTHER,
+            initial_balance: CostUnits(50),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(40), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let refused = async |account, request: u128| {
+        let credit = AdminStore::credit_usage(
+            &*store,
+            account,
+            RequestId(request),
+            &note("ops", "r"),
+            t(1),
+        )
+        .await
+        .map(|receipt| receipt.outcome)
+        .unwrap_err();
+        let read = AdminStore::recorded_charge(&*store, account, RequestId(request))
+            .await
+            .unwrap_err();
+        assert_eq!(credit, read);
+        credit
+    };
+    let before = credited_ledger(&store).await;
+    assert_eq!(refused(NOBODY, 1).await, CreditError::UnknownAccount);
+    assert_eq!(refused(ACCOUNT, 1).await, CreditError::NotRecorded);
+    assert_eq!(refused(OTHER, 1).await, CreditError::NotRecorded);
+    assert_eq!(credited_ledger(&store).await, before);
+
+    // A rejected event is not recorded either.
+    let mut oversized = usage(&lease, 1, 41, 1);
+    assert_eq!(store.ingest(&[oversized], t(1)).await.unwrap().rejected, 1);
+    assert_eq!(refused(ACCOUNT, 1).await, CreditError::NotRecorded);
+
+    oversized.units = CostUnits(40);
+    assert_eq!(store.ingest(&[oversized], t(2)).await.unwrap().accepted, 1);
+    assert_eq!(refused(NOBODY, 1).await, CreditError::UnknownAccount);
+    assert_eq!(refused(OTHER, 1).await, CreditError::OtherAccount);
+    assert!(credit(&store, 1, 3).await.applied);
+    // A credited event is still another account's to nobody else.
+    assert_eq!(refused(OTHER, 1).await, CreditError::OtherAccount);
+}
+
+/// Concurrent first calls apply exactly one credit, and every caller is told
+/// the same record.
+#[tokio::test]
+async fn concurrent_credits_of_one_charge_apply_exactly_once() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    spend(&store, 1, 100, 1).await;
+    let calls: Vec<_> = (0..8_i64)
+        .map(|caller| {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move { credit(&store, 1, 10 + caller).await })
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    for call in calls {
+        outcomes.push(call.await.unwrap());
+    }
+    assert_eq!(outcomes.iter().filter(|o| o.applied).count(), 1);
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| outcome.credit == outcomes[0].credit)
+    );
+    let ledger = credited_ledger(&store).await;
+    assert_eq!(ledger.restored, CostUnits(100));
+    assert_eq!(ledger.balance, CostUnits(100));
+}
+
+/// A lease that drew from both buckets: each credit returns the top-up share
+/// first, bounded by the top-up spend its usage proves, and the allowance share
+/// goes back to the current allowance. A later boundary shows which is which.
+#[tokio::test]
+async fn a_credit_returns_proven_top_up_spend_before_allowance() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
+        .await
+        .unwrap();
+    roll(&store, JAN + 1).await;
+    // 160 available: 60 allowance, 100 top-up, all in one lease.
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(160), TTL, t(JAN + 2))
+        .await
+        .unwrap()
+        .grant;
+    store
+        .ingest(
+            &[usage(&lease, 1, 90, JAN + 3), usage(&lease, 2, 20, JAN + 3)],
+            t(JAN + 3),
+        )
+        .await
+        .unwrap();
+    // 110 used, 60 of it allowance, so 50 are proven top-up spend.
+    assert_eq!(
+        credit(&store, 1, JAN + 4).await.credit.amounts,
+        amounts(50, 40, 0, 0)
+    );
+    assert_eq!(
+        credit(&store, 2, JAN + 5).await.credit.amounts,
+        amounts(0, 20, 0, 0)
+    );
+    // Later usage proves more top-up spend, and a later credit may use it.
+    store
+        .ingest(&[usage(&lease, 3, 30, JAN + 6)], t(JAN + 6))
+        .await
+        .unwrap();
+    assert_eq!(
+        credit(&store, 3, JAN + 7).await.credit.amounts,
+        amounts(30, 0, 0, 0)
+    );
+    let ledger = credited_ledger(&store).await;
+    assert_eq!(ledger.restored, CostUnits(140));
+    assert_eq!(ledger.balance, CostUnits(140));
+    assert_eq!(ledger.active_lease_grants, CostUnits(160));
+
+    // The boundary expires exactly the 60 returned to the allowance.
+    let rolled = roll(&store, FEB).await.expect("the account is due");
+    assert_eq!(rolled.expired, CostUnits(60));
+    credited_ledger(&store).await;
+}
+
+/// An allowance share whose funding period has closed is restored as funding and
+/// expired at once, as settlement would; the top-up share is spendable.
+#[tokio::test]
+async fn a_credit_after_its_period_closed_expires_the_allowance_share() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
+        .await
+        .unwrap();
+    roll(&store, JAN + 1).await;
+    spend(&store, 1, 160, JAN + 2).await;
+    roll(&store, FEB).await;
+    let before = credited_ledger(&store).await;
+    assert_eq!(before.balance, CostUnits(60), "February's allowance");
+
+    assert_eq!(
+        credit(&store, 1, FEB + 1).await.credit.amounts,
+        amounts(100, 0, 60, 0)
+    );
+    let after = credited_ledger(&store).await;
+    assert_eq!(
+        after,
+        Conservation {
+            restored: CostUnits(160),
+            balance: CostUnits(160),
+            expired: CostUnits(60),
+            ..before
+        }
+    );
+    // The restored top-up outlives the next boundary; February's allowance,
+    // untouched by the credit, expires alone.
+    assert_eq!(roll(&store, MAR).await.expect("due").expired, CostUnits(60));
+    assert_eq!(credited_ledger(&store).await.balance, CostUnits(160));
+}
+
+/// A credit while the lease is still active returns units to the account at
+/// once, and the later release still returns only what the lease never spent.
+#[tokio::test]
+async fn a_credit_on_an_active_lease_never_returns_units_twice() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    store
+        .ingest(&[usage(&lease, 1, 40, 1)], t(1))
+        .await
+        .unwrap();
+    assert!(credit(&store, 1, 2).await.applied);
+    let active = credited_ledger(&store).await;
+    assert_eq!(active.balance, CostUnits(40));
+    assert_eq!(active.active_lease_grants, CostUnits(100));
+    // The credited units are still the lease's recorded usage.
+    assert_eq!(
+        store
+            .release(lease.lease_id, lease.fencing_token, CostUnits(61), t(3))
+            .await,
+        Err(AllocateError::InvalidRelease)
+    );
+    store
+        .release(lease.lease_id, lease.fencing_token, CostUnits(60), t(3))
+        .await
+        .unwrap();
+    let settled = credited_ledger(&store).await;
+    assert_eq!(settled.balance, CostUnits(100));
+    assert_eq!(settled.settled_usage, CostUnits(40));
+    assert_eq!(settled.restored, CostUnits(40));
+}
+
+/// A reclaimed lease's forfeit stays lost; a straggler billed against it can be
+/// credited like any other charge.
+#[tokio::test]
+async fn a_straggler_after_reclaim_can_be_credited() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    assert_eq!(store.reclaim_expired(t(120)).await.unwrap().len(), 1);
+    store
+        .ingest(&[usage(&lease, 1, 30, 1)], t(121))
+        .await
+        .unwrap();
+    assert!(credit(&store, 1, 122).await.applied);
+    let ledger = credited_ledger(&store).await;
+    assert_eq!(ledger.settlement_loss, CostUnits(70));
+    assert_eq!(ledger.settled_usage, CostUnits(30));
+    assert_eq!(ledger.balance, CostUnits(30));
+}
+
+/// Overage was never funded, so a credit forgives it: nothing becomes
+/// spendable and no term of the equation moves.
+#[tokio::test]
+async fn crediting_overage_forgives_it_and_grants_nothing() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    store
+        .ingest(
+            &[
+                overage_usage(ACCOUNT, 1, 40, 1),
+                overage_usage(ACCOUNT, 2, 7, 1),
+            ],
+            t(1),
+        )
+        .await
+        .unwrap();
+    let before = credited_ledger(&store).await;
+    let receipt = AdminStore::credit_usage(&*store, ACCOUNT, RequestId(1), &note("ops", "r"), t(2))
+        .await
+        .unwrap();
+    assert_eq!(receipt.outcome.credit.amounts, amounts(0, 0, 0, 40));
+    assert_eq!(
+        receipt.after,
+        AdminState::Credits {
+            restored: CostUnits::ZERO,
+            overage_forgiven: CostUnits(40),
+        }
+    );
+    assert!(!credit(&store, 1, 3).await.applied);
+    assert_eq!(credited_ledger(&store).await, before);
+    let view = AdminStore::account_view(&*store, ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.overage_forgiven, CostUnits(40));
+    assert_eq!(
+        AdminStore::recorded_charge(&*store, ACCOUNT, RequestId(1))
+            .await
+            .unwrap()
+            .lease_id,
+        None
+    );
+    assert!(credit(&store, 2, 4).await.applied);
+    assert_eq!(
+        AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .overage_forgiven,
+        CostUnits(47)
+    );
+}
+
+/// A credit is funding, and like a deposit it does not ask the account's
+/// status; the account stays as it was and can spend nothing until it is
+/// active.
+#[tokio::test]
+async fn a_suspended_or_closed_account_can_be_credited() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    spend(&store, 1, 60, 1).await;
+    spend(&store, 2, 40, 1).await;
+    for (request, status) in [(1, AccountStatus::Suspended), (2, AccountStatus::Closed)] {
+        AdminStore::set_account_status(&*store, ACCOUNT, status)
+            .await
+            .unwrap();
+        assert!(credit(&store, request, 2).await.applied);
+        assert_eq!(
+            store.acquire(ACCOUNT, CostUnits(1), TTL, t(3)).await,
+            Err(AllocateError::AccountInactive)
+        );
+    }
+    assert_eq!(credited_ledger(&store).await.balance, CostUnits(100));
+}
+
+/// A charge of zero units is a charge: it is credited once and moves nothing.
+#[tokio::test]
+async fn a_zero_unit_charge_is_credited_once() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(10), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    store.ingest(&[usage(&lease, 1, 0, 1)], t(1)).await.unwrap();
+    let before = credited_ledger(&store).await;
+    assert!(credit(&store, 1, 2).await.applied);
+    assert!(!credit(&store, 1, 3).await.applied);
+    assert_eq!(credited_ledger(&store).await, before);
+}
+
+/// What an instance is told moves forward on a credit, including one that makes
+/// nothing spendable, so it replaces the observation held before.
+#[tokio::test]
+async fn a_credit_supersedes_the_budget_observed_before_it() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let principal = publish_budget_reader(&store).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
+        .await
+        .unwrap();
+    roll(&store, JAN + 1).await;
+    spend(&store, 1, 40, JAN + 2).await;
+    roll(&store, FEB).await;
+    let before = read_budget(&store, principal).await;
+    // Entirely a closed period's allowance: expired at once.
+    assert_eq!(
+        credit(&store, 1, FEB + 1).await.credit.amounts,
+        amounts(0, 0, 40, 0)
+    );
+    let after = read_budget(&store, principal).await;
+    assert_eq!(after.balance, before.balance);
+    assert!(after.supersedes(before), "{before:?} then {after:?}");
+    assert!(!before.supersedes(after), "{before:?} then {after:?}");
+}
+
+/// Credits against release, reclaim, rollover, consolidation and ingest on the
+/// same account, at once: the ledger balances at the end, each charge is
+/// credited exactly once, and every unit of every charge is accounted for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credits_racing_settlement_and_rollover_conserve() {
+    let store = store_with_balance(full_grant_policy(), 1_000).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(300)))
+        .await
+        .unwrap();
+    roll(&store, JAN + 1).await;
+    let mut leases = Vec::new();
+    for round in 0..6_u128 {
+        let lease = store
+            .acquire(ACCOUNT, CostUnits(100), TTL, t(JAN + 2))
+            .await
+            .unwrap()
+            .grant;
+        store
+            .ingest(&[usage(&lease, round * 10, 30, JAN + 3)], t(JAN + 3))
+            .await
+            .unwrap();
+        leases.push(lease);
+    }
+    let mut work = tokio::task::JoinSet::new();
+    for (round, lease) in leases.into_iter().enumerate() {
+        let round = round as u128;
+        for _ in 0..2 {
+            let store = Arc::clone(&store);
+            work.spawn(async move {
+                credit(&store, round * 10, FEB + 1).await;
+            });
+        }
+        let store = Arc::clone(&store);
+        work.spawn(async move {
+            // Even rounds settle; odd ones are left for the sweep, and one of
+            // each takes more usage first.
+            store
+                .ingest(&[usage(&lease, round * 10 + 1, 20, FEB)], t(JAN + 4))
+                .await
+                .unwrap();
+            credit(&store, round * 10 + 1, FEB + 2).await;
+            match round % 3 {
+                0 => store
+                    .release(
+                        lease.lease_id,
+                        lease.fencing_token,
+                        CostUnits(50),
+                        t(JAN + 5),
+                    )
+                    .await
+                    .or_else(settled_first)
+                    .unwrap(),
+                1 => {
+                    let exchanged = store
+                        .consolidate(
+                            lease.lease_id,
+                            lease.fencing_token,
+                            CostUnits(50),
+                            CostUnits(40),
+                            CostUnits::ZERO,
+                            TTL,
+                            t(JAN + 5),
+                        )
+                        .await;
+                    if let Err(error) = exchanged {
+                        settled_first(error).unwrap();
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    let sweeper = Arc::clone(&store);
+    work.spawn(async move {
+        roll(&sweeper, FEB).await;
+        sweeper.reclaim_expired(t(JAN + 200)).await.unwrap();
+    });
+    while let Some(done) = work.join_next().await {
+        done.unwrap();
+        credited_ledger(&store).await;
+    }
+    let ledger = credited_ledger(&store).await;
+    // Twelve charges: six of 30 and six of 20, each credited once.
+    assert_eq!(ledger.restored, CostUnits(300));
+}
+
+/// A release that lost its lease to the expiry sweep is not a failure of the
+/// race above.
+fn settled_first(error: AllocateError) -> Result<(), AllocateError> {
+    match error {
+        AllocateError::LeaseNotActive => Ok(()),
+        other => Err(other),
+    }
+}
+
+/// `MemoryStore` stores the whole unit domain, so restored units can meet the
+/// funding ceiling: the credit is refused, nothing moves, and the charge stays
+/// uncredited.
+#[tokio::test]
+async fn a_credit_past_the_funding_ceiling_is_refused_and_changes_nothing() {
+    let store = store_with_balance(full_grant_policy(), u64::MAX - 5).await;
+    spend(&store, 1, 10, 1).await;
+    spend(&store, 2, 5, 1).await;
+    let before = credited_ledger(&store).await;
+    let refused =
+        AdminStore::credit_usage(&*store, ACCOUNT, RequestId(1), &note("ops", "r"), t(2)).await;
+    assert_eq!(refused.unwrap_err(), CreditError::FundingOverflow);
+    assert_eq!(credited_ledger(&store).await, before);
+    assert_eq!(
+        AdminStore::recorded_charge(&*store, ACCOUNT, RequestId(1))
+            .await
+            .unwrap()
+            .credit,
+        None
+    );
+    // The charge that fits is credited, to the last unit.
+    assert!(credit(&store, 2, 3).await.applied);
+    assert_eq!(credited_ledger(&store).await.restored, CostUnits(5));
 }

@@ -204,6 +204,167 @@ async fn a_failed_requested_reclaim_logs_what_it_had_settled() {
     assert!(!format!("{events:?}").contains("private-fixture-reclaim-113"));
 }
 
+/// Record one leased charge of `units` for account 1 over HTTP, as an instance
+/// would, and release the lease.
+async fn charge_over_http(router: &axum::Router, request: u128, units: u64) -> Value {
+    let (status, grant) = call(
+        router,
+        "POST",
+        &api("/leases/acquire"),
+        Some(json!({"account_id": id(1), "requested": units, "ttl_seconds": 60})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+    let event = json!({
+        "request_id": id(request),
+        "account_id": id(1),
+        "source": {"Leased": {
+            "lease_id": grant["lease_id"], "fencing_token": grant["fencing_token"]
+        }},
+        "units": units,
+        "occurred_at": "1970-01-01T00:00:00Z"
+    });
+    let (status, report) = call(
+        router,
+        "POST",
+        &api("/usage/ingest"),
+        Some(json!({"events": [event]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["accepted"], 1, "{report}");
+    let (status, _) = call(
+        router,
+        "POST",
+        &api("/leases/release"),
+        Some(json!({
+            "lease_id": grant["lease_id"],
+            "fencing_token": grant["fencing_token"],
+            "unspent": 0
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    grant
+}
+
+/// #98: the charge and its credit over HTTP. The amount comes from the event,
+/// the actor from the verified identity, a repeat reports the first record, and
+/// the read shows the unchanged charge beside it.
+#[tokio::test]
+async fn a_charge_is_credited_and_read_back_over_http() {
+    let (store, router) = state();
+    make_account(&store, 1).await;
+    let balance = store.balance(AccountId(1)).get();
+    let usage = api(&format!("/admin/accounts/{}/usage/{}", id(1), id(7)));
+    let credit = format!("{usage}/credit");
+    let body = json!({"reason": "the work failed"});
+
+    // Not recorded yet: a retryable refusal that stores nothing.
+    for (method, path, body) in [("GET", &usage, None), ("POST", &credit, Some(body.clone()))] {
+        let (status, problem) = call(&router, method, path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(problem["code"], "usage-not-recorded");
+    }
+    let grant = charge_over_http(&router, 7, 40).await;
+    let (status, charge) = call(&router, "GET", &usage, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(charge["units"], 40);
+    assert_eq!(charge["lease_id"], grant["lease_id"]);
+    assert_eq!(charge["credit"], Value::Null);
+
+    let (status, first) = call(&router, "POST", &credit, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["applied"], true);
+    assert_eq!(
+        first["credit"],
+        json!({
+            "request_id": id(7),
+            "account_id": id(1),
+            "units": 40,
+            "to_topup": 40,
+            "to_allowance": 0,
+            "expired": 0,
+            "forgiven": 0,
+            "authority": "Operator",
+            "actor": "test-operator",
+            "reason": "the work failed",
+            "credited_at": "1970-01-01T00:00:00Z"
+        })
+    );
+    let (status, repeat) = call(
+        &router,
+        "POST",
+        &credit,
+        Some(json!({"reason": "a different reason"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(repeat["applied"], false);
+    assert_eq!(repeat["credit"], first["credit"]);
+
+    let (_, read) = call(&router, "GET", &usage, None).await;
+    assert_eq!(read["credit"], first["credit"]);
+    assert_eq!(read["units"], charge["units"]);
+    assert_eq!(read["occurred_at"], charge["occurred_at"]);
+    let (_, view) = call(
+        &router,
+        "GET",
+        &api(&format!("/admin/accounts/{}", id(1))),
+        None,
+    )
+    .await;
+    assert_eq!(view["restored"], 40);
+    assert_eq!(view["settled_usage"], 40);
+    assert_eq!(view["balance"], balance);
+}
+
+/// Every refusal of the two routes keeps its stable code and moves nothing. An
+/// amount in the body is refused rather than ignored.
+#[tokio::test]
+async fn credit_refusals_are_stable_and_move_nothing() {
+    let (store, router) = state();
+    make_account(&store, 1).await;
+    make_account(&store, 2).await;
+    charge_over_http(&router, 7, 40).await;
+    let before = store.conservation(AccountId(1)).unwrap();
+    let usage = |account: u128, request: &str| {
+        api(&format!("/admin/accounts/{}/usage/{request}", id(account)))
+    };
+    for (account, status, code) in [
+        (9, StatusCode::NOT_FOUND, "unknown-account"),
+        (2, StatusCode::NOT_FOUND, "unknown-usage"),
+    ] {
+        let path = usage(account, &id(7));
+        let (got, problem) = call(&router, "GET", &path, None).await;
+        assert_eq!((got, problem["code"].as_str()), (status, Some(code)));
+        let (got, problem) = call(
+            &router,
+            "POST",
+            &format!("{path}/credit"),
+            Some(json!({"reason": "r"})),
+        )
+        .await;
+        assert_eq!((got, problem["code"].as_str()), (status, Some(code)));
+    }
+    let credit = format!("{}/credit", usage(1, &id(7)));
+    let long = "r".repeat(tollgate_store::MAX_CREDIT_REASON_BYTES + 1);
+    for (body, code) in [
+        (json!({"reason": "r", "units": 1}), "invalid-json"),
+        (json!({}), "invalid-json"),
+        (json!({"reason": ""}), "invalid-reason"),
+        (json!({"reason": "two\nlines"}), "invalid-reason"),
+        (json!({ "reason": long }), "invalid-reason"),
+    ] {
+        let (status, problem) = call(&router, "POST", &credit, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(problem["code"], code, "{body}");
+    }
+    let (status, _) = call(&router, "GET", &usage(1, "not-an-id"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(store.conservation(AccountId(1)).unwrap(), before);
+}
+
 #[tokio::test]
 async fn problem_codes_are_stable() {
     let (store, router) = state();

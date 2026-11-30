@@ -15,14 +15,15 @@ re-implementing credential and budget authority in a second service (GL-121).
 
 Every route below admits the **operator** role from the
 [control-plane security runbook](CONTROL_PLANE_SECURITY.md), and every route
-but `deposit` also admits the **provisioner** role. An instance credential
+but `deposit` and the [usage and credit routes](USAGE_CREDITS.md) also admits the
+**provisioner** role. An instance credential
 authenticates the request path and cannot administer accounts: it must not
 reach a customer's funding position or credential list. Anonymous callers are
 refused. TLS is required outside loopback.
 
 A self-service signup service should hold a **provisioner**, not an operator.
 It can run this whole sequence except deposits, and nothing else: it cannot
-fund an account, suspend or close one, grant `Assured`, set a budget above its
+fund an account, credit a charge, suspend or close one, grant `Assured`, set a budget above its
 `max_budget_allowance`, publish an `Elastic` snapshot, or touch an account an
 operator created. An operator's suspension holds against it — a customer cannot
 undo an abuse suspension by retrying signup. The
@@ -299,8 +300,10 @@ may check it.
 and `overage_forgiven` is overage such a credit has cancelled, which is not part
 of the equation. `settled_usage` and `overage_recorded` stay gross: net of
 credits, an account owes for `settled_usage - restored - overage_forgiven`.
-This release has no operation that records a credit, so both read zero unless a
-newer release wrote them.
+Both are written only by a [compensating credit](USAGE_CREDITS.md), which is how
+a charge for work the operator failed to deliver is given back. Do not use a
+deposit for that: it names no charge, credits twice when retried and gives back
+durable units for expiring spend.
 
 **Unobserved activity.** Work admitted against a live lease is inside
 `outstanding_lease_grants` until that lease settles — it is neither in

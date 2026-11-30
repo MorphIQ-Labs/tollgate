@@ -26,6 +26,7 @@
 pub mod audit;
 pub mod clock;
 pub mod credentials;
+pub mod credit;
 mod leases;
 pub mod memory;
 pub mod traits;
@@ -38,6 +39,10 @@ pub use credentials::{
     CredentialRecord, CredentialSet, DEFAULT_KEY_PAGE_LIMIT, KeyPage, KeyPageBuilder, KeySource,
     MAX_KEY_PAGE_LIMIT, MAX_KEY_REVISION, UnreadableCredentials, shared_principal_error,
     validate_key_page_limit,
+};
+pub use credit::{
+    CreditAmounts, CreditError, CreditNote, CreditOutcome, CreditSplit, CreditTextError,
+    LeaseCredits, MAX_CREDIT_ACTOR_BYTES, MAX_CREDIT_REASON_BYTES, RecordedCharge, UsageCredit,
 };
 pub use memory::{MemoryStore, StoredRecords};
 pub use traits::{
