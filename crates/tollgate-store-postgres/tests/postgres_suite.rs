@@ -12556,6 +12556,9 @@ async fn a_credit_at_the_highest_storable_funding_is_accepted() {
 #[tokio::test]
 async fn a_charge_with_a_malformed_identifier_is_reported() {
     let _guard = DB_LOCK.lock().await;
+    if empty_store(full_grant_policy()).await.is_none() {
+        return;
+    }
     let pool = corruption_pool().await;
     for (sql, what) in [
         (
