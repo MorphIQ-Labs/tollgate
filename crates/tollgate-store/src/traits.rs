@@ -1957,8 +1957,10 @@ pub enum IngestError {
     /// is unchanged and will be retried.
     Unavailable(StoreError),
     /// The sink refused this batch and will refuse it again unchanged: a body
-    /// over the endpoint's limit, an event it cannot decode, a contract it
-    /// does not implement. Retrying cannot help.
+    /// over the endpoint's limit, an event it cannot decode, a total it cannot
+    /// absorb. Retrying cannot help, and the usage writer counts the batch
+    /// lost, so this is only the sink's own judgement of the batch, never an
+    /// intermediary's answer (INVARIANTS.md 45).
     Refused(StoreError),
 }
 

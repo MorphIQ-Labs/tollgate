@@ -5852,6 +5852,118 @@ async fn a_configured_lock_timeout_defers_the_account_too() {
     blocker.commit().await.unwrap();
 }
 
+/// A `statement_timeout` the operator configured ends the queued wait sooner
+/// than the pass would, and is not replaced by the pass's own.
+#[tokio::test]
+async fn a_configured_statement_timeout_defers_the_account_too() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(fixture) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let pool = corruption_pool().await;
+    due_accounts(&fixture, &pool, 1).await;
+    let mut store = store_with_options("-c%20statement_timeout%3D500", 4).await;
+    // The pass's own bound is now far longer than the test allows.
+    wait_patiently(&mut store);
+    let (blocker, _) = hold(&pool, &[1]).await;
+
+    let batch = bounded_pass(&store, 64).await;
+
+    assert!(batch.is_empty());
+    assert_eq!(batch.deferred(), 1);
+    blocker.commit().await.unwrap();
+}
+
+/// A table another session holds, as a schema change does, is waited for no
+/// longer than a row: every write gives up and changes nothing, the probe that
+/// names held accounts included (INVARIANTS.md GL-18).
+#[tokio::test]
+async fn every_write_gives_up_on_a_held_table_and_changes_nothing() {
+    let _guard = DB_LOCK.lock().await;
+    let Some((_, leases)) = leased_accounts(1).await else {
+        return;
+    };
+    let store = store_with_options("", 20).await;
+    let pool = corruption_pool().await;
+    due_accounts(&store, &pool, 1).await;
+    let lease = leases[0];
+    let balance = store.balance(ACCOUNT).await.unwrap();
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename::text FROM pg_tables
+         WHERE schemaname = current_schema() AND tablename LIKE 'tollgate\\_%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+        tables.join(", ")
+    )))
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+
+    macro_rules! write {
+        ($name:literal, |$store:ident| $call:expr) => {{
+            let $store = Arc::clone(&store);
+            ($name, attempt(async move { $call.await }))
+        }};
+    }
+    let writes: Vec<(&str, Attempt)> = vec![
+        write!("acquire", |s| s.acquire(ACCOUNT, CostUnits(1), TTL, t(2))),
+        write!("release", |s| s.release(
+            lease.lease_id,
+            lease.fencing_token,
+            CostUnits(10),
+            t(2)
+        )),
+        write!("deposit", |s| AdminStore::deposit(
+            &*s,
+            ACCOUNT,
+            CostUnits(1)
+        )),
+        write!("issue credential", |s| s
+            .insert_key(key(10, 10, 0xa1, None))),
+        write!("revoke credential", |s| s.revoke_key(KeyId(10), t(2))),
+        write!("remove snapshot", |s| AdminStore::remove_snapshot(
+            &*s,
+            Principal(30)
+        )),
+        write!("rollover", |s| AdminStore::roll_due_periods(
+            &*s,
+            t(FEB),
+            NonZeroUsize::MIN
+        )),
+        write!("reclaim", |s| s.reclaim_expired(t(FEB))),
+        write!("ingest", |s| {
+            let events = [usage(&lease, 70, 1, 1)];
+            async move { UsageSink::ingest(&*s, &events, t(2)).await }
+        }),
+        write!("deferring ingest", |s| {
+            let events = [usage(&lease, 71, 1, 1)];
+            async move { s.ingest_deferring(&events, t(2)).await }
+        }),
+    ];
+    let running: Vec<_> = writes
+        .into_iter()
+        .map(|(name, call)| (name, tokio::spawn(tokio::time::timeout(UNBOUNDED, call))))
+        .collect();
+    for (name, call) in running {
+        call.await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("{name}: a held table parked the write"))
+            .expect_err(name);
+    }
+
+    blocker.rollback().await.unwrap();
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), balance);
+    assert_eq!(
+        store.usage_recorded(ACCOUNT).await.unwrap(),
+        CostUnits::ZERO
+    );
+}
+
 /// The accounts a report names as crossed.
 fn crossed(batch: &tollgate_store::RolloverBatch) -> Vec<AccountId> {
     batch
@@ -9578,38 +9690,65 @@ async fn store_with_options(options: &str, connections: u32) -> Arc<PostgresStor
     .unwrap()
 }
 
-#[tokio::test]
-async fn a_tightened_timeout_never_loosens_a_configured_one() {
-    let _guard = DB_LOCK.lock().await;
-    if empty_store(full_grant_policy()).await.is_none() {
-        return;
-    }
-    let pool = corruption_pool().await;
-    for (configured, expected) in [
-        ("0", "2s"),
-        ("100ms", "100ms"),
-        ("2s", "2s"),
-        ("1min", "2s"),
-        ("1d", "2s"),
-    ] {
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-            .bind(configured)
-            .execute(&mut *tx)
-            .await
+/// The setting in force, in milliseconds, after `configured` is tightened to
+/// `bound`, by the statement the store sends.
+async fn tightened(pool: &sqlx::PgPool, setting: &str, configured: u32, bound: u32) -> i64 {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(setting)
+        .bind(configured.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(tollgate_store_postgres::test_support::TIGHTEN_TIMEOUT)
+        .bind(setting)
+        .bind(i64::from(bound))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let effective = sqlx::query_scalar(
+        "SELECT (EXTRACT(EPOCH FROM current_setting($1)::interval) * 1000)::bigint",
+    )
+    .bind(setting)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    effective
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+    /// A bound only tightens: whatever is configured, in whatever unit
+    /// PostgreSQL reports it, the shorter of the two applies, and a disabled
+    /// setting counts as longer than any bound.
+    #[test]
+    fn a_tightened_timeout_never_loosens_a_configured_one(
+        setting in proptest::sample::select(vec!["lock_timeout", "statement_timeout"]),
+        configured in proptest::prop_oneof![
+            proptest::strategy::Just(0_u32),
+            1_u32..5_000,
+            // Whole seconds, minutes and days are reported in those units.
+            proptest::strategy::Strategy::prop_map(1_u32..90, |seconds| seconds * 1_000),
+            proptest::strategy::Strategy::prop_map(1_u32..90, |minutes| minutes * 60_000),
+            proptest::strategy::Strategy::prop_map(1_u32..3, |days| days * 86_400_000),
+        ],
+        bound in 1_u32..120_000,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
             .unwrap();
-        sqlx::query(tollgate_store_postgres::test_support::TIGHTEN_TIMEOUT)
-            .bind("lock_timeout")
-            .bind(2_000_i64)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        let effective: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
-        assert_eq!(effective, expected, "configured {configured}");
-        tx.rollback().await.unwrap();
+        let effective = runtime.block_on(async {
+            let _guard = DB_LOCK.lock().await;
+            empty_store(full_grant_policy()).await?;
+            Some(tightened(&corruption_pool().await, setting, configured, bound).await)
+        });
+        if let Some(effective) = effective {
+            let expected = if configured == 0 { bound } else { configured.min(bound) };
+            proptest::prop_assert_eq!(effective, i64::from(expected));
+        }
     }
 }
 

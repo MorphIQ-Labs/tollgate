@@ -1484,6 +1484,11 @@ const REFUSED_CROSSINGS: NameableSelection = NameableSelection {
 /// crossing, and one queued reclaim's account lock (INVARIANTS.md GL-18).
 const HELD_ROW_WAIT: Duration = Duration::from_secs(2);
 
+/// The longest the probe that names an ingest's held accounts waits for a lock.
+/// It skips held rows, so this is spent only on a table another session holds,
+/// and it follows a call that has already waited its bound.
+const PROBE_WAIT: Duration = Duration::from_millis(100);
+
 /// The longest one `roll_due_periods` or `reclaim_expired_batch` call spends
 /// queueing for held accounts, however many are held. Below
 /// [`PeriodRollerConfig`]'s default call timeout, and more than one row's wait
@@ -1586,8 +1591,8 @@ async fn lock_rows_bounded(
 /// The bound is the database's own `statement_timeout`, which covers every wait
 /// the statement makes; `lock_timeout` restarts each time a waiter follows an
 /// updated row to its next version. Both statements travel in one query
-/// message, so PostgreSQL runs them in one implicit transaction: `SET LOCAL`
-/// ends with it, nothing is left on the pooled connection, and there is no
+/// message, so PostgreSQL runs them in one implicit transaction: the setting is
+/// local to it, nothing is left on the pooled connection, and there is no
 /// client-side `BEGIN` for a cancelled call to abandon. Such a message cannot
 /// bind parameters, so the values are written in; each is a number, hex, or one
 /// of [`Period`]'s fixed names. The parameter types admit nothing else, which is
@@ -1604,7 +1609,8 @@ fn queued_crossing_sql(
 ) -> String {
     format!(
         concat!(
-            "SET LOCAL statement_timeout = {timeout_ms}; ",
+            tighten_timeout_sql!("'statement_timeout'", "{timeout_ms}"),
+            "; ",
             cross_periods!(
                 "'{period}'",
                 "{boundary_us}",
@@ -2676,15 +2682,19 @@ impl PostgresStore {
                 // UPDATE cannot return it: PostgreSQL's RETURNING sees the new
                 // row only, and `expired` has to be reported as the delta it
                 // is.
-                let rows = sqlx::query(DUE_PERIODS_SQL)
+                let room_i = i64::try_from(room)
+                    .map_err(|_| StoreError("rollover batch row count exceeds i64 range".into()))?;
+                // Skipping locked rows does not skip a locked table, so the
+                // page runs under the write bound like every other lock.
+                let mut tx = self.begin_write().await.map_err(storage)?;
+                let page = sqlx::query(DUE_PERIODS_SQL)
                     .bind(period.as_str())
                     .bind(boundary_us)
-                    .bind(i64::try_from(room).map_err(|_| {
-                        StoreError("rollover batch row count exceeds i64 range".into())
-                    })?)
-                    .fetch_all(&self.pool)
+                    .bind(room_i)
+                    .fetch_all(&mut *tx)
                     .await
-                    .map_err(storage)?;
+                    .map_err(storage);
+                let rows = finish_transaction(tx, page).await?;
                 crossings.record(&rows)?;
                 // A short page took every due row that was free. A full one is
                 // followed by another: a row it crossed but could not name took
@@ -2742,8 +2752,9 @@ impl PostgresStore {
                     .fetch_all(&self.pool)
                     .await
                 {
-                    // No row: another pass crossed it while this one waited.
-                    Ok(rows) => crossings.record(&rows)?,
+                    // The first row is the timeout's. No other: another pass
+                    // crossed the account while this one waited.
+                    Ok(rows) => crossings.record(rows.get(1..).unwrap_or_default())?,
                     Err(error) if gave_up_waiting(&error) => crossings.deferred += 1,
                     Err(error) => return Err(storage(error)),
                 }
@@ -2927,22 +2938,29 @@ impl PostgresStore {
     }
 
     /// What ingest reports when a wait ran out: which of the batch's accounts
-    /// are held at this moment. The probe skips locked rows, so it never waits,
-    /// and its failure only costs the names.
+    /// are held at this moment. The probe skips locked rows and waits at most
+    /// `PROBE_WAIT` for a locked table; its failure only costs the names.
     async fn gave_up_ingest(&self, error: IngestError, accounts: &[Vec<u8>]) -> IngestError {
-        let held = sqlx::query_scalar::<_, Vec<u8>>(HELD_ACCOUNTS_SQL)
-            .bind(accounts)
-            .fetch_all(&self.pool)
-            .await
-            .map(|rows| {
-                rows.iter()
-                    .map(|account| match stored_id(account, "account identifier") {
-                        Ok(account) => AccountId(account).to_string(),
-                        Err(error) => error.to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            });
+        let probe = async {
+            // Only a number is written in, as for `begin_write`.
+            let begin = bounded_begin_sql(PROBE_WAIT.as_millis());
+            let mut tx = self.pool.begin_with(AssertSqlSafe(begin)).await?;
+            let rows = sqlx::query_scalar::<_, Vec<u8>>(HELD_ACCOUNTS_SQL)
+                .bind(accounts)
+                .fetch_all(&mut *tx)
+                .await?;
+            tx.rollback().await?;
+            Ok::<_, sqlx::Error>(rows)
+        };
+        let held = probe.await.map(|rows| {
+            rows.iter()
+                .map(|account| match stored_id(account, "account identifier") {
+                    Ok(account) => AccountId(account).to_string(),
+                    Err(error) => error.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
         let held = match held {
             Ok(held) if held.is_empty() => "none of its account rows is held now".to_owned(),
             Ok(held) => format!("held accounts: {held}"),

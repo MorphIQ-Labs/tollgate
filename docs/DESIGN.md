@@ -9801,3 +9801,59 @@ script against a local `origin` with a stand-in `gh`.
 **Siblings searched.** `prepare-release.sh` re-creates the pull request when only
 its commit exists, and `publish-crates.sh` skips each published version.
 
+## A charge is given up only on evidence (GH-147, GH-148, 2026-12-01)
+
+Discarding a usage batch is the one thing the writer does that cannot be
+undone, and two paths did it on weak evidence. The shutdown drain broke out of
+its attempts when a call timed out, as though an elapsed call meant an elapsed
+drain: the two bounds share one timer, and the arm that fired did not ask which
+had. The HTTP client read every unfamiliar 4xx as the server's judgement of the
+batch, so a route not yet deployed or a wrong base path discarded whatever was
+sent meanwhile. Each had tests for the outage it was written for, and none that
+varied how a call failed or who answered it.
+
+The drain now treats a timed-out call as the failed attempt it is, and stops
+early only for a refusal, which it had been retrying. The client refuses only on
+a problem code the server uses to judge a batch, listed once in the wire
+contract and used by both ends. Generated sink schedules and generated answers
+witness the two rules.
+
+**Rejected:** a list of terminal statuses, since a proxy sends 400 and 413 too.
+
+**Compatibility.** A permanent misconfiguration that answers with anything else
+is now retried until the queue sheds, where it used to bill nothing and keep
+serving. No wire or schema change.
+
+**Siblings searched.** The client's other reads already require a specific code
+before an answer is authoritative (`unknown-principal`, the allocation codes).
+
+## Every lock a store takes is bounded (GH-149, GH-150, 2026-12-01)
+
+Rollover's two autocommitted statements missed the rules the transaction path
+had. The queued crossing set `statement_timeout` outright, replacing a shorter
+one the operator configured. The page had no bound, on the argument that it
+skips held rows, which says nothing about a held table; the probe that names an
+ingest's held accounts rested on the same argument and ran straight after a
+call had given up on a lock. The held-row tests never held a table or configured
+a statement timeout.
+
+The crossing now tightens the setting by the rule every other bound uses, still
+in one message, whose first result is the setting's. The page opens with the
+write bound, at the cost of an explicit transaction, and the probe with a bound
+of a tenth of a second, since its failure only costs the names.
+
+**Siblings searched.** The other statements run directly on the pool, and the
+transactions begun plainly, only read; reads follow the session's settings.
+
+## A grant is asked for now, with one credential (GH-151, GH-152, 2026-12-01)
+
+The lease manager read the clock once a tick and passed that instant to an
+acquire made after releases that may each take `store_call_timeout`, so a direct
+backend could issue a grant already part spent in time. The call now reads the
+clock when it is made, as the manager's other allocator calls did.
+
+The Axum adapter read the first `Authorization` header and matched its scheme
+by case, unlike the control-plane server. It now reads credentials through one
+function that requires a single header and any spelling of `Bearer`. A client
+that sent two headers is now denied.
+

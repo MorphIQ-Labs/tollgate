@@ -30,6 +30,29 @@ PostgreSQL's oversized-event outcome changes from a failed batch to an individua
 rejection. Its accounting-overflow outcome becomes a permanent refusal.
 MemoryStore's leased-usage overflow becomes a refusal instead of a panic.
 
+## When a batch is given up
+
+A batch the usage writer discards is counted in `WriterStats::lost`, and its
+charges are never billed. The writer does so only when the sink refused it, or
+at shutdown after three attempts or at `shutdown_drain_deadline`. A call that
+exceeds `ingest_timeout` counts as one attempt.
+
+The writer only holds events in memory. While a fault lasts nothing is
+discarded, but a shutdown counts what is still undelivered as lost after its
+attempts, and a crash loses it. Usage that arrives after its lease was released
+or reclaimed is still billed against what that settlement recorded as loss.
+
+Over HTTP, only a client error with one of these problem codes is a refusal:
+`batch-too-large`, `invalid-json` or `usage-refused`. Everything else is
+retried, including a `404` or `405` with no body, a proxy's error page and any
+unlisted code. A fault on the ingest route alone, such as an ingress rule or a
+server mid-rollout, is therefore retried: the writer warns that the sink is
+failing, with the status as its `cause`, its queue fills, and requests are shed
+with `AccountingBackpressure` until the route works again. No restart is needed.
+A fault that also reaches lease acquisition, such as a wrong base path, denies
+requests sooner, once the held lease is spent or expires. A server older than a
+code answers with something unlisted, which is retried.
+
 ## A row another session holds
 
 PostgreSQL ingest locks the batch's lease and account rows. When another session

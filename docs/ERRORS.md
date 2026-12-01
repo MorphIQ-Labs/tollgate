@@ -110,9 +110,10 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `credential-source-unavailable` | 503 | the credential feed could not produce a valid page | yes, with backoff |
 | `storage` | 503 | the backend could not answer, or refused an operation for a reason it does not classify. A mutation's outcome is unknown | yes, with backoff; reconcile a mutation against its audit receipt |
 
-`tollgate-client` treats an ingest answer of `401`, `403`, `408`, `429` or any
-5xx as retryable, and every other 4xx as a refusal it must not replay; see
-[usage accounting](USAGE_ACCOUNTING.md).
+`tollgate-client` discards a usage batch only on a client error carrying
+`batch-too-large`, `invalid-json` or `usage-refused`. It retries every other
+failed ingest, including any status without a problem body; see
+[usage accounting](USAGE_ACCOUNTING.md#when-a-batch-is-given-up).
 
 ## Deny reasons
 

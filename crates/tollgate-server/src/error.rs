@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 
 use tollgate_core::{Generation, SnapshotValidationError};
 use tollgate_store::IngestError;
-use tollgate_store::wire::Problem;
+use tollgate_store::wire::{self, Problem};
 use tollgate_store::{
     AllocateError, CreateAccountError, CreditError, CreditTextError, PublishSnapshotError,
     SetStatusError, StoreError,
@@ -244,7 +244,7 @@ impl From<JsonRejection> for ApiError {
         if status == StatusCode::PAYLOAD_TOO_LARGE {
             return ApiError {
                 status,
-                code: "batch-too-large",
+                code: wire::BATCH_TOO_LARGE,
                 title: "request body exceeds this endpoint's limit".into(),
                 generation: None,
                 balance_exhaustion: None,
@@ -253,7 +253,7 @@ impl From<JsonRejection> for ApiError {
         }
         ApiError {
             status,
-            code: "invalid-json",
+            code: wire::INVALID_JSON,
             title: "request body is not valid JSON for this endpoint".to_string(),
             generation: None,
             balance_exhaustion: None,
@@ -547,7 +547,7 @@ impl From<IngestError> for ApiError {
             // wire rather than only at the transport.
             IngestError::Refused(_) => ApiError {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
-                code: "usage-refused",
+                code: wire::USAGE_REFUSED,
                 title: "usage batch refused".into(),
                 generation: None,
                 balance_exhaustion: None,

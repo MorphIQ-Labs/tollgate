@@ -47,7 +47,10 @@
 //! [`UsageWriterConfig::ingest_timeout`] (INVARIANTS.md GL-18): a sink that
 //! hangs rather than erroring is indistinguishable from one that is merely
 //! slow, and neither may park the task. A timed-out call is a failed
-//! attempt — during shutdown it counts toward `lost`, never toward success.
+//! attempt — during shutdown it counts toward the three the drain gives a
+//! batch, never toward success. A batch is counted `lost` only when the sink
+//! refused it or, in the drain, once those attempts or the deadline are spent
+//! (INVARIANTS.md 45).
 //!
 //! Shutdown is level-triggered: every loop consults the watch's *current*
 //! value, never only its edge notification, so a shutdown signalled during a
@@ -150,14 +153,16 @@ pub struct UsageWriterConfig {
     /// outstanding permits (slots reserved by in-flight requests or committed
     /// committed guards) to resolve, *including* the ingest calls it makes along
     /// the way. Must be positive. Size it within
-    /// `expiry_safety_margin + reclaim_grace` so an event landing at the end
-    /// of the drain is still billable against its lease.
+    /// `expiry_safety_margin + reclaim_grace`, so that the leases can still be
+    /// released after it.
     ///
     /// Too short reports permits as [`WriterStats::unresolved`] and batches
-    /// as [`WriterStats::lost`] that a longer drain would have billed; too
-    /// long risks events landing after their lease settled, which the sink
-    /// rejects. Under an [`InstanceRuntime`](crate::InstanceRuntime) the
-    /// runtime's `shutdown_deadline` must cover it.
+    /// as [`WriterStats::lost`] that a longer drain would have billed. Too
+    /// long lets the expiry sweep settle a lease before it is released, which
+    /// forfeits its unspent units (INVARIANTS.md GL-9); usage arriving after
+    /// that is still billed against the forfeit. Under an
+    /// [`InstanceRuntime`](crate::InstanceRuntime) the runtime's
+    /// `shutdown_deadline` must cover it.
     pub shutdown_drain_deadline: std::time::Duration,
     /// Wall-clock bound on one `UsageSink::ingest` call. A sink that hangs
     /// rather than erroring would otherwise park the writer task forever, and
@@ -1248,9 +1253,16 @@ async fn flush_retrying(
                         // then stay quiet at debug so a long outage does not
                         // become a log flood.
                         *none = Some((tokio::time::Instant::now(), 1));
+                        // Which answer it was is what an operator acts on: a
+                        // missing route is retried like an outage.
+                        let cause: &dyn std::fmt::Display = match &outcome {
+                            Ok(Err(error)) => error,
+                            _ => &"the call timed out",
+                        };
                         tracing::warn!(
                             events = batch.len(),
                             timed_out,
+                            %cause,
                             "usage sink failing; batching up and retrying"
                         );
                         1
@@ -1379,7 +1391,12 @@ async fn flush_bounded(
                 classified = Some(delivered.classified);
                 break;
             }
-            Ok(Err(_)) if attempt < FINAL_FLUSH_ATTEMPTS => {
+            // The sink's refusal is final, so the batches behind this one get
+            // what is left of the budget.
+            Ok(Err(refused)) if !refused.is_retryable() => break,
+            // An error and a call that ran out of time are the same failed
+            // attempt: only the attempts and the deadline give up on a batch.
+            _ if attempt < FINAL_FLUSH_ATTEMPTS => {
                 // The backoff sleeps into whatever budget is left, never past
                 // it. Sleeping the full `retry_backoff` here overran the
                 // deadline by up to `2 * retry_backoff`, because the comment
@@ -1389,11 +1406,10 @@ async fn flush_bounded(
                 //
                 // That overrun is not merely a slow shutdown. The drain's
                 // budget is sized inside `expiry_safety_margin + reclaim_grace`
-                // (GL-12), so overrunning it releases leases past the window
-                // that keeps a straggler billable: events that do land arrive
-                // against a lease the allocator has re-granted, and are
-                // refused. Bounding by attempt *count* alone is not a bound
-                // (GL-18).
+                // (GL-12), and the leases are released after it: overrunning
+                // lets the expiry sweep settle them first and forfeit their
+                // unspent units. Bounding by attempt *count* alone is not a
+                // bound (GL-18).
                 let backoff = tokio::time::sleep_until(
                     deadline.min(tokio::time::Instant::now() + config.retry_backoff),
                 );
@@ -1402,10 +1418,7 @@ async fn flush_bounded(
                     break;
                 }
             }
-            // Once the deadline has passed there is no budget left to back
-            // off into, and none to make another attempt with.
-            Err(_) => break,
-            Ok(Err(_)) => {}
+            _ => {}
         }
     }
     // Delivered or lost, every event is reported or held for a later report.
@@ -1886,6 +1899,140 @@ mod lane_tests {
                 unattributed: Some(0),
                 ..IngestReport::default()
             })
+        }
+    }
+
+    /// How one call to a [`Scripted`] sink ends.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        Answers,
+        Errors,
+        Hangs,
+        Refuses,
+    }
+
+    /// Plays one outcome per call, then answers.
+    struct Scripted {
+        script: Vec<Call>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl UsageSink for Scripted {
+        async fn ingest(
+            &self,
+            events: &[UsageEvent],
+            _now: Timestamp,
+        ) -> Result<IngestReport, IngestError> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            let unwell = tollgate_store::StoreError("scripted".into());
+            match self.script.get(call).copied().unwrap_or(Call::Answers) {
+                Call::Answers => Ok(IngestReport {
+                    accepted: events.len() as u64,
+                    unattributed: Some(0),
+                    ..IngestReport::default()
+                }),
+                Call::Errors => Err(IngestError::Unavailable(unwell)),
+                Call::Hangs => std::future::pending().await,
+                Call::Refuses => Err(IngestError::Refused(unwell)),
+            }
+        }
+    }
+
+    /// Queue one event, shut down, and return what the drain made of it, the
+    /// calls it made and how long it took.
+    fn drain(script: &[Call], config: UsageWriterConfig) -> (WriterStats, usize, Duration) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let sink = Arc::new(Scripted {
+                script: script.to_vec(),
+                calls: Default::default(),
+            });
+            let (recorder, writer) = UsageWriter::spawn(
+                Arc::clone(&sink) as Arc<dyn UsageSink>,
+                Arc::new(crate::ManualClock::new(
+                    Timestamp::from_second(100).unwrap(),
+                )),
+                config,
+            )
+            .unwrap();
+            recorder.try_reserve().unwrap().record(event(1));
+            // The task has not run yet, so the drain makes every call.
+            let began = tokio::time::Instant::now();
+            let stats = writer.shutdown().await.unwrap();
+            (stats, sink.calls.load(Ordering::Relaxed), began.elapsed())
+        })
+    }
+
+    /// One timed-out call is one failed attempt, with the rest of the budget
+    /// still to spend (INVARIANTS.md 45).
+    #[test]
+    fn the_drain_retries_a_call_that_timed_out() {
+        let mut config = config(8, 8);
+        config.ingest_timeout = Duration::from_secs(2);
+        config.shutdown_drain_deadline = Duration::from_secs(30);
+        let (stats, calls, _) = drain(&[Call::Hangs], config);
+        assert_eq!((stats.accepted, stats.lost, calls), (1, 0, 2));
+    }
+
+    #[test]
+    fn the_drain_offers_a_refused_batch_once() {
+        let (stats, calls, took) = drain(&[Call::Refuses], config(8, 8));
+        assert_eq!((stats.accepted, stats.lost, calls), (0, 1, 1));
+        assert!(took < config(8, 8).retry_backoff, "{took:?}");
+    }
+
+    proptest::proptest! {
+        /// Whatever the sink does and however the bounds relate, the drain
+        /// gives up on a batch only once it was refused, its attempts are spent
+        /// or the deadline has passed (INVARIANTS.md 45).
+        #[test]
+        fn the_drain_gives_up_only_for_a_stated_reason(
+            script in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    Call::Answers, Call::Errors, Call::Hangs, Call::Refuses,
+                ]),
+                0..5,
+            ),
+            timeout in 1_u64..8,
+            backoff in 1_u64..8,
+            budget in 1_u64..30,
+        ) {
+            let mut config = config(8, 8);
+            config.ingest_timeout = Duration::from_millis(timeout * 10);
+            config.retry_backoff = Duration::from_millis(backoff * 10);
+            config.shutdown_drain_deadline = Duration::from_millis(budget * 10);
+            let (stats, calls, took) = drain(&script, config);
+
+            // The contract, walked in units of ten milliseconds.
+            let (mut at, mut made, mut delivered) = (0, 0, false);
+            while made < FINAL_FLUSH_ATTEMPTS as usize {
+                let call = script.get(made).copied().unwrap_or(Call::Answers);
+                made += 1;
+                match call {
+                    Call::Answers => delivered = true,
+                    Call::Errors => {}
+                    Call::Hangs => at = budget.min(at + timeout),
+                    Call::Refuses => {}
+                }
+                if delivered || call == Call::Refuses || made == FINAL_FLUSH_ATTEMPTS as usize {
+                    break;
+                }
+                at = budget.min(at + backoff);
+                if at >= budget {
+                    break;
+                }
+            }
+            proptest::prop_assert_eq!(calls, made);
+            proptest::prop_assert_eq!(
+                (stats.accepted, stats.lost),
+                if delivered { (1, 0) } else { (0, 1) }
+            );
+            proptest::prop_assert!(took <= config.shutdown_drain_deadline + Duration::from_millis(2));
         }
     }
 

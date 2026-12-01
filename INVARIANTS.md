@@ -1435,7 +1435,10 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     retry *count* alone is not a bound, and neither is a per-call bound on a
     pass that makes `N` calls: the lease manager's release pass carries one
     `store_call_timeout` across every parked lease, so no loop-body cost
-    scales with the parked count (GL-78). Every long await in a background
+    scales with the parked count (GL-78). A call made after such a wait is
+    stamped with the time it is made, not the time its pass began, so a grant is
+    asked for with its whole lifetime ahead of it (witness: the property
+    `an_acquire_is_stamped_when_it_is_made`). Every long await in a background
     loop's body is raced against that task's shutdown watch, so the signal is
     acted on where it arrives rather than at the next loop top — this is what
     makes `LeaseManager::shutdown`'s documented `shutdown_release_deadline`
@@ -1494,16 +1497,21 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
 
     Every write opens its transaction with a lock timeout of two seconds, set in
     the same message as its `BEGIN`, so no single wait outlasts it: for a row,
-    a conflicting uncommitted insert, or a table. Rollover's page and its queued
-    crossings are autocommitted: the page skips held rows, and 28 bounds the
-    queue. Outside reclaim and ingest, each statement that locks one named row
+    a conflicting uncommitted insert, or a table. Skipping locked rows does not
+    skip a locked table, so rollover's page, which skips held rows, is bounded
+    the same way, as is the probe that names an ingest's held accounts, with a
+    tenth of a second. Rollover's queued crossings are autocommitted under a
+    statement timeout (28). Outside reclaim and ingest, each statement that locks one named row
     also has two seconds for all of its waiting together, since a lock timeout
     restarts when a waiter follows an updated row to its next version. A write
     that gives up changes nothing and fails as the retryable storage error.
     Witnesses (PostgreSQL):
     `every_write_gives_up_on_a_held_row_and_changes_nothing`,
-    `abandoned_calls_on_a_held_account_do_not_exhaust_the_pool` and
-    `a_configured_lock_timeout_ends_a_write_sooner`.
+    `every_write_gives_up_on_a_held_table_and_changes_nothing`,
+    `abandoned_calls_on_a_held_account_do_not_exhaust_the_pool`,
+    `a_configured_lock_timeout_ends_a_write_sooner`,
+    `a_configured_statement_timeout_defers_the_account_too` and the property
+    `a_tightened_timeout_never_loosens_a_configured_one`.
 
     Rollover waits as described in 28. Reclaim takes the due leases whose lease
     and account rows are both free without waiting, so a held account neither
@@ -2460,6 +2468,7 @@ suites, each at its backend's highest storable total),
     `rotation_reaches_an_account_behind_ones_that_stay_held`,
     `queued_crossings_stop_at_the_batch_limit`,
     `a_configured_lock_timeout_defers_the_account_too`,
+    `a_configured_statement_timeout_defers_the_account_too`,
     `a_failed_queued_crossing_is_an_error`,
     `the_rollover_timeout_does_not_stay_on_the_connection`,
     `a_cancelled_queued_crossing_leaves_no_open_transaction`,
@@ -3702,3 +3711,45 @@ suites, each at its backend's highest storable total),
     usage recorded before the schema held credit counters (local):
     `a_rolling_upgrade_from_0_33_0_loses_and_repeats_nothing` and
     `a_rolling_upgrade_from_0_32_2_loses_and_repeats_nothing`.
+
+45. **A committed charge is given up only for a stated reason.** Discarding a
+    usage batch loses its charges, so the writer counts one `lost` only when the
+    sink refused it, or during shutdown once its three attempts are spent or the
+    drain deadline has passed (8, 18). A call that runs out of time is a failed
+    attempt like one that errs: the attempts and drain time left after it are
+    used. A refused batch is offered once, in the drain as while running, so it
+    spends nothing the batches behind it need.
+
+    Over HTTP a refusal is the control plane's judgement of the batch: a client
+    error whose problem code is one of `USAGE_BATCH_REFUSALS`
+    (`batch-too-large`, `invalid-json`, `usage-refused`), which the server's
+    error mapping and the client share. Every other failed answer is retried,
+    whatever its status: a body that is no problem, as a proxy or an unmatched
+    route sends, an unlisted code, a credential or rate answer, and any server
+    error. A misconfiguration that answers so for good fills the queue, which
+    sheds (8), instead of discarding what it holds. The first failure of an
+    outage is reported with the sink's error, so which answer it is can be
+    read.
+
+    Owned by `UsageWriter` for the attempts and by the wire contract for the
+    codes. *Tests:* the properties `the_drain_gives_up_only_for_a_stated_reason`,
+    `an_answer_without_a_problem_never_discards_usage`,
+    `an_unrecognised_code_never_discards_usage` and
+    `a_judgement_of_the_batch_refuses_it_only_as_a_client_error`, with
+    `the_drain_retries_a_call_that_timed_out`,
+    `the_drain_offers_a_refused_batch_once`,
+    `an_intermediarys_refusal_leaves_usage_to_be_retried`,
+    `an_oversized_batch_comes_back_refused_not_retryable` and
+    `a_failing_sink_is_reported_with_its_cause`.
+
+46. **An HTTP request presents one unambiguous credential or none.** The Axum
+    adapter's `BearerAuth` takes a credential from a request with exactly one
+    `Authorization` header under the `Bearer` scheme, in any case, as the
+    control-plane server does (32). A request with several, another scheme or
+    none presents no credential, which denies it and clears the connection's
+    cached proof (23), because a proxy and the application could each read a
+    different header. Enforced by the one function the adapter reads credentials
+    through. *Tests:* the properties `the_scheme_is_read_in_any_case`,
+    `anything_else_presents_no_credential` and
+    `several_headers_present_no_credential`, with
+    `a_request_without_the_header_presents_no_credential`.

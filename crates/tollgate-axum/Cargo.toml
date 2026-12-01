@@ -24,6 +24,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 # The loopback HttpStore witness must compile when this package is tested
 # alone, without borrowing the client's HTTP feature from workspace peers.
 tollgate-client = { path = "../tollgate-client", version = "=0.35.1", features = ["http"] }

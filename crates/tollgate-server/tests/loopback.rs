@@ -1197,6 +1197,45 @@ async fn http_instance_discovers_a_principal_published_after_it_started() {
     server.await.unwrap().unwrap();
 }
 
+/// What stands between an instance and the server can answer for it: a route
+/// not yet deployed, a wrong base path, a proxy's own refusal. None of those
+/// judged the batch, so none may discard it (INVARIANTS.md 45).
+#[tokio::test]
+async fn an_intermediarys_refusal_leaves_usage_to_be_retried() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    for (status, body) in [
+        (StatusCode::NOT_FOUND, ""),
+        (StatusCode::BAD_REQUEST, "<html>bad request</html>"),
+        (StatusCode::METHOD_NOT_ALLOWED, ""),
+        (StatusCode::PAYLOAD_TOO_LARGE, "request entity too large"),
+        (
+            StatusCode::NOT_FOUND,
+            r#"{"status":404,"code":"no-route","title":"no route"}"#,
+        ),
+    ] {
+        let app =
+            axum::Router::new().fallback(move || async move { (status, body).into_response() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = tollgate_client::HttpStore::new(format!("http://{address}")).unwrap();
+        let event = UsageEvent::new(
+            RequestId(1),
+            ACCOUNT,
+            tollgate_core::UsageSource::Overage,
+            CostUnits(1),
+            at(0),
+            tollgate_core::PolicyRevision::UNSTATED,
+            None,
+        );
+        let error = client.ingest(&[event], at(0)).await.unwrap_err();
+        assert!(error.is_retryable(), "{status} {body:?}: {error}");
+        server.abort();
+    }
+}
+
 fn at(seconds: i64) -> Timestamp {
     Timestamp::from_second(seconds).unwrap()
 }
