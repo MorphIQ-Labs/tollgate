@@ -309,3 +309,34 @@ fn maximal_key_pages_fit_the_derived_envelope_and_digests_are_canonical() {
     page.as_object_mut().unwrap().remove("next_after");
     assert!(serde_json::from_value::<KeysResponse>(page).is_err());
 }
+
+fn count() -> impl proptest::strategy::Strategy<Value = u64> {
+    use proptest::prelude::*;
+    prop_oneof![Just(0), Just(1), any::<u64>()]
+}
+
+proptest::proptest! {
+    /// The failure counts are left off the wire only when every one is zero, so
+    /// no combination of them is lost in transit (INVARIANTS.md 48).
+    #[test]
+    fn reported_failure_counts_survive_the_wire(
+        credited in count(), credited_units in count(), declined in count(),
+    ) {
+        let failures = tollgate_store::ReportedFailures {
+            credited,
+            credited_units,
+            declined,
+        };
+        let report = tollgate_store::IngestReport {
+            failures,
+            ..Default::default()
+        };
+        let sent = serde_json::to_value(report).unwrap();
+        proptest::prop_assert_eq!(
+            sent.get("failures").is_none(),
+            (credited, credited_units, declined) == (0, 0, 0)
+        );
+        let received: tollgate_store::IngestReport = serde_json::from_value(sent).unwrap();
+        proptest::prop_assert_eq!(received, report);
+    }
+}

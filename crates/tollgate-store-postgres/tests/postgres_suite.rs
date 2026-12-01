@@ -13464,3 +13464,49 @@ async fn a_direct_ingest_credits_an_unnamed_instance() {
         .unwrap();
     assert!(charge(&store, 2).await.credit.is_some());
 }
+
+/// A reported failure returns the current period's allowance to the allowance,
+/// and what it took from each bucket stays on the lease: a later report, and a
+/// later operator credit, split only what remains.
+#[tokio::test]
+async fn a_reported_failure_returns_current_allowance_and_the_lease_remembers_it() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
+        .await
+        .unwrap();
+    roll(&store, JAN + 1).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(160), TTL, t(JAN + 2))
+        .await
+        .unwrap()
+        .grant;
+    // 140 used, so 80 are proven to be top-up.
+    report(
+        &store,
+        &[
+            failed(usage(&lease, 1, 100, JAN + 3), 1),
+            usage(&lease, 2, 40, JAN + 3),
+        ],
+        JAN + 4,
+    )
+    .await;
+    assert_eq!(
+        charge(&store, 1).await.credit.unwrap().amounts,
+        amounts(80, 20, 0, 0)
+    );
+    report(&store, &[failed(usage(&lease, 3, 10, JAN + 5), 1)], JAN + 5).await;
+    assert_eq!(
+        charge(&store, 3).await.credit.unwrap().amounts,
+        amounts(10, 0, 0, 0)
+    );
+    // Every proven top-up unit has been returned.
+    assert_eq!(
+        credit(&store, 2, JAN + 6).await.credit.amounts,
+        amounts(0, 40, 0, 0)
+    );
+    let ledger = credited_ledger(&store).await;
+    assert_eq!(ledger.restored, CostUnits(150));
+}

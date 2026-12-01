@@ -3764,12 +3764,11 @@ impl PostgresStore {
                         report.failures.declined += 1;
                         continue;
                     };
-                    let restored = accepted_event.units
-                        - to_i64(amounts.forgiven, "credit amount")?;
+                    // A leased charge restores its whole amount.
                     if let Some(lease) = lease {
                         lease.restored = lease
                             .restored
-                            .checked_add(restored)
+                            .checked_add(accepted_event.units)
                             .ok_or_else(|| StoreError("lease credits overflow".into()))?;
                         lease.restored_topup = lease
                             .restored_topup
@@ -5834,6 +5833,24 @@ async fn write_snapshot_audited(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A credit's authority is never guessed: an unknown spelling, or one only
+    /// an account can carry, is refused.
+    #[test]
+    fn stored_credit_authorities_reject_unknown_vocabulary() {
+        for authority in [CreditAuthority::Operator, CreditAuthority::Instance] {
+            assert_eq!(
+                decode_credit_authority(authority.as_str().into()).unwrap(),
+                authority
+            );
+        }
+        for stored in ["Provisioner", "instance", "operator", ""] {
+            assert!(
+                decode_credit_authority(stored.into()).is_err(),
+                "{stored:?}"
+            );
+        }
+    }
 
     #[test]
     fn stored_authorities_reject_unknown_vocabulary() {

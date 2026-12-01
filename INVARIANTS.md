@@ -3898,9 +3898,12 @@ suites, each at its backend's highest storable total),
     `a_report_credits_only_the_charges_it_records`,
     `a_failure_on_a_reclaimed_lease_is_billed_and_left_to_an_operator`,
     `a_failure_reported_after_a_release_is_credited`,
-    `failures_in_one_batch_split_their_lease_in_order` and
+    `failures_in_one_batch_split_their_lease_in_order`,
+    `a_reported_failure_returns_current_allowance_and_the_lease_remembers_it` and
     `a_direct_ingest_credits_an_unnamed_instance`; the property
     `a_reported_failure_moves_what_a_later_credit_would`;
+    `reported_failure_counts_survive_the_wire` and
+    `stored_credit_authorities_reject_unknown_vocabulary`;
     `reported_failure_upgrade_preserves_history_and_bounds_what_it_adds`
     (PostgreSQL); at admission,
     `only_a_marked_guard_emits_a_failure_and_the_first_code_stands`; in the
