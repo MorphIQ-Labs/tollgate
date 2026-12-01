@@ -513,8 +513,8 @@ pub const CATALOG: &[Mutant] = &[
         id: "lease-refill-doorbell",
         disables: "refilling on the debit that crosses low water",
         file: CLIENT_LEASE_MANAGER,
-        find: "() = refill.requested() => {}",
-        replace: "() = refill.requested(), if false => {}",
+        find: "() = refill.rung() => {}",
+        replace: "() = refill.rung(), if false => {}",
         witnesses: &[
             client(Target::Test("runtime"), "refill_begins_on_the_crossing_debit_not_the_next_tick"),
             client(Target::Test("runtime"), "a_burst_across_a_rotation_never_denies_a_funded_account"),
@@ -636,8 +636,8 @@ pub const CATALOG: &[Mutant] = &[
         id: "usage-doorbell",
         disables: "draining a full batch before the interval",
         file: CLIENT_USAGE_WRITER,
-        find: "() = lanes.queue.doorbell.notified() => false,",
-        replace: "() = lanes.queue.doorbell.notified(), if false => false,",
+        find: "() = lanes.queue.doorbell.rung() => false,",
+        replace: "() = lanes.queue.doorbell.rung(), if false => false,",
         witnesses: &[
             client(Target::Lib, "usage_writer::lane_tests::a_full_batch_is_delivered_before_the_tick"),
         ],
