@@ -10,6 +10,17 @@ and the GitHub release from that section.
 
 ## [0.35.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.1...v0.35.2) - 2026-12-01
 
+### Upgrading
+
+- A usage batch is now discarded as refused only on a client error carrying `batch-too-large`, `invalid-json` or `usage-refused`. Any other failed ingest is retried. If an ingest route stays broken, the usage queue fills and requests are denied with `AccountingBackpressure` until it works again. Usage still queued at shutdown or in a crash is lost.
+- During shutdown a timed-out ingest is retried within the drain deadline, and the usage sink warning now names the failure as `cause`.
+- `BearerAuth` now accepts the `Bearer` scheme in any case and denies a request with more than one `Authorization` header.
+- On PostgreSQL, a shorter configured `statement_timeout` now applies to queued rollovers, and rollover no longer waits without bound for a locked table.
+- Leases are read for release only after an ordered quiescence check, and shutdown releases idle leases even while another is held.
+- A pushed snapshot that needs a read can wait behind a read already in progress, up to `fetch_timeout`, and no longer delays other principals' revocations.
+- Added `tollgate_core::LocalLease::quiesced`, `Quiesced` and `tollgate_store::wire::USAGE_BATCH_REFUSALS`. No wire, schema or configuration change.
+- No recorded performance baseline was enforced for this release.
+
 ### Fixed
 
 - #155 read leases for settlement through one proof, and hold nothing back (#167)
