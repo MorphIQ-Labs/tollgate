@@ -17,7 +17,7 @@ use tollgate_store::IngestError;
 use tollgate_store::wire::{self, Problem};
 use tollgate_store::{
     AllocateError, CreateAccountError, CreditError, CreditTextError, PublishSnapshotError,
-    SetStatusError, StoreError,
+    SetLimitsError, SetStatusError, StoreError,
 };
 
 /// A refused control-plane request, rendered as an RFC-7807
@@ -479,6 +479,27 @@ impl From<SetStatusError> for ApiError {
     }
 }
 
+impl From<SetLimitsError> for ApiError {
+    fn from(e: SetLimitsError) -> Self {
+        match e {
+            SetLimitsError::UnknownAccount => ApiError::not_found("unknown-account", e.to_string()),
+            SetLimitsError::AccountClosed => ApiError {
+                status: StatusCode::CONFLICT,
+                code: "account-closed",
+                title: e.to_string(),
+                generation: None,
+                balance_exhaustion: None,
+                balance_shortfall: None,
+            },
+            // The code a publication gets for limits that do not fit.
+            SetLimitsError::Unpublishable { .. } => {
+                ApiError::out_of_range("invalid-snapshot-limits", e.to_string())
+            }
+            SetLimitsError::Storage(inner) => ApiError::from(inner),
+        }
+    }
+}
+
 impl From<PublishSnapshotError> for ApiError {
     fn from(e: PublishSnapshotError) -> Self {
         match e {
@@ -510,6 +531,16 @@ impl From<PublishSnapshotError> for ApiError {
             PublishSnapshotError::CapacityClassMismatch { .. } => ApiError {
                 status: StatusCode::CONFLICT,
                 code: "snapshot-capacity-class-mismatch",
+                title: e.to_string(),
+                generation: None,
+                balance_exhaustion: None,
+                balance_shortfall: None,
+            },
+            // 409 as the status and class mismatches are: the account owns
+            // these, and they are changed through their own endpoint.
+            PublishSnapshotError::AccountLimitsMismatch { .. } => ApiError {
+                status: StatusCode::CONFLICT,
+                code: "snapshot-account-limits-mismatch",
                 title: e.to_string(),
                 generation: None,
                 balance_exhaustion: None,

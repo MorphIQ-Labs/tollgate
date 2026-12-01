@@ -18,7 +18,7 @@ use tollgate_store::{
     Conservation, CreateAccountError, CreditAmounts, CreditError, CreditNote, CreditOutcome,
     GrantPolicy, KeyDirectory, KeyError, KeyRecord, LeaseAllocator, MemoryStore,
     PublishSnapshotError, ReclaimBatch, ReclaimedLease, RecordedCharge, Revocation, RolledAccount,
-    SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
+    SetLimitsError, SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
 };
 
 fn t(secs: i64) -> Timestamp {
@@ -6577,4 +6577,206 @@ async fn a_credit_past_the_funding_ceiling_is_refused_and_changes_nothing() {
     // The charge that fits is credited, to the last unit.
     assert!(credit(&store, 2, 3).await.applied);
     assert_eq!(credited_ledger(&store).await.restored, CostUnits(5));
+}
+
+/// Account limits with `rate` units a second and `ceiling` requests in flight.
+fn owned_limits(rate: u64, ceiling: u32) -> ResolvedLimits {
+    ResolvedLimits::new(64)
+        .with_weighted_rate(rate, 10_000)
+        .with_concurrency(std::num::NonZeroU32::new(ceiling).unwrap(), None)
+        .unwrap()
+}
+
+fn limited(generation: u64, limits: ResolvedLimits) -> PublishableSnapshot {
+    let mut snapshot = account_snapshot(ACCOUNT, generation, AccountStatus::Active);
+    snapshot.limits = limits;
+    publishable(Arc::new(snapshot))
+}
+
+/// The limits, revision and generation the source answers for `principal`.
+async fn stated(store: &impl SnapshotSource, principal: u128) -> (ResolvedLimits, u32, u64) {
+    let SnapshotResolution::Present(live) = store.snapshot(Principal(principal)).await.unwrap()
+    else {
+        panic!("principal {principal} has a live snapshot");
+    };
+    (live.limits, live.limits_revision, live.generation.0)
+}
+
+/// The first publication for an account sets its limits. A later one may carry
+/// them but not change them, however far its own generation has run
+/// (INVARIANTS.md 47).
+#[tokio::test]
+async fn the_first_publication_sets_an_accounts_limits() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let first = owned_limits(10, 4);
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, first))
+        .await
+        .unwrap();
+    assert_eq!(stated(&*store, 1).await, (first, 1, 1));
+
+    // The principal's own batch cap and ceiling are its own.
+    let own = ResolvedLimits::new(8)
+        .with_weighted_rate(10, 10_000)
+        .with_concurrency(
+            std::num::NonZeroU32::new(4).unwrap(),
+            std::num::NonZeroU32::new(2),
+        )
+        .unwrap();
+    AdminStore::publish_snapshot(&*store, Principal(2), limited(1, own))
+        .await
+        .unwrap();
+    assert_eq!(stated(&*store, 2).await, (own, 1, 1));
+
+    let other = owned_limits(20, 4);
+    assert_eq!(
+        AdminStore::publish_snapshot(&*store, Principal(3), limited(900, other))
+            .await
+            .unwrap_err(),
+        PublishSnapshotError::AccountLimitsMismatch {
+            ledger: first.account_limits(),
+            submitted: other.account_limits(),
+        },
+    );
+    assert!(matches!(
+        store.snapshot(Principal(3)).await.unwrap(),
+        SnapshotResolution::Unknown
+    ));
+}
+
+/// A change of limits reaches every live snapshot of the account in one step,
+/// at the next revision and each principal's next generation. A tombstone stays
+/// one, and repeating the change moves nothing (INVARIANTS.md 47).
+#[tokio::test]
+async fn changing_account_limits_republishes_every_live_snapshot() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let first = owned_limits(10, 4);
+    for (principal, generation) in [(1, 1), (2, 7), (3, 40)] {
+        AdminStore::publish_snapshot(&*store, Principal(principal), limited(generation, first))
+            .await
+            .unwrap();
+    }
+    AdminStore::remove_snapshot(&*store, Principal(3))
+        .await
+        .unwrap();
+    let mut pushes = store.subscribe();
+
+    let second = owned_limits(20, 2);
+    let receipt = AdminStore::set_account_limits(&*store, ACCOUNT, second.account_limits())
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.outcome.republished, 2);
+    assert_eq!(
+        (receipt.before, receipt.after),
+        (
+            AdminState::AccountLimits {
+                limits: Some(first.account_limits()),
+                revision: 1
+            },
+            AdminState::AccountLimits {
+                limits: Some(second.account_limits()),
+                revision: 2
+            },
+        )
+    );
+    assert_eq!(stated(&*store, 1).await, (second, 2, 2));
+    assert_eq!(stated(&*store, 2).await, (second, 2, 8));
+    assert!(matches!(
+        store.snapshot(Principal(3)).await.unwrap(),
+        SnapshotResolution::Revoked { .. }
+    ));
+    for principal in [1, 2] {
+        let push = pushes.try_recv().unwrap();
+        assert_eq!(push.principal, Principal(principal));
+        let SnapshotResolution::Present(pushed) = push.resolution else {
+            panic!("a restamp pushes a snapshot");
+        };
+        assert_eq!((pushed.limits, pushed.limits_revision), (second, 2));
+    }
+    assert!(pushes.try_recv().is_err());
+
+    let repeat = AdminStore::set_account_limits(&*store, ACCOUNT, second.account_limits())
+        .await
+        .unwrap();
+    assert_eq!(repeat.outcome.republished, 0);
+    assert_eq!(repeat.before, repeat.after);
+    assert_eq!(stated(&*store, 2).await, (second, 2, 8));
+    // The old limits are now the ones refused.
+    assert!(matches!(
+        AdminStore::publish_snapshot(&*store, Principal(1), limited(50, first)).await,
+        Err(PublishSnapshotError::AccountLimitsMismatch { .. })
+    ));
+}
+
+/// If one live snapshot cannot carry the new limits, none moves and neither
+/// does the account (INVARIANTS.md 47).
+#[tokio::test]
+async fn limits_a_live_snapshot_cannot_carry_change_nothing() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let first = owned_limits(10, 4);
+    let narrow = ResolvedLimits::new(8)
+        .with_weighted_rate(10, 10_000)
+        .with_concurrency(
+            std::num::NonZeroU32::new(4).unwrap(),
+            std::num::NonZeroU32::new(3),
+        )
+        .unwrap();
+    for (principal, limits) in [(1, first), (2, narrow)] {
+        AdminStore::publish_snapshot(&*store, Principal(principal), limited(1, limits))
+            .await
+            .unwrap();
+    }
+
+    // Principal 2 holds a ceiling of three, which an account ceiling of two
+    // cannot contain.
+    let refused =
+        AdminStore::set_account_limits(&*store, ACCOUNT, owned_limits(10, 2).account_limits())
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            SetLimitsError::Unpublishable {
+                principal: Principal(2),
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+
+    assert_eq!(stated(&*store, 1).await, (first, 1, 1));
+    assert_eq!(stated(&*store, 2).await, (narrow, 1, 1));
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(2, first))
+        .await
+        .expect("the account still holds the first limits");
+}
+
+/// Limits belong to an account that exists and is not closed.
+#[tokio::test]
+async fn limits_are_refused_for_an_unknown_or_closed_account() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let limits = owned_limits(10, 4).account_limits();
+    assert_eq!(
+        AdminStore::set_account_limits(&*store, AccountId(999), limits)
+            .await
+            .unwrap_err(),
+        SetLimitsError::UnknownAccount
+    );
+    // Set before any publication, they bind the first one.
+    AdminStore::set_account_limits(&*store, ACCOUNT, limits)
+        .await
+        .unwrap();
+    assert!(matches!(
+        AdminStore::publish_snapshot(&*store, Principal(1), limited(1, owned_limits(11, 4))).await,
+        Err(PublishSnapshotError::AccountLimitsMismatch { .. })
+    ));
+    AdminStore::set_account_status(&*store, ACCOUNT, AccountStatus::Closed)
+        .await
+        .unwrap();
+    assert_eq!(
+        AdminStore::set_account_limits(&*store, ACCOUNT, limits)
+            .await
+            .unwrap_err(),
+        SetLimitsError::AccountClosed
+    );
 }

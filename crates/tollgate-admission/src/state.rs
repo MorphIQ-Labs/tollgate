@@ -990,10 +990,49 @@ pub(crate) struct AccountLimiter {
     concurrency: ConcurrencyGauge,
 }
 
+/// Where a snapshot's account limits stand among the account's others.
+///
+/// A store's revision orders them across every principal of the account. A
+/// generation counts one principal's publications, so it orders only snapshots
+/// no store has stamped, and any stamped one supersedes those (INVARIANTS.md
+/// 47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PolicyOrder {
+    revision: u32,
+    generation: Generation,
+}
+
+impl PolicyOrder {
+    pub(crate) fn of(snapshot: &AccountSnapshot) -> Self {
+        Self {
+            revision: snapshot.limits_revision,
+            generation: snapshot.generation,
+        }
+    }
+
+    fn supersedes(self, installed: Self) -> bool {
+        match (self.revision, installed.revision) {
+            (0, 0) => self.generation > installed.generation,
+            (offered, installed) => offered > installed,
+        }
+    }
+}
+
+impl From<Generation> for PolicyOrder {
+    /// A snapshot no store has stamped.
+    fn from(generation: Generation) -> Self {
+        Self {
+            revision: 0,
+            generation,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct LimiterConfig {
-    /// Highest generation whose limits are installed below.
-    generation: Generation,
+    /// The newest accepted publication's place, whose limits are installed
+    /// below.
+    order: PolicyOrder,
     /// Exact account-rate policy represented by `installed` and `current`.
     policy: AccountRatePolicy,
     /// Exact account-wide concurrency ceiling represented by `current`.
@@ -1030,7 +1069,7 @@ struct LimiterConfig {
 
 impl AccountLimiter {
     fn new(
-        generation: Generation,
+        order: impl Into<PolicyOrder>,
         limits: &ResolvedLimits,
         maximum_quote: Option<CostUnits>,
         sharding: LocalSharding,
@@ -1046,7 +1085,7 @@ impl AccountLimiter {
                 max_concurrent_requests,
             }),
             config: std::sync::Mutex::new(LimiterConfig {
-                generation,
+                order: order.into(),
                 policy,
                 max_concurrent_requests,
                 installed: params,
@@ -1059,16 +1098,18 @@ impl AccountLimiter {
 
     fn update(
         &self,
-        generation: Generation,
+        order: impl Into<PolicyOrder>,
         limits: &ResolvedLimits,
         maximum_quote: Option<CostUnits>,
         sharding: LocalSharding,
     ) -> Arc<AccountPolicyState> {
+        let order = order.into();
         let mut config = self.config.lock().expect("limiter config poisoned");
+        let newer = order.supersedes(config.order);
         config.heaviest_quote = config.heaviest_quote.max(quote_weight(maximum_quote));
         // The burst about to be divided: the incoming policy's when it
         // installs, otherwise the one already installed.
-        let burst = if generation > config.generation {
+        let burst = if newer {
             limits
                 .weighted_rate()
                 .map(|weighted| narrow(weighted.burst_units()))
@@ -1083,12 +1124,13 @@ impl AccountLimiter {
                 .shard_ceiling
                 .min(shard_ceiling_for(burst, config.heaviest_quote));
         }
-        // Strictly newer, so the first accepted snapshot installed at a
-        // generation owns its account policy. If another principal at that
-        // generation differs, one stable account answer beats oscillating
-        // with install order; every request loads that answer below.
-        let (policy, max_concurrent_requests, params) = if generation > config.generation {
-            config.generation = generation;
+        // Strictly newer, so the first accepted snapshot installed at a place
+        // owns its account policy. A store gives one revision one set of
+        // limits; unstamped principals that differ at a generation get one
+        // stable answer rather than one that follows install order. Every
+        // request loads that answer below.
+        let (policy, max_concurrent_requests, params) = if newer {
+            config.order = order;
             (
                 limits.account_rate_policy(),
                 limits.max_concurrent_requests(),
@@ -1538,7 +1580,7 @@ impl Registry {
         &mut self,
         principal: Principal,
         account: AccountId,
-        generation: Generation,
+        order: PolicyOrder,
         limits: &ResolvedLimits,
         maximum_quote: Option<CostUnits>,
         sharding: LocalSharding,
@@ -1549,15 +1591,10 @@ impl Registry {
             .get(&account)
             .and_then(std::sync::Weak::upgrade);
         let limiter = if let Some(limiter) = existing {
-            limiter.update(generation, limits, maximum_quote, sharding);
+            limiter.update(order, limits, maximum_quote, sharding);
             limiter
         } else {
-            let limiter = Arc::new(AccountLimiter::new(
-                generation,
-                limits,
-                maximum_quote,
-                sharding,
-            ));
+            let limiter = Arc::new(AccountLimiter::new(order, limits, maximum_quote, sharding));
             self.accounts
                 .entries
                 .insert(account, Arc::downgrade(&limiter));
@@ -1594,7 +1631,7 @@ impl AdmissionStateRegistry {
     pub(crate) fn states_for<T>(
         &self,
         batch: impl IntoIterator<Item = T>,
-        mut key: impl FnMut(&T) -> (Principal, AccountId, Generation),
+        mut key: impl FnMut(&T) -> (Principal, AccountId, PolicyOrder),
         mut limits: impl FnMut(&T) -> ResolvedLimits,
         mut maximum_quote: impl FnMut(&T) -> Option<CostUnits>,
     ) -> Vec<(T, ResolvedAdmissionState)> {
@@ -1603,11 +1640,11 @@ impl AdmissionStateRegistry {
         batch
             .into_iter()
             .map(|item| {
-                let (principal, account, generation) = key(&item);
+                let (principal, account, order) = key(&item);
                 let state = inner.resolve(
                     principal,
                     account,
-                    generation,
+                    order,
                     &limits(&item),
                     maximum_quote(&item),
                     self.sharding,
@@ -2345,6 +2382,77 @@ mod tests {
         assert_eq!(second.contended_debits(), 0);
     }
 
+    proptest::proptest! {
+        /// However a store's publications reach an instance, whatever
+        /// generations the account's principals have reached and however stale
+        /// some of them are, it ends enforcing the newest revision's limits, so
+        /// instances that saw them in different orders agree (INVARIANTS.md
+        /// 47).
+        #[test]
+        fn account_limits_converge_on_the_newest_revision(
+            publications in proptest::collection::vec(
+                (1_u32..6, proptest::prelude::any::<u64>()), 1..12,
+            ),
+            rotation in 0_usize..12,
+        ) {
+            // A store gives each revision one set of limits.
+            let limits = |revision: u32| {
+                ResolvedLimits::new(64)
+                    .with_weighted_rate(u64::from(revision) * 10, 1_000)
+                    .with_concurrency(NonZeroU32::new(revision).unwrap(), None)
+                    .unwrap()
+            };
+            let order = |&(revision, generation): &(u32, u64)| PolicyOrder {
+                revision,
+                generation: Generation(generation),
+            };
+            let enforced = |publications: &[(u32, u64)]| {
+                let limiter = AccountLimiter::new(
+                    order(&publications[0]),
+                    &limits(publications[0].0),
+                    None,
+                    LocalSharding::SINGLE,
+                );
+                for publication in &publications[1..] {
+                    limiter.update(
+                        order(publication),
+                        &limits(publication.0),
+                        None,
+                        LocalSharding::SINGLE,
+                    );
+                }
+                let current = limiter.current();
+                (current.rate().policy(), current.max_concurrent_requests())
+            };
+            let newest = publications.iter().map(|&(revision, _)| revision).max().unwrap();
+            let expected = (
+                limits(newest).account_rate_policy(),
+                limits(newest).max_concurrent_requests(),
+            );
+            let mut reordered = publications.clone();
+            reordered.rotate_left(rotation % publications.len());
+            let mut reversed = publications.clone();
+            reversed.reverse();
+            proptest::prop_assert_eq!(enforced(&publications), expected);
+            proptest::prop_assert_eq!(enforced(&reordered), expected);
+            proptest::prop_assert_eq!(enforced(&reversed), expected);
+        }
+
+        /// A stamped snapshot supersedes an unstamped one whatever their
+        /// generations, and is never superseded by it.
+        #[test]
+        fn a_stamped_snapshot_outranks_every_unstamped_one(
+            revision in 1_u32..,
+            stamped in proptest::prelude::any::<u64>(),
+            unstamped in proptest::prelude::any::<u64>(),
+        ) {
+            let stamped = PolicyOrder { revision, generation: Generation(stamped) };
+            let unstamped = PolicyOrder::from(Generation(unstamped));
+            proptest::prop_assert!(stamped.supersedes(unstamped));
+            proptest::prop_assert!(!unstamped.supersedes(stamped));
+        }
+    }
+
     proptest! {
         /// Whatever account policy generation wins, the one request-loaded
         /// authority carries its exact rate and concurrency policy.
@@ -3031,7 +3139,11 @@ mod tests {
         limiter.update(Generation(4), &stale, Some(CostUnits(400)), eight);
 
         let config = limiter.config.lock().unwrap();
-        assert_eq!(config.generation, Generation(9), "older limits stay out");
+        assert_eq!(
+            config.order.generation,
+            Generation(9),
+            "older limits stay out"
+        );
         let weighted = config.installed.weighted.unwrap();
         assert_eq!(weighted.burst, 800, "and so does the older burst");
         assert_eq!(weighted.shards, 2, "but its ceiling still binds");

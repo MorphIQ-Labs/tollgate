@@ -109,6 +109,7 @@ A provisioner's argument and account limits are listed under
 | POST | /v1/admin/accounts/{account}/usage/{request_id}/credit | operator |
 | POST | /v1/admin/accounts/{account}/status | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/capacity-class | operator, provisioner |
+| POST | /v1/admin/accounts/{account}/limits | operator |
 | POST | /v1/admin/accounts/{account}/keys | operator, provisioner |
 | GET | /v1/admin/accounts/{account}/keys | operator, provisioner |
 | DELETE | /v1/admin/accounts/{account}/keys/{key} | operator, provisioner |
@@ -536,6 +537,36 @@ Errors: `404 unknown-account`, `409 account-closed`; for a provisioner,
 
 ## Credential administration
 
+### `POST /v1/admin/accounts/{account}/limits`
+
+Role `operator`. Replace the limits the account owns, which every one of its
+principals' snapshots carries: the weighted rate, the request rate and the
+account concurrency ceiling. The batch cap and the per-principal ceiling are
+each snapshot's own.
+
+An account's first published snapshot sets these. Afterwards a publication
+carrying different ones is refused, and this route is how they change. It
+raises the account's limits revision and republishes every live snapshot at its
+next generation. Instances enforce the newest revision, whatever order the
+snapshots reach them in.
+
+The body names the account's members of a snapshot's `limits` object. Omit a
+request rate or the concurrency ceiling to have none.
+
+```json
+{"rate_units_per_second": 1000, "rate_burst_units": 2000,
+ "request_rate_per_second": 100, "request_burst": 200,
+ "max_concurrent_requests": 32}
+```
+
+`200` with `{"republished": 2, "unreadable": 0}`; setting the limits the account
+already holds answers zeroes.
+
+Errors: `404 unknown-account`, `409 account-closed`, and
+`422 invalid-snapshot-limits` when a live snapshot could not carry the new
+limits, because its principal ceiling would not fit or its largest quote would
+exceed the burst. Nothing changes in that case; the title names the principal.
+
 ### `POST /v1/admin/accounts/{account}/keys`
 
 Roles `operator` and `provisioner`. Issue a credential. The response is the only time its secret
@@ -626,7 +657,8 @@ Errors: `404 unknown-credential`, `409 credential-retired`,
 `422 invalid-credential-binding`, `422 invalid-snapshot-limits`, for an operator
 `422 generation-out-of-range` for a generation outside the backend's domain
 (`i64::MAX` on PostgreSQL),
-`409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`; for a
+`409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`,
+`409 snapshot-account-limits-mismatch`; for a
 provisioner, `403 scope-forbidden` for a snapshot outside its approved templates
 (including `Elastic` enforcement),
 `404 unknown-account` and `403 account-not-provisioned`.
@@ -653,7 +685,8 @@ Request `PublishSnapshotRequest`. `204` with no body.
 Errors: `422 invalid-snapshot-limits`, `422 invalid-credential-binding` when the
 snapshot names a `key_id` that does not bind this principal and account,
 `422 generation-out-of-range` for a generation outside the backend's domain,
-`409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`, and
+`409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`,
+`409 snapshot-account-limits-mismatch`, and
 `404 unknown-account` when the snapshot names an account that has not been
 created.
 

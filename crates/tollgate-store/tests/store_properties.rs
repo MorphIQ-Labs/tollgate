@@ -510,6 +510,13 @@ enum Administer {
     Publish(usize, usize, AccountStatus, CapacityClass),
     SetStatus(usize, AccountStatus),
     SetClass(usize, CapacityClass),
+    /// A publication or an operator's change naming one of a few limits.
+    PublishLimited(usize, usize, u64),
+    SetLimits(usize, u64),
+}
+
+fn limits_at(rate: u64) -> ResolvedLimits {
+    ResolvedLimits::new(64).with_weighted_rate(rate, 1_000)
 }
 
 fn any_class() -> impl Strategy<Value = CapacityClass> {
@@ -527,6 +534,9 @@ fn any_administration() -> impl Strategy<Value = Administer> {
             .prop_map(|(a, p, status, class)| Administer::Publish(a, p, status, class)),
         (0..3usize, any_status()).prop_map(|(a, status)| Administer::SetStatus(a, status)),
         (0..3usize, any_class()).prop_map(|(a, class)| Administer::SetClass(a, class)),
+        (0..3usize, 0..4usize, 1_u64..4)
+            .prop_map(|(a, p, rate)| Administer::PublishLimited(a, p, rate)),
+        (0..3usize, 1_u64..4).prop_map(|(a, rate)| Administer::SetLimits(a, rate)),
     ]
 }
 
@@ -535,8 +545,9 @@ proptest! {
 
     /// Whatever order accounts are created, published for and administered in,
     /// no live snapshot ever states a status or class its account does not
-    /// hold, and none exists for an account the ledger does not (INVARIANTS.md
-    /// 22).
+    /// hold, two of one account never state different account limits or
+    /// revisions, and none exists for an account the ledger does not
+    /// (INVARIANTS.md 22, 47).
     #[test]
     fn a_live_snapshot_never_contradicts_the_ledger(
         steps in prop::collection::vec(any_administration(), 1..40),
@@ -589,11 +600,51 @@ proptest! {
                     Administer::SetStatus(a, status) => {
                         AdminStore::set_account_status(&*store, account(a), status).await.ok();
                     }
+                    Administer::PublishLimited(a, p, rate) => {
+                        let Some(view) =
+                            AdminStore::account_view(&*store, account(a)).await.unwrap()
+                        else {
+                            continue;
+                        };
+                        let principal = Principal((a * 4 + p) as u128);
+                        let generation = match store.snapshot(principal).await.unwrap() {
+                            SnapshotResolution::Present(live) => live.generation.0 + 1,
+                            _ => 1_000,
+                        };
+                        let submitted = PublishableSnapshot::try_new(Arc::new(
+                            AccountSnapshot::builder(
+                                account(a),
+                                Generation(generation),
+                                view.status,
+                                jiff::Timestamp::from_second(10_000).unwrap(),
+                                PermissionBits::ALL,
+                                limits_at(rate),
+                                Arc::new(CostTable::builder(CostUnits(1), CostUnits(1)).build()),
+                            )
+                            .capacity_class(view.capacity_class)
+                            .build(),
+                        ))
+                        .expect("fixture limits are valid");
+                        // Refused when the account holds other limits.
+                        AdminStore::publish_snapshot(&*store, principal, submitted)
+                            .await
+                            .ok();
+                    }
+                    Administer::SetLimits(a, rate) => {
+                        AdminStore::set_account_limits(
+                            &*store,
+                            account(a),
+                            limits_at(rate).account_limits(),
+                        )
+                        .await
+                        .ok();
+                    }
                     Administer::SetClass(a, class) => {
                         AdminStore::set_capacity_class(&*store, account(a), class).await.ok();
                     }
                 }
                 for a in 0..3 {
+                    let mut owned = None;
                     let view = AdminStore::account_view(&*store, account(a)).await.unwrap();
                     for p in 0..4 {
                         let principal = Principal((a * 4 + p) as u128);
@@ -603,6 +654,10 @@ proptest! {
                             let view = view.as_ref().expect("a snapshot without an account");
                             prop_assert_eq!(live.status, view.status);
                             prop_assert_eq!(live.capacity_class, view.capacity_class);
+                            // One set of limits, at one revision.
+                            let stated = (live.limits.account_limits(), live.limits_revision);
+                            prop_assert!(stated.1 > 0);
+                            prop_assert_eq!(*owned.get_or_insert(stated), stated);
                         }
                     }
                 }

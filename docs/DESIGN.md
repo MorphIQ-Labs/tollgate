@@ -9924,3 +9924,34 @@ refused lease may now wait up to a poll interval before it grows.
 **Siblings searched.** The key-bound publication already required the account
 through its credential.
 
+## Account limits belong to the account (GH-162, 2026-12-01)
+
+Rate and account concurrency rode in each principal's snapshot, and admission
+installed whichever arrived with the higher snapshot generation. Generations are
+allocated per principal, so they never ordered anything across an account: a
+revoked key that had been republished often outranked every later change on its
+siblings, and an instance started afterwards, never seeing the revoked key,
+enforced something else. The rate state's tests drew generations from one
+sequence, which is the one arrangement in which the comparison is meaningful.
+
+The limits are now an account record with its own revision, as status and class
+are, and admission orders by it. The revision sits in padding beside the
+capacity class, so a snapshot stays two cache lines, and the request path reads
+nothing new.
+
+**Rejected:** allocating generations per account, since publishers may state
+their own; and requiring limits at account creation, which breaks every caller.
+
+**Adoption is code, not SQL.** Choosing limits for an existing account must
+validate every snapshot against them, which only the types can do, so the store
+does it when it connects rather than in the migration.
+
+**Compatibility.** Breaking: `AdminStore` gains `set_account_limits`,
+`PublishSnapshotError` and `AdminState` gain variants, and a publisher can no
+longer change account limits by publishing. Migration 0025 is additive. During a
+rolling upgrade earlier servers neither compare nor stamp.
+
+**Siblings searched.** The account's other shared facts, status, capacity class
+and budget, already have one writer. The split ceiling and heaviest quote
+admission derives from snapshots only narrow, whatever order they arrive in.
+

@@ -20,6 +20,7 @@
 //! - `POST /v1/admin/accounts`, `POST /v1/admin/accounts/{id}/deposit`,
 //!   `POST /v1/admin/accounts/{id}/status`,
 //!   `POST /v1/admin/accounts/{id}/capacity-class`,
+//!   `POST /v1/admin/accounts/{id}/limits`,
 //!   `POST/GET /v1/admin/accounts/{id}/keys`,
 //!   `DELETE /v1/admin/accounts/{id}/keys/{key}`,
 //!   `PUT/DELETE /v1/admin/accounts/{id}/keys/{key}/snapshot` (GL-143),
@@ -51,8 +52,8 @@ use tracing::Instrument as _;
 
 use tollgate_auth::CredentialIssuer;
 use tollgate_core::{
-    AccountId, AccountStatus, CapacityClass, CostUnits, KeyId, Principal, PublishableSnapshot,
-    RequestId,
+    AccountId, AccountLimits, AccountStatus, CapacityClass, CostUnits, KeyId, Principal,
+    PublishableSnapshot, RequestId,
 };
 use tollgate_store::wire::{
     API_PREFIX, AccountKeyResponse, AccountKeysResponse, AccountResponse, AcquireRequest,
@@ -180,6 +181,7 @@ fn router_with_maintenance<S: Backend>(
     // provisioner may send (#39).
     let operator = Router::new()
         .route("/accounts/{account}/deposit", post(deposit::<S>))
+        .route("/accounts/{account}/limits", post(set_account_limits::<S>))
         .route(
             "/accounts/{account}/usage/{request_id}",
             get(recorded_usage::<S>),
@@ -1495,6 +1497,29 @@ async fn set_capacity_class<S: Backend>(
             state
                 .store
                 .set_capacity_class(account, request.capacity_class),
+        )
+        .await?;
+    Ok(Json(SetStatusResponse {
+        republished: change.republished,
+        unreadable: change.unreadable,
+    }))
+}
+
+/// Limits bound what an account may cost the service, so changing them is an
+/// operator's alone. A provisioner's first publication sets an account's from
+/// an approved template.
+async fn set_account_limits<S: Backend>(
+    operator: OperatorIdentity,
+    State(state): State<ServerState<S>>,
+    ApiPath(account): ApiPath<AccountId>,
+    ApiJson(limits): ApiJson<AccountLimits>,
+) -> Result<Json<SetStatusResponse>, ApiError> {
+    let change = operator
+        .run(
+            "set_account_limits",
+            account,
+            state.clock.as_ref(),
+            state.store.set_account_limits(account, limits),
         )
         .await?;
     Ok(Json(SetStatusResponse {

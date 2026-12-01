@@ -52,8 +52,9 @@ pub use traits::{
     IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError,
     KeySummary, LeaseAllocator, MAX_INGEST_BATCH, PUSH_CHANNEL_CAPACITY, PublishSnapshotError,
     ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolledAccount, RolloverBatch,
-    RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange,
-    StoreError, StoreHealth, UsageSink, drain_reclaim_expired, pushes_exceed_capacity,
+    RolloverError, SetLimitsError, SetStatusError, SnapshotPush, SnapshotResolution,
+    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
+    pushes_exceed_capacity,
 };
 
 // Compiles and runs the README's examples as doctests without adding them to

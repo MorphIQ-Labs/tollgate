@@ -88,6 +88,13 @@ pub enum AdminState {
         /// The class the ledger holds.
         capacity_class: CapacityClass,
     },
+    /// An account's limits and their revision around a change of them.
+    AccountLimits {
+        /// The limits the account holds, or `None` before any were set.
+        limits: Option<tollgate_core::AccountLimits>,
+        /// Their revision; zero before any were set.
+        revision: u32,
+    },
     /// A publication's identity, not a duplicate of its entire policy graph.
     /// The principal is the audit target and generations are immutable.
     Snapshot {

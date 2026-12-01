@@ -8,8 +8,9 @@ use jiff::{SignedDuration, Timestamp};
 use tokio::sync::broadcast;
 
 use tollgate_core::{
-    AccountId, AccountStatus, BudgetSchedule, CapacityClass, CostUnits, FencingToken, Generation,
-    KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot, RequestId, UsageEvent,
+    AccountId, AccountLimits, AccountStatus, BudgetSchedule, CapacityClass, CostUnits,
+    FencingToken, Generation, KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot,
+    RelimitError, RequestId, UsageEvent,
 };
 
 use crate::{CreditError, CreditNote, CreditOutcome, RecordedCharge};
@@ -1260,6 +1261,49 @@ impl From<StoreError> for SetStatusError {
     }
 }
 
+/// Refusals from changing an account's limits (INVARIANTS.md 47). Every one
+/// leaves the record and every snapshot as they were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetLimitsError {
+    /// No such account.
+    UnknownAccount,
+    /// The account is [`AccountStatus::Closed`], which is terminal.
+    AccountClosed,
+    /// One of the account's live snapshots could not carry the new limits: its
+    /// principal ceiling does not fit, or its largest quote exceeds the burst.
+    /// Publish that principal a snapshot that fits, or revoke it, first.
+    Unpublishable {
+        /// The principal whose snapshot does not fit.
+        principal: Principal,
+        /// Why it does not.
+        error: RelimitError,
+    },
+    /// A backend failure unrelated to domain rules; see [`StoreError`].
+    Storage(StoreError),
+}
+
+impl std::fmt::Display for SetLimitsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SetLimitsError::UnknownAccount => f.write_str("unknown account"),
+            SetLimitsError::AccountClosed => f.write_str("account is closed"),
+            SetLimitsError::Unpublishable { principal, error } => write!(
+                f,
+                "principal {principal} cannot carry these limits: {error}"
+            ),
+            SetLimitsError::Storage(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SetLimitsError {}
+
+impl From<StoreError> for SetLimitsError {
+    fn from(error: StoreError) -> Self {
+        SetLimitsError::Storage(error)
+    }
+}
+
 /// Refusals from publishing a snapshot (GL-51).
 ///
 /// `publish_snapshot` used to return a bare [`StoreError`], which left it free
@@ -1301,6 +1345,16 @@ pub enum PublishSnapshotError {
         /// The class the snapshot carried.
         submitted: CapacityClass,
     },
+    /// The snapshot's account limits differ from the ones the account holds.
+    /// They are changed through [`AdminStore::set_account_limits`], which
+    /// republishes; a publish may carry them but not change them
+    /// (INVARIANTS.md 47).
+    AccountLimitsMismatch {
+        /// The limits the account holds.
+        ledger: AccountLimits,
+        /// The limits the snapshot carried.
+        submitted: AccountLimits,
+    },
     /// The submitted generation is outside the backend's generation domain.
     /// Nothing is published, and the unchanged request can never succeed.
     GenerationOutOfRange {
@@ -1335,6 +1389,9 @@ impl std::fmt::Display for PublishSnapshotError {
                 submitted.as_str(),
                 ledger.as_str()
             ),
+            PublishSnapshotError::AccountLimitsMismatch { .. } => {
+                f.write_str("snapshot account limits contradict the account's")
+            }
             PublishSnapshotError::GenerationOutOfRange { submitted } => write!(
                 f,
                 "snapshot generation {} is outside the backend's generation domain",
@@ -1620,11 +1677,28 @@ pub trait AdminStore: Send + Sync {
     /// be pulled apart again one principal at a time. A snapshot whose
     /// account the ledger does not hold is refused with
     /// [`PublishSnapshotError::UnknownAccount`]: create the account first.
+    ///
+    /// The account owns its [`AccountLimits`]. The first publication for an
+    /// account that holds none sets them; one carrying different limits is
+    /// refused with [`PublishSnapshotError::AccountLimitsMismatch`]. The
+    /// stored snapshot carries the account's limits revision, whatever the
+    /// submitted one said.
     async fn publish_snapshot(
         &self,
         principal: Principal,
         snapshot: PublishableSnapshot,
     ) -> Result<crate::AdminReceipt<()>, PublishSnapshotError>;
+    /// Replace the account's limits, raise their revision and republish every
+    /// live snapshot of the account carrying them at its next generation, in
+    /// one transaction (INVARIANTS.md 47). Setting the limits it already holds
+    /// changes nothing. Tombstones are not republished.
+    ///
+    /// All or nothing: if any live snapshot could not carry them, none moves.
+    async fn set_account_limits(
+        &self,
+        account: AccountId,
+        limits: AccountLimits,
+    ) -> Result<crate::AdminReceipt<StatusChange>, SetLimitsError>;
     /// Withdraw a principal's snapshot by tombstoning it at its current
     /// generation, and push the revocation to subscribers. The tombstone is
     /// durable, so no positive snapshot at or below that generation can resurrect

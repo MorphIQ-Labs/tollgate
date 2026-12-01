@@ -3843,3 +3843,60 @@ async fn a_hanging_recheck_does_not_hold_back_the_others() {
     fixture.manager.shutdown().await;
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }
+
+/// A key whose generation ran far ahead is revoked, and an operator then
+/// narrows the account. The instance already running and one started
+/// afterwards both enforce the new ceiling on the surviving key, by their own
+/// refresh alone (INVARIANTS.md 47).
+#[tokio::test(start_paused = true)]
+async fn a_changed_account_limit_binds_running_and_restarted_instances_alike() {
+    let ceiling = |requests| {
+        ResolvedLimits::new(64)
+            .with_weighted_rate(1_000_000, 1_000_000)
+            .with_concurrency(std::num::NonZeroU32::new(requests).unwrap(), None)
+            .unwrap()
+    };
+    let published = |generation| {
+        let mut live = AccountSnapshot::clone(&snapshot(generation, PermissionBits::bit(0)));
+        live.limits = ceiling(2);
+        publishable(Arc::new(live))
+    };
+    let store = base_store();
+    store
+        .publish_snapshot(PRINCIPAL, published(900))
+        .expect("the first publication sets the account's limits");
+    store
+        .publish_snapshot(LATER_PRINCIPAL, published(1))
+        .expect("the sibling carries the same limits");
+    let clock = Arc::new(ManualClock::new(t(0)));
+    let running = pulling_instance(&store, &clock);
+    settle().await;
+
+    store.remove_snapshot(PRINCIPAL);
+    AdminStore::set_account_limits(&*store, ACCOUNT, ceiling(1).account_limits())
+        .await
+        .unwrap();
+    settle().await;
+    let restarted = pulling_instance(&store, &clock);
+    settle().await;
+
+    for (name, instance) in [("running", &running), ("restarted", &restarted)] {
+        let admit = || {
+            instance
+                .engine
+                .begin(LATER_PRINCIPAL, PermissionBits::bit(0), t(1))
+                .and_then(|context| {
+                    context.admit(&[(PriceOp, 1)], DiscardedUsage::new().slot(), t(1))
+                })
+        };
+        let held = admit().expect(name);
+        assert_eq!(
+            admit().map(|_| ()),
+            Err(DenyReason::ConcurrencyLimited),
+            "{name}"
+        );
+        held.cancel();
+    }
+    running.manager.shutdown().await;
+    restarted.manager.shutdown().await;
+}
