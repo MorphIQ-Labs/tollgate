@@ -2174,11 +2174,19 @@ proptest::proptest! {
     }
 }
 
-/// Rotate through one lease per entry of `held`, keeping a request's view of
-/// those marked, then shut down against a release that takes a while. Returns
-/// how many leases were rotated out unreturned or still current at shutdown,
-/// split by whether a view was kept, and the report.
-fn shut_down_with_views_held(held: &[bool]) -> (u64, u64, tollgate_client::LeaseManagerReport) {
+/// Whether a request keeps its view of a lease into shutdown, and if so for
+/// how long.
+#[derive(Debug, Clone, Copy)]
+enum View {
+    Dropped,
+    DroppedAfter(u64),
+    Kept,
+}
+
+/// Rotate through one lease per entry of `views`, keeping a request's view of
+/// each as it says, then shut down against a release that takes a while.
+/// Returns whether the current lease was already free, and the report.
+fn shut_down_with_views(views: &[View]) -> (bool, tollgate_client::LeaseManagerReport) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
@@ -2200,37 +2208,61 @@ fn shut_down_with_views_held(held: &[bool]) -> (u64, u64, tollgate_client::Lease
         )
         .unwrap();
         settle().await;
-        let mut views = Vec::new();
-        for (index, keep) in held.iter().enumerate() {
+        let mut held = Vec::new();
+        for (index, view) in views.iter().enumerate() {
             let lease = slot.load().expect("a lease is installed");
             // The last entry stays current; the others are rotated out.
-            if index + 1 < held.len() {
+            if index + 1 < views.len() {
                 lease.try_debit(CostUnits(800), t(0)).unwrap();
             }
-            if *keep {
-                views.push(lease);
+            if !matches!(view, View::Dropped) {
+                held.push((lease, *view));
             }
             settle().await;
         }
-        let kept = views.len() as u64;
-        // Unheld leases rotated out were returned by the running manager.
-        let current_unheld = u64::from(!held[held.len() - 1]);
+        let kept: Vec<_> = held
+            .into_iter()
+            .filter_map(|(lease, view)| match view {
+                View::DroppedAfter(millis) => {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+                        drop(lease);
+                    });
+                    None
+                }
+                _ => Some(lease),
+            })
+            .collect();
         let report = manager.shutdown().await;
-        drop(views);
-        (current_unheld, kept, report)
+        drop(kept);
+        (matches!(views[views.len() - 1], View::Dropped), report)
     })
 }
 
 proptest::proptest! {
     /// Whichever leases requests hold, in whatever order they were parked,
-    /// shutdown returns every other one and abandons only those held
-    /// (INVARIANTS.md GL-18).
+    /// shutdown returns every one let go within its budget and abandons only
+    /// those still held (INVARIANTS.md GL-18).
     #[test]
     fn shutdown_returns_every_lease_no_request_holds(
-        held in proptest::collection::vec(proptest::bool::ANY, 1..5),
+        views in proptest::collection::vec(
+            proptest::prop_oneof![
+                proptest::strategy::Just(View::Dropped),
+                proptest::strategy::Strategy::prop_map(1_u64..1_000, View::DroppedAfter),
+                proptest::strategy::Just(View::Kept),
+            ],
+            1..5,
+        ),
     ) {
-        let (unheld, kept, report) = shut_down_with_views_held(&held);
-        proptest::prop_assert_eq!((report.released, report.abandoned), (unheld, kept));
+        let (current_was_free, report) = shut_down_with_views(&views);
+        let count = |wanted: fn(&View) -> bool| views.iter().filter(|v| wanted(v)).count() as u64;
+        // Free leases rotated out were returned by the running manager.
+        let released = u64::from(current_was_free)
+            + count(|view| matches!(view, View::DroppedAfter(_)));
+        proptest::prop_assert_eq!(
+            (report.released, report.abandoned),
+            (released, count(|view| matches!(view, View::Kept)))
+        );
     }
 }
 

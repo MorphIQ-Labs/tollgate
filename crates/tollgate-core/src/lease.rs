@@ -1366,10 +1366,17 @@ mod tests {
                     })
                 })
                 .collect();
+            // Bounded, so that a lease which never reads as quiescent fails
+            // the test rather than hanging it.
+            let began = std::time::Instant::now();
             let proof = loop {
                 if let Some(proof) = LocalLease::quiesced(&view) {
                     break proof;
                 }
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(5),
+                    "every other handle is gone"
+                );
                 std::hint::spin_loop();
             };
             let spent: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();

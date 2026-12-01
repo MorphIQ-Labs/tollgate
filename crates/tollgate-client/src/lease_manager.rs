@@ -55,7 +55,9 @@ use tokio::sync::watch;
 use tracing::Instrument as _;
 
 use tollgate_admission::LeaseSlot;
-use tollgate_core::{AccountId, CostUnits, LeaseGrant, LocalLease, RefillSignal, RefillVerdict};
+use tollgate_core::{
+    AccountId, CostUnits, LeaseGrant, LocalLease, Quiesced, RefillSignal, RefillVerdict,
+};
 use tollgate_store::{AllocateError, LeaseAllocator};
 
 use tollgate_store::Clock;
@@ -886,38 +888,11 @@ async fn run(
         abandoned: 0,
         task_died: false,
     };
-    // Every quiesced lease is released before any is waited for, so one a
-    // request holds cannot spend the budget of those behind it.
-    let mut waiting = std::collections::VecDeque::from(parked);
-    let mut held = 0;
-    while let Some(lease) = waiting.pop_front() {
+    // Whichever lease is free is released next, so one a request holds cannot
+    // spend the budget of the others.
+    let mut waiting = parked;
+    while let Some((lease, quiesced)) = next_quiesced(&mut waiting, deadline).await {
         let grant = lease.grant();
-        let Some(quiesced) = LocalLease::quiesced(&lease) else {
-            if tokio::time::Instant::now() < deadline {
-                waiting.push_back(lease);
-                held += 1;
-                // Every lease left is held: wait before looking again.
-                if held >= waiting.len() {
-                    held = 0;
-                    tokio::time::sleep_until(
-                        deadline.min(tokio::time::Instant::now() + QUIESCENCE_POLL),
-                    )
-                    .await;
-                }
-                continue;
-            }
-            report.abandoned += 1;
-            counters.record_abandoned();
-            tracing::warn!(
-                lease = %grant.lease_id,
-                units = lease.remaining().get(),
-                "lease still held by an in-flight request at the shutdown \
-                 deadline; abandoned rather than released, because releasing \
-                 units that may still be spent cannot be undone"
-            );
-            continue;
-        };
-        held = 0;
         // One budget across every lease, and no single call may outlast the
         // per-call timeout inside it. Whatever the budget cannot cover is
         // reported abandoned and settles at TTL reclaim (INVARIANTS.md GL-9).
@@ -969,6 +944,17 @@ async fn run(
                 );
             }
         }
+    }
+    for lease in waiting {
+        report.abandoned += 1;
+        counters.record_abandoned();
+        tracing::warn!(
+            lease = %lease.grant().lease_id,
+            units = lease.remaining().get(),
+            "lease still held by an in-flight request at the shutdown \
+             deadline; abandoned rather than released, because releasing \
+             units that may still be spent cannot be undone"
+        );
     }
     report
 }
@@ -1272,12 +1258,37 @@ enum Consolidation {
     ShutdownObserved,
 }
 
-/// How often the shutdown release looks again for a lease a request holds.
+/// Take from `waiting` a lease no request holds, waiting until `deadline` for
+/// one. `None` once nothing is left or the deadline has passed with every lease
+/// still held.
 ///
 /// Polled rather than notified because a lease view is dropped by whatever task
 /// holds it, with nothing to signal on; the interval is short against a
-/// shutdown budget measured in seconds.
-const QUIESCENCE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+/// shutdown budget measured in seconds, and a quiesced lease returns without
+/// sleeping.
+async fn next_quiesced(
+    waiting: &mut Vec<Arc<LocalLease>>,
+    deadline: tokio::time::Instant,
+) -> Option<(Arc<LocalLease>, Quiesced)> {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(5);
+    loop {
+        let free = waiting
+            .iter()
+            .enumerate()
+            .find_map(|(index, lease)| Some((index, LocalLease::quiesced(lease)?)));
+        if let Some((index, quiesced)) = free {
+            return Some((waiting.remove(index), quiesced));
+        }
+        if waiting.is_empty() {
+            return None;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        tokio::time::sleep(POLL.min(left)).await;
+    }
+}
 
 /// What ended a release pass. A pass that did not run to completion leaves
 /// every lease it did not settle parked for the next one, so no outcome here

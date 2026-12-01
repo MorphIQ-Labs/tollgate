@@ -613,8 +613,11 @@ pub const CATALOG: &[Mutant] = &[
         id: "lease-shutdown-quiesced-first",
         disables: "releasing every quiesced lease before waiting for a held one",
         file: CLIENT_LEASE_MANAGER,
-        find: "waiting.push_back(lease);",
-        replace: "waiting.push_front(lease);",
+        find: "            return Some((waiting.remove(index), quiesced));
+        }",
+        replace: "            return Some((waiting.remove(index), quiesced));
+        }
+        tokio::time::sleep_until(deadline).await;",
         witnesses: &[
             client(Target::Test("runtime"), "shutdown_returns_every_lease_no_request_holds"),
         ],
