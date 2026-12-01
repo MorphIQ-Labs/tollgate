@@ -8,6 +8,13 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.35.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.1...v0.35.2) - 2026-12-01
+
+### Fixed
+
+- #155 read leases for settlement through one proof, and hold nothing back (#167)
+- #147 keep undelivered usage, bound every lock and read one credential (#153)
+
 ## [0.35.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.0...v0.35.1) - 2026-12-01
 
 ### Upgrading
