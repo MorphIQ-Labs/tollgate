@@ -11,7 +11,7 @@
 //! (INVARIANTS.md GL-1, GL-4).
 
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 
 use jiff::Timestamp;
@@ -538,6 +538,28 @@ struct LeaseInner {
     usable_until: Timestamp,
 }
 
+/// The figures of a lease that no request can reach any more, from
+/// [`LocalLease::quiesced`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quiesced {
+    unspent: CostUnits,
+    largest_refused_quote: CostUnits,
+}
+
+impl Quiesced {
+    /// The units no request spent: what a release or a consolidation returns.
+    #[must_use]
+    pub fn unspent(&self) -> CostUnits {
+        self.unspent
+    }
+
+    /// The largest quote the lease refused for want of units, or zero.
+    #[must_use]
+    pub fn largest_refused_quote(&self) -> CostUnits {
+        self.largest_refused_quote
+    }
+}
+
 /// A local view of one lease's shared counters and metadata.
 ///
 /// Sharded slots create one outer `Arc<LocalLease>` per locality. Those
@@ -675,9 +697,30 @@ impl LocalLease {
         &self.inner.grant
     }
 
+    /// The final figures of the lease behind `view`, once `view` is the only
+    /// handle left to it: no clone of this `Arc` and no other locality's view.
+    /// `None` while a request may still debit or refund.
+    ///
+    /// The only way to read a lease for settlement (INVARIANTS.md 1). The
+    /// reference counts are read without ordering, so seeing them reach one
+    /// says nothing about the debits made through the handles that were
+    /// dropped; this orders those debits before the figures are read.
+    #[must_use]
+    pub fn quiesced(view: &Arc<LocalLease>) -> Option<Quiesced> {
+        if Arc::strong_count(view) != 1 || !view.is_only_local_view() {
+            return None;
+        }
+        // Pairs with the release decrement of each dropped handle.
+        fence(Ordering::Acquire);
+        Some(Quiesced {
+            unspent: view.remaining(),
+            largest_refused_quote: view.largest_refused_quote(),
+        })
+    }
+
     /// Whether this is the only independently reference-counted local view of
-    /// the lease. The refill plane combines this with the outer `Arc` count;
-    /// only then can no request still hold any locality's handle.
+    /// the lease. It does not order the other views' debits before a later
+    /// read: settlement uses [`Self::quiesced`].
     #[must_use]
     pub fn is_only_local_view(&self) -> bool {
         Arc::strong_count(&self.inner) == 1
@@ -1265,6 +1308,73 @@ mod tests {
             [1, 1, 1, 0]
         );
         assert_eq!(l.remaining(), CostUnits(10));
+    }
+
+    proptest::proptest! {
+        /// Figures are given out only once every handle but the caller's is
+        /// gone, and then they are exact, whatever was spent through which
+        /// handle and in whatever order the handles went (INVARIANTS.md 1).
+        #[test]
+        fn quiescence_waits_for_every_handle_and_is_exact(
+            shards in 1_usize..5,
+            handles in proptest::collection::vec(
+                (proptest::bool::ANY, 0_u64..40), 0..12,
+            ),
+        ) {
+            let view = Arc::new(sharded_lease(200, 0, shards));
+            let mut spent = 0;
+            let mut held = Vec::new();
+            for (other_locality, units) in handles {
+                // Another locality's view counts on the inner lease, a clone
+                // of this one's `Arc` on the outer.
+                let handle = if other_locality {
+                    Arc::new(LocalLease::clone(&view))
+                } else {
+                    Arc::clone(&view)
+                };
+                if handle.try_debit(CostUnits(units), t(0)).is_ok() {
+                    spent += units;
+                }
+                held.push(handle);
+            }
+            while let Some(handle) = held.pop() {
+                proptest::prop_assert_eq!(LocalLease::quiesced(&view), None);
+                drop(handle);
+            }
+            let proof = LocalLease::quiesced(&view).expect("only this handle is left");
+            proptest::prop_assert_eq!(proof.unspent(), CostUnits(200 - spent));
+            proptest::prop_assert_eq!(
+                proof.largest_refused_quote(),
+                view.largest_refused_quote()
+            );
+        }
+    }
+
+    /// Debits made on other threads through handles they then drop are all in
+    /// the figures. A missing ordering shows only on some interleavings of
+    /// weakly ordered hardware, so this narrows the window rather than proving
+    /// it closed.
+    #[test]
+    fn quiescence_sees_debits_made_by_threads_that_have_let_go() {
+        for _ in 0..2_000 {
+            let view = Arc::new(sharded_lease(1_000, 0, 4));
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    let handle = Arc::clone(&view);
+                    std::thread::spawn(move || {
+                        u64::from(handle.try_debit(CostUnits(3), t(0)).is_ok()) * 3
+                    })
+                })
+                .collect();
+            let proof = loop {
+                if let Some(proof) = LocalLease::quiesced(&view) {
+                    break proof;
+                }
+                std::hint::spin_loop();
+            };
+            let spent: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+            assert_eq!(proof.unspent(), CostUnits(1_000 - spent));
+        }
     }
 
     #[test]

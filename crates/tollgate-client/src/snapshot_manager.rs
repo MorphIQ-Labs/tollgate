@@ -729,8 +729,8 @@ struct Resolutions {
     /// deliberately *not* drained by time, because a past refetch time is the
     /// signal to retry now, not something to forget.
     refetch: BTreeSet<(jiff::Timestamp, Principal)>,
-    /// Principals whose last read went unanswered, and when each is tried
-    /// again. Never a negative one, which `refetch` already schedules. Timed
+    /// Principals whose last read went unanswered, and those a push named that
+    /// must be read, with when each is read. Never a negative one, which `refetch` already schedules. Timed
     /// by the task's own timer: this paces calls and decides nothing about
     /// validity.
     retries: HashMap<Principal, Instant>,
@@ -847,6 +847,11 @@ impl Resolutions {
             }
         }
         self.reading.insert(principal, held);
+    }
+
+    /// Have `principal` read beside the loop as soon as a batch can start.
+    fn read_beside(&mut self, principal: Principal) {
+        self.schedule_retry(principal, Instant::now());
     }
 
     /// Bring a scheduled retry forward to now.
@@ -2296,15 +2301,15 @@ async fn run(
                     }
                     if resolutions.is_tracked(push.principal) {
                         if resolutions.needs_refresh(push.principal) {
-                            // One already on its own schedule is left to it:
-                            // reading it here would let it hold the loop.
+                            // Never read here: a source that does not answer
+                            // for one principal would hold the loop, and with
+                            // it every other principal's pushes (GL-10).
                             if resolutions.is_beside(push.principal) {
                                 resolutions.overtake(push.principal, push.resolution, &counters);
-                                continue;
+                            } else {
+                                resolutions.read_beside(push.principal);
+                                update_ready(ready, &mut resolutions, &clock, &counters, &config.principals);
                             }
-                            if refresh_all_cancellable(&source, &slots, &clock, &config, &[push.principal],
-                                &mut resolutions, &mut shutdown, ready, &counters).await.is_none() { return; }
-                            update_ready(ready, &mut resolutions, &clock, &counters, &config.principals);
                             continue;
                         }
 

@@ -2573,6 +2573,9 @@ impl KeyDirectory for MemoryStore {
         max_active: NonZeroUsize,
         now: Timestamp,
     ) -> Result<crate::AdminReceipt<()>, KeyError> {
+        // A record that could never verify is refused before the ledger is
+        // asked anything, as `PostgresStore` refuses it (INVARIANTS.md 34).
+        require_verifiable(&record)?;
         // One guard across the count and the write. That is the whole point of
         // the method: releasing it between them would let two issuers each see
         // room for one more and both take it.
@@ -2615,6 +2618,13 @@ impl KeyDirectory for MemoryStore {
     }
 }
 
+/// Whether the record's principal is the one its digest names.
+fn require_verifiable(record: &KeyRecord) -> Result<(), KeyError> {
+    crate::CredentialRecord::from(record.clone())
+        .validate()
+        .map_err(|_| KeyError::PrincipalMismatch)
+}
+
 /// The credential write both [`KeyDirectory::insert_key`] and
 /// [`KeyDirectory::insert_key_within`] perform, with the guard already held.
 ///
@@ -2626,9 +2636,7 @@ fn insert_key_locked(
     inner: &mut Inner,
     record: KeyRecord,
 ) -> Result<crate::AdminReceipt<()>, KeyError> {
-    crate::CredentialRecord::from(record.clone())
-        .validate()
-        .map_err(|_| KeyError::PrincipalMismatch)?;
+    require_verifiable(&record)?;
     if !inner.accounts.contains_key(&record.account_id) {
         return Err(KeyError::UnknownAccount);
     }

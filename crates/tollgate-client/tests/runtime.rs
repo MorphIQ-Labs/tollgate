@@ -2174,6 +2174,66 @@ proptest::proptest! {
     }
 }
 
+/// Rotate through one lease per entry of `held`, keeping a request's view of
+/// those marked, then shut down against a release that takes a while. Returns
+/// how many leases were rotated out unreturned or still current at shutdown,
+/// split by whether a view was kept, and the report.
+fn shut_down_with_views_held(held: &[bool]) -> (u64, u64, tollgate_client::LeaseManagerReport) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let allocator = Arc::new(DelegatingStore::wrapping(store(100_000)).on_release(
+            |inner, lease, fence, unspent, now| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                inner.release(lease, fence, unspent, now).await
+            },
+        ));
+        let slot = LeaseSlot::for_account(ACCOUNT);
+        let manager = LeaseManager::spawn(
+            allocator,
+            Arc::clone(&slot),
+            Arc::new(ManualClock::new(t(0))),
+            manager_config(),
+        )
+        .unwrap();
+        settle().await;
+        let mut views = Vec::new();
+        for (index, keep) in held.iter().enumerate() {
+            let lease = slot.load().expect("a lease is installed");
+            // The last entry stays current; the others are rotated out.
+            if index + 1 < held.len() {
+                lease.try_debit(CostUnits(800), t(0)).unwrap();
+            }
+            if *keep {
+                views.push(lease);
+            }
+            settle().await;
+        }
+        let kept = views.len() as u64;
+        // Unheld leases rotated out were returned by the running manager.
+        let current_unheld = u64::from(!held[held.len() - 1]);
+        let report = manager.shutdown().await;
+        drop(views);
+        (current_unheld, kept, report)
+    })
+}
+
+proptest::proptest! {
+    /// Whichever leases requests hold, in whatever order they were parked,
+    /// shutdown returns every other one and abandons only those held
+    /// (INVARIANTS.md GL-18).
+    #[test]
+    fn shutdown_returns_every_lease_no_request_holds(
+        held in proptest::collection::vec(proptest::bool::ANY, 1..5),
+    ) {
+        let (unheld, kept, report) = shut_down_with_views_held(&held);
+        proptest::prop_assert_eq!((report.released, report.abandoned), (unheld, kept));
+    }
+}
+
 /// A hung release cannot stall shutdown, and what it could not return is
 /// reported rather than assumed settled (INVARIANTS.md GL-18).
 #[tokio::test(start_paused = true)]

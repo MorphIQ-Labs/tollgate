@@ -337,8 +337,9 @@ jobs:
       # TLS against throwaway containers with a certificate authority made for
       # the run; the script requires the environment, so nothing can skip.
       - run: ./scripts/with_tls_postgres.sh cargo test --locked -p tollgate-store-postgres --test tls
-      - run: cargo test --locked -p tollgate-server --all-features --test lease_ttl
-      - run: cargo test --locked -p tollgate-server --all-features --test credential_expiry
+      # The whole package: a PostgreSQL test in any other job has no database,
+      # where it skips and passes.
+      - run: cargo test --locked -p tollgate-server --all-features
 
   # The deployed topology: server and application processes over PostgreSQL.
   # The script requires the environment, so a scenario cannot skip.

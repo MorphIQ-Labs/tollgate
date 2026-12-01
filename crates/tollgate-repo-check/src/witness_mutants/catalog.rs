@@ -8,6 +8,8 @@
 
 use super::{Mutant, Target, Witness};
 
+const ADMISSION_ENGINE: &str = "crates/tollgate-admission/src/engine.rs";
+const CORE_LEASE: &str = "crates/tollgate-core/src/lease.rs";
 const AXUM_AUTH: &str = "crates/tollgate-axum/src/auth.rs";
 const CLIENT_HTTP: &str = "crates/tollgate-client/src/http.rs";
 const CLIENT_HTTP_SECURITY: &str = "crates/tollgate-client/src/http_security.rs";
@@ -27,6 +29,22 @@ const EXAMPLE_LIB: &str = "examples/pricing-api/src/lib.rs";
 const fn client(target: Target, test: &'static str) -> Witness {
     Witness {
         package: "tollgate-client",
+        target,
+        test,
+    }
+}
+
+const fn admission(target: Target, test: &'static str) -> Witness {
+    Witness {
+        package: "tollgate-admission",
+        target,
+        test,
+    }
+}
+
+const fn core(target: Target, test: &'static str) -> Witness {
+    Witness {
+        package: "tollgate-core",
         target,
         test,
     }
@@ -582,13 +600,68 @@ pub const CATALOG: &[Mutant] = &[
         file: CLIENT_LEASE_MANAGER,
         find: "            retry.push(lease);
             continue;
-        }
+        };
         let grant = lease.grant();",
         replace: "            continue;
-        }
+        };
         let grant = lease.grant();",
         witnesses: &[
             client(Target::Lib, "lease_manager::tests::unquiesced_lease_is_never_released"),
+        ],
+    },
+    Mutant {
+        id: "lease-shutdown-quiesced-first",
+        disables: "releasing every quiesced lease before waiting for a held one",
+        file: CLIENT_LEASE_MANAGER,
+        find: "waiting.push_back(lease);",
+        replace: "waiting.push_front(lease);",
+        witnesses: &[
+            client(Target::Test("runtime"), "shutdown_returns_every_lease_no_request_holds"),
+        ],
+    },
+    Mutant {
+        id: "lease-quiescence",
+        disables: "waiting for every handle before reading a lease for settlement",
+        file: CORE_LEASE,
+        find: "if Arc::strong_count(view) != 1 || !view.is_only_local_view() {",
+        replace: "if Arc::strong_count(view) != 1 && !view.is_only_local_view() {",
+        witnesses: &[
+            core(Target::Lib, "lease::tests::quiescence_waits_for_every_handle_and_is_exact"),
+        ],
+    },
+    Mutant {
+        id: "snapshot-push-read-beside",
+        disables: "reading a principal a push named",
+        file: CLIENT_SNAPSHOT_MANAGER,
+        find: "resolutions.read_beside(push.principal);",
+        replace: "",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_push_discovers_the_principal_it_names"),
+        ],
+    },
+    Mutant {
+        id: "admission-occupancy-outlives",
+        disables: "releasing occupancy after the funding and the usage slot",
+        file: ADMISSION_ENGINE,
+        find: "            mut concurrency,
+            funding,
+            slot,",
+        replace: "            funding,
+            slot,
+            mut concurrency,",
+        witnesses: &[
+            admission(Target::Lib, "engine::tests::occupancy_outlives_the_slot_however_an_admission_ends"),
+        ],
+    },
+    Mutant {
+        id: "memory-key-record-first",
+        disables: "judging a key record before asking the ledger",
+        file: STORE_MEMORY,
+        find: "        require_verifiable(&record)?;
+        // One guard",
+        replace: "        // One guard",
+        witnesses: &[
+            store(Target::Test("store_suite"), "a_principal_its_digest_does_not_name_is_refused_at_issuance"),
         ],
     },
     Mutant {

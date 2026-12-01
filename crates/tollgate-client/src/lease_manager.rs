@@ -886,14 +886,26 @@ async fn run(
         abandoned: 0,
         task_died: false,
     };
-    for lease in parked {
+    // Every quiesced lease is released before any is waited for, so one a
+    // request holds cannot spend the budget of those behind it.
+    let mut waiting = std::collections::VecDeque::from(parked);
+    let mut held = 0;
+    while let Some(lease) = waiting.pop_front() {
         let grant = lease.grant();
-        // Wait for the view to drop, inside the same budget the releases
-        // share. A quiesced lease passes this immediately; one still held
-        // costs a few polls and then, if the budget runs out first, is
-        // abandoned with its units named — which is what the old path did to
-        // an unfinished *call*, applied to an unfinished *reservation*.
-        if !wait_for_quiescence(&lease, deadline).await {
+        let Some(quiesced) = LocalLease::quiesced(&lease) else {
+            if tokio::time::Instant::now() < deadline {
+                waiting.push_back(lease);
+                held += 1;
+                // Every lease left is held: wait before looking again.
+                if held >= waiting.len() {
+                    held = 0;
+                    tokio::time::sleep_until(
+                        deadline.min(tokio::time::Instant::now() + QUIESCENCE_POLL),
+                    )
+                    .await;
+                }
+                continue;
+            }
             report.abandoned += 1;
             counters.record_abandoned();
             tracing::warn!(
@@ -904,7 +916,8 @@ async fn run(
                  units that may still be spent cannot be undone"
             );
             continue;
-        }
+        };
+        held = 0;
         // One budget across every lease, and no single call may outlast the
         // per-call timeout inside it. Whatever the budget cannot cover is
         // reported abandoned and settles at TTL reclaim (INVARIANTS.md GL-9).
@@ -914,7 +927,7 @@ async fn run(
             allocator.release(
                 grant.lease_id,
                 grant.fencing_token,
-                lease.remaining(),
+                quiesced.unspent(),
                 clock.now(),
             ),
         )
@@ -1112,16 +1125,13 @@ async fn consolidate_live_lease(
         // ordinary acquire is what an empty slot needs.
         return Consolidation::AcquireInstead;
     };
-    if Arc::strong_count(&live) > 1 || !live.is_only_local_view() {
+    let Some(quiesced) = LocalLease::quiesced(&live) else {
         counters.record_consolidation_deferred();
         publish_and_park(slot, live, parked);
         return Consolidation::KeptServing;
-    }
-    // Exact: the predicate above establishes that no request can debit or
-    // refund, which is the condition `LocalLease::remaining` documents.
-    let unspent = live.remaining();
-    // Exact for the same reason: no request can still be refused by it.
-    let needed = live.largest_refused_quote();
+    };
+    let unspent = quiesced.unspent();
+    let needed = quiesced.largest_refused_quote();
     let grant = *live.grant();
     let funding_attempt = slot.funding_attempt();
     counters.acquire_pending.store(true, Ordering::Release);
@@ -1262,29 +1272,12 @@ enum Consolidation {
     ShutdownObserved,
 }
 
-/// Whether `lease` has quiesced, waiting until `deadline` for it to.
+/// How often the shutdown release looks again for a lease a request holds.
 ///
-/// The same predicate `release_quiesced` uses: the local binding must be the
-/// sole outer handle, and a sharded slot must have no independently
-/// reference-counted locality alias left. Together those mean no request can
-/// still reserve or return units, so `remaining()` is final.
-///
-/// Polled rather than notified because a lease view is dropped by whatever
-/// task holds it, with nothing to signal on; the interval is short against a
-/// shutdown budget measured in seconds, and a quiesced lease returns on the
-/// first check without sleeping at all.
-async fn wait_for_quiescence(lease: &Arc<LocalLease>, deadline: tokio::time::Instant) -> bool {
-    const POLL: std::time::Duration = std::time::Duration::from_millis(5);
-    loop {
-        if Arc::strong_count(lease) == 1 && lease.is_only_local_view() {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(POLL.min(deadline - tokio::time::Instant::now())).await;
-    }
-}
+/// Polled rather than notified because a lease view is dropped by whatever task
+/// holds it, with nothing to signal on; the interval is short against a
+/// shutdown budget measured in seconds.
+const QUIESCENCE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// What ended a release pass. A pass that did not run to completion leaves
 /// every lease it did not settle parked for the next one, so no outcome here
@@ -1362,10 +1355,10 @@ async fn release_quiesced(
         // must have no independently reference-counted locality alias left.
         // Together those conditions mean no request can still reserve or
         // return units before the aggregate is released.
-        if Arc::strong_count(&lease) > 1 || !lease.is_only_local_view() {
+        let Some(quiesced) = LocalLease::quiesced(&lease) else {
             retry.push(lease);
             continue;
-        }
+        };
         let grant = lease.grant();
         // No single call may outlast the per-call timeout, and none may
         // outlast what is left of the pass budget — the same shape the
@@ -1376,7 +1369,7 @@ async fn release_quiesced(
             allocator.release(
                 grant.lease_id,
                 grant.fencing_token,
-                lease.remaining(),
+                quiesced.unspent(),
                 clock.now(),
             ),
         );
