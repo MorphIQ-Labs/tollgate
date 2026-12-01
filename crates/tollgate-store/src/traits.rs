@@ -1272,6 +1272,13 @@ pub enum PublishSnapshotError {
         /// The credential the snapshot states.
         key_id: KeyId,
     },
+    /// The ledger holds no such account, so nothing says what status or class
+    /// the snapshot may carry. Create the account, then publish
+    /// (INVARIANTS.md 22).
+    UnknownAccount {
+        /// The account the snapshot names.
+        account_id: AccountId,
+    },
     /// The snapshot's status disagrees with the account ledger. An account's
     /// status is changed through [`AdminStore::set_account_status`], which
     /// republishes; a publish may carry the current status but may not change
@@ -1312,6 +1319,9 @@ impl std::fmt::Display for PublishSnapshotError {
                     f,
                     "credential {key_id} does not bind the published principal and account"
                 )
+            }
+            PublishSnapshotError::UnknownAccount { account_id } => {
+                write!(f, "unknown account {account_id}")
             }
             PublishSnapshotError::StatusMismatch { ledger, submitted } => write!(
                 f,
@@ -1608,7 +1618,8 @@ pub trait AdminStore: Send + Sync {
     /// snapshot's status contradicts the account ledger, so the two records
     /// [`set_account_status`](AdminStore::set_account_status) unifies cannot
     /// be pulled apart again one principal at a time. A snapshot whose
-    /// account the ledger does not hold publishes unchanged, as before.
+    /// account the ledger does not hold is refused with
+    /// [`PublishSnapshotError::UnknownAccount`]: create the account first.
     async fn publish_snapshot(
         &self,
         principal: Principal,

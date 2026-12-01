@@ -538,6 +538,16 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    quote on the lease, keeping the largest, and the consolidation carries it
    to the allocator as the demand the replacement may grow to.
 
+   Each answer is an allocator write made with the slot empty, and every
+   refused request rings the doorbell, so the plane consolidates at most once
+   per poll interval. A refusal passed over rings again with the next one, so
+   demand is still answered within an interval, which is also how a top-up that
+   no snapshot has reported yet is found. The plane does not skip a
+   consolidation because its evidence says the account cannot fund the quote:
+   that call is what refreshes the evidence. *Tests:* the property
+   `consolidation_is_paced_and_never_stops`, and
+   `refill_publishes_shortfall_and_a_topup_clears_it`.
+
    The units are exact only once the lease has quiesced, so consolidation takes
    it out of the slot first. That is a deny window, so quiescence is tested and
    never waited for: a lease with a reservation in flight goes straight back
@@ -1902,7 +1912,10 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     republished — resurrecting a tombstone is what GL-15 forbids, and revocation
     stays a separate per-credential mechanism. A snapshot published directly
     with a status contradicting the ledger is refused, not accepted and
-    reconciled later. `Closed` is terminal: an account enters it from any
+    reconciled later, and one whose account the ledger does not hold is refused
+    too, because creating that account afterwards would leave the two
+    disagreeing. Account creation restamps any snapshot an earlier release
+    stored ahead of its account, in the creating transaction. `Closed` is terminal: an account enters it from any
     status and leaves it never, and the refusal changes nothing. Suspension
     does **not** reclaim outstanding leases — their units were debited at
     grant and GL-9 already bounds them — so the bound on "requests stop" is one
@@ -1964,7 +1977,10 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     mirrored across both backend suites);
     `the_account_column_is_derived_for_both_stored_id_spellings` and
     `an_unrecognized_status_column_is_a_storage_error` (PostgreSQL);
-    `account_status_transitions_keep_the_two_records_equal` (property);
+    `account_status_transitions_keep_the_two_records_equal` and
+    `a_live_snapshot_never_contradicts_the_ledger` (properties);
+    `creating_an_account_restamps_a_snapshot_already_stored_for_it`
+    (PostgreSQL);
     `account_status_text_matches_its_serde_spelling` and
     `restamping_preserves_everything_validation_depends_on` (core);
     `account_status_endpoint_speaks_the_status_vocabulary` (server).
@@ -2896,7 +2912,13 @@ suites, each at its backend's highest storable total),
     Exposed server listeners require TLS; clients refuse remote plaintext,
     redirects, and credential-bearing URLs. A reload stages and validates the
     entire verifier/role/TLS generation before atomic publication. Failed
-    loads preserve the previous generation and its original expiry. New
+    loads preserve the previous generation and its original expiry. One part
+    may be pending: after startup, a manifest naming Google identities while no
+    signing key has ever been fetched is applied without them, with a warning,
+    so that an outage at Google holds back no other change, such as removing a
+    leaked token. They join when keys arrive; startup fails instead. No Google
+    credential has verified under any generation by then, so the omission grants
+    nothing and withdraws nothing. New
     requests recheck current authority even on existing connections; already
     authorized requests retain their pinned proof. Client transport replacement
     atomically rotates roots, identity and provider. Handshake count/time and
@@ -2946,6 +2968,7 @@ suites, each at its backend's highest storable total),
     `client_validation_rejects_each_unsafe_url_component_independently`,
     `static_credential_files_enforce_both_length_bounds_and_visible_framing`,
     `signing_key_refresh_honors_success_cadence_and_failure_backoff`,
+    `a_key_outage_never_holds_back_a_reload` (property),
     `initial_signing_key_failure_preserves_the_dependency_error`,
     `dropping_the_reloader_releases_its_owned_task_and_clock`,
     `every_signing_key_must_independently_name_an_rs256_signature_key`,

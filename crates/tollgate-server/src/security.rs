@@ -322,6 +322,18 @@ impl SecurityPolicy {
         Ok(self)
     }
 
+    /// How many bearer schemes the policy consults.
+    #[cfg(test)]
+    pub(crate) fn scheme_count(&self) -> usize {
+        self.bearers.len()
+    }
+
+    /// Whether `credential` authenticates as some identity at `now`.
+    #[cfg(test)]
+    pub(crate) fn admits(&self, credential: &[u8], now: Timestamp) -> bool {
+        self.bearer(credential, now).is_ok()
+    }
+
     fn bearer(&self, credential: &[u8], now: Timestamp) -> Result<ControlIdentity, ApiError> {
         let mut identity = None;
         for scheme in &self.bearers {

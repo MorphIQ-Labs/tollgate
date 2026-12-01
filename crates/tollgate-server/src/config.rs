@@ -241,10 +241,12 @@ impl SecurityLoader {
     /// minutes; after a failure, five minutes later. A fetched key set is
     /// usable until `now` plus the lifetime its `Cache-Control`/`Age`
     /// headers allow: five minutes without cache metadata, and never more
-    /// than one hour. A failed fetch keeps
-    /// the previous keys and their original expiry, or fails the load when
-    /// there are none. A fetched key set that fails validation fails the
-    /// load and also leaves the previous keys in place.
+    /// than one hour. A failed fetch keeps the previous keys and their
+    /// original expiry. With no keys at all, a first load fails, and a load
+    /// after [`start`](Self::start) stages the generation without its Google
+    /// identities, which join it when keys arrive. A fetched key set that
+    /// fails validation fails the load and also leaves the previous keys in
+    /// place.
     ///
     /// Returns `Ok(None)` when the manifest, every referenced file, and any
     /// signing keys and their expiry are unchanged since the generation last passed to
@@ -373,6 +375,7 @@ impl SecurityLoader {
             }
             None => None,
         };
+        let mut google_pending = false;
         if let Some(google) = manifest.google {
             if tokio::time::Instant::now() >= self.next_key_attempt {
                 self.next_key_attempt = tokio::time::Instant::now() + Duration::from_secs(300);
@@ -394,16 +397,17 @@ impl SecurityLoader {
                     Err(error) if self.keys.is_some() => {
                         tracing::warn!(%error, "Google key refresh failed; previous expiry remains authoritative")
                     }
-                    Err(error) => return Err(error),
+                    // A server does not start without an identity its manifest
+                    // configures. A running one must not let an outage hold
+                    // back the rest of a change, such as removing a leaked
+                    // token.
+                    Err(error) if self.digest.is_none() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(%error, "Google signing keys unavailable")
+                    }
                 }
             }
-            let (keys, until) = self
-                .keys
-                .as_ref()
-                .ok_or(SecurityError("Google signing keys unavailable"))?;
-            record_digest(&mut digest, keys);
-            record_digest(&mut digest, &until.as_second().to_be_bytes());
-            let verifier = Arc::new(GoogleVerifier::from_jwks(&google.audience, keys, *until)?);
+            // Subjects are validated whether or not they can be served yet.
             let mut mapped = Vec::new();
             for subject in google.subjects {
                 if subject.subject.is_empty() {
@@ -420,11 +424,32 @@ impl SecurityLoader {
                     )?,
                 ));
             }
-            policy = policy.with_bearer(verifier, mapped)?;
+            match &self.keys {
+                Some((keys, until)) => {
+                    record_digest(&mut digest, keys);
+                    record_digest(&mut digest, &until.as_second().to_be_bytes());
+                    let verifier =
+                        Arc::new(GoogleVerifier::from_jwks(&google.audience, keys, *until)?);
+                    policy = policy.with_bearer(verifier, mapped)?;
+                }
+                None if self.digest.is_none() => {
+                    return Err(SecurityError("Google signing keys unavailable"));
+                }
+                // No Google token has ever verified under this generation or
+                // an earlier one, so leaving the identities out grants nothing
+                // and withdraws nothing.
+                None => google_pending = true,
+            }
         }
         let digest = digest.finalize().into();
         if self.digest == Some(digest) {
             return Ok(None);
+        }
+        if google_pending {
+            tracing::warn!(
+                reason = "google-identities-pending",
+                "loading without Google identities until signing keys are fetched"
+            );
         }
         Ok(Some(LoadedSecurity {
             policy,
@@ -659,6 +684,92 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        /// Whatever Google's key endpoint does, and from whenever the manifest
+        /// names Google, every later reload applies the static credentials it
+        /// states, and Google identities join once any fetch has answered
+        /// (INVARIANTS.md 32).
+        #[test]
+        fn a_key_outage_never_holds_back_a_reload(
+            steps in proptest::collection::vec(
+                (proptest::bool::ANY, proptest::bool::ANY), 1..8,
+            ),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("security.json");
+                let token = |n: usize| format!("{n:064}");
+                let write = |n: usize, google: bool| {
+                    std::fs::write(directory.path().join("token"), token(n)).unwrap();
+                    let google = if google {
+                        r#","google":{"audience":"https://control.example.test","subjects":[]}"#
+                    } else {
+                        ""
+                    };
+                    std::fs::write(
+                        &path,
+                        format!(
+                            r#"{{"bearers":[{{"token_file":"token","identity":"ops","role":"operator"}}]{google}}}"#
+                        ),
+                    )
+                    .unwrap();
+                };
+                let fixture: serde_json::Value =
+                    serde_json::from_str(include_str!("../tests/fixtures/google-tokens.json"))
+                        .unwrap();
+                let keys = serde_json::to_vec(&fixture["jwks"]).unwrap();
+                let now = Timestamp::from_second(1_700_000_100).unwrap();
+                write(0, false);
+                let mut loader = SecurityLoader::new(path.clone());
+                let first = loader.load(now).await.unwrap().unwrap();
+                let security = loader.start(first).unwrap();
+                let (mut current, mut fetched) = (0, false);
+                for (rotate, answers) in steps {
+                    if rotate {
+                        current += 1;
+                    }
+                    write(current, true);
+                    tokio::time::advance(Duration::from_secs(300)).await;
+                    fetched |= answers;
+                    let keys = keys.clone();
+                    let loaded = loader
+                        .load_with_keys(now, move || async move {
+                            if answers {
+                                Ok((keys, Duration::from_secs(600)))
+                            } else {
+                                Err(SecurityError("fixture outage"))
+                            }
+                        })
+                        .await
+                        .expect("a reload is never refused for want of keys");
+                    if let Some(loaded) = loaded {
+                        let schemes = loaded.policy.scheme_count();
+                        proptest::prop_assert_eq!(schemes, 1 + usize::from(fetched));
+                        proptest::prop_assert!(
+                            loaded.policy.admits(token(current).as_bytes(), now)
+                        );
+                        if current > 0 {
+                            proptest::prop_assert!(
+                                !loaded.policy.admits(token(current - 1).as_bytes(), now)
+                            );
+                        }
+                        loader.install(loaded, &security).unwrap();
+                    } else {
+                        proptest::prop_assert!(!rotate, "a rotation changes the generation");
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+
     #[tokio::test]
     async fn a_google_provisioner_subject_requires_its_ceiling() {
         let fixture: serde_json::Value =
@@ -765,14 +876,24 @@ mod tests {
             r#"{"google":{"audience":"https://control.example.test","subjects":[]}}"#,
         )
         .unwrap();
-        let error = SecurityLoader::new(path)
-            .load_with_keys(Timestamp::from_second(100).unwrap(), || async {
+        let mut loader = SecurityLoader::new(path);
+        let now = Timestamp::from_second(100).unwrap();
+        let error = loader
+            .load_with_keys(now, || async {
                 Err(SecurityError("fixture initial outage"))
             })
             .await
             .err()
             .unwrap();
         assert_eq!(error.0, "fixture initial outage");
+        // Nothing has been installed, so a load made before the next fetch is
+        // due is refused too, rather than staged without the identities.
+        let error = loader
+            .load_with_keys(now, || async { panic!("fetched before the backoff") })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.0, "Google signing keys unavailable");
     }
 
     #[tokio::test]

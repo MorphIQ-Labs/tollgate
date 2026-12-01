@@ -1611,20 +1611,28 @@ fn publish_locked(
     {
         return Err(PublishSnapshotError::CredentialMismatch { key_id });
     }
-    if let Some(record) = inner.accounts.get(&snapshot.account_id) {
-        if record.status != snapshot.status {
-            return Err(PublishSnapshotError::StatusMismatch {
-                ledger: record.status,
-                submitted: snapshot.status,
-            });
-        }
-        if record.capacity_class != snapshot.capacity_class {
-            return Err(PublishSnapshotError::CapacityClassMismatch {
-                ledger: record.capacity_class,
-                submitted: snapshot.capacity_class,
-            });
-        }
+    // A snapshot published ahead of its account could state anything, and
+    // creating the account later would leave it contradicting the ledger.
+    let record =
+        inner
+            .accounts
+            .get(&snapshot.account_id)
+            .ok_or(PublishSnapshotError::UnknownAccount {
+                account_id: snapshot.account_id,
+            })?;
+    if record.status != snapshot.status {
+        return Err(PublishSnapshotError::StatusMismatch {
+            ledger: record.status,
+            submitted: snapshot.status,
+        });
     }
+    if record.capacity_class != snapshot.capacity_class {
+        return Err(PublishSnapshotError::CapacityClassMismatch {
+            ledger: record.capacity_class,
+            submitted: snapshot.capacity_class,
+        });
+    }
+    let view = record.budget_view();
     if let Some(existing) = inner.snapshots.get(&principal)
         && existing.generation() >= snapshot.generation
     {
@@ -1633,18 +1641,10 @@ fn publish_locked(
     // The store stamps the budget view; a publisher cannot supply one (GL-97).
     // Done here rather than at each caller so the two publication entry points
     // cannot drift, and under the same lock as the write so the number
-    // published is the ledger as of that write. An account this store does not
-    // hold publishes unstamped, which is the same "adds no account-existence
-    // requirement" rule the status check follows.
-    // Unconditional, including the `None` arm: a snapshot arrives here having
-    // crossed a wire, where nothing stops a publisher putting a balance in the
-    // JSON. Overwriting always is what makes the store the field's only
-    // writer, rather than only usually.
-    let view = inner
-        .accounts
-        .get(&snapshot.account_id)
-        .map(AccountRecord::budget_view);
-    let snapshot = snapshot.with_budget(view);
+    // published is the ledger as of that write. Overwriting always, because a
+    // snapshot arrives here having crossed a wire, where nothing stops a
+    // publisher putting a balance in the JSON.
+    let snapshot = snapshot.with_budget(Some(view));
     inner
         .snapshots
         .insert(principal, SnapshotRecord::Present(snapshot.clone()));

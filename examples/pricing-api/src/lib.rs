@@ -1830,6 +1830,12 @@ mod tests {
             .expect("schedule fits inside its burst")
         };
         let tenant = demo_tenant();
+        store.create_account(AccountConfig {
+            account_id: tenant.account,
+            initial_balance: CostUnits(1),
+            status: AccountStatus::Active,
+            capacity_class: tenant.capacity_class,
+        });
         store
             .publish_snapshot(principal, compile(&tenant, 1))
             .expect("snapshot fixture matches its account and credential");

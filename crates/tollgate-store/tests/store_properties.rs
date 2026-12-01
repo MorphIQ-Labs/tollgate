@@ -501,3 +501,113 @@ proptest! {
         })?;
     }
 }
+
+/// One step of administration over a few accounts, some of which are never
+/// created.
+#[derive(Debug, Clone, Copy)]
+enum Administer {
+    Create(usize, AccountStatus, CapacityClass),
+    Publish(usize, usize, AccountStatus, CapacityClass),
+    SetStatus(usize, AccountStatus),
+    SetClass(usize, CapacityClass),
+}
+
+fn any_class() -> impl Strategy<Value = CapacityClass> {
+    prop_oneof![
+        Just(CapacityClass::Assured),
+        Just(CapacityClass::BestEffort),
+    ]
+}
+
+fn any_administration() -> impl Strategy<Value = Administer> {
+    prop_oneof![
+        (0..3usize, any_status(), any_class())
+            .prop_map(|(a, status, class)| Administer::Create(a, status, class)),
+        (0..3usize, 0..4usize, any_status(), any_class())
+            .prop_map(|(a, p, status, class)| Administer::Publish(a, p, status, class)),
+        (0..3usize, any_status()).prop_map(|(a, status)| Administer::SetStatus(a, status)),
+        (0..3usize, any_class()).prop_map(|(a, class)| Administer::SetClass(a, class)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// Whatever order accounts are created, published for and administered in,
+    /// no live snapshot ever states a status or class its account does not
+    /// hold, and none exists for an account the ledger does not (INVARIANTS.md
+    /// 22).
+    #[test]
+    fn a_live_snapshot_never_contradicts_the_ledger(
+        steps in prop::collection::vec(any_administration(), 1..40),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime");
+        runtime.block_on(async {
+            let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+            let account = |index: usize| AccountId(index as u128 + 1);
+            for step in steps {
+                match step {
+                    Administer::Create(a, status, capacity_class) => {
+                        // A repeated creation is refused, which this walk allows.
+                        AdminStore::create_account(
+                            &*store,
+                            AccountConfig {
+                                account_id: account(a),
+                                initial_balance: CostUnits(1),
+                                status,
+                                capacity_class,
+                            },
+                        )
+                        .await
+                        .ok();
+                    }
+                    Administer::Publish(a, p, status, class) => {
+                        // A principal stays with one account, as a credential's
+                        // does.
+                        let principal = Principal((a * 4 + p) as u128);
+                        let submitted = PublishableSnapshot::try_new(Arc::new(
+                            AccountSnapshot::builder(
+                                account(a),
+                                Generation(1_000),
+                                status,
+                                jiff::Timestamp::from_second(10_000).unwrap(),
+                                PermissionBits::ALL,
+                                ResolvedLimits::new(64).with_weighted_rate(1_000, 1_000),
+                                Arc::new(CostTable::builder(CostUnits(1), CostUnits(1)).build()),
+                            )
+                            .capacity_class(class)
+                            .build(),
+                        ))
+                        .expect("fixture limits are valid");
+                        let known = store.conservation(account(a)).is_some();
+                        let outcome =
+                            AdminStore::publish_snapshot(&*store, principal, submitted).await;
+                        prop_assert!(known || outcome.is_err(), "{step:?}: {outcome:?}");
+                    }
+                    Administer::SetStatus(a, status) => {
+                        AdminStore::set_account_status(&*store, account(a), status).await.ok();
+                    }
+                    Administer::SetClass(a, class) => {
+                        AdminStore::set_capacity_class(&*store, account(a), class).await.ok();
+                    }
+                }
+                for a in 0..3 {
+                    let view = AdminStore::account_view(&*store, account(a)).await.unwrap();
+                    for p in 0..4 {
+                        let principal = Principal((a * 4 + p) as u128);
+                        if let SnapshotResolution::Present(live) =
+                            store.snapshot(principal).await.unwrap()
+                        {
+                            let view = view.as_ref().expect("a snapshot without an account");
+                            prop_assert_eq!(live.status, view.status);
+                            prop_assert_eq!(live.capacity_class, view.capacity_class);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+}

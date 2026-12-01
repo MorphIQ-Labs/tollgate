@@ -2792,6 +2792,79 @@ async fn a_refused_lease_consolidates_rather_than_stranding_the_tail() {
     manager.shutdown().await;
 }
 
+/// Offer a lease the same oversized quote after each of `gaps`, against an
+/// allocator that rolls every consolidation back, and count the calls made.
+fn consolidations_for(balance: u64, quote: u64, gaps: &[u64]) -> usize {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let allocator = Arc::new(DelegatingStore::wrapping(store(balance)).on_consolidate(
+            move |_, _, _, _, _, _, _, _| {
+                counted.fetch_add(1, Ordering::AcqRel);
+                async { Err(tollgate_store::AllocateError::InsufficientBalance) }
+            },
+        ));
+        let slot = LeaseSlot::for_account(ACCOUNT);
+        let manager = LeaseManager::spawn(
+            allocator,
+            Arc::clone(&slot),
+            Arc::new(ManualClock::new(t(0))),
+            LeaseManagerConfig {
+                target_grant: CostUnits(40),
+                low_water: CostUnits(10),
+                poll_interval: std::time::Duration::from_millis(100),
+                ..manager_config()
+            },
+        )
+        .unwrap();
+        settle().await;
+        for gap in gaps {
+            tokio::time::sleep(std::time::Duration::from_millis(*gap)).await;
+            let lease = slot.load().expect("the lease stays installed");
+            assert!(lease.try_debit(CostUnits(quote), t(0)).is_err());
+            drop(lease);
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let calls = calls.load(Ordering::Acquire);
+        manager.shutdown().await;
+        calls
+    })
+}
+
+proptest::proptest! {
+    /// Refusals buy at most one consolidation per poll interval, whether or
+    /// not the account could fund the quote, and a refusal after an interval
+    /// always buys one (INVARIANTS.md GL-109).
+    #[test]
+    fn consolidation_is_paced_and_never_stops(
+        quote in 41_u64..160,
+        gaps in proptest::collection::vec(
+            proptest::prop_oneof![
+                proptest::strategy::Just(100_u64),
+                1_u64..250,
+            ],
+            1..12,
+        ),
+    ) {
+        let (mut at, mut answered, mut expected) = (0, None, 0);
+        for gap in &gaps {
+            at += gap;
+            if answered.is_none_or(|last| at - last >= 100) {
+                answered = Some(at);
+                expected += 1;
+            }
+        }
+        proptest::prop_assert_eq!(consolidations_for(100, quote, &gaps), expected);
+    }
+}
+
 /// The units are folded in *atomically*, which is the half a holder cannot do
 /// for itself. With the default `shrink_divisor` of 2, releasing 49 into a
 /// balance of 9 and then acquiring re-grants only 29 — a consolidation that
@@ -2923,7 +2996,8 @@ async fn a_shrinking_policy_funds_a_quote_above_half_the_balance() {
 
 /// GL-130 end to end: one unit left and a quote of 252. The refusal-driven
 /// consolidation re-grants the tail, whose evidence says the account cannot
-/// fund the quote; a top-up reaches the slot through the next refusal.
+/// fund the quote; a top-up reaches the slot through a refusal a poll interval
+/// later.
 #[tokio::test(start_paused = true)]
 async fn refill_publishes_shortfall_and_a_topup_clears_it() {
     let store = store(1);
@@ -2962,6 +3036,7 @@ async fn refill_publishes_shortfall_and_a_topup_clears_it() {
     tollgate_store::AdminStore::deposit(&*store, ACCOUNT, CostUnits(300))
         .await
         .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     refuse_252();
     settle().await;
     assert_eq!(slot.funding_evidence(t(0)), Some(CostUnits(301)));

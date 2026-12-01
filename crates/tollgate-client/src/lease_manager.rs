@@ -661,6 +661,9 @@ async fn run(
     // Superseded leases waiting for quiescence before their unspent units go
     // back to the allocator.
     let mut parked: Vec<Arc<LocalLease>> = Vec::new();
+    // When a refusal was last acted on. Each action is an allocator write, and
+    // every refused request rings the doorbell.
+    let mut refusal_answered: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -750,7 +753,22 @@ async fn run(
                 // grant needs. Acquiring beside it would ask for a grant
                 // sized against a balance those units are missing from, and
                 // install the smaller answer (GL-109).
-                RefillVerdict::Refused => Rotation::Consolidate,
+                // At most one such call per poll interval. Without that a
+                // stream of unfundable quotes buys a write apiece, each with
+                // the slot empty while it runs. A refusal passed over rings
+                // again with the next one, which is also how a later top-up is
+                // found.
+                RefillVerdict::Refused => {
+                    let at = tokio::time::Instant::now();
+                    if refusal_answered
+                        .is_some_and(|last| at.duration_since(last) < config.poll_interval)
+                    {
+                        Rotation::Idle
+                    } else {
+                        refusal_answered = Some(at);
+                        Rotation::Consolidate
+                    }
+                }
             },
         };
         if rotation == Rotation::Idle {

@@ -563,8 +563,10 @@ pub const CATALOG: &[Mutant] = &[
         id: "lease-consolidation",
         disables: "consolidating a lease that refused work",
         file: CLIENT_LEASE_MANAGER,
-        find: "RefillVerdict::Refused => Rotation::Consolidate,",
-        replace: "RefillVerdict::Refused => Rotation::Idle,",
+        find: "                        refusal_answered = Some(at);
+                        Rotation::Consolidate",
+        replace: "                        refusal_answered = Some(at);
+                        Rotation::Acquire",
         witnesses: &[
             client(Target::Test("runtime"), "a_refused_lease_consolidates_rather_than_stranding_the_tail"),
             client(Target::Test("runtime"), "a_shrinking_policy_funds_a_quote_above_half_the_balance"),
@@ -665,6 +667,46 @@ pub const CATALOG: &[Mutant] = &[
         replace: "        // One guard",
         witnesses: &[
             store(Target::Test("store_suite"), "a_principal_its_digest_does_not_name_is_refused_at_issuance"),
+        ],
+    },
+    Mutant {
+        id: "lease-consolidation-pacing",
+        disables: "pacing consolidations to one per poll interval",
+        file: CLIENT_LEASE_MANAGER,
+        find: ".is_some_and(|last| at.duration_since(last) < config.poll_interval)",
+        replace: ".is_some_and(|_| false)",
+        witnesses: &[
+            client(Target::Test("runtime"), "consolidation_is_paced_and_never_stops"),
+        ],
+    },
+    Mutant {
+        id: "server-first-load-requires-google",
+        disables: "refusing a first load while no signing key has been fetched",
+        file: SERVER_CONFIG,
+        find: "None if self.digest.is_none() => {",
+        replace: "None if false => {",
+        witnesses: &[
+            server(Target::Lib, "config::tests::initial_signing_key_failure_preserves_the_dependency_error"),
+        ],
+    },
+    Mutant {
+        id: "server-reload-without-google",
+        disables: "reloading while no signing key has been fetched",
+        file: SERVER_CONFIG,
+        find: "Err(error) if self.digest.is_none() => return Err(error),",
+        replace: "Err(error) if { true } => return Err(error),",
+        witnesses: &[
+            server(Target::Lib, "config::tests::a_key_outage_never_holds_back_a_reload"),
+        ],
+    },
+    Mutant {
+        id: "postgres-creation-restamp",
+        disables: "restamping a snapshot stored ahead of its account",
+        file: STORE_POSTGRES_LIB,
+        find: "pushes.extend(restamped.pushes);",
+        replace: "let _ = restamped;",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "creating_an_account_restamps_a_snapshot_already_stored_for_it"),
         ],
     },
     Mutant {
