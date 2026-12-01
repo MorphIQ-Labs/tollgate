@@ -8,6 +8,12 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.35.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.0...v0.35.1) - 2026-12-01
+
+### Fixed
+
+- *(client)* #142 serve every usage lane without locks, and finish partial releases (#145)
+
 ## [0.35.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.34.2...v0.35.0) - 2026-11-30
 
 ### Upgrading
