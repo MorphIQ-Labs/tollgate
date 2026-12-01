@@ -11838,9 +11838,9 @@ async fn a_principal_its_digest_does_not_name_is_refused_at_issuance() {
     };
     let mut digest = [0x34; 32];
     digest[..16].copy_from_slice(&120_u128.to_be_bytes());
-    let record = || KeyRecord {
+    let record = |account_id| KeyRecord {
         key_id: KeyId(120),
-        account_id: ACCOUNT,
+        account_id,
         principal: Principal(121),
         digest,
         not_after: None,
@@ -11849,17 +11849,22 @@ async fn a_principal_its_digest_does_not_name_is_refused_at_issuance() {
     let before = tollgate_store::KeySource::active_keys_page(&*store, t(0), None, limit)
         .await
         .unwrap();
-    assert_eq!(
-        store.insert_key(record()).await.unwrap_err(),
-        KeyError::PrincipalMismatch
-    );
-    assert_eq!(
-        store
-            .insert_key_within(record(), limit, t(0))
-            .await
-            .unwrap_err(),
-        KeyError::PrincipalMismatch
-    );
+    // The record is judged first, whether or not the ledger holds its account.
+    for account in [ACCOUNT, AccountId(999)] {
+        assert_eq!(
+            store.insert_key(record(account)).await.unwrap_err(),
+            KeyError::PrincipalMismatch,
+            "{account}"
+        );
+        assert_eq!(
+            store
+                .insert_key_within(record(account), limit, t(0))
+                .await
+                .unwrap_err(),
+            KeyError::PrincipalMismatch,
+            "{account}"
+        );
+    }
     assert!(
         store
             .account_keys(ACCOUNT, None, limit)
@@ -11875,7 +11880,7 @@ async fn a_principal_its_digest_does_not_name_is_refused_at_issuance() {
     store
         .insert_key(KeyRecord {
             principal: Principal(120),
-            ..record()
+            ..record(ACCOUNT)
         })
         .await
         .unwrap();

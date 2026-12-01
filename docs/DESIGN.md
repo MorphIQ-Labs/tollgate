@@ -9857,3 +9857,40 @@ by case, unlike the control-plane server. It now reads credentials through one
 function that requires a single header and any spelling of `Bearer`. A client
 that sent two headers is now denied.
 
+## A lease is read for settlement through one proof (GH-155, GH-156, 2026-12-01)
+
+The refill plane decided a lease had quiesced from two reference counts and then
+read its units. The counts are relaxed loads, so on weakly ordered hardware the
+read could precede the last request thread's debit and return units already
+spent. Three call sites wrote the sequence out, and every test of it ran the
+interleavings where it holds.
+
+`LocalLease::quiesced` now performs the check, an acquire fence pairing with the
+release decrement of each dropped handle, and the reads, and returns the figures
+as a value. A caller cannot take the figures without the ordering. The stress
+test beside it narrows the window but cannot show the fence missing.
+
+The shutdown phase also waited for parked leases in turn against one deadline,
+so a held lease left those behind it no time. It now releases every quiescent
+lease before waiting for any.
+
+**Compatibility.** `Quiesced` and `LocalLease::quiesced` are added;
+`is_only_local_view` and `remaining` are unchanged.
+
+## Smaller faults from the same review (GH-157 to GH-161, 2026-12-01)
+
+- `Pending` declared its concurrency guard first and so dropped it first, and a
+  refused commit rebound it last, with the same effect. Both now drop it after
+  the funding and the usage slot.
+- A push for a principal needing a read was read inside the snapshot manager's
+  loop, holding every other principal's revocation for up to `fetch_timeout`.
+  It is read beside the loop.
+- `MemoryStore` judged a bounded key insert's account and identity before its
+  record, unlike `PostgresStore` and its own unbounded insert.
+- The server's PostgreSQL job named two test files, so the package's other
+  PostgreSQL tests ran only without a database and skipped. It runs the package.
+
+**Siblings searched.** Every reader of a lease for settlement is in the lease
+manager and now uses the proof. Every transition that releases admission state
+was read for drop order.
+

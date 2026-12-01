@@ -55,7 +55,9 @@ use tokio::sync::watch;
 use tracing::Instrument as _;
 
 use tollgate_admission::LeaseSlot;
-use tollgate_core::{AccountId, CostUnits, LeaseGrant, LocalLease, RefillSignal, RefillVerdict};
+use tollgate_core::{
+    AccountId, CostUnits, LeaseGrant, LocalLease, Quiesced, RefillSignal, RefillVerdict,
+};
 use tollgate_store::{AllocateError, LeaseAllocator};
 
 use tollgate_store::Clock;
@@ -886,25 +888,11 @@ async fn run(
         abandoned: 0,
         task_died: false,
     };
-    for lease in parked {
+    // Whichever lease is free is released next, so one a request holds cannot
+    // spend the budget of the others.
+    let mut waiting = parked;
+    while let Some((lease, quiesced)) = next_quiesced(&mut waiting, deadline).await {
         let grant = lease.grant();
-        // Wait for the view to drop, inside the same budget the releases
-        // share. A quiesced lease passes this immediately; one still held
-        // costs a few polls and then, if the budget runs out first, is
-        // abandoned with its units named — which is what the old path did to
-        // an unfinished *call*, applied to an unfinished *reservation*.
-        if !wait_for_quiescence(&lease, deadline).await {
-            report.abandoned += 1;
-            counters.record_abandoned();
-            tracing::warn!(
-                lease = %grant.lease_id,
-                units = lease.remaining().get(),
-                "lease still held by an in-flight request at the shutdown \
-                 deadline; abandoned rather than released, because releasing \
-                 units that may still be spent cannot be undone"
-            );
-            continue;
-        }
         // One budget across every lease, and no single call may outlast the
         // per-call timeout inside it. Whatever the budget cannot cover is
         // reported abandoned and settles at TTL reclaim (INVARIANTS.md GL-9).
@@ -914,7 +902,7 @@ async fn run(
             allocator.release(
                 grant.lease_id,
                 grant.fencing_token,
-                lease.remaining(),
+                quiesced.unspent(),
                 clock.now(),
             ),
         )
@@ -956,6 +944,17 @@ async fn run(
                 );
             }
         }
+    }
+    for lease in waiting {
+        report.abandoned += 1;
+        counters.record_abandoned();
+        tracing::warn!(
+            lease = %lease.grant().lease_id,
+            units = lease.remaining().get(),
+            "lease still held by an in-flight request at the shutdown \
+             deadline; abandoned rather than released, because releasing \
+             units that may still be spent cannot be undone"
+        );
     }
     report
 }
@@ -1112,16 +1111,13 @@ async fn consolidate_live_lease(
         // ordinary acquire is what an empty slot needs.
         return Consolidation::AcquireInstead;
     };
-    if Arc::strong_count(&live) > 1 || !live.is_only_local_view() {
+    let Some(quiesced) = LocalLease::quiesced(&live) else {
         counters.record_consolidation_deferred();
         publish_and_park(slot, live, parked);
         return Consolidation::KeptServing;
-    }
-    // Exact: the predicate above establishes that no request can debit or
-    // refund, which is the condition `LocalLease::remaining` documents.
-    let unspent = live.remaining();
-    // Exact for the same reason: no request can still be refused by it.
-    let needed = live.largest_refused_quote();
+    };
+    let unspent = quiesced.unspent();
+    let needed = quiesced.largest_refused_quote();
     let grant = *live.grant();
     let funding_attempt = slot.funding_attempt();
     counters.acquire_pending.store(true, Ordering::Release);
@@ -1262,27 +1258,35 @@ enum Consolidation {
     ShutdownObserved,
 }
 
-/// Whether `lease` has quiesced, waiting until `deadline` for it to.
+/// Take from `waiting` a lease no request holds, waiting until `deadline` for
+/// one. `None` once nothing is left or the deadline has passed with every lease
+/// still held.
 ///
-/// The same predicate `release_quiesced` uses: the local binding must be the
-/// sole outer handle, and a sharded slot must have no independently
-/// reference-counted locality alias left. Together those mean no request can
-/// still reserve or return units, so `remaining()` is final.
-///
-/// Polled rather than notified because a lease view is dropped by whatever
-/// task holds it, with nothing to signal on; the interval is short against a
-/// shutdown budget measured in seconds, and a quiesced lease returns on the
-/// first check without sleeping at all.
-async fn wait_for_quiescence(lease: &Arc<LocalLease>, deadline: tokio::time::Instant) -> bool {
+/// Polled rather than notified because a lease view is dropped by whatever task
+/// holds it, with nothing to signal on; the interval is short against a
+/// shutdown budget measured in seconds, and a quiesced lease returns without
+/// sleeping.
+async fn next_quiesced(
+    waiting: &mut Vec<Arc<LocalLease>>,
+    deadline: tokio::time::Instant,
+) -> Option<(Arc<LocalLease>, Quiesced)> {
     const POLL: std::time::Duration = std::time::Duration::from_millis(5);
     loop {
-        if Arc::strong_count(lease) == 1 && lease.is_only_local_view() {
-            return true;
+        let free = waiting
+            .iter()
+            .enumerate()
+            .find_map(|(index, lease)| Some((index, LocalLease::quiesced(lease)?)));
+        if let Some((index, quiesced)) = free {
+            return Some((waiting.remove(index), quiesced));
         }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
+        if waiting.is_empty() {
+            return None;
         }
-        tokio::time::sleep(POLL.min(deadline - tokio::time::Instant::now())).await;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        tokio::time::sleep(POLL.min(left)).await;
     }
 }
 
@@ -1362,10 +1366,10 @@ async fn release_quiesced(
         // must have no independently reference-counted locality alias left.
         // Together those conditions mean no request can still reserve or
         // return units before the aggregate is released.
-        if Arc::strong_count(&lease) > 1 || !lease.is_only_local_view() {
+        let Some(quiesced) = LocalLease::quiesced(&lease) else {
             retry.push(lease);
             continue;
-        }
+        };
         let grant = lease.grant();
         // No single call may outlast the per-call timeout, and none may
         // outlast what is left of the pass budget — the same shape the
@@ -1376,7 +1380,7 @@ async fn release_quiesced(
             allocator.release(
                 grant.lease_id,
                 grant.fencing_token,
-                lease.remaining(),
+                quiesced.unspent(),
                 clock.now(),
             ),
         );

@@ -2174,6 +2174,98 @@ proptest::proptest! {
     }
 }
 
+/// Whether a request keeps its view of a lease into shutdown, and if so for
+/// how long.
+#[derive(Debug, Clone, Copy)]
+enum View {
+    Dropped,
+    DroppedAfter(u64),
+    Kept,
+}
+
+/// Rotate through one lease per entry of `views`, keeping a request's view of
+/// each as it says, then shut down against a release that takes a while.
+/// Returns whether the current lease was already free, and the report.
+fn shut_down_with_views(views: &[View]) -> (bool, tollgate_client::LeaseManagerReport) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let allocator = Arc::new(DelegatingStore::wrapping(store(100_000)).on_release(
+            |inner, lease, fence, unspent, now| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                inner.release(lease, fence, unspent, now).await
+            },
+        ));
+        let slot = LeaseSlot::for_account(ACCOUNT);
+        let manager = LeaseManager::spawn(
+            allocator,
+            Arc::clone(&slot),
+            Arc::new(ManualClock::new(t(0))),
+            manager_config(),
+        )
+        .unwrap();
+        settle().await;
+        let mut held = Vec::new();
+        for (index, view) in views.iter().enumerate() {
+            let lease = slot.load().expect("a lease is installed");
+            // The last entry stays current; the others are rotated out.
+            if index + 1 < views.len() {
+                lease.try_debit(CostUnits(800), t(0)).unwrap();
+            }
+            if !matches!(view, View::Dropped) {
+                held.push((lease, *view));
+            }
+            settle().await;
+        }
+        let kept: Vec<_> = held
+            .into_iter()
+            .filter_map(|(lease, view)| match view {
+                View::DroppedAfter(millis) => {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+                        drop(lease);
+                    });
+                    None
+                }
+                _ => Some(lease),
+            })
+            .collect();
+        let report = manager.shutdown().await;
+        drop(kept);
+        (matches!(views[views.len() - 1], View::Dropped), report)
+    })
+}
+
+proptest::proptest! {
+    /// Whichever leases requests hold, in whatever order they were parked,
+    /// shutdown returns every one let go within its budget and abandons only
+    /// those still held (INVARIANTS.md GL-18).
+    #[test]
+    fn shutdown_returns_every_lease_no_request_holds(
+        views in proptest::collection::vec(
+            proptest::prop_oneof![
+                proptest::strategy::Just(View::Dropped),
+                proptest::strategy::Strategy::prop_map(1_u64..1_000, View::DroppedAfter),
+                proptest::strategy::Just(View::Kept),
+            ],
+            1..5,
+        ),
+    ) {
+        let (current_was_free, report) = shut_down_with_views(&views);
+        let count = |wanted: fn(&View) -> bool| views.iter().filter(|v| wanted(v)).count() as u64;
+        // Free leases rotated out were returned by the running manager.
+        let released = u64::from(current_was_free)
+            + count(|view| matches!(view, View::DroppedAfter(_)));
+        proptest::prop_assert_eq!(
+            (report.released, report.abandoned),
+            (released, count(|view| matches!(view, View::Kept)))
+        );
+    }
+}
+
 /// A hung release cannot stall shutdown, and what it could not return is
 /// reported rather than assumed settled (INVARIANTS.md GL-18).
 #[tokio::test(start_paused = true)]

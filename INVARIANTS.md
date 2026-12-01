@@ -26,6 +26,15 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    the walk is not one atomic instant and a refund may concentrate on a shard it
    has passed or not yet reached — so it is clamped to the grant, never asserted
    against it; settlement reads it only at quiescence, where it is exact.
+   `LocalLease::quiesced` owns that read: it gives the unspent units and the
+   largest refused quote only for a lease with no other handle, and orders
+   every debit made through the dropped handles before reading them, which the
+   reference counts alone do not. The refill plane releases and consolidates
+   from its answer alone. *Tests:* the property
+   `quiescence_waits_for_every_handle_and_is_exact`, and
+   `quiescence_sees_debits_made_by_threads_that_have_let_go`. The ordering
+   itself is shown by neither: its absence appears only on some interleavings
+   of weakly ordered hardware.
 
    **A funded unit is reachable.** Sharding partitions a grant and never
    strands a positive aggregate at exhaustion; the refill plane partitions an
@@ -568,13 +577,16 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    waits inside its own budget and *abandons* what has not quiesced by the
    deadline: releasing units a request may still spend cannot be undone, while
    abandoning them forfeits their remainder at TTL reclaim (GL-9), a bounded
-   cost that can never over-spend. The lifecycle
-   order in GL-13 asks an embedder to quiesce before shutting down; this no
-   longer depends on that, the predicate being the one the steady-state pass
+   cost that can never over-spend. Every quiescent lease is released before any
+   other is waited for, so a held lease cannot spend the budget of the rest. The
+   lifecycle order in GL-13 asks an embedder to quiesce before shutting down;
+   this no longer depends on that, the predicate being the one the steady-state
+   pass
    already applies (GL-62). A lease leaves this instance's books only by being
    released or by being reported.
    *Tests:* `refill_begins_on_the_crossing_debit_not_the_next_tick`,
    `shutdown_abandons_a_lease_an_in_flight_request_still_holds`,
+   the property `shutdown_returns_every_lease_no_request_holds`,
    `fenced_release_clears_the_slot`,
    `a_refill_does_not_wait_behind_the_release_pass`,
    `a_burst_across_a_rotation_never_denies_a_funded_account`,
@@ -1022,7 +1034,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     `valid_until`. Negative rechecks run the same way. Due work starts between
     events, so a stream of pushes cannot postpone it. A push for a principal
     that is waiting brings its retry forward, and lag recovery brings every
-    retry forward.
+    retry forward. A push naming a principal that must be read before it can be
+    applied schedules that read beside the loop too, so no push is answered by
+    a call the loop waits for.
 
     **Pushes cannot keep a principal unresolved.** A push applied to a
     principal that holds a resolution discards a read of it still in flight.
@@ -1055,6 +1069,7 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     `a_hanging_recheck_does_not_hold_back_the_others`,
     `retries_are_paced_by_whether_a_snapshot_is_held`,
     `a_push_brings_an_unanswered_principals_retry_forward`,
+    `a_pushed_principal_the_source_cannot_answer_holds_back_no_revocation`,
     `lag_recovery_retries_an_unanswered_principal_at_once`,
     `lag_recovery_does_not_wait_for_an_unanswered_principal`,
     `lag_recovery_discards_a_read_already_in_flight`,
@@ -2147,6 +2162,10 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     request computes its headroom while that handoff is open, and then only
     when a formerly nonempty shard releases its last old permit.
 
+    The guard's place in that order holds by field declaration and, where a
+    state is taken apart, by binding order; its test is
+    `occupancy_outlives_the_slot_however_an_admission_ends`.
+
     *Tests:* `account_concurrency_is_held_for_the_admitted_lifetime`,
     `a_principal_ceiling_narrows_without_bypassing_the_account_ceiling`,
     `every_principal_observes_the_canonical_account_concurrency_ceiling`,
@@ -3078,7 +3097,8 @@ suites, each at its backend's highest storable total),
     leading 128 bits of the digest with `KeyError::PrincipalMismatch` (HTTP
     `500 issuer-misconfigured`, since only the configured issuer states one) and
     change nothing, revision included. A mismatched row is therefore damage to
-    stored state. *Tests:*
+    stored state. The record is judged before the ledger is asked anything, so
+    both stores answer so whatever else is wrong with the request. *Tests:*
     `a_principal_its_digest_does_not_name_is_refused_at_issuance` (both stores)
     and `an_issuer_minting_an_unpresentable_secret_is_refused_before_storage`
     (HTTP).

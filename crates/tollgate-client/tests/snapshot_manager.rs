@@ -3247,6 +3247,43 @@ async fn pushes_are_applied_while_a_principal_is_unanswered() {
     }
 }
 
+/// A principal first heard of from a push, which the source then does not
+/// answer for, holds back no other principal's revocation, however long the
+/// read is allowed to take (INVARIANTS.md GL-10).
+#[tokio::test(start_paused = true)]
+async fn a_pushed_principal_the_source_cannot_answer_holds_back_no_revocation() {
+    for mode in [FAILS, HANGS] {
+        let store = base_store();
+        store
+            .publish_snapshot(
+                OTHER_PRINCIPAL,
+                publishable(snapshot(1, PermissionBits::bit(0))),
+            )
+            .expect("snapshot fixture matches its account and credential");
+        let fixture = spawn_with(
+            Arc::new(faulty(&store, &Fault::new(mode))),
+            discovering_config(600_000),
+        );
+        stock_slot(&fixture);
+        settle().await;
+        assert_eq!(admit_as(&fixture, OTHER_PRINCIPAL), Ok(()));
+
+        store
+            .publish_snapshot(PRINCIPAL, publishable(snapshot(1, PermissionBits::bit(0))))
+            .expect("snapshot fixture matches its account and credential");
+        settle().await;
+        store.remove_snapshot(OTHER_PRINCIPAL);
+        settle().await;
+
+        assert_eq!(
+            admit_as(&fixture, OTHER_PRINCIPAL),
+            Err(DenyReason::UnknownPrincipal),
+            "mode {mode}"
+        );
+        fixture.manager.shutdown().await;
+    }
+}
+
 /// Discovery starts as soon as the first pass ends, whatever it left
 /// unanswered.
 #[tokio::test(start_paused = true)]

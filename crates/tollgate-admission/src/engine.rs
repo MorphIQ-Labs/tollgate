@@ -325,9 +325,11 @@ impl Drop for WorkerShare {
 /// ```
 #[derive(Debug)]
 pub struct Pending<S: UsageSlot> {
-    concurrency: ConcurrencyGuard,
     funding: Funding,
     slot: S,
+    /// Declared after the funding and the slot, so that occupancy is released
+    /// only once both are gone (INVARIANTS.md 25).
+    concurrency: ConcurrencyGuard,
     quote: CostQuote,
     /// The locality `begin` pinned, carried so later phases tally into the
     /// same counter shard the admission did rather than re-reading the
@@ -470,14 +472,15 @@ impl<S: UsageSlot, P: CapacityPermit> ReadyToStart<S, P> {
         request_id: RequestId,
         now: Timestamp,
     ) -> Result<Committed<S, P>, (CommitError, Released)> {
+        // Bindings drop in the reverse of this order, so on every refusal below
+        // occupancy outlives the funding and the slot (INVARIANTS.md 25).
         let Pending {
-            concurrency,
+            mut concurrency,
             funding,
             slot,
             quote: _,
             locality,
         } = self.pending;
-        let mut concurrency = concurrency;
         // Whether the lease funded this admission, read before the commit can
         // change it: an admission the lease funded that settles against
         // overage is the commit-time transition, and it is a different fact
@@ -1155,6 +1158,73 @@ fn reserve_from_overage(
 
 #[cfg(test)]
 mod tests {
+    /// However an admission ends without committing, its occupancy is still
+    /// held while its usage slot is released (INVARIANTS.md 25).
+    #[test]
+    fn occupancy_outlives_the_slot_however_an_admission_ends() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        #[derive(Debug)]
+        struct Watch(Arc<AccountAdmissionState>, Arc<AtomicU32>);
+        impl UsageSlot for Watch {
+            fn record(self, _: UsageEvent) {}
+        }
+        impl Drop for Watch {
+            fn drop(&mut self) {
+                let held = self.0.account_concurrency_in_flight();
+                self.1.store(held, Ordering::SeqCst);
+            }
+        }
+        let limits = ResolvedLimits::new(64)
+            .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+            .unwrap();
+        let engine = engine_with_limits(limits);
+        let MapEntry::Present(state) = engine.map().get(&Principal(1)).unwrap() else {
+            panic!()
+        };
+        let gate = crate::ExecutionCapacityGate::new(
+            crate::ExecutionCapacityMode::Uniform {
+                total: NonZeroU32::MIN,
+            },
+            tollgate_core::LocalSharding::SINGLE,
+        )
+        .unwrap()
+        .unwrap();
+        let occupying = engine
+            .admit_one(request(1), t(0))
+            .unwrap()
+            .acquire_capacity(&gate)
+            .unwrap();
+        let others = state.account_concurrency_in_flight();
+        for way in ["dropped", "cancelled", "shed", "refused at commit"] {
+            let seen = Arc::new(AtomicU32::new(0));
+            let pending = engine
+                .begin(Principal(1), PermissionBits::bit(0), t(0))
+                .unwrap()
+                .admit(
+                    &[(Op::Price, 1)],
+                    Watch(Arc::clone(&state), Arc::clone(&seen)),
+                    t(0),
+                )
+                .unwrap();
+            match way {
+                "dropped" => drop(pending),
+                "cancelled" => {
+                    let _ = pending.cancel();
+                }
+                "shed" => {
+                    let _ = pending.acquire_capacity(&gate).unwrap_err();
+                }
+                _ => {
+                    let ready = pending.acquire_capacity(&NoGate).unwrap();
+                    let _ = ready.commit(RequestId(1), t(100_000)).unwrap_err();
+                }
+            }
+            assert_eq!(seen.load(Ordering::SeqCst), others + 1, "{way}");
+            assert_eq!(state.account_concurrency_in_flight(), others, "{way}");
+        }
+        drop(occupying);
+    }
+
     #[test]
     fn emitted_usage_pins_the_key_and_cancelled_work_emits_nothing() {
         #[derive(Debug)]
