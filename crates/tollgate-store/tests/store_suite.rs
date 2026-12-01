@@ -6701,11 +6701,16 @@ async fn changing_account_limits_republishes_every_live_snapshot() {
     assert_eq!(repeat.outcome.republished, 0);
     assert_eq!(repeat.before, repeat.after);
     assert_eq!(stated(&*store, 2).await, (second, 2, 8));
-    // The old limits are now the ones refused.
+    // The old limits are now the ones refused, and a publication carrying the
+    // new ones takes the account's revision.
     assert!(matches!(
         AdminStore::publish_snapshot(&*store, Principal(1), limited(50, first)).await,
         Err(PublishSnapshotError::AccountLimitsMismatch { .. })
     ));
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(50, second))
+        .await
+        .unwrap();
+    assert_eq!(stated(&*store, 1).await, (second, 2, 50));
 }
 
 /// If one live snapshot cannot carry the new limits, none moves and neither

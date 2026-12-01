@@ -704,8 +704,8 @@ pub const CATALOG: &[Mutant] = &[
         id: "postgres-creation-restamp",
         disables: "restamping a snapshot stored ahead of its account",
         file: STORE_POSTGRES_LIB,
-        find: "pushes.extend(restamped.pushes);",
-        replace: "let _ = restamped;",
+        find: r#"("{status}", config.status.as_str()),"#,
+        replace: r#"("{status}", "Active"),"#,
         witnesses: &[
             store_postgres(Target::Test("postgres_suite"), "creating_an_account_restamps_a_snapshot_already_stored_for_it"),
         ],

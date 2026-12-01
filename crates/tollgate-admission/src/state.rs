@@ -2438,6 +2438,39 @@ mod tests {
             proptest::prop_assert_eq!(enforced(&reversed), expected);
         }
 
+        /// A store gives one revision one set of limits. Should two arrive,
+        /// the answer stays the first rather than following later installs.
+        #[test]
+        fn an_equal_revision_keeps_the_limits_first_installed(
+            revision in 1_u32..,
+            generations in proptest::prelude::any::<(u64, u64)>(),
+            first in 1_u32..1_000,
+            second in 1_000_u32..2_000,
+        ) {
+            let limits = |requests| {
+                ResolvedLimits::new(64)
+                    .with_concurrency(NonZeroU32::new(requests).unwrap(), None)
+                    .unwrap()
+            };
+            let order = |generation| PolicyOrder {
+                revision,
+                generation: Generation(generation),
+            };
+            let limiter = AccountLimiter::new(
+                order(generations.0),
+                &limits(first),
+                None,
+                LocalSharding::SINGLE,
+            );
+            let current = limiter.update(
+                order(generations.1),
+                &limits(second),
+                None,
+                LocalSharding::SINGLE,
+            );
+            proptest::prop_assert_eq!(current.max_concurrent_requests(), NonZeroU32::new(first));
+        }
+
         /// A stamped snapshot supersedes an unstamped one whatever their
         /// generations, and is never superseded by it.
         #[test]

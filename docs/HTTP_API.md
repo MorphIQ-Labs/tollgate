@@ -560,7 +560,8 @@ request rate or the concurrency ceiling to have none.
 ```
 
 `200` with `{"republished": 2, "unreadable": 0}`; setting the limits the account
-already holds answers zeroes.
+already holds answers zeroes. Here `unreadable` counts live snapshots that do
+not decode: they are left as they are, and are not part of `republished`.
 
 Errors: `404 unknown-account`, `409 account-closed`, and
 `422 invalid-snapshot-limits` when a live snapshot could not carry the new

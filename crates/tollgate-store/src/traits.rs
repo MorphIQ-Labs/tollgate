@@ -1694,6 +1694,9 @@ pub trait AdminStore: Send + Sync {
     /// changes nothing. Tombstones are not republished.
     ///
     /// All or nothing: if any live snapshot could not carry them, none moves.
+    /// A stored snapshot that does not decode already withdraws its principal;
+    /// it is left as it is and counted in
+    /// [`unreadable`](StatusChange::unreadable), outside `republished`.
     async fn set_account_limits(
         &self,
         account: AccountId,

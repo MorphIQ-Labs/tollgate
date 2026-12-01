@@ -2100,3 +2100,67 @@ mod layout {
         );
     }
 }
+
+#[cfg(test)]
+mod account_limit_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn any_limits() -> impl Strategy<Value = ResolvedLimits> {
+        (
+            any::<u64>(),
+            (any::<bool>(), 1_u64..1_000, 1_u64..1_000),
+            proptest::option::of((1_u32..1_000, 1_u32..1_000)),
+            proptest::option::of((1_u32..100, proptest::option::of(1_u32..100))),
+        )
+            .prop_map(|(items, (weighted, rate, burst), requests, concurrency)| {
+                let mut limits = if weighted {
+                    ResolvedLimits::new(items).with_weighted_rate(rate, burst)
+                } else {
+                    ResolvedLimits::new(items)
+                        .with_weighted_rate_compatibility_fallback(rate, burst)
+                };
+                if let Some((rate, burst)) = requests {
+                    limits = limits.with_request_rate(
+                        NonZeroU32::new(rate).unwrap(),
+                        NonZeroU32::new(burst).unwrap(),
+                    );
+                }
+                if let Some((account, principal)) = concurrency {
+                    let principal = principal.map(|p| NonZeroU32::new(p.min(account)).unwrap());
+                    limits = limits
+                        .with_concurrency(NonZeroU32::new(account).unwrap(), principal)
+                        .unwrap();
+                }
+                limits
+            })
+    }
+
+    proptest! {
+        /// Taking on another account's limits moves exactly the account's
+        /// members, or is refused when the principal's ceiling would not fit
+        /// (INVARIANTS.md 47).
+        #[test]
+        fn account_limits_replace_only_the_accounts_members(
+            own in any_limits(),
+            other in any_limits(),
+        ) {
+            let account = other.account_limits();
+            prop_assert_eq!(account.rate(), other.account_rate_policy());
+            prop_assert_eq!(account.max_concurrent_requests(), other.max_concurrent_requests());
+            let ceiling = own.principal_max_concurrent_requests();
+            let fits = ceiling.is_none_or(|principal| {
+                account.max_concurrent_requests().is_some_and(|all| principal <= all)
+            });
+            match own.with_account_limits(account) {
+                Ok(taken) => {
+                    prop_assert!(fits);
+                    prop_assert_eq!(taken.account_limits(), account);
+                    prop_assert_eq!(taken.max_items_per_request(), own.max_items_per_request());
+                    prop_assert_eq!(taken.principal_max_concurrent_requests(), ceiling);
+                }
+                Err(_) => prop_assert!(!fits),
+            }
+        }
+    }
+}

@@ -11965,6 +11965,21 @@ mod logged_rows {
     thread_local! {
         static ROWS: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
         static DEFERRALS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+        static ADOPTIONS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// An adoption warning's chosen and differing principals.
+    #[derive(Default)]
+    struct Adoption(Option<String>, Option<String>);
+
+    impl Visit for Adoption {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "from_principal" => self.0 = Some(format!("{value:?}")),
+                "differing" => self.1 = Some(format!("{value:?}")),
+                _ => {}
+            }
+        }
     }
 
     /// An ingest deferral warning's fields.
@@ -12014,6 +12029,11 @@ mod logged_rows {
                 if let Deferral(Some(held), accounts) = deferral {
                     DEFERRALS.with_borrow_mut(|seen| seen.push((held, accounts)));
                 }
+                let mut adoption = Adoption::default();
+                event.record(&mut adoption);
+                if let Adoption(Some(from), Some(differing)) = adoption {
+                    ADOPTIONS.with_borrow_mut(|seen| seen.push((from, differing)));
+                }
             }
         }
     }
@@ -12026,6 +12046,12 @@ mod logged_rows {
         });
         ROWS.set(Some(Vec::new()));
         DEFERRALS.set(Vec::new());
+        ADOPTIONS.set(Vec::new());
+    }
+
+    /// The adoption warnings this thread logged since the last call.
+    pub fn adoptions() -> Vec<(String, String)> {
+        ADOPTIONS.take()
     }
 
     /// The deferral warnings this thread logged since the last call.
@@ -12939,11 +12965,16 @@ async fn changing_account_limits_republishes_every_live_snapshot() {
     assert_eq!(repeat.outcome.republished, 0);
     assert_eq!(repeat.before, repeat.after);
     assert_eq!(stated(&*store, 2).await, (second, 2, 8));
-    // The old limits are now the ones refused.
+    // The old limits are now the ones refused, and a publication carrying the
+    // new ones takes the account's revision.
     assert!(matches!(
         AdminStore::publish_snapshot(&*store, Principal(1), limited(50, first)).await,
         Err(PublishSnapshotError::AccountLimitsMismatch { .. })
     ));
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(50, second))
+        .await
+        .unwrap();
+    assert_eq!(stated(&*store, 1).await, (second, 2, 50));
 }
 
 /// If one live snapshot cannot carry the new limits, none moves and neither
@@ -13063,10 +13094,16 @@ async fn connecting_adopts_the_newest_snapshots_limits_for_an_account_with_none(
     .unwrap();
 
     let url = std::env::var("TOLLGATE_PG_URL").unwrap();
+    logged_rows::capture();
     let restarted = PostgresStore::connect(&url, full_grant_policy())
         .await
         .unwrap();
 
+    // The disagreement is reported: whose limits won, and who differed.
+    assert_eq!(
+        logged_rows::adoptions(),
+        vec![(Principal(1).to_string(), Principal(2).to_string())]
+    );
     assert_eq!(stated(&*restarted, 1).await, (newer, 1, 10));
     assert_eq!(stated(&*restarted, 2).await, (newer, 1, 4));
     assert!(matches!(
@@ -13078,4 +13115,58 @@ async fn connecting_adopts_the_newest_snapshots_limits_for_an_account_with_none(
         .await
         .unwrap();
     assert_eq!(stated(&*restarted, 1).await, (newer, 1, 10));
+    // Adopting from snapshots that already agree reports no disagreement.
+    sqlx::query("UPDATE tollgate_accounts SET account_limits = NULL, limits_revision = 0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    logged_rows::capture();
+    PostgresStore::connect(&url, full_grant_policy())
+        .await
+        .unwrap();
+    assert_eq!(logged_rows::adoptions(), Vec::<(String, String)>::new());
+    assert_eq!(stated(&*restarted, 1).await, (newer, 1, 11));
+}
+
+/// A live snapshot that does not decode cannot carry a change of limits. It is
+/// counted and left as it is, and the rest of the account moves.
+#[tokio::test]
+async fn a_limit_change_counts_the_snapshots_it_cannot_read() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let first = owned_limits(10, 4);
+    for principal in 1..=3 {
+        AdminStore::publish_snapshot(&*store, Principal(principal), limited(1, first))
+            .await
+            .unwrap();
+    }
+    for principal in [2_u128, 3] {
+        sqlx::query(
+            "UPDATE tollgate_snapshots SET snapshot = jsonb_set(snapshot, '{status}', '\"Unheard\"')
+              WHERE principal = $1",
+        )
+        .bind(principal.to_be_bytes().to_vec())
+        .execute(&corruption_pool().await)
+        .await
+        .unwrap();
+    }
+    let second = owned_limits(20, 4);
+
+    let receipt = AdminStore::set_account_limits(&*store, ACCOUNT, second.account_limits())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (receipt.outcome.republished, receipt.outcome.unreadable),
+        (1, 2)
+    );
+    assert_eq!(stated(&*store, 1).await, (second, 2, 2));
+    assert!(matches!(
+        store.snapshot(Principal(2)).await.unwrap(),
+        SnapshotResolution::Unreadable {
+            generation: Generation(1)
+        }
+    ));
 }
