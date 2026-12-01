@@ -19,7 +19,7 @@ use tollgate_core::{
 use crate::counters::AdmissionCounters;
 use crate::history::GenerationHistory;
 use crate::state::{
-    AccountAdmissionState, AdmissionStateRegistry, LeaseSlot, MapEntry, Principal,
+    AccountAdmissionState, AdmissionStateRegistry, LeaseSlot, MapEntry, PolicyOrder, Principal,
     PublishableSnapshotUpdate, ResolvedAdmissionState, SnapshotMap, SnapshotUpdate,
 };
 use crate::{PublicationError, RefreshBatch, Refreshed};
@@ -334,7 +334,9 @@ fn prepare_accepted(
 
     let resolved = states.states_for(
         positives,
-        |(_, principal, snapshot, _, _)| (*principal, snapshot.account_id, snapshot.generation),
+        |(_, principal, snapshot, _, _)| {
+            (*principal, snapshot.account_id, PolicyOrder::of(snapshot))
+        },
         |(_, _, snapshot, _, _)| snapshot.limits,
         |(_, _, _, maximum_quote, _)| *maximum_quote,
     );

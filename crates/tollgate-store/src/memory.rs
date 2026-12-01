@@ -53,13 +53,13 @@ use jiff::{SignedDuration, Timestamp};
 use tokio::sync::broadcast;
 
 use tollgate_core::{
-    AccountId, AccountStatus, BudgetSchedule, BudgetView, CapacityClass, CostUnits, FencingToken,
-    Generation, KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot, RequestId, UsageEvent,
-    UsageSource,
+    AccountId, AccountLimits, AccountStatus, BudgetSchedule, BudgetView, CapacityClass, CostUnits,
+    FencingToken, Generation, KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot,
+    RequestId, UsageEvent, UsageSource,
 };
 
 use crate::leases::{LeaseRecord, Leases, Settled};
-pub use crate::traits::{AccountConfig, Conservation, StatusChange};
+pub use crate::traits::{AccountConfig, Conservation, SetLimitsError, StatusChange};
 use crate::traits::{
     AdminStore, AllocateError, Allocation, BudgetError, CreateAccountError, GrantPolicy,
     GrantPolicyError, IngestError, IngestReport, KeyDirectory, KeyError, KeyRecord,
@@ -252,6 +252,10 @@ struct AccountRecord {
     /// carrying a different one is refused: two writers for one fact is the
     /// divergence GL-51 abolished for status (GL-99).
     capacity_class: CapacityClass,
+    /// Mirrors `tollgate_accounts.account_limits` and `limits_revision`:
+    /// `None` and zero until a first publication or an operator sets them.
+    limits: Option<AccountLimits>,
+    limits_revision: u32,
     /// Mirrors `tollgate_accounts.origin`: which authority created the
     /// account. Written once, never changed (#39).
     origin: AdminAuthority,
@@ -759,6 +763,8 @@ impl MemoryStore {
                 expired: CostUnits::ZERO,
                 status: config.status,
                 capacity_class: config.capacity_class,
+                limits: None,
+                limits_revision: 0,
                 origin,
                 status_set_by: origin,
                 next_fence: 1,
@@ -1633,6 +1639,14 @@ fn publish_locked(
         });
     }
     let view = record.budget_view();
+    let submitted = snapshot.limits.account_limits();
+    let revision = match record.limits {
+        Some(ledger) if ledger != submitted => {
+            return Err(PublishSnapshotError::AccountLimitsMismatch { ledger, submitted });
+        }
+        Some(_) => record.limits_revision,
+        None => 1,
+    };
     if let Some(existing) = inner.snapshots.get(&principal)
         && existing.generation() >= snapshot.generation
     {
@@ -1644,7 +1658,17 @@ fn publish_locked(
     // published is the ledger as of that write. Overwriting always, because a
     // snapshot arrives here having crossed a wire, where nothing stops a
     // publisher putting a balance in the JSON.
-    let snapshot = snapshot.with_budget(Some(view));
+    // The limits are the ones just compared, so stamping their revision
+    // cannot make the snapshot unpublishable.
+    let snapshot = snapshot
+        .relimited(submitted, revision, snapshot.generation)
+        .map_err(|e| StoreError(format!("account limits refused their own snapshot: {e}")))?
+        .with_budget(Some(view));
+    // The first publication written for an account sets its limits.
+    if let Some(record) = inner.accounts.get_mut(&snapshot.account_id) {
+        record.limits = Some(submitted);
+        record.limits_revision = revision;
+    }
     inner
         .snapshots
         .insert(principal, SnapshotRecord::Present(snapshot.clone()));
@@ -1764,6 +1788,46 @@ fn plan_republish(
     Ok(planned)
 }
 
+/// Plan every live snapshot of `account` carrying `limits` at `revision`,
+/// under a lock the caller already holds. Mutates nothing, for the reason
+/// [`plan_republish`] does not.
+fn plan_relimit(
+    inner: &Inner,
+    account: AccountId,
+    limits: AccountLimits,
+    revision: u32,
+) -> Result<Vec<(Principal, PublishableSnapshot)>, SetLimitsError> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the plan is sorted below, and the refusal names the lowest principal"
+    )]
+    let mut live: Vec<_> = inner
+        .snapshots
+        .iter()
+        .filter_map(|(principal, record)| match record {
+            SnapshotRecord::Present(snapshot) if snapshot.account_id == account => {
+                Some((*principal, snapshot))
+            }
+            _ => None,
+        })
+        .collect();
+    live.sort_unstable_by_key(|(principal, _)| *principal);
+    live.into_iter()
+        .map(|(principal, snapshot)| {
+            let generation = snapshot
+                .generation
+                .0
+                .checked_add(1)
+                .map(Generation)
+                .ok_or_else(|| StoreError("snapshot generation overflow".into()))?;
+            let relimited = snapshot
+                .relimited(limits, revision, generation)
+                .map_err(|error| SetLimitsError::Unpublishable { principal, error })?;
+            Ok((principal, relimited))
+        })
+        .collect()
+}
+
 /// Apply a plan from [`plan_republish`]. Infallible by construction: every
 /// value it writes was computed and checked before the first mutation, which
 /// is what keeps the ledger and the snapshots from parting company when a
@@ -1868,6 +1932,62 @@ impl AdminStore for MemoryStore {
         account: AccountId,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError> {
         self.set_status_as(account, AccountStatus::Active, AdminAuthority::Provisioner)
+    }
+
+    async fn set_account_limits(
+        &self,
+        account: AccountId,
+        limits: AccountLimits,
+    ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
+        let (republished, before, after) = {
+            let mut inner = self.lock();
+            let record = inner
+                .accounts
+                .get(&account)
+                .ok_or(SetLimitsError::UnknownAccount)?;
+            if record.status == AccountStatus::Closed {
+                return Err(SetLimitsError::AccountClosed);
+            }
+            let before = AdminState::AccountLimits {
+                limits: record.limits,
+                revision: record.limits_revision,
+            };
+            if record.limits == Some(limits) {
+                (Vec::new(), before, before)
+            } else {
+                let revision = record
+                    .limits_revision
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError("account limits revision overflow".into()))?;
+                // Every snapshot is planned before anything moves.
+                let planned = plan_relimit(&inner, account, limits, revision)?;
+                let record = inner
+                    .accounts
+                    .get_mut(&account)
+                    .expect("the account was found under this same guard");
+                record.limits = Some(limits);
+                record.limits_revision = revision;
+                (
+                    apply_republish(&mut inner, planned),
+                    before,
+                    AdminState::AccountLimits {
+                        limits: Some(limits),
+                        revision,
+                    },
+                )
+            }
+        };
+        let change = StatusChange {
+            republished: republished.len(),
+            unreadable: 0,
+        };
+        for (principal, snapshot) in republished {
+            self.push_to_subscribers(SnapshotPush {
+                principal,
+                resolution: SnapshotResolution::Present(snapshot),
+            });
+        }
+        Ok(AdminReceipt::new(change, before, after))
     }
 
     async fn set_capacity_class(

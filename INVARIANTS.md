@@ -437,7 +437,7 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    request. That limit is account-wide, because the bucket is: it is the
    tightest ceiling accepted publications from principals sharing the account
    have presented. An accepted principal snapshot can tighten it even when its
-   account-policy generation is older; a rejected replay cannot affect it. The
+   account limits are older (47); a rejected replay cannot affect it. The
    ceiling never widens, and every burst installed later is divided against the
    heaviest quote presented so far, so a key with a heavier cost table is never
    wedged by a split its sibling sized, including one a sibling's lower burst
@@ -473,15 +473,15 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    immutable enforced parameters to its mutable bucket. Publishing a change
    in one dimension, including inactive compatibility metadata, retains the
    exact bucket and consumed state of every unchanged dimension. `RateState`
-   owns the exact `AccountRatePolicy` its buckets implement. Rate and account concurrency are
-   selected by the same accepted account-policy generation and published in
-   one `AccountPolicyState`; a request loads it once and uses it for every
-   account-wide decision. Principal snapshots remain the authorities for
-   status, permissions, request shaping, pricing, funding mode, and optional
-   principal concurrency. A divergent same-generation or older principal can
-   therefore neither bypass nor manufacture an account bucket or ceiling, and
-   a genuinely newer accepted account policy reaches every principal on its
-   next request. Omitting either bucket performs no governor operation for
+   owns the exact `AccountRatePolicy` its buckets implement. Rate and account
+   concurrency are selected by the same accepted publication's place in the
+   account's order (47) and published in one `AccountPolicyState`; a request
+   loads it once and uses it for every account-wide decision. Principal
+   snapshots remain the authorities for status, permissions, request shaping,
+   pricing, funding mode, and optional principal concurrency. A principal with
+   older account limits can therefore neither bypass nor manufacture an account
+   bucket or ceiling, and newer limits reach every principal on its next
+   request. Omitting either bucket performs no governor operation for
    that dimension.
 
    Generation acceptance precedes runtime resolution in both snapshot maps.
@@ -3796,3 +3796,47 @@ suites, each at its backend's highest storable total),
     `anything_else_presents_no_credential` and
     `several_headers_present_no_credential`, with
     `a_request_without_the_header_presents_no_credential`.
+
+47. **An account's limits have one writer and one order.** The two rate buckets
+    and the account concurrency ceiling belong to the account, and the store
+    holds them with a revision that only increases. The first publication
+    written for an account sets them at revision one; `set_account_limits`
+    changes them, raising the revision and republishing every live snapshot of
+    the account at its next generation in the same transaction, so the account
+    and its live snapshots cannot be observed disagreeing. A publication
+    carrying different limits is refused, and every stored snapshot states the
+    revision whatever was submitted. A change that any live snapshot could not
+    carry, because its principal ceiling would not fit or its largest quote
+    would exceed the burst, moves nothing. Closed accounts and unknown ones are
+    refused. A provisioner cannot change limits (41): its first publication
+    sets them from an approved template.
+
+    Admission orders account limits by revision, never by snapshot generation,
+    which counts one principal's publications: a stamped snapshot supersedes an
+    unstamped one, and a higher revision a lower one, whatever order or
+    generations they arrive with. Instances that saw publications in different
+    orders, and one started afterwards, therefore enforce the same limits once
+    each has the newest. Snapshots no store stamped, published straight into a
+    map, keep ordering by generation.
+
+    A database from before accounts owned limits is brought to this state when a
+    store connects: each account takes its newest live snapshot's limits at
+    revision one, the rest are restamped to match, and the disagreement is
+    reported. An account whose snapshots cannot all carry them is reported and
+    left without limits. The claim does not cover a rolling upgrade: an earlier
+    release publishes without comparing and stamps no revision.
+
+    Owned by the store for the record and by `AccountLimiter` for the order.
+    *Tests:* the properties `account_limits_converge_on_the_newest_revision`,
+    `a_stamped_snapshot_outranks_every_unstamped_one` and
+    `a_live_snapshot_never_contradicts_the_ledger`;
+    `the_first_publication_sets_an_accounts_limits`,
+    `changing_account_limits_republishes_every_live_snapshot`,
+    `limits_a_live_snapshot_cannot_carry_change_nothing` and
+    `limits_are_refused_for_an_unknown_or_closed_account` (both stores);
+    `connecting_adopts_the_newest_snapshots_limits_for_an_account_with_none`
+    (PostgreSQL); across a running and a restarted instance,
+    `a_changed_account_limit_binds_running_and_restarted_instances_alike`;
+    over HTTP,
+    `an_accounts_limits_change_over_http_and_publications_must_carry_them`.
+

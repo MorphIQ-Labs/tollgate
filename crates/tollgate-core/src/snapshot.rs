@@ -293,6 +293,93 @@ impl AccountRatePolicy {
     }
 }
 
+/// The limits an account owns: its two rate buckets and its in-flight ceiling.
+///
+/// Every principal of an account carries the same ones, because admission
+/// enforces them through state the principals share. The store holds them on
+/// the account and stamps every snapshot with them and their
+/// [`revision`](AccountSnapshot::limits_revision) (INVARIANTS.md 47). The
+/// batch cap and the per-principal ceiling stay each principal's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(try_from = "WireAccountLimits", into = "WireAccountLimits")
+)]
+pub struct AccountLimits {
+    rate: AccountRatePolicy,
+    max_concurrent_requests: Option<NonZeroU32>,
+}
+
+impl AccountLimits {
+    /// The account's rate buckets.
+    #[must_use]
+    pub const fn rate(self) -> AccountRatePolicy {
+        self.rate
+    }
+
+    /// The account's in-flight ceiling on one instance, or `None` for none.
+    #[must_use]
+    pub const fn max_concurrent_requests(self) -> Option<NonZeroU32> {
+        self.max_concurrent_requests
+    }
+}
+
+/// [`AccountLimits`] as it is written: the account's members of the wire form
+/// of [`ResolvedLimits`], under the same names.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireAccountLimits {
+    rate_units_per_second: u64,
+    rate_burst_units: u64,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    weighted_rate_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_rate_per_second: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_burst: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_concurrent_requests: Option<NonZeroU32>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<WireAccountLimits> for AccountLimits {
+    type Error = ResolvedLimitsError;
+
+    fn try_from(wire: WireAccountLimits) -> Result<Self, Self::Error> {
+        // One decoder for the pair rules, so the two forms cannot drift.
+        ResolvedLimits::try_from(WireResolvedLimits {
+            max_items_per_request: 0,
+            rate_units_per_second: wire.rate_units_per_second,
+            rate_burst_units: wire.rate_burst_units,
+            weighted_rate_enabled: wire.weighted_rate_enabled,
+            request_rate_per_second: wire.request_rate_per_second,
+            request_burst: wire.request_burst,
+            max_concurrent_requests: wire.max_concurrent_requests,
+            principal_max_concurrent_requests: None,
+        })
+        .map(ResolvedLimits::account_limits)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<AccountLimits> for WireAccountLimits {
+    fn from(limits: AccountLimits) -> Self {
+        Self {
+            rate_units_per_second: limits.rate.legacy_weighted_rate.units_per_second,
+            rate_burst_units: limits.rate.legacy_weighted_rate.burst_units,
+            weighted_rate_enabled: limits.rate.weighted_rate.is_some(),
+            request_rate_per_second: limits
+                .rate
+                .request_rate
+                .map(|rate| rate.requests_per_second),
+            request_burst: limits.rate.request_rate.map(|rate| rate.burst_requests),
+            max_concurrent_requests: limits.max_concurrent_requests,
+        }
+    }
+}
+
 /// Why resolved limits could not be constructed from a wire representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedLimitsError {
@@ -488,6 +575,40 @@ impl ResolvedLimits {
         self.max_concurrent_requests
     }
 
+    /// The members the account owns.
+    #[must_use]
+    pub const fn account_limits(self) -> AccountLimits {
+        AccountLimits {
+            rate: self.account_rate_policy(),
+            max_concurrent_requests: self.max_concurrent_requests,
+        }
+    }
+
+    /// These limits with the account's members replaced by `account`, keeping
+    /// the batch cap and the per-principal ceiling.
+    ///
+    /// # Errors
+    ///
+    /// When this principal's ceiling does not fit inside `account`'s: it
+    /// exceeds it, or `account` states none.
+    pub fn with_account_limits(
+        mut self,
+        account: AccountLimits,
+    ) -> Result<Self, ResolvedLimitsError> {
+        self.weighted_rate = account.rate.weighted_rate;
+        self.legacy_weighted_rate = account.rate.legacy_weighted_rate;
+        self.request_rate = account.rate.request_rate;
+        self.max_concurrent_requests = account.max_concurrent_requests;
+        match (
+            account.max_concurrent_requests,
+            self.principal_max_concurrent_requests,
+        ) {
+            (_, None) => Ok(self),
+            (Some(ceiling), principal) => self.with_concurrency(ceiling, principal),
+            (None, Some(_)) => Err(ResolvedLimitsError::PrincipalConcurrencyWithoutAccount),
+        }
+    }
+
     /// Each principal's in-flight ceiling within the account, or `None` when
     /// principals share the account ceiling.
     #[must_use]
@@ -612,6 +733,19 @@ pub struct AccountSnapshot {
     /// existing traffic sheddable the moment a gate was enabled.
     #[cfg_attr(feature = "serde", serde(default))]
     pub capacity_class: CapacityClass,
+    /// Which revision of its account's [`AccountLimits`] this snapshot
+    /// carries. The store stamps it, and admission orders account limits by it
+    /// rather than by [`generation`](Self::generation), which counts one
+    /// principal's publications (INVARIANTS.md 47).
+    ///
+    /// Zero is a snapshot no store has stamped: one published directly into a
+    /// map, or by a release that predates account-owned limits. Like the
+    /// budget view it has no builder setter.
+    ///
+    /// Declared in the padding beside `capacity_class`, so the snapshot stays
+    /// two cache lines.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub limits_revision: u32,
     /// What this principal may do; a route's required bits must all be here.
     pub permissions: PermissionBits,
     /// Hard staleness bound: past this instant the snapshot denies
@@ -758,9 +892,31 @@ impl AccountSnapshotBuilder {
             // account's balance has one authority and it is the store.
             budget: None,
             policy_revision: self.policy_revision,
+            // Likewise the store's to state.
+            limits_revision: 0,
         }
     }
 }
+
+/// Why an account's limits cannot be applied to one of its snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelimitError {
+    /// The principal's own limits do not fit inside the account's.
+    Limits(ResolvedLimitsError),
+    /// The snapshot would no longer be publishable.
+    Snapshot(SnapshotValidationError),
+}
+
+impl std::fmt::Display for RelimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RelimitError::Limits(error) => error.fmt(f),
+            RelimitError::Snapshot(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RelimitError {}
 
 /// Why a compiled snapshot cannot be published.
 ///
@@ -941,6 +1097,33 @@ impl PublishableSnapshot {
     #[must_use]
     pub fn into_inner(self) -> Arc<AccountSnapshot> {
         self.snapshot
+    }
+
+    /// Stamp the account's limits and their revision at `generation`.
+    ///
+    /// Fallible, unlike the other restamps: the limits decide whether the
+    /// largest quote still fits the burst, so the result is validated as a
+    /// publication is.
+    ///
+    /// # Errors
+    ///
+    /// [`RelimitError::Limits`] when this principal's ceiling does not fit the
+    /// account's, and [`RelimitError::Snapshot`] when the snapshot would no
+    /// longer be publishable under them.
+    pub fn relimited(
+        &self,
+        account: AccountLimits,
+        revision: u32,
+        generation: Generation,
+    ) -> Result<Self, RelimitError> {
+        let mut snapshot = AccountSnapshot::clone(&self.snapshot);
+        snapshot.limits = snapshot
+            .limits
+            .with_account_limits(account)
+            .map_err(RelimitError::Limits)?;
+        snapshot.limits_revision = revision;
+        snapshot.generation = generation;
+        Self::try_new(Arc::new(snapshot)).map_err(RelimitError::Snapshot)
     }
 
     /// Attach the ledger's budget view, carrying the publication proof over.
@@ -1915,5 +2098,69 @@ mod layout {
             "a snapshot that outgrew its two lines costs every account an \
              extra line; justify the growth or move the new field"
         );
+    }
+}
+
+#[cfg(test)]
+mod account_limit_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn any_limits() -> impl Strategy<Value = ResolvedLimits> {
+        (
+            any::<u64>(),
+            (any::<bool>(), 1_u64..1_000, 1_u64..1_000),
+            proptest::option::of((1_u32..1_000, 1_u32..1_000)),
+            proptest::option::of((1_u32..100, proptest::option::of(1_u32..100))),
+        )
+            .prop_map(|(items, (weighted, rate, burst), requests, concurrency)| {
+                let mut limits = if weighted {
+                    ResolvedLimits::new(items).with_weighted_rate(rate, burst)
+                } else {
+                    ResolvedLimits::new(items)
+                        .with_weighted_rate_compatibility_fallback(rate, burst)
+                };
+                if let Some((rate, burst)) = requests {
+                    limits = limits.with_request_rate(
+                        NonZeroU32::new(rate).unwrap(),
+                        NonZeroU32::new(burst).unwrap(),
+                    );
+                }
+                if let Some((account, principal)) = concurrency {
+                    let principal = principal.map(|p| NonZeroU32::new(p.min(account)).unwrap());
+                    limits = limits
+                        .with_concurrency(NonZeroU32::new(account).unwrap(), principal)
+                        .unwrap();
+                }
+                limits
+            })
+    }
+
+    proptest! {
+        /// Taking on another account's limits moves exactly the account's
+        /// members, or is refused when the principal's ceiling would not fit
+        /// (INVARIANTS.md 47).
+        #[test]
+        fn account_limits_replace_only_the_accounts_members(
+            own in any_limits(),
+            other in any_limits(),
+        ) {
+            let account = other.account_limits();
+            prop_assert_eq!(account.rate(), other.account_rate_policy());
+            prop_assert_eq!(account.max_concurrent_requests(), other.max_concurrent_requests());
+            let ceiling = own.principal_max_concurrent_requests();
+            let fits = ceiling.is_none_or(|principal| {
+                account.max_concurrent_requests().is_some_and(|all| principal <= all)
+            });
+            match own.with_account_limits(account) {
+                Ok(taken) => {
+                    prop_assert!(fits);
+                    prop_assert_eq!(taken.account_limits(), account);
+                    prop_assert_eq!(taken.max_items_per_request(), own.max_items_per_request());
+                    prop_assert_eq!(taken.principal_max_concurrent_requests(), ceiling);
+                }
+                Err(_) => prop_assert!(!fits),
+            }
+        }
     }
 }

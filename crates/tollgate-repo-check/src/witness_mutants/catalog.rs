@@ -8,6 +8,7 @@
 
 use super::{Mutant, Target, Witness};
 
+const ADMISSION_STATE: &str = "crates/tollgate-admission/src/state.rs";
 const ADMISSION_ENGINE: &str = "crates/tollgate-admission/src/engine.rs";
 const CORE_LEASE: &str = "crates/tollgate-core/src/lease.rs";
 const AXUM_AUTH: &str = "crates/tollgate-axum/src/auth.rs";
@@ -703,10 +704,51 @@ pub const CATALOG: &[Mutant] = &[
         id: "postgres-creation-restamp",
         disables: "restamping a snapshot stored ahead of its account",
         file: STORE_POSTGRES_LIB,
-        find: "pushes.extend(restamped.pushes);",
-        replace: "let _ = restamped;",
+        find: r#"("{status}", config.status.as_str()),"#,
+        replace: r#"("{status}", "Active"),"#,
         witnesses: &[
             store_postgres(Target::Test("postgres_suite"), "creating_an_account_restamps_a_snapshot_already_stored_for_it"),
+        ],
+    },
+    Mutant {
+        id: "admission-limits-order",
+        disables: "ordering account limits by their revision",
+        file: ADMISSION_STATE,
+        find: "match (self.revision, installed.revision) {",
+        replace: "match (0_u32, 0_u32) {",
+        witnesses: &[
+            client(Target::Test("snapshot_manager"), "a_changed_account_limit_binds_running_and_restarted_instances_alike"),
+        ],
+    },
+    Mutant {
+        id: "memory-limits-mismatch",
+        disables: "refusing a publication that changes account limits",
+        file: STORE_MEMORY,
+        find: "Some(ledger) if ledger != submitted => {",
+        replace: "Some(ledger) if false && ledger != submitted => {",
+        witnesses: &[
+            store(Target::Test("store_suite"), "the_first_publication_sets_an_accounts_limits"),
+        ],
+    },
+    Mutant {
+        id: "postgres-limits-mismatch",
+        disables: "refusing a publication that changes account limits",
+        file: STORE_POSTGRES_LIB,
+        find: "Some(ledger) if ledger != submitted => {",
+        replace: "Some(ledger) if false && ledger != submitted => {",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "the_first_publication_sets_an_accounts_limits"),
+        ],
+    },
+    Mutant {
+        id: "postgres-limits-adoption",
+        disables: "adopting limits for accounts that hold none",
+        file: STORE_POSTGRES_LIB,
+        find: "        store.adopt_unset_account_limits().await?;
+",
+        replace: "",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "connecting_adopts_the_newest_snapshots_limits_for_an_account_with_none"),
         ],
     },
     Mutant {

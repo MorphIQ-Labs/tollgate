@@ -423,16 +423,22 @@ async fn one_accounts_concurrency_limit_does_not_block_another_account() {
         status: AccountStatus::Active,
         capacity_class: CapacityClass::Assured,
     });
+    let ceiling = ResolvedLimits::new(100)
+        .with_concurrency(NonZeroU32::new(1).unwrap(), None)
+        .unwrap();
+    // The first account already holds limits, so its ceiling changes through
+    // the account and republishes it.
+    tollgate_store::AdminStore::set_account_limits(&*store, AccountId(1), ceiling.account_limits())
+        .await
+        .unwrap();
     for tenant in 1..=2 {
         let snapshot = AccountSnapshot::builder(
             AccountId(tenant),
-            Generation(2),
+            Generation(3),
             AccountStatus::Active,
             time(1000),
             PermissionBits::bit(0),
-            ResolvedLimits::new(100)
-                .with_concurrency(NonZeroU32::new(1).unwrap(), None)
-                .unwrap(),
+            ceiling,
             Arc::new(
                 CostTable::builder(CostUnits::ZERO, CostUnits::ZERO)
                     .weight(&Op, CostUnits(1))

@@ -116,6 +116,21 @@ publishes the snapshot the credential authorizes against. See
 [binding a policy](#binding-a-policy). Until this step the credential
 authenticates, but no snapshot authorizes it.
 
+## Account limits
+
+An account owns its weighted rate, its request rate and its concurrency
+ceiling: every principal's snapshot carries the same ones, because instances
+enforce them through state the principals share. The batch cap and the
+per-principal ceiling stay each snapshot's own.
+
+The first snapshot published for an account sets its limits. A provisioner's
+therefore come from its approved template. To change them an operator calls
+`POST /v1/admin/accounts/{account}/limits`, which republishes every live
+snapshot of the account at once; a publication carrying other limits is refused
+from then on. The change is refused whole, naming the principal, if a live
+snapshot could not carry it: publish that principal a snapshot that fits, or
+revoke it, and repeat. See the [HTTP reference](HTTP_API.md).
+
 ## Issuing a credential
 
 `POST /v1/admin/accounts/{account}/keys`
@@ -233,9 +248,12 @@ derive principals themselves.
   publishes nothing.
 - **Bound to the account in the path.** Another account's `key_id` answers
   `404 unknown-credential`, as revocation does.
-- **The ledger owns status and capacity class.** A snapshot must carry the
-  account's current values (`409 snapshot-status-mismatch`,
-  `409 snapshot-capacity-class-mismatch`). The server stamps the budget.
+- **The ledger owns status, capacity class and account limits.** A snapshot
+  must carry the account's current values (`409 snapshot-status-mismatch`,
+  `409 snapshot-capacity-class-mismatch`,
+  `409 snapshot-account-limits-mismatch`). An account's first publication sets
+  its limits; see [account limits](#account-limits). The server stamps the
+  budget and the limits revision.
 - **Retired credentials are never granted a policy again.** `PUT` on a revoked
   key answers `409 credential-retired`. `DELETE` still works, and is how you
   finish revoking it. An expired but unrevoked key may still be published.
@@ -330,6 +348,7 @@ Every failure is RFC 7807 with a stable `code`. Retry behaviour by class:
 | `invalid-snapshot-limits` | 422 | the snapshot's limits cannot be enforced | no — fix the body |
 | `snapshot-status-mismatch` | 409 | the snapshot's status disagrees with the ledger | no — use the status route |
 | `snapshot-capacity-class-mismatch` | 409 | the snapshot's class disagrees with the ledger | no — use the class route |
+| `snapshot-account-limits-mismatch` | 409 | the snapshot's account limits differ from the account's | with the account's limits, or after changing them |
 | `issuance-unsupported` | 501 | this deployment does not issue | no — see below |
 | `entropy-unavailable` | 503 | no credential entropy | yes, with backoff |
 | `issuer-misconfigured` | 500 | an embedder's issuer minted a secret that is not presentable text, or a principal its digest does not name; nothing was stored | no — fix the issuer |
@@ -361,6 +380,18 @@ issued verified only for a caller that hex-decoded the presented value. A
 verifier that forwards the presented text, like the reference embedder, refused
 every such credential. Credentials issued now verify as presented. Re-issue any
 credential minted by an earlier `tollgate-server` and revoke the old one.
+
+**Migration `0025`** adds the account's limits and their revision. When a
+server first starts on it, each account with live snapshots takes the limits of
+the one at the highest generation, and every other is republished to match. A
+warning with `differing` names the principals that disagreed: check those
+accounts and set their limits if the wrong one was chosen. An account whose
+snapshots cannot all carry those limits is reported as an error and left as it
+was until its limits are set or it is republished. Upgrade every server before
+changing any account's limits: an earlier one publishes without comparing them,
+and its snapshots carry no revision, so upgraded instances order them below any
+stamped one. A publisher that changes limits by publishing must call the limits
+route instead.
 
 **Migration `0019`** adds `(account_id, key_id)` to the credential table for
 the account-scoped listing. Additive and forward-only: no data change, safe to

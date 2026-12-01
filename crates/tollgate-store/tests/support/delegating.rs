@@ -811,6 +811,14 @@ where
         }
     }
 
+    async fn set_account_limits(
+        &self,
+        account: AccountId,
+        limits: tollgate_core::AccountLimits,
+    ) -> Result<AdminReceipt<StatusChange>, tollgate_store::SetLimitsError> {
+        AdminStore::set_account_limits(&*self.inner, account, limits).await
+    }
+
     async fn set_budget_schedule(
         &self,
         account: AccountId,
@@ -1179,6 +1187,14 @@ impl AdminStore for RejectingStore {
         _class: CapacityClass,
     ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
         unreachable!("{}: AdminStore::set_capacity_class", self.reason)
+    }
+
+    async fn set_account_limits(
+        &self,
+        _account: AccountId,
+        _limits: tollgate_core::AccountLimits,
+    ) -> Result<AdminReceipt<StatusChange>, tollgate_store::SetLimitsError> {
+        unreachable!("{}: AdminStore::set_account_limits", self.reason)
     }
 
     async fn set_budget_schedule(

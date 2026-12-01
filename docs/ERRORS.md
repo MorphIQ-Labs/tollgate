@@ -78,6 +78,7 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `invalid-credential-binding` | 422 | the snapshot's `key_id` names a different credential, principal or account than the one being published | no — fix the snapshot |
 | `snapshot-status-mismatch` | 409 | the snapshot's status contradicts the account ledger | no — change status through the status route |
 | `snapshot-capacity-class-mismatch` | 409 | the snapshot's capacity class contradicts the account ledger | no — change it through the capacity-class route |
+| `snapshot-account-limits-mismatch` | 409 | the snapshot's account limits differ from the account's, which change only through the limits route | with the account's limits, or after changing them |
 | `generation-out-of-range` | 422 | the submitted generation is outside the backend's domain (`i64::MAX` on PostgreSQL); nothing is published | never |
 
 ### Accounts and credentials

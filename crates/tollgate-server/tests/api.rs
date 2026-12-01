@@ -530,6 +530,99 @@ async fn refused_writes_carry_their_published_problem_codes() {
 }
 
 #[tokio::test]
+async fn an_accounts_limits_change_over_http_and_publications_must_carry_them() {
+    let (store, router) = state();
+    store.create_account(AccountConfig {
+        account_id: AccountId(1),
+        initial_balance: CostUnits(100),
+        status: AccountStatus::Active,
+        capacity_class: CapacityClass::Assured,
+    });
+    let limits = |burst: u64| json!({"rate_units_per_second": 10, "rate_burst_units": burst});
+    let snapshot = |generation: u64, burst: u64| {
+        json!({"snapshot": {
+            "account_id": id(1),
+            "key_id": null,
+            "generation": generation,
+            "status": "Active",
+            "valid_until": "2100-01-01T00:00:00Z",
+            "permissions": 1,
+            "limits": {
+                "max_items_per_request": 1,
+                "rate_units_per_second": 10,
+                "rate_burst_units": burst
+            },
+            "cost_table": {"fixed_request": 1, "minimum_charge": 1, "weights": [1]}
+        }})
+    };
+    let publish = api(&format!("/admin/snapshots/{}", Principal(7)));
+    let change = api(&format!("/admin/accounts/{}/limits", AccountId(1)));
+
+    let (status, _) = call(&router, "PUT", &publish, Some(snapshot(1, 10))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(&router, "POST", &change, Some(limits(20))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"republished": 1, "unreadable": 0}));
+    let (status, body) = call(
+        &router,
+        "GET",
+        &api(&format!("/snapshots/{}", Principal(7))),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (
+            &body["limits"]["rate_burst_units"],
+            &body["limits_revision"]
+        ),
+        (&json!(20), &json!(2)),
+        "{body}"
+    );
+
+    for (method, path, request, status, code) in [
+        (
+            "PUT",
+            publish.clone(),
+            snapshot(50, 10),
+            StatusCode::CONFLICT,
+            "snapshot-account-limits-mismatch",
+        ),
+        // One unit of burst cannot hold the largest quote of two.
+        (
+            "POST",
+            change.clone(),
+            limits(1),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid-snapshot-limits",
+        ),
+        (
+            "POST",
+            api(&format!("/admin/accounts/{}/limits", AccountId(9))),
+            limits(20),
+            StatusCode::NOT_FOUND,
+            "unknown-account",
+        ),
+        // A batch cap is a principal's own, so the account cannot state one.
+        (
+            "POST",
+            change.clone(),
+            json!({"rate_units_per_second": 10, "rate_burst_units": 20,
+                   "max_items_per_request": 1}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid-json",
+        ),
+    ] {
+        let (answered, problem) = call(&router, method, &path, Some(request)).await;
+        assert_eq!(
+            (answered, &problem["code"]),
+            (status, &json!(code)),
+            "{problem}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn identifier_failures_are_structured_and_never_unknown() {
     let (_store, router) = state();
 

@@ -53,10 +53,10 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Row, Transaction};
 use tokio::sync::broadcast;
 
 use tollgate_core::{
-    AccountId, AccountSnapshot, AccountStatus, BudgetSchedule, BudgetView, CapacityClass,
-    CostTable, CostUnits, EnforcementMode, FencingToken, Generation, KeyId, LeaseGrant, LeaseId,
-    Period, PermissionBits, PolicyRevision, Principal, PublishableSnapshot, RequestId,
-    ResolvedLimits, Rollover, UsageEvent,
+    AccountId, AccountLimits, AccountSnapshot, AccountStatus, BudgetSchedule, BudgetView,
+    CapacityClass, CostTable, CostUnits, EnforcementMode, FencingToken, Generation, KeyId,
+    LeaseGrant, LeaseId, Period, PermissionBits, PolicyRevision, Principal, PublishableSnapshot,
+    RequestId, ResolvedLimits, Rollover, UsageEvent,
 };
 use tollgate_store::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt,
@@ -65,9 +65,9 @@ use tollgate_store::{
     IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError,
     KeySummary, LeaseAllocator, LeaseCredits, PUSH_CHANNEL_CAPACITY, PublishSnapshotError,
     ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Revocation, RolledAccount,
-    RolloverBatch, RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource,
-    StatusChange, StoreError, StoreHealth, UsageCredit, UsageSink, pushes_exceed_capacity,
-    validate_key_page_limit,
+    RolloverBatch, RolloverError, SetLimitsError, SetStatusError, SnapshotPush, SnapshotResolution,
+    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageCredit, UsageSink,
+    pushes_exceed_capacity, validate_key_page_limit,
 };
 
 const STATE_ACTIVE: i16 = 0;
@@ -514,6 +514,22 @@ impl PostgresStore {
                 .await
                 .map_err(CreateAccountError::Storage)?;
             pushes.extend(restamped.pushes);
+        }
+        match adopt_account_limits(&mut tx, config.account_id).await {
+            Ok(restamped) => pushes.extend(restamped.into_iter().flat_map(|r| r.pushes)),
+            // Planned before anything is written, so the account is created
+            // without limits and the next publication sets them.
+            Err(error @ SetLimitsError::Unpublishable { .. }) => tracing::error!(
+                account = %config.account_id,
+                %error,
+                "stored snapshots do not fit one set of account limits"
+            ),
+            Err(SetLimitsError::Storage(error)) => {
+                return Err(CreateAccountError::Storage(error));
+            }
+            Err(error) => {
+                return Err(CreateAccountError::Storage(StoreError(error.to_string())));
+            }
         }
         tx.commit()
             .await
@@ -994,6 +1010,8 @@ struct StoredSnapshotRef<'a> {
     /// be here: this DTO is the whole of what storage writes, and a field
     /// omitted from it is dropped on every publish without a word.
     policy_revision: &'a PolicyRevision,
+    /// The revision of the account's limits that `limits` carries.
+    limits_revision: u32,
 }
 
 impl<'a> From<&'a AccountSnapshot> for StoredSnapshotRef<'a> {
@@ -1010,6 +1028,7 @@ impl<'a> From<&'a AccountSnapshot> for StoredSnapshotRef<'a> {
             cost_table: &snapshot.cost_table,
             budget: snapshot.budget.as_ref(),
             policy_revision: &snapshot.policy_revision,
+            limits_revision: snapshot.limits_revision,
         }
     }
 }
@@ -1059,6 +1078,10 @@ struct StoredSnapshot {
     /// reading it back should be told.
     #[serde(default)]
     policy_revision: PolicyRevision,
+    /// Zero for every row written before accounts owned their limits, which
+    /// admission orders below any stamped one.
+    #[serde(default)]
+    limits_revision: u32,
 }
 
 impl StoredSnapshot {
@@ -1907,14 +1930,67 @@ impl PostgresStore {
             .map_err(|error| connection::connect_error(error, &options))?;
         migration::run(&pool).await?;
         let (push, _) = broadcast::channel(PUSH_CHANNEL_CAPACITY);
-        Ok(Arc::new(PostgresStore {
+        let store = Arc::new(PostgresStore {
             pool,
             policy,
             push,
             rollover_turn: AtomicUsize::new(0),
             reclaim_turn: AtomicUsize::new(0),
             waits: HeldRowWaits::STANDARD,
-        }))
+        });
+        store.adopt_unset_account_limits().await?;
+        Ok(store)
+    }
+
+    /// Adopt limits for every account that has live snapshots and holds none:
+    /// the state migration 0025 leaves. An account that cannot be adopted now
+    /// is reported and left for the next start, or for an operator.
+    async fn adopt_unset_account_limits(&self) -> Result<(), StoreError> {
+        let accounts: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT account_id FROM tollgate_accounts AS account
+              WHERE account_limits IS NULL AND EXISTS (
+                    SELECT 1 FROM tollgate_snapshots AS stored
+                     WHERE stored.account_id = account.account_id AND stored.deleted = FALSE)
+              ORDER BY account_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        for account in accounts {
+            let adopted = match stored_id(&account, "account identifier") {
+                Ok(account) => self.adopt_one(AccountId(account)).await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = adopted {
+                tracing::error!(%error, "account limits could not be adopted");
+            }
+        }
+        Ok(())
+    }
+
+    async fn adopt_one(&self, account: AccountId) -> Result<(), SetLimitsError> {
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = async {
+            let row = lock_row(
+                &mut tx,
+                sqlx::query(
+                    "SELECT 1 FROM tollgate_accounts
+                      WHERE account_id = $1 AND account_limits IS NULL FOR UPDATE",
+                )
+                .bind(id_bytes(account.0)),
+                self.waits.row,
+            )
+            .await
+            .map_err(storage)?;
+            // Another instance starting beside this one may have done it.
+            if row.is_none() {
+                return Ok(None);
+            }
+            adopt_account_limits(&mut tx, account).await
+        }
+        .await;
+        // No subscriber exists yet: instances learn of it by their next pull.
+        finish_transaction(tx, result).await.map(|_| ())
     }
 
     /// Broadcast a control-plane change to in-process subscribers. No
@@ -4150,13 +4226,15 @@ fn decode_publishable(
     // one. Re-attaching what this store itself wrote is the store writing it
     // again, which is the same rule and not an exception to it.
     let budget = snapshot.budget;
-    let publishable = PublishableSnapshot::try_new(Arc::new(snapshot.into_snapshot(generation)))
-        .map_err(|error| {
-            StoreError(format!(
-                "invalid stored snapshot for principal {:#034x}: {error}",
-                principal.0
-            ))
-        })?;
+    let limits_revision = snapshot.limits_revision;
+    let mut snapshot = snapshot.into_snapshot(generation);
+    snapshot.limits_revision = limits_revision;
+    let publishable = PublishableSnapshot::try_new(Arc::new(snapshot)).map_err(|error| {
+        StoreError(format!(
+            "invalid stored snapshot for principal {:#034x}: {error}",
+            principal.0
+        ))
+    })?;
     Ok(match budget {
         Some(budget) => publishable.with_budget(Some(budget)),
         None => publishable,
@@ -4282,6 +4360,189 @@ impl StoreHealth for PostgresStore {
             .map_err(storage)?;
         Ok(())
     }
+}
+
+fn decode_account_limits(value: serde_json::Value) -> Result<AccountLimits, StoreError> {
+    serde_json::from_value(value)
+        .map_err(|e| StoreError(format!("stored account limits do not decode: {e}")))
+}
+
+fn decode_limits_revision(value: i64) -> Result<u32, StoreError> {
+    u32::try_from(value).map_err(|_| StoreError(format!("limits revision {value} is out of range")))
+}
+
+async fn store_account_limits(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    limits: AccountLimits,
+    revision: u32,
+) -> Result<(), StoreError> {
+    let value = serde_json::to_value(limits)
+        .map_err(|e| StoreError(format!("account limits encode: {e}")))?;
+    sqlx::query(
+        "UPDATE tollgate_accounts SET account_limits = $2, limits_revision = $3
+         WHERE account_id = $1",
+    )
+    .bind(id_bytes(account.0))
+    .bind(value)
+    .bind(i64::from(revision))
+    .execute(&mut **tx)
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// A live snapshot row of one account, locked, with what it decodes to.
+struct LiveSnapshot {
+    principal: Principal,
+    snapshot: PublishableSnapshot,
+}
+
+/// Every live snapshot of `account` that decodes, newest generation first, and
+/// how many do not. The caller holds the account row, which every writer of
+/// these rows takes first.
+async fn live_snapshots(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> Result<(Vec<LiveSnapshot>, usize), StoreError> {
+    let rows = sqlx::query(
+        "SELECT principal, generation, snapshot FROM tollgate_snapshots
+          WHERE account_id = $1 AND deleted = FALSE
+          ORDER BY generation DESC, principal
+            FOR UPDATE",
+    )
+    .bind(id_bytes(account.0))
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(storage)?;
+    let mut live = Vec::with_capacity(rows.len());
+    let mut unreadable = 0;
+    for row in rows {
+        let decoded = stored_id(&row.get::<Vec<u8>, _>(0), "snapshot principal")
+            .map(Principal)
+            .and_then(|principal| {
+                let generation = generation_from(row.get::<i64, _>(1))?;
+                let snapshot = decode_publishable(principal, generation, row.get("snapshot"))?;
+                Ok(LiveSnapshot {
+                    principal,
+                    snapshot,
+                })
+            });
+        match decoded {
+            Ok(snapshot) => live.push(snapshot),
+            Err(error) => {
+                unreadable += 1;
+                tracing::warn!(%account, %error, "a live snapshot cannot carry account limits");
+            }
+        }
+    }
+    Ok((live, unreadable))
+}
+
+/// `live` carrying `limits` at `revision`, each at its next generation. Writes
+/// nothing, so one that cannot carry them stops the change before any moves.
+fn plan_relimit(
+    live: Vec<LiveSnapshot>,
+    limits: AccountLimits,
+    revision: u32,
+) -> Result<Vec<LiveSnapshot>, SetLimitsError> {
+    live.into_iter()
+        .map(|row| {
+            let generation = row
+                .snapshot
+                .generation
+                .0
+                .checked_add(1)
+                .map(Generation)
+                .ok_or_else(|| StoreError("snapshot generation overflow".into()))?;
+            let snapshot = row
+                .snapshot
+                .relimited(limits, revision, generation)
+                .map_err(|error| SetLimitsError::Unpublishable {
+                    principal: row.principal,
+                    error,
+                })?;
+            Ok(LiveSnapshot {
+                principal: row.principal,
+                snapshot,
+            })
+        })
+        .collect()
+}
+
+/// Write a plan, patching only the keys it changes so that a field a newer
+/// binary wrote beside them survives.
+async fn apply_relimit(
+    tx: &mut Transaction<'_, Postgres>,
+    planned: Vec<LiveSnapshot>,
+    unreadable: usize,
+) -> Result<Restamped, StoreError> {
+    let republished = planned.len();
+    let mut pushes = Vec::with_capacity(republished);
+    for row in planned {
+        let generation = i64::try_from(row.snapshot.generation.0)
+            .map_err(|_| StoreError("snapshot generation overflow".into()))?;
+        let limits = serde_json::to_value(row.snapshot.limits)
+            .map_err(|e| StoreError(format!("snapshot limits encode: {e}")))?;
+        sqlx::query(
+            "UPDATE tollgate_snapshots
+                SET generation = $2,
+                    snapshot = jsonb_set(
+                        jsonb_set(snapshot, '{limits}', $3),
+                        '{limits_revision}', to_jsonb($4::bigint))
+              WHERE principal = $1",
+        )
+        .bind(id_bytes(row.principal.0))
+        .bind(generation)
+        .bind(limits)
+        .bind(i64::from(row.snapshot.limits_revision))
+        .execute(&mut **tx)
+        .await
+        .map_err(storage)?;
+        pushes.push(SnapshotPush {
+            principal: row.principal,
+            resolution: SnapshotResolution::Present(row.snapshot),
+        });
+    }
+    pushes.sort_unstable_by_key(|push| push.principal);
+    Ok(Restamped {
+        pushes,
+        republished,
+        unreadable,
+    })
+}
+
+/// Give an account that holds no limits the ones its newest live snapshot
+/// states, and restamp the rest to match. For rows published before accounts
+/// owned their limits. The caller holds the account row. `None` when there is
+/// no snapshot to take them from.
+async fn adopt_account_limits(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> Result<Option<Restamped>, SetLimitsError> {
+    let (live, unreadable) = live_snapshots(tx, account).await?;
+    let Some(newest) = live.first() else {
+        return Ok(None);
+    };
+    let limits = newest.snapshot.limits.account_limits();
+    let differing: Vec<String> = live
+        .iter()
+        .filter(|row| row.snapshot.limits.account_limits() != limits)
+        .map(|row| row.principal.to_string())
+        .collect();
+    let chosen = newest.principal;
+    let planned = plan_relimit(live, limits, 1)?;
+    store_account_limits(tx, account, limits, 1).await?;
+    let restamped = apply_relimit(tx, planned, unreadable).await?;
+    if !differing.is_empty() {
+        tracing::warn!(
+            %account,
+            from_principal = %chosen,
+            differing = %differing.join(", "),
+            "the account's snapshots disagreed on its limits; adopted the newest one's"
+        );
+    }
+    Ok(Some(restamped))
 }
 
 /// What a restamp changed.
@@ -4719,6 +4980,77 @@ impl AdminStore for PostgresStore {
             .await
     }
 
+    async fn set_account_limits(
+        &self,
+        account: AccountId,
+        limits: AccountLimits,
+    ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = async {
+            let row = lock_row(
+                &mut tx,
+                sqlx::query(
+                    "SELECT status, account_limits, limits_revision
+                     FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
+                )
+                .bind(id_bytes(account.0)),
+                self.waits.row,
+            )
+            .await
+            .map_err(storage)?
+            .ok_or(SetLimitsError::UnknownAccount)?;
+            if decode_status(row.get::<String, _>(0))? == AccountStatus::Closed {
+                return Err(SetLimitsError::AccountClosed);
+            }
+            let held = row
+                .get::<Option<serde_json::Value>, _>(1)
+                .map(decode_account_limits)
+                .transpose()?;
+            let before = AdminState::AccountLimits {
+                limits: held,
+                revision: decode_limits_revision(row.get::<i64, _>(2))?,
+            };
+            if held == Some(limits) {
+                return Ok((before, before, None));
+            }
+            let AdminState::AccountLimits { revision, .. } = before else {
+                return Err(StoreError("account limits receipt".into()).into());
+            };
+            let revision = revision
+                .checked_add(1)
+                .ok_or_else(|| StoreError("account limits revision overflow".into()))?;
+            let (live, unreadable) = live_snapshots(&mut tx, account).await?;
+            let planned = plan_relimit(live, limits, revision)?;
+            store_account_limits(&mut tx, account, limits, revision).await?;
+            let restamped = apply_relimit(&mut tx, planned, unreadable).await?;
+            let after = AdminState::AccountLimits {
+                limits: Some(limits),
+                revision,
+            };
+            Ok((before, after, Some(restamped)))
+        }
+        .await;
+        let (before, after, restamped) = finish_transaction(tx, result).await?;
+        let mut change = StatusChange::default();
+        if let Some(restamped) = restamped {
+            change.republished = restamped.republished;
+            change.unreadable = restamped.unreadable;
+            if pushes_exceed_capacity(restamped.pushes.len()) {
+                tracing::warn!(
+                    %account,
+                    principals = restamped.pushes.len(),
+                    capacity = PUSH_CHANNEL_CAPACITY,
+                    "account limits change emitted more pushes than the channel holds; \
+                     subscribers will resync"
+                );
+            }
+            for push in restamped.pushes {
+                self.push_to_subscribers(push);
+            }
+        }
+        Ok(AdminReceipt::new(change, before, after))
+    }
+
     async fn set_capacity_class(
         &self,
         account: AccountId,
@@ -4924,15 +5256,24 @@ async fn publish_in_tx(
     // taken, under the same lock, so the view stamped below is the
     // ledger as of this publication rather than a second read that
     // could straddle a lease or a rollover (GL-97).
+    // Setting the account's first limits writes its row, so a publication
+    // that may do so takes the row exclusively from the start. Limits are
+    // never unset, so a row seen holding them still does under the shared lock.
+    let unset: Option<bool> = sqlx::query_scalar(
+        "SELECT account_limits IS NULL FROM tollgate_accounts WHERE account_id = $1",
+    )
+    .bind(id_bytes(snapshot.account_id.0))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(storage)?;
+    let selection = if unset == Some(true) {
+        publication_ledger_sql!("FOR UPDATE")
+    } else {
+        publication_ledger_sql!("FOR SHARE")
+    };
     let ledger = lock_row(
         tx,
-        sqlx::query(
-            "SELECT status, deposited, overage_recorded, usage_recorded, settlement_loss,
-                    expired, budget_allowance, budget_period, budget_rollover, period_start_us,
-                    capacity_class, restored
-             FROM tollgate_accounts WHERE account_id = $1 FOR SHARE",
-        )
-        .bind(id_bytes(snapshot.account_id.0)),
+        sqlx::query(selection).bind(id_bytes(snapshot.account_id.0)),
         wait,
     )
     .await
@@ -4964,12 +5305,34 @@ async fn publish_in_tx(
     // writer: a snapshot arrives here having crossed a wire, where nothing
     // stops a publisher putting a balance in the JSON.
     let view = Some(budget_view(&row)?);
+    let submitted = snapshot.limits.account_limits();
+    let held = row
+        .get::<Option<serde_json::Value>, _>(12)
+        .map(decode_account_limits)
+        .transpose()?;
+    let revision = match held {
+        Some(ledger) if ledger != submitted => {
+            return Err(PublishSnapshotError::AccountLimitsMismatch { ledger, submitted });
+        }
+        Some(_) => decode_limits_revision(row.get::<i64, _>(13))?,
+        None => 1,
+    };
+    // The limits are the ones just compared, so stamping their revision cannot
+    // make the snapshot unpublishable.
+    let snapshot = snapshot
+        .relimited(submitted, revision, snapshot.generation)
+        .map_err(|e| StoreError(format!("account limits refused their own snapshot: {e}")))?;
+    let account = snapshot.account_id;
     let published = snapshot.with_budget(view);
     let value = serde_json::to_value(StoredSnapshotRef::from(published.as_snapshot()))
         .map_err(|e| StoreError(format!("snapshot encode: {e}")))?;
 
     let (written, before, after) =
         write_snapshot_audited(tx, principal, generation, value, wait).await?;
+    // The first publication written for an account sets its limits.
+    if written && held.is_none() {
+        store_account_limits(tx, account, submitted, revision).await?;
+    }
     let published = if generation.is_none() {
         let AdminState::Snapshot { generation, .. } = after else {
             return Err(StoreError("published snapshot has no generation".into()).into());
@@ -4980,6 +5343,20 @@ async fn publish_in_tx(
     };
     Ok((written, published, before, after))
 }
+
+/// The account row a publication is judged against, under the given row lock.
+macro_rules! publication_ledger_sql {
+    ($lock:literal) => {
+        concat!(
+            "SELECT status, deposited, overage_recorded, usage_recorded, settlement_loss,
+                    expired, budget_allowance, budget_period, budget_rollover, period_start_us,
+                    capacity_class, restored, account_limits, limits_revision
+             FROM tollgate_accounts WHERE account_id = $1 ",
+            $lock
+        )
+    };
+}
+use publication_ledger_sql;
 
 /// Tombstone a live snapshot inside the caller's transaction, keeping its
 /// generation as the watermark.

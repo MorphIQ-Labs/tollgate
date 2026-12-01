@@ -57,6 +57,7 @@ async fn every_control_plane_route_requires_its_own_role_before_decoding() {
         ),
         ("POST", "/v1/admin/accounts/invalid/status", ADMIN),
         ("POST", "/v1/admin/accounts/invalid/capacity-class", ADMIN),
+        ("POST", "/v1/admin/accounts/invalid/limits", OPERATOR_ONLY),
         ("GET", "/v1/admin/accounts/invalid", ADMIN),
         ("PUT", "/v1/admin/accounts/invalid/budget", ADMIN),
         ("POST", "/v1/admin/accounts/invalid/keys", ADMIN),
@@ -737,6 +738,11 @@ async fn every_admin_mutation_logs_its_actor_and_the_backend_receipt() {
             json!({"capacity_class": "BestEffort"}),
         ),
         (
+            "POST",
+            format!("/v1/admin/accounts/{account}/limits"),
+            json!({"rate_units_per_second": 500, "rate_burst_units": 1000000}),
+        ),
+        (
             "DELETE",
             format!("/v1/admin/snapshots/{principal}"),
             Value::Null,
@@ -817,7 +823,7 @@ async fn every_admin_mutation_logs_its_actor_and_the_backend_receipt() {
                 .is_some_and(|outcome| outcome == "confirmed")
         })
         .collect();
-    assert_eq!(confirmed.len(), 7);
+    assert_eq!(confirmed.len(), 8);
     for event in &confirmed {
         assert_eq!(event["actor"], "test-operator");
         assert!(
@@ -847,6 +853,12 @@ async fn every_admin_mutation_logs_its_actor_and_the_backend_receipt() {
     assert!(credit["before"].contains("overage_forgiven: CostUnits(0)"));
     assert!(credit["after"].contains("overage_forgiven: CostUnits(3)"));
     assert!(!format!("{events:?}").contains("fixture reason text"));
+    let limited = confirmed
+        .iter()
+        .find(|event| event["action"] == "set_account_limits")
+        .unwrap();
+    assert!(limited["before"].contains("revision: 1"), "{limited:?}");
+    assert!(limited["after"].contains("revision: 2"), "{limited:?}");
     let removed = confirmed
         .iter()
         .find(|event| event["action"] == "remove_snapshot")
