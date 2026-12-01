@@ -24,7 +24,7 @@ use tollgate_core::{
 };
 use tollgate_store::wire::{
     API_PREFIX, AcquireRequest, ConsolidateRequest, IngestRequestRef, IngestResponse, LeaseTtl,
-    PrincipalsResponse, Problem, ReleaseRequest,
+    PrincipalsResponse, Problem, ReleaseRequest, USAGE_BATCH_REFUSALS,
 };
 use tollgate_store::{
     AllocateError, Allocation, IngestError, IngestOutcome, IngestReport, LeaseAllocator,
@@ -213,10 +213,31 @@ fn problem_to_allocate(problem: Problem) -> AllocateError {
 /// load balancer can refuse before the handler is reached, and "server
 /// returned 502" is still more use than an empty string.
 async fn problem_detail(response: reqwest::Response) -> String {
-    let status = response.status().as_u16();
-    match response.json::<Problem>().await {
-        Ok(problem) => format!("{status} {}: {}", problem.code, problem.title),
-        Err(_) => format!("server returned {status}"),
+    let status = response.status();
+    describe(status, response.json::<Problem>().await.ok().as_ref())
+}
+
+fn describe(status: reqwest::StatusCode, problem: Option<&Problem>) -> String {
+    let status = status.as_u16();
+    match problem {
+        Some(problem) => format!("{status} {}: {}", problem.code, problem.title),
+        None => format!("server returned {status}"),
+    }
+}
+
+/// What a failed usage post says about the batch. Discarding one loses its
+/// charges, so only the control plane's judgement of the batch refuses it
+/// (INVARIANTS.md 45): a client error carrying one of
+/// [`USAGE_BATCH_REFUSALS`]. A proxy's page, a missing route, a credential or
+/// rate answer and every server error leave it to be sent again.
+fn usage_failure(status: reqwest::StatusCode, problem: Option<&Problem>) -> IngestError {
+    let refused = status.is_client_error()
+        && problem.is_some_and(|problem| USAGE_BATCH_REFUSALS.contains(&problem.code.as_str()));
+    let error = StoreError(describe(status, problem));
+    if refused {
+        IngestError::Refused(error)
+    } else {
+        IngestError::Unavailable(error)
     }
 }
 
@@ -480,26 +501,8 @@ impl HttpStore {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            let detail = problem_detail(response).await;
-            // A 4xx is the server's judgement about *this batch*: too large,
-            // undecodable, a contract it does not implement. Replaying it
-            // unchanged earns the same answer forever, so it is refused rather
-            // than retried — the wedge GL-61 describes is a writer looping on
-            // exactly this. The exceptions are the 4xx statuses that
-            // describe the moment rather than the payload: 408 and 429 are
-            // invitations to try again. 401/403 describe credentials, which
-            // can rotate without changing or discarding the batch.
-            let terminal = status.is_client_error()
-                && status != reqwest::StatusCode::REQUEST_TIMEOUT
-                && status != reqwest::StatusCode::TOO_MANY_REQUESTS
-                && status != reqwest::StatusCode::UNAUTHORIZED
-                && status != reqwest::StatusCode::FORBIDDEN;
-            let error = StoreError(detail);
-            return Err(if terminal {
-                IngestError::Refused(error)
-            } else {
-                IngestError::Unavailable(error)
-            });
+            let problem = response.json::<Problem>().await.ok();
+            return Err(usage_failure(status, problem.as_ref()));
         }
         Ok(bounded_body(require_complete(response)?, limit).await?)
     }
@@ -974,5 +977,57 @@ mod exhaustion_tests {
         };
         assert_eq!(credible_evidence(with(9)).funding, None);
         assert_eq!(credible_evidence(with(10)), with(10));
+    }
+}
+
+#[cfg(test)]
+mod usage_refusal_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn problem(status: u16, code: &str) -> Problem {
+        serde_json::from_value(serde_json::json!({
+            "status": status, "code": code, "title": "t",
+        }))
+        .unwrap()
+    }
+
+    fn refused(status: u16, problem: Option<&Problem>) -> bool {
+        let status = reqwest::StatusCode::from_u16(status).unwrap();
+        !usage_failure(status, problem).is_retryable()
+    }
+
+    proptest! {
+        /// A proxy, a load balancer or a missing route answers without a
+        /// problem body: whatever the status, the batch is kept.
+        #[test]
+        fn an_answer_without_a_problem_never_discards_usage(
+            status in 100_u16..600,
+            body in proptest::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let problem = serde_json::from_slice::<Problem>(&body).ok();
+            prop_assert!(!refused(status, problem.as_ref()));
+        }
+
+        /// A problem the control plane does not use to judge a batch keeps it,
+        /// whatever the status.
+        #[test]
+        fn an_unrecognised_code_never_discards_usage(
+            status in 100_u16..600,
+            code in "[a-z-]{0,24}",
+        ) {
+            prop_assume!(!USAGE_BATCH_REFUSALS.contains(&code.as_str()));
+            prop_assert!(!refused(status, Some(&problem(status, &code))));
+        }
+
+        /// A judgement of the batch discards it only as a client error.
+        #[test]
+        fn a_judgement_of_the_batch_refuses_it_only_as_a_client_error(
+            status in 100_u16..600,
+            code in proptest::sample::select(USAGE_BATCH_REFUSALS.to_vec()),
+        ) {
+            let judged = refused(status, Some(&problem(status, code)));
+            prop_assert_eq!(judged, (400..500).contains(&status));
+        }
     }
 }

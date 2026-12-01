@@ -791,7 +791,15 @@ async fn run(
         counters.acquire_pending.store(true, Ordering::Release);
         let acquire = tokio::time::timeout(
             config.store_call_timeout,
-            allocator.acquire(config.account, config.target_grant, config.lease_ttl, now),
+            // Read here: the release pass and a consolidation may each
+            // have spent `store_call_timeout` since the tick began, and the
+            // grant's expiry is counted from this instant.
+            allocator.acquire(
+                config.account,
+                config.target_grant,
+                config.lease_ttl,
+                clock.now(),
+            ),
         );
         let acquired = tokio::select! {
             outcome = acquire => outcome,

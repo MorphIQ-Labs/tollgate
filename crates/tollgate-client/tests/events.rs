@@ -1013,3 +1013,36 @@ async fn a_refused_deferred_account_is_reported_as_an_error() {
     assert!(errors[0].field("refused").is_some());
     assert_eq!(writer.shutdown().await.unwrap().lost, 1);
 }
+
+/// An outage is reported with what the sink answered, so that a route that is
+/// missing can be told from a backend that is down (INVARIANTS.md 45).
+#[tokio::test(start_paused = true)]
+async fn a_failing_sink_is_reported_with_its_cause() {
+    let (captor, _guard) = capture();
+    let sink = Arc::new(
+        rejecting("only ingest fails here").on_ingest(|_, _events, _now| async {
+            Err(StoreError("server returned 404".into()).into())
+        }),
+    );
+    let (recorder, writer) = UsageWriter::spawn(
+        sink as Arc<dyn UsageSink>,
+        Arc::new(ManualClock::new(t(0))),
+        tollgate_client::UsageWriterConfig {
+            queue_capacity: 2,
+            max_batch: 1,
+            flush_interval: std::time::Duration::from_millis(10),
+            retry_backoff: std::time::Duration::from_millis(100),
+            shutdown_drain_deadline: std::time::Duration::from_secs(1),
+            ingest_timeout: std::time::Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    record_overage(&recorder, 1).await;
+    writer.shutdown().await.unwrap();
+    let warnings = captor.at_least(Level::WARN, "tollgate_client::usage_writer");
+    let cause = warnings
+        .iter()
+        .find_map(|event| event.field("cause"))
+        .unwrap_or_else(|| panic!("no cause: {warnings:?}"));
+    assert!(cause.contains("server returned 404"), "{cause}");
+}

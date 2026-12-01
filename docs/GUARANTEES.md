@@ -6,7 +6,7 @@ and the ledger always balances. This page explains how each kind of claim is
 checked, maps the whole contract to its proofs, and states what is *not*
 established.
 
-The contract itself is [the invariants](../INVARIANTS.md): 44 numbered
+The contract itself is [the invariants](../INVARIANTS.md): 46 numbered
 statements, each naming how it is enforced and the tests that witness it.
 Violating one is a defect even if every test passes.
 
@@ -47,7 +47,7 @@ allocation counts.
 
 ## The invariant map
 
-Each invariant, and the Lean modules whose theorems it cites. 28 of the 44
+Each invariant, and the Lean modules whose theorems it cites. 28 of the 46
 rest partly on a machine-checked proof. The others are enforced by types, by
 their owning component, or by tested convention, as each one states. A dash
 means no proof is claimed, not that the invariant is unchecked.
@@ -103,6 +103,8 @@ theorem or invariant count stated on this page or in the README goes stale.
 | 42 | Instances starting together all migrate or wait; none is aborted for waiting. | — |
 | 43 | A connection to PostgreSQL is as protected as its settings require, and an exposed one is never silent. | — |
 | 44 | A committed charge is credited at most once, for exactly its recorded units, to the funding it came from. | [ControlPlane](../formal/lean/Tollgate/ControlPlane.lean), [UsageCredit](../formal/lean/Tollgate/UsageCredit.lean) |
+| 45 | A committed charge is given up only for a stated reason. | — |
+| 46 | An HTTP request presents one unambiguous credential or none. | — |
 <!-- invariant-map:end -->
 
 ## What the proofs cover, and what they don't

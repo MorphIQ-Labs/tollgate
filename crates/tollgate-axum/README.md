@@ -15,7 +15,8 @@ through the existing admission/capacity/commit API.
 
 Install `TollgateConnection` with Axum's
 `into_make_service_with_connect_info::<TollgateConnection>()` when using
-`BearerAuth`. Missing connection state is an error. The cache belongs to one
+`BearerAuth`, which accepts exactly one `Authorization: Bearer` header, the
+scheme in any case. Missing connection state is an error. The cache belongs to one
 accepted connection; do not install a single global connection cache.
 
 Route input limits are explicit. Axum's existing body limit still applies;

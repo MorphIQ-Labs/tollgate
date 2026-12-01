@@ -213,7 +213,9 @@ claim reserve access.
 
 For a listener, install one connection cache per accepted connection with
 `app.into_make_service_with_connect_info::<TollgateConnection>()`. `BearerAuth`
-requires that state and fails closed when it is missing. Never install one
+requires that state and fails closed when it is missing. It reads a credential
+from exactly one `Authorization` header under the `Bearer` scheme, in any case;
+a request with several headers or another scheme is denied. Never install one
 shared global connection cache. In production, use the verifier from
 [KeyManager](CREDENTIAL_PROJECTION.md) so credential expiry and revocation
 track the control plane; the guide's static HMAC registry is a demonstration.

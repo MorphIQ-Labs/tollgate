@@ -419,6 +419,19 @@ pub struct PrincipalsResponse {
     pub principals: Vec<tollgate_core::Principal>,
 }
 
+/// The request body exceeds the endpoint's limit.
+pub const BATCH_TOO_LARGE: &str = "batch-too-large";
+/// The request body is not the JSON the endpoint accepts.
+pub const INVALID_JSON: &str = "invalid-json";
+/// The sink examined a usage batch and will never record it.
+pub const USAGE_REFUSED: &str = "usage-refused";
+
+/// The [`Problem::code`]s by which the control plane judges a usage batch
+/// itself, so that replaying it unchanged earns the same answer. A sender
+/// discards a batch as refused on these alone; any other answer, including a
+/// status with no problem body, is retried (INVARIANTS.md 45).
+pub const USAGE_BATCH_REFUSALS: [&str; 3] = [BATCH_TOO_LARGE, INVALID_JSON, USAGE_REFUSED];
+
 /// RFC-7807-shaped error body with a stable machine `code`, mirrored back
 /// into domain errors by the HTTP transport.
 #[derive(Debug, Clone, Serialize, Deserialize)]

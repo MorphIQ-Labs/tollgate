@@ -8,6 +8,8 @@
 
 use super::{Mutant, Target, Witness};
 
+const AXUM_AUTH: &str = "crates/tollgate-axum/src/auth.rs";
+const CLIENT_HTTP: &str = "crates/tollgate-client/src/http.rs";
 const CLIENT_HTTP_SECURITY: &str = "crates/tollgate-client/src/http_security.rs";
 const CLIENT_KEY_MANAGER: &str = "crates/tollgate-client/src/key_manager.rs";
 const CLIENT_LEASE_MANAGER: &str = "crates/tollgate-client/src/lease_manager.rs";
@@ -25,6 +27,14 @@ const EXAMPLE_LIB: &str = "examples/pricing-api/src/lib.rs";
 const fn client(target: Target, test: &'static str) -> Witness {
     Witness {
         package: "tollgate-client",
+        target,
+        test,
+    }
+}
+
+const fn axum(target: Target, test: &'static str) -> Witness {
+    Witness {
+        package: "tollgate-axum",
         target,
         test,
     }
@@ -640,6 +650,52 @@ pub const CATALOG: &[Mutant] = &[
         replace: "() = lanes.queue.doorbell.rung(), if false => false,",
         witnesses: &[
             client(Target::Lib, "usage_writer::lane_tests::a_full_batch_is_delivered_before_the_tick"),
+        ],
+    },
+    Mutant {
+        id: "usage-drain-timeout",
+        disables: "attempting again after the drain's call times out",
+        file: CLIENT_USAGE_WRITER,
+        find: "_ if attempt < FINAL_FLUSH_ATTEMPTS => {",
+        replace: "Err(_) => break, _ if attempt < FINAL_FLUSH_ATTEMPTS => {",
+        witnesses: &[
+            client(Target::Lib, "usage_writer::lane_tests::the_drain_retries_a_call_that_timed_out"),
+        ],
+    },
+    Mutant {
+        id: "usage-drain-refusal",
+        disables: "giving up on a refused batch during the drain",
+        file: CLIENT_USAGE_WRITER,
+        find: "Ok(Err(refused)) if !refused.is_retryable() => break,",
+        replace: "Ok(Err(refused)) if false && !refused.is_retryable() => break,",
+        witnesses: &[
+            client(Target::Lib, "usage_writer::lane_tests::the_drain_offers_a_refused_batch_once"),
+        ],
+    },
+    Mutant {
+        id: "lease-acquire-stamp",
+        disables: "stamping a refill's acquire when it is made",
+        file: CLIENT_LEASE_MANAGER,
+        find: "                config.lease_ttl,
+                clock.now(),
+            ),
+        );",
+        replace: "                config.lease_ttl,
+                now,
+            ),
+        );",
+        witnesses: &[
+            client(Target::Test("runtime"), "an_acquire_is_stamped_when_it_is_made"),
+        ],
+    },
+    Mutant {
+        id: "http-usage-refusal",
+        disables: "keeping a batch the control plane did not judge",
+        file: CLIENT_HTTP,
+        find: "&& problem.is_some_and(|problem| USAGE_BATCH_REFUSALS.contains(&problem.code.as_str()));",
+        replace: "&& (problem.is_none() || problem.is_some());",
+        witnesses: &[
+            server(Target::Test("loopback"), "an_intermediarys_refusal_leaves_usage_to_be_retried"),
         ],
     },
     Mutant {
@@ -1318,6 +1374,61 @@ pub const CATALOG: &[Mutant] = &[
             store_postgres(Target::Test("postgres_suite"), "a_deferring_ingest_records_the_free_accounts_and_defers_a_held_one"),
             store_postgres(Target::Test("postgres_suite"), "a_deferring_ingest_defers_the_account_of_a_held_lease"),
             store_postgres(Target::Test("postgres_suite"), "the_usage_writer_bills_free_accounts_while_a_row_is_held_and_the_rest_after"),
+        ],
+    },
+    Mutant {
+        id: "postgres-queued-crossing-bound",
+        disables: "keeping a shorter configured statement timeout on a queued crossing",
+        file: STORE_POSTGRES_LIB,
+        find: "tighten_timeout_sql!(\"'statement_timeout'\", \"{timeout_ms}\"),",
+        replace: "\"SET LOCAL statement_timeout = {timeout_ms}\",",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_configured_statement_timeout_defers_the_account_too"),
+        ],
+    },
+    Mutant {
+        id: "postgres-rollover-page-bound",
+        disables: "bounding the rollover page's wait for a held table",
+        file: STORE_POSTGRES_LIB,
+        find: "                let mut tx = self.begin_write().await.map_err(storage)?;
+                let page",
+        replace: "                let mut tx = self.pool.begin().await.map_err(storage)?;
+                let page",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "every_write_gives_up_on_a_held_table_and_changes_nothing"),
+        ],
+    },
+    Mutant {
+        id: "postgres-held-probe-bound",
+        disables: "bounding the held-account probe's wait for a held table",
+        file: STORE_POSTGRES_LIB,
+        find: "bounded_begin_sql(PROBE_WAIT.as_millis())",
+        replace: "bounded_begin_sql(PROBE_WAIT.as_millis() * 0)",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "every_write_gives_up_on_a_held_table_and_changes_nothing"),
+        ],
+    },
+    // ---- Axum adapter ----
+    Mutant {
+        id: "axum-single-credential",
+        disables: "refusing a request with several Authorization headers",
+        file: AXUM_AUTH,
+        find: "if values.next().is_some() {",
+        replace: "if false && values.next().is_some() {",
+        witnesses: &[
+            axum(Target::Lib, "auth::tests::several_headers_present_no_credential"),
+        ],
+    },
+    Mutant {
+        id: "axum-scheme-case",
+        disables: "reading the bearer scheme in any case",
+        file: AXUM_AUTH,
+        find: ".eq_ignore_ascii_case(b\"Bearer \")
+        .then_some(credential)",
+        replace: ".eq(b\"Bearer \")
+        .then_some(credential)",
+        witnesses: &[
+            axum(Target::Lib, "auth::tests::the_scheme_is_read_in_any_case"),
         ],
     },
     // ---- Example service ----

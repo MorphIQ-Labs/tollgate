@@ -2117,6 +2117,63 @@ async fn a_failed_release_is_retried_while_the_manager_runs() {
     }
 }
 
+/// Roll an expired lease over while its release takes `delay`, and return how
+/// far behind the clock each acquire was stamped, and the expiry of the grant
+/// that replaced it.
+fn roll_over_behind_a_slow_release(delay: i64) -> (Vec<SignedDuration>, Timestamp) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let clock = Arc::new(ManualClock::new(t(0)));
+        let lags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (observed, seen) = (Arc::clone(&clock), Arc::clone(&lags));
+        let slow = Arc::clone(&clock);
+        let allocator = Arc::new(
+            DelegatingStore::wrapping(store(10_000))
+                .on_acquire(move |inner, account, requested, ttl, now| {
+                    seen.lock()
+                        .unwrap()
+                        .push(observed.now().duration_since(now));
+                    async move { inner.acquire(account, requested, ttl, now).await }
+                })
+                .on_release(move |inner, lease, fence, unspent, now| {
+                    slow.advance(SignedDuration::from_secs(delay));
+                    async move { inner.release(lease, fence, unspent, now).await }
+                }),
+        );
+        let slot = LeaseSlot::for_account(ACCOUNT);
+        let manager = LeaseManager::spawn(
+            allocator,
+            Arc::clone(&slot),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            manager_config(),
+        )
+        .unwrap();
+        settle().await;
+        clock.set(t(61));
+        settle().await;
+        let expires_at = slot.load().expect("a replacement").grant().expires_at;
+        manager.shutdown().await;
+        let lags = lags.lock().unwrap().clone();
+        (lags, expires_at)
+    })
+}
+
+proptest::proptest! {
+    /// An allocator call is stamped with the time it is made, however long the
+    /// releases before it took, so a grant starts with its whole lifetime
+    /// (INVARIANTS.md 18).
+    #[test]
+    fn an_acquire_is_stamped_when_it_is_made(delay in 0_i64..600) {
+        let (lags, expires_at) = roll_over_behind_a_slow_release(delay);
+        proptest::prop_assert_eq!(lags, vec![SignedDuration::ZERO; 2]);
+        proptest::prop_assert_eq!(expires_at, t(61 + delay + 60));
+    }
+}
+
 /// A hung release cannot stall shutdown, and what it could not return is
 /// reported rather than assumed settled (INVARIANTS.md GL-18).
 #[tokio::test(start_paused = true)]
@@ -2304,10 +2361,9 @@ async fn shutdown_abandons_a_lease_an_in_flight_request_still_holds() {
 /// a longer backoff the ordinary shape.
 ///
 /// Overrunning here is not merely a slow shutdown. The lease manager releases
-/// after the writer drains, so the overrun spends the margin that keeps a
-/// straggler billable: events that do land arrive against a lease the
-/// allocator has re-granted and are refused — the outcome GL-12's budget exists
-/// to prevent.
+/// after the writer drains, so the overrun spends the margin in which they can
+/// still be released: past it the expiry sweep settles them and forfeits their
+/// unspent units — the outcome GL-12's budget exists to prevent.
 #[tokio::test(start_paused = true)]
 async fn the_final_flush_backoff_cannot_overrun_the_drain_deadline() {
     let store = store(10_000);
