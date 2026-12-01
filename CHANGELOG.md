@@ -10,6 +10,13 @@ and the GitHub release from that section.
 
 ## [0.35.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.0...v0.35.1) - 2026-12-01
 
+### Upgrading
+
+- The usage writer now allocates all `queue_capacity` slots when it starts, so an oversized value costs that memory immediately. Size it for the backlog you intend to hold.
+- Reserving and recording usage no longer take a lock, and a busy queue lane no longer delays billing in the others.
+- The lockfile moves off the yanked `sha2` 0.11.2. There is no public API, wire, schema or configuration change.
+- No recorded performance baseline was enforced for this release.
+
 ### Fixed
 
 - *(client)* #142 serve every usage lane without locks, and finish partial releases (#145)
