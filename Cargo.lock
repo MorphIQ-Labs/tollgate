@@ -2882,6 +2882,7 @@ dependencies = [
  "http-body-util",
  "jiff",
  "jsonwebtoken",
+ "proptest",
  "rcgen",
  "reqwest",
  "rustls",

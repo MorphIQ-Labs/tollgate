@@ -435,7 +435,13 @@ fetch; absent cache metadata defaults to five minutes. Refresh is attempted at
 half the remaining lifetime, between five seconds and five minutes. Fetch or
 validation failures retain the preceding keys with their original expiry and
 never extend identity validity. Expired or unknown keys fail closed until a
-valid refresh succeeds. Internet access to Google's signing-key endpoint and
+valid refresh succeeds. If the manifest first names Google identities while the
+endpoint is unreachable, the server applies the rest of the change, warns with
+`reason=google-identities-pending`, and adds the identities once a fetch
+succeeds; it is retried every five minutes. A change that moves an identity from
+a bearer token to Google therefore leaves it without access until then, so keep
+the old credential until Google authentication has been seen to work. A server
+that starts with no reachable keys does not start. Internet access to Google's signing-key endpoint and
 accurate server time are deployment prerequisites for this mode.
 
 The supported topology has clients connecting over TLS to a directly encrypted

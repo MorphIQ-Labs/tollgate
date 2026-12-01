@@ -490,6 +490,11 @@ impl From<PublishSnapshotError> for ApiError {
                 balance_exhaustion: None,
                 balance_shortfall: None,
             },
+            // The same answer every other route gives for an account the ledger
+            // does not hold.
+            PublishSnapshotError::UnknownAccount { .. } => {
+                ApiError::not_found("unknown-account", e.to_string())
+            }
             PublishSnapshotError::StatusMismatch { .. } => ApiError {
                 status: StatusCode::CONFLICT,
                 code: "snapshot-status-mismatch",

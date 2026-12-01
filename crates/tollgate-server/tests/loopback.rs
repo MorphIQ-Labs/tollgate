@@ -312,6 +312,12 @@ async fn a_410_that_cannot_order_a_revocation_is_a_failed_read() {
 #[tokio::test]
 async fn http_negative_ttl_refetches_without_push() {
     let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    store.create_account(AccountConfig {
+        account_id: ACCOUNT,
+        initial_balance: CostUnits(1_000),
+        status: AccountStatus::Active,
+        capacity_class: CapacityClass::Assured,
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

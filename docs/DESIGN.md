@@ -9894,3 +9894,33 @@ lease before waiting for any.
 manager and now uses the proof. Every transition that releases admission state
 was read for drop order.
 
+## No authority ahead of its record (GH-163, GH-164, GH-165, 2026-12-01)
+
+Publication accepted a snapshot for an account the ledger did not hold, as a
+deliberate allowance, so a snapshot could state any status or class and creating
+the account later left it standing. Publication now requires the account, in
+both stores. Restamping at creation was the alternative; refusing needs no
+serialization between a publish and a create. Creation still restamps rows an
+earlier release left, since those exist already.
+
+A reload that named Google identities failed whole while no key had been
+fetched, so an outage there also held back removing a leaked token. A running
+server now applies the rest and adds those identities when keys arrive. Startup
+still fails.
+
+Every refused request rang the refill doorbell and every ring could consolidate:
+an allocator write with the slot empty. Consolidation is now paced to one per
+poll interval. Skipping it when the account's evidence could not fund the quote
+was also proposed and was rejected during implementation: the consolidation is
+what refreshes that evidence, so a later top-up would never be found by an
+instance with no snapshot refresh to report it.
+
+**Compatibility.** `PublishSnapshotError` gains `UnknownAccount`, which breaks
+exhaustive matches, and both snapshot publication routes answer
+`404 unknown-account`. A publisher must create the account first. In a rolling
+upgrade an earlier instance still accepts a publish ahead of its account. A
+refused lease may now wait up to a poll interval before it grows.
+
+**Siblings searched.** The key-bound publication already required the account
+through its credential.
+

@@ -653,7 +653,9 @@ Request `PublishSnapshotRequest`. `204` with no body.
 Errors: `422 invalid-snapshot-limits`, `422 invalid-credential-binding` when the
 snapshot names a `key_id` that does not bind this principal and account,
 `422 generation-out-of-range` for a generation outside the backend's domain,
-`409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`.
+`409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`, and
+`404 unknown-account` when the snapshot names an account that has not been
+created.
 
 ### `DELETE /v1/admin/snapshots/{principal}`
 

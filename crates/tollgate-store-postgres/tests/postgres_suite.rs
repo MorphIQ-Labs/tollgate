@@ -4404,12 +4404,28 @@ async fn publishing_a_snapshot_that_contradicts_the_ledger_is_refused() {
     )
     .await;
 
-    publish(
-        &store,
-        Principal(99),
-        account_snapshot(AccountId(4_242), 1, AccountStatus::Active),
-    )
-    .await;
+    // An account the ledger does not hold has no status for a snapshot to
+    // agree with, so nothing is published for it.
+    assert_eq!(
+        AdminStore::publish_snapshot(
+            &*store,
+            Principal(99),
+            publishable(Arc::new(account_snapshot(
+                AccountId(4_242),
+                1,
+                AccountStatus::Active,
+            ))),
+        )
+        .await
+        .unwrap_err(),
+        PublishSnapshotError::UnknownAccount {
+            account_id: AccountId(4_242)
+        },
+    );
+    assert!(matches!(
+        store.snapshot(Principal(99)).await.unwrap(),
+        SnapshotResolution::Unknown
+    ));
 }
 
 /// The dual-representation trap, exercised end to end (GL-51).
@@ -7618,17 +7634,67 @@ async fn a_supplied_budget_never_survives_publication() {
         AccountStatus::Active,
     )))
     .with_budget(Some(fabricated));
-    AdminStore::publish_snapshot(&*store, Principal(0x54), unknown)
+    assert_eq!(
+        AdminStore::publish_snapshot(&*store, Principal(0x54), unknown)
+            .await
+            .unwrap_err(),
+        PublishSnapshotError::UnknownAccount {
+            account_id: stranger
+        },
+    );
+}
+
+/// A release that accepted a snapshot ahead of its account may have left one.
+/// Creating the account restamps it with the ledger's status and class
+/// (INVARIANTS.md 22).
+#[tokio::test]
+async fn creating_an_account_restamps_a_snapshot_already_stored_for_it() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let principal = Principal(0x56);
+    publish(
+        &store,
+        principal,
+        account_snapshot(ACCOUNT, 7, AccountStatus::Active),
+    )
+    .await;
+    // No operation removes an account, so the orphan is made by hand.
+    sqlx::query("DELETE FROM tollgate_accounts WHERE account_id = $1")
+        .bind(account_bytes())
+        .execute(&corruption_pool().await)
         .await
         .unwrap();
-    let SnapshotResolution::Present(fetched) = store.snapshot(Principal(0x54)).await.unwrap()
-    else {
-        panic!("the snapshot must be present");
+    let mut pushes = store.subscribe();
+
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: ACCOUNT,
+            initial_balance: CostUnits(1),
+            status: AccountStatus::Suspended,
+            capacity_class: CapacityClass::BestEffort,
+        },
+    )
+    .await
+    .unwrap();
+
+    let SnapshotResolution::Present(stored) = store.snapshot(principal).await.unwrap() else {
+        panic!("the snapshot is restamped, not removed");
     };
-    assert_eq!(
-        fetched.budget, None,
-        "an account the ledger does not hold reports no budget, not a fabricated one"
-    );
+    assert_eq!(stored.status, AccountStatus::Suspended);
+    assert_eq!(stored.capacity_class, CapacityClass::BestEffort);
+    assert!(stored.generation > Generation(7), "{:?}", stored.generation);
+    let mut last = None;
+    while let Ok(push) = pushes.try_recv() {
+        last = Some(push.resolution);
+    }
+    let Some(SnapshotResolution::Present(pushed)) = last else {
+        panic!("subscribers hear of the restamp");
+    };
+    assert_eq!(pushed.generation, stored.generation);
+    assert_eq!(pushed.status, AccountStatus::Suspended);
 }
 
 #[tokio::test]

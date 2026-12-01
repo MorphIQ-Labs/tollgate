@@ -499,11 +499,27 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| CreateAccountError::Storage(storage(e)))?;
+        if inserted.rows_affected() == 0 {
+            return Err(CreateAccountError::AlreadyExists);
+        }
+        // A release that accepted a snapshot ahead of its account may have
+        // left one here. The new ledger row decides its status and class, in
+        // the transaction that creates the row.
+        let mut pushes = Vec::new();
+        for (path, value) in [
+            ("{status}", config.status.as_str()),
+            ("{capacity_class}", config.capacity_class.as_str()),
+        ] {
+            let restamped = republish_patched_snapshots(&mut tx, config.account_id, path, value)
+                .await
+                .map_err(CreateAccountError::Storage)?;
+            pushes.extend(restamped.pushes);
+        }
         tx.commit()
             .await
             .map_err(|e| CreateAccountError::Storage(storage(e)))?;
-        if inserted.rows_affected() == 0 {
-            return Err(CreateAccountError::AlreadyExists);
+        for push in pushes {
+            self.push_to_subscribers(push);
         }
         Ok(AdminReceipt::new(
             (),
@@ -4313,7 +4329,7 @@ async fn republish_patched_snapshots(
     account: AccountId,
     json_path: &'static str,
     value: &str,
-) -> Result<Restamped, SetStatusError> {
+) -> Result<Restamped, StoreError> {
     let rows = sqlx::query(
         "UPDATE tollgate_snapshots
             SET generation = generation + 1,
@@ -4922,36 +4938,32 @@ async fn publish_in_tx(
     .await
     .map_err(storage)?;
 
-    // An account the ledger does not hold publishes unchanged: this
-    // adds no account-existence requirement to publication, and an
-    // unstamped snapshot reports no budget rather than a zero.
-    // Unconditional, including the `None` arm: a snapshot arrives here
-    // having crossed a wire, where nothing stops a publisher putting a
-    // balance in the JSON. Overwriting always is what makes the store
-    // the field's only writer, rather than only usually.
-    let view = match &ledger {
-        Some(row) => {
-            let ledger = decode_status(row.get::<String, _>(0))?;
-            if ledger != snapshot.status {
-                return Err(PublishSnapshotError::StatusMismatch {
-                    ledger,
-                    submitted: snapshot.status,
-                });
-            }
-            // The capacity class is the same kind of fact and gets the
-            // same guard (GL-99): the ledger owns it, a publish may
-            // carry it, and only `set_capacity_class` may change it.
-            let ledger_class = decode_capacity_class(row.get::<String, _>(10))?;
-            if ledger_class != snapshot.capacity_class {
-                return Err(PublishSnapshotError::CapacityClassMismatch {
-                    ledger: ledger_class,
-                    submitted: snapshot.capacity_class,
-                });
-            }
-            Some(budget_view(row)?)
-        }
-        None => None,
-    };
+    // A snapshot published ahead of its account could state anything, and
+    // creating the account later would leave it contradicting the ledger.
+    let row = ledger.ok_or(PublishSnapshotError::UnknownAccount {
+        account_id: snapshot.account_id,
+    })?;
+    let ledger = decode_status(row.get::<String, _>(0))?;
+    if ledger != snapshot.status {
+        return Err(PublishSnapshotError::StatusMismatch {
+            ledger,
+            submitted: snapshot.status,
+        });
+    }
+    // The capacity class is the same kind of fact and gets the same guard
+    // (GL-99): the ledger owns it, a publish may carry it, and only
+    // `set_capacity_class` may change it.
+    let ledger_class = decode_capacity_class(row.get::<String, _>(10))?;
+    if ledger_class != snapshot.capacity_class {
+        return Err(PublishSnapshotError::CapacityClassMismatch {
+            ledger: ledger_class,
+            submitted: snapshot.capacity_class,
+        });
+    }
+    // Overwriting always is what makes the store the budget view's only
+    // writer: a snapshot arrives here having crossed a wire, where nothing
+    // stops a publisher putting a balance in the JSON.
+    let view = Some(budget_view(&row)?);
     let published = snapshot.with_budget(view);
     let value = serde_json::to_value(StoredSnapshotRef::from(published.as_snapshot()))
         .map_err(|e| StoreError(format!("snapshot encode: {e}")))?;

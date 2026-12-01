@@ -2357,19 +2357,28 @@ async fn publishing_a_snapshot_that_contradicts_the_ledger_is_refused() {
     .await
     .expect("a publish carrying the ledger's status is fine");
 
-    // An account the ledger does not hold publishes unchanged: this adds no
-    // account-existence requirement to publication.
-    AdminStore::publish_snapshot(
-        &*store,
-        Principal(99),
-        publishable(Arc::new(account_snapshot(
-            AccountId(4_242),
-            1,
-            AccountStatus::Active,
-        ))),
-    )
-    .await
-    .expect("an unknown account is not a mismatch");
+    // An account the ledger does not hold has no status for a snapshot to
+    // agree with, so nothing is published for it.
+    assert_eq!(
+        AdminStore::publish_snapshot(
+            &*store,
+            Principal(99),
+            publishable(Arc::new(account_snapshot(
+                AccountId(4_242),
+                1,
+                AccountStatus::Active,
+            ))),
+        )
+        .await
+        .unwrap_err(),
+        PublishSnapshotError::UnknownAccount {
+            account_id: AccountId(4_242)
+        },
+    );
+    assert!(matches!(
+        store.snapshot(Principal(99)).await.unwrap(),
+        SnapshotResolution::Unknown
+    ));
 }
 
 /// A refusal moves *nothing*, including when it comes from the snapshot half.
@@ -4283,16 +4292,13 @@ async fn a_supplied_budget_never_survives_publication() {
         AccountStatus::Active,
     )))
     .with_budget(Some(fabricated));
-    AdminStore::publish_snapshot(&*store, Principal(0x54), unknown)
-        .await
-        .unwrap();
-    let SnapshotResolution::Present(fetched) = store.snapshot(Principal(0x54)).await.unwrap()
-    else {
-        panic!("the snapshot must be present");
-    };
     assert_eq!(
-        fetched.budget, None,
-        "an account the ledger does not hold reports no budget, not a fabricated one"
+        AdminStore::publish_snapshot(&*store, Principal(0x54), unknown)
+            .await
+            .unwrap_err(),
+        PublishSnapshotError::UnknownAccount {
+            account_id: stranger
+        },
     );
 }
 
