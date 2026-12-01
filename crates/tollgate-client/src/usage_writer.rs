@@ -9,19 +9,21 @@
 //! a post-commit send is either ingested or explicitly counted — never
 //! silently dropped (INVARIANTS.md GL-13).
 //!
-//! The queue is a set of lanes, each a bounded mpsc channel, chosen by the
+//! The queue is a set of lanes, each a bounded set of slots, chosen by the
 //! request thread's sticky locality and sized to split `queue_capacity`
 //! exactly (GL-137). A request reserves in its own lane and tries the others
 //! before shedding, so the shed point is the whole queue. Lanes keep one
 //! thread's sender count, semaphore, tail and entry counter off every other
 //! thread's lines; one shared channel put all of them, for every account, on
-//! the same few. Events within a lane keep their order; events that overflow
+//! the same few. Reserving, releasing and sending take no lock. Events within a lane keep their order; events that overflow
 //! into another lane are delivered in that lane's order.
 //!
 //! The writer never parks on a lane, so a send wakes nothing. It drains every
 //! lane on its flush tick — when a partial batch was due anyway — and earlier
 //! when a lane reaches its ring point, which rings a doorbell once per fill
-//! rather than once per event.
+//! rather than once per event. Each batch starts at the lane after the one that
+//! filled the last, so a lane that never empties cannot keep the others
+//! waiting.
 //!
 //! The writer task drains the lanes into batches and ingests them through
 //! the [`UsageSink`]. Ingest is idempotent on
@@ -88,13 +90,15 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use jiff::{SignedDuration, Timestamp};
-use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::watch;
 use tracing::Instrument as _;
 
 use tollgate_core::{AccountId, DenyReason, LocalSharding, Locality, UsageEvent};
 use tollgate_store::Clock;
 use tollgate_store::{IngestError, IngestReport, MAX_INGEST_BATCH, UsageSink};
+
+use crate::doorbell::Doorbell;
+use crate::lane::{Refusal, Slots};
 
 /// The usage queue's size and the writer's batching, retry and shutdown
 /// timing.
@@ -116,7 +120,9 @@ pub struct UsageWriterConfig {
     /// bursts; too large lets a longer outage pile up unbilled events in
     /// memory and in the shutdown drain. The writer splits it exactly into
     /// lanes by host parallelism, with at least 64 slots a lane when there is
-    /// more than one. Must be positive.
+    /// more than one, and allocates every slot when it starts: size it knowing
+    /// that each one holds a [`UsageEvent`] for the writer's lifetime. Must be
+    /// positive.
     pub queue_capacity: usize,
     /// Largest batch handed to one `ingest` call.
     ///
@@ -494,37 +500,39 @@ struct LaneStats {
 #[derive(Debug)]
 struct Queue {
     stats: Arc<[LaneStats]>,
+    /// Set once a lane's last handle is gone. Written once each.
+    abandoned: Box<[AtomicBool]>,
     /// Wakes the writer early: a lane reaching its ring point, a lane whose
     /// last handle went away, and, while draining, every permit that resolves.
-    doorbell: Notify,
-    /// Set by the final flush before it closes the lanes. Read on every permit
-    /// release and never written again, so it costs a shared read, not a write.
-    draining: AtomicBool,
+    doorbell: Doorbell,
+    /// Raised when the writer closes the lanes, or ends without doing so. Only
+    /// background tasks wait on it.
+    closed: watch::Sender<bool>,
     /// How full a lane gets before its send rings the doorbell.
     ring_at: usize,
     counters: Arc<WriterCounters>,
 }
 
-/// Rings the doorbell when a lane's last handle goes away. A field of its own,
-/// declared after the sender, so the ring comes *after* the sender drops and
-/// the woken writer sees the lane disconnected rather than merely empty.
-#[derive(Debug)]
-struct RingOnDrop(Arc<Queue>);
-
-impl Drop for RingOnDrop {
-    fn drop(&mut self) {
-        self.0.doorbell.notify_one();
-    }
-}
-
-/// One lane of the usage queue: a bounded channel a subset of request threads
-/// reserve in, on lines no other lane's threads write.
+/// One lane of the usage queue: the slots a subset of request threads reserve
+/// in, on lines no other lane's threads write. Recorders and permits hold it;
+/// the writer holds only its slots.
 #[repr(align(128))]
 #[derive(Debug)]
 struct Lane {
-    tx: mpsc::Sender<UsageEvent>,
+    slots: Arc<Slots>,
     index: usize,
-    queue: RingOnDrop,
+    queue: Arc<Queue>,
+}
+
+/// Rings when a lane's last handle goes away, so that a writer nobody can send
+/// to any more stops without waiting for its tick.
+impl Drop for Lane {
+    fn drop(&mut self) {
+        // Release, after every send and release made through this lane: a
+        // writer that sees it sees the slots' final state.
+        self.queue.abandoned[self.index].store(true, Ordering::Release);
+        self.queue.doorbell.ring();
+    }
 }
 
 /// Cheap-to-clone handle for request handlers.
@@ -552,17 +560,17 @@ impl UsageRecorder {
         let mut index = Locality::current().index(self.layout);
         for _ in 0..count {
             let lane = &self.lanes[index];
-            match lane.tx.clone().try_reserve_owned() {
-                Ok(permit) => {
+            match lane.slots.reserve() {
+                Ok(()) => {
                     return Ok(UsagePermit {
-                        permit: Some(permit),
+                        held: true,
                         lane: Arc::clone(lane),
                     });
                 }
                 // A full lane is not a full queue: another lane may have room.
-                Err(TrySendError::Full(_)) => {}
+                Err(Refusal::Full) => {}
                 // Closed lanes close together, at shutdown.
-                Err(TrySendError::Closed(_)) => break,
+                Err(Refusal::Closed) => break,
             }
             index += 1;
             if index == count {
@@ -576,13 +584,14 @@ impl UsageRecorder {
     /// Whether the writer task has exited and can no longer accept events.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.lanes[0].tx.is_closed()
+        self.lanes[0].slots.is_closed()
     }
 
     pub(crate) async fn closed(&self) {
-        // Every lane closes together: the final flush closes them all, and the
-        // task holds every receiver.
-        self.lanes[0].tx.closed().await;
+        // Every lane closes together: the writer closes them all.
+        let mut closed = self.queue.closed.subscribe();
+        // The sender lives in `self`, so the wait ends only on the value.
+        closed.wait_for(|closed| *closed).await.ok();
     }
 
     /// The writer's accounting health, readable at any time.
@@ -594,10 +603,7 @@ impl UsageRecorder {
     #[must_use]
     pub fn health(&self) -> WriterHealth {
         let (depth, capacity) = self.lanes.iter().fold((0, 0), |(depth, capacity), lane| {
-            (
-                depth + lane.tx.max_capacity() - lane.tx.capacity(),
-                capacity + lane.tx.max_capacity(),
-            )
+            (depth + lane.slots.held(), capacity + lane.slots.capacity())
         });
         self.queue.counters.health(depth, capacity)
     }
@@ -607,8 +613,9 @@ impl UsageRecorder {
 /// [`record`](UsagePermit::record); dropping the permit (deny, cancel,
 /// zero-charge path) releases the slot.
 pub struct UsagePermit {
-    /// `None` only after `record` has sent through it.
-    permit: Option<mpsc::OwnedPermit<UsageEvent>>,
+    /// Whether the slot is still this permit's to release: false only after
+    /// `record` has sent into it.
+    held: bool,
     lane: Arc<Lane>,
 }
 
@@ -618,37 +625,34 @@ impl UsagePermit {
     /// event counts as unaccounted until the writer gives it a billing
     /// outcome.
     pub fn record(mut self, event: UsageEvent) {
-        let permit = self
-            .permit
-            .take()
-            .expect("a permit is consumed only by record, which consumes the permit");
-        let queue = &self.lane.queue.0;
+        let queue = &self.lane.queue;
         let stats = &queue.stats[self.lane.index];
         // Counted from the moment it enters the queue until the writer gives
         // it a billing outcome; a writer that dies in between is therefore
         // able to say how many charges it was carrying. Counted before the
         // send, so the writer can never settle an event that was not counted.
         stats.enqueued.fetch_add(1, Ordering::Relaxed);
-        let tx = permit.send(event);
+        let sent = self.lane.slots.send(event);
+        self.held = false;
         // No wake per event: the writer drains on its flush tick. A lane that
-        // reaches its ring point rings once, so a burst cannot outrun the tick.
-        if tx.max_capacity() - tx.capacity() >= queue.ring_at
-            && !stats.rung.load(Ordering::Relaxed)
-            && !stats.rung.swap(true, Ordering::AcqRel)
+        // reaches its ring point rings once, so a burst cannot outrun the
+        // tick. A draining writer waits on every send.
+        if sent.closed
+            || (sent.held >= queue.ring_at
+                && !stats.rung.load(Ordering::Relaxed)
+                && !stats.rung.swap(true, Ordering::AcqRel))
         {
-            queue.doorbell.notify_one();
+            queue.doorbell.ring();
         }
     }
 }
 
 impl Drop for UsagePermit {
     fn drop(&mut self) {
-        // Release the slot first, so a draining writer woken below finds it
-        // released rather than still outstanding.
-        drop(self.permit.take());
-        let queue = &self.lane.queue.0;
-        if queue.draining.load(Ordering::Acquire) {
-            queue.doorbell.notify_one();
+        // The slot is released first, so a draining writer woken here finds
+        // it released rather than still outstanding.
+        if self.held && self.lane.slots.release() {
+            self.lane.queue.doorbell.ring();
         }
     }
 }
@@ -749,9 +753,9 @@ pub struct UsageWriter {
     deadline: Arc<crate::ShutdownDeadline>,
     handle: Option<tokio::task::JoinHandle<WriterStats>>,
     counters: Arc<WriterCounters>,
-    /// Only to read the queue's depth for [`UsageWriter::health`] — weak, so
-    /// this handle never keeps a lane open by itself.
-    queue: Arc<[mpsc::WeakSender<UsageEvent>]>,
+    /// Only to read the queue's depth for [`UsageWriter::health`]: the slots,
+    /// not the lanes, so this handle never keeps a lane open by itself.
+    queue: Arc<[Arc<Slots>]>,
     queue_capacity: usize,
 }
 
@@ -817,13 +821,15 @@ impl UsageWriter {
         config: UsageWriterConfig,
         count: usize,
     ) -> (UsageRecorder, UsageWriter) {
-        let (senders, receivers): (Vec<_>, Vec<_>) = (0..count)
-            .map(|index| mpsc::channel(lane_capacity(config.queue_capacity, count, index)))
-            .unzip();
-        // Weak handles let the drain count still-outstanding permits at the
-        // deadline without holding any lane open itself.
-        let weak: Arc<[mpsc::WeakSender<UsageEvent>]> =
-            senders.iter().map(mpsc::Sender::downgrade).collect();
+        let slots: Arc<[Arc<Slots>]> = (0..count)
+            .map(|index| {
+                Arc::new(Slots::new(lane_capacity(
+                    config.queue_capacity,
+                    count,
+                    index,
+                )))
+            })
+            .collect();
         let (shutdown, shutdown_rx) = watch::channel(false);
         let counters = Arc::new(WriterCounters::new());
         let stats: Arc<[LaneStats]> = (0..count)
@@ -839,21 +845,22 @@ impl UsageWriter {
         let smallest_lane = config.queue_capacity / count;
         let queue = Arc::new(Queue {
             stats,
-            doorbell: Notify::new(),
-            draining: AtomicBool::new(false),
+            abandoned: (0..count).map(|_| AtomicBool::new(false)).collect(),
+            doorbell: Doorbell::default(),
+            closed: watch::Sender::new(false),
             // Ring at a batch, or at half a small lane so a burst rings before
             // the lane is full rather than only as it sheds.
             ring_at: config.max_batch.min(smallest_lane / 2).max(1),
             counters: Arc::clone(&counters),
         });
-        let lanes: Arc<[Arc<Lane>]> = senders
-            .into_iter()
+        let lanes: Arc<[Arc<Lane>]> = slots
+            .iter()
             .enumerate()
-            .map(|(index, tx)| {
+            .map(|(index, slots)| {
                 Arc::new(Lane {
-                    tx,
+                    slots: Arc::clone(slots),
                     index,
-                    queue: RingOnDrop(Arc::clone(&queue)),
+                    queue: Arc::clone(&queue),
                 })
             })
             .collect();
@@ -868,8 +875,8 @@ impl UsageWriter {
                     deadline: Arc::clone(&deadline),
                 },
                 Lanes {
-                    rx: receivers,
-                    weak: Arc::clone(&weak),
+                    slots: Arc::clone(&slots),
+                    next: 0,
                     queue: Arc::clone(&queue),
                 },
                 shutdown_rx,
@@ -896,7 +903,7 @@ impl UsageWriter {
                 deadline,
                 handle: Some(handle),
                 counters,
-                queue: weak,
+                queue: slots,
                 queue_capacity: config.queue_capacity,
             },
         )
@@ -906,12 +913,7 @@ impl UsageWriter {
     /// [`UsageRecorder::health`] reports, for an embedder that holds this half.
     #[must_use]
     pub fn health(&self) -> WriterHealth {
-        let depth = self
-            .queue
-            .iter()
-            .filter_map(mpsc::WeakSender::upgrade)
-            .map(|tx| tx.max_capacity() - tx.capacity())
-            .sum();
+        let depth = self.queue.iter().map(|slots| slots.held()).sum();
         self.counters.health(depth, self.queue_capacity)
     }
 
@@ -980,8 +982,9 @@ impl Writer {
 
 /// The writer's half of the lanes.
 struct Lanes {
-    rx: Vec<mpsc::Receiver<UsageEvent>>,
-    weak: Arc<[mpsc::WeakSender<UsageEvent>]>,
+    slots: Arc<[Arc<Slots>]>,
+    /// The lane the next collection starts at.
+    next: usize,
     queue: Arc<Queue>,
 }
 
@@ -1000,53 +1003,78 @@ enum Collected {
 impl Lanes {
     /// Refuse new reservations from this instant. Permits already handed out
     /// keep their slots and can still deliver into the drain. A closed lane
-    /// reports disconnected only once it is empty and every one of its permits
-    /// has sent or dropped — never merely because it is momentarily empty —
-    /// which is the done signal the single channel's `recv` gave. Every permit
-    /// that resolves from here rings the doorbell, so the drain waits on it
-    /// rather than polling. Idempotent.
+    /// reports disconnected only once it holds no slot: it is empty and every
+    /// one of its permits has sent or dropped, never merely momentarily empty.
+    /// Every permit that resolves from here rings the doorbell, so the drain
+    /// waits on it rather than polling. Idempotent.
     fn close(&mut self) {
-        self.queue.draining.store(true, Ordering::Release);
-        for rx in &mut self.rx {
-            rx.close();
+        for slots in self.slots.iter() {
+            slots.close();
         }
+        self.queue.closed.send_replace(true);
     }
 
     /// Move whatever the lanes hold into `batch`, up to `max_batch`, without
     /// waiting. An event of a deferred account joins the held ones instead. A
     /// lane's doorbell flag is cleared *before* the lane is read, so a send
     /// that lands after the read rings again rather than waiting a tick.
+    ///
+    /// The collection starts where the last one stopped: at the lane after one
+    /// that gave events before the pass ended, or at one that was never read.
+    /// A lane that never empties therefore delays each other lane by at most
+    /// one batch per lane (INVARIANTS.md 8).
     fn collect(
         &mut self,
         held: &mut Held,
         batch: &mut Vec<UsageEvent>,
         max_batch: usize,
     ) -> Collected {
+        let count = self.slots.len();
+        let start = self.next;
         let mut disconnected = true;
-        for (index, rx) in self.rx.iter_mut().enumerate() {
+        for index in (start..count).chain(0..start) {
             self.queue.stats[index].rung.store(false, Ordering::Release);
+            let slots = &self.slots[index];
+            let mut taken = false;
             loop {
-                if batch.len() >= max_batch {
-                    return Collected::Full;
+                let stopped = if batch.len() >= max_batch {
+                    Some(Collected::Full)
+                } else if held.blocks() {
+                    Some(Collected::Blocked)
+                } else {
+                    None
+                };
+                if let Some(stopped) = stopped {
+                    self.next = if taken { (index + 1) % count } else { index };
+                    return stopped;
                 }
-                if held.blocks() {
-                    return Collected::Blocked;
-                }
-                match rx.try_recv() {
-                    Ok(event) => {
-                        if let Some(event) = held.divert(event) {
-                            batch.push(event);
-                        }
-                    }
-                    Err(TryRecvError::Empty) => {
-                        disconnected = false;
-                        break;
-                    }
-                    Err(TryRecvError::Disconnected) => break,
+                let Some(event) = slots.take() else {
+                    // Closed or abandoned, no slot can be reserved again, so
+                    // holding none is final.
+                    let sealed =
+                        slots.is_closed() || self.queue.abandoned[index].load(Ordering::Acquire);
+                    disconnected &= sealed && slots.held() == 0;
+                    break;
+                };
+                taken = true;
+                if let Some(event) = held.divert(event) {
+                    batch.push(event);
                 }
             }
         }
         Collected::Empty { disconnected }
+    }
+}
+
+/// A writer that ends without draining — it panicked, or was aborted — closes
+/// the queue, so that requests are shed rather than admitted against slots
+/// nothing will read.
+impl Drop for Lanes {
+    fn drop(&mut self) {
+        self.close();
+        for slots in self.slots.iter() {
+            while slots.take().is_some() {}
+        }
     }
 }
 
@@ -1070,7 +1098,7 @@ async fn run(writer: Writer, mut lanes: Lanes, mut shutdown: watch::Receiver<boo
         tokio::pin!(deadline);
         let stop = loop {
             let due = tokio::select! {
-                () = lanes.queue.doorbell.notified() => false,
+                () = lanes.queue.doorbell.rung() => false,
                 () = &mut deadline => true,
                 changed = shutdown.changed() => {
                     // Err = sender dropped without shutdown(); treat both as
@@ -1299,7 +1327,7 @@ async fn final_flush(
             if !drained {
                 writer
                     .counters
-                    .set_unresolved(outstanding_permits(&lanes.weak));
+                    .set_unresolved(outstanding_permits(&lanes.slots));
             }
             // Expiry is reported below, by what is still held.
             tokio::time::timeout_at(deadline, held.finish(writer))
@@ -1310,7 +1338,7 @@ async fn final_flush(
         }
         // Each wake is a resolved permit, a dropped lane, or the deadline; the
         // finite permit set bounds the loop. One more sweep follows an expiry.
-        let resolved = tokio::time::timeout_at(deadline, lanes.queue.doorbell.notified());
+        let resolved = tokio::time::timeout_at(deadline, lanes.queue.doorbell.rung());
         if alongside(writer, held, resolved).await.is_err() {
             expired = true;
         }
@@ -1702,16 +1730,9 @@ impl Held {
     }
 }
 
-/// Slots still held at the drain deadline. The upgrade succeeds exactly
-/// while some permit keeps the channel alive — which is when there is
-/// something to report — and the momentary strong sender is dropped
-/// immediately, so it cannot mask completion.
-fn outstanding_permits(lanes: &[mpsc::WeakSender<UsageEvent>]) -> u64 {
-    lanes
-        .iter()
-        .filter_map(mpsc::WeakSender::upgrade)
-        .map(|tx| (tx.max_capacity() - tx.capacity()) as u64)
-        .sum()
+/// Slots still held at the drain deadline.
+fn outstanding_permits(lanes: &[Arc<Slots>]) -> u64 {
+    lanes.iter().map(|slots| slots.held() as u64).sum()
 }
 
 #[cfg(test)]
@@ -2098,6 +2119,154 @@ mod lane_tests {
             Duration::from_millis(50),
             "woken, not timed out"
         );
+    }
+
+    /// Reserve in lane `index`, whichever lane this thread would choose.
+    fn reserve_in(recorder: &UsageRecorder, index: usize) -> UsagePermit {
+        let lane = &recorder.lanes[index];
+        lane.slots.reserve().expect("the lane has room");
+        UsagePermit {
+            held: true,
+            lane: Arc::clone(lane),
+        }
+    }
+
+    /// Records each batch and, until it has taken `rounds` of them, sends two
+    /// more events into lane zero, so that lane is never found empty.
+    struct Replenishing {
+        recorder: std::sync::OnceLock<UsageRecorder>,
+        batches: Mutex<Vec<Vec<u128>>>,
+        rounds: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl UsageSink for Replenishing {
+        async fn ingest(
+            &self,
+            events: &[UsageEvent],
+            _now: Timestamp,
+        ) -> Result<IngestReport, IngestError> {
+            let taken = {
+                let mut batches = self.batches.lock().unwrap();
+                batches.push(events.iter().map(|event| event.request_id.0).collect());
+                batches.len()
+            };
+            if taken < self.rounds {
+                let recorder = self.recorder.get().expect("set before any send");
+                for id in 0..2 {
+                    reserve_in(recorder, 0).record(event(1000 + 2 * taken as u128 + id));
+                }
+            }
+            Ok(IngestReport {
+                accepted: events.len() as u64,
+                unattributed: Some(0),
+                ..IngestReport::default()
+            })
+        }
+    }
+
+    /// A lane that is refilled during every ingest delays each other lane by at
+    /// most one batch per lane: each batch starts after the lane that filled
+    /// the last, and a lane the batch had no room to read is read first
+    /// (INVARIANTS.md 8).
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_that_never_empties_does_not_starve_the_others() {
+        let sink = Arc::new(Replenishing {
+            recorder: std::sync::OnceLock::new(),
+            batches: Mutex::default(),
+            rounds: 50,
+        });
+        let (recorder, writer) = UsageWriter::spawn_lanes(
+            sink.clone(),
+            Arc::new(crate::ManualClock::new(
+                Timestamp::from_second(100).unwrap(),
+            )),
+            UsageWriterConfig {
+                queue_capacity: 192,
+                max_batch: 2,
+                flush_interval: Duration::from_secs(60),
+                retry_backoff: Duration::from_millis(1),
+                shutdown_drain_deadline: Duration::from_secs(5),
+                ingest_timeout: Duration::from_secs(1),
+            },
+            3,
+        );
+        assert!(sink.recorder.set(recorder.clone()).is_ok());
+        for (lane, id) in [(1, 101), (1, 102), (1, 103), (1, 104), (2, 201), (2, 202)] {
+            reserve_in(&recorder, lane).record(event(id));
+        }
+        for id in [1, 2] {
+            reserve_in(&recorder, 0).record(event(id));
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sink.batches.lock().unwrap().len() < 5 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a full batch is delivered without a tick");
+
+        let first: Vec<Vec<u128>> = sink.batches.lock().unwrap()[..5].to_vec();
+        assert_eq!(
+            first,
+            [
+                vec![1, 2],
+                vec![101, 102],
+                vec![201, 202],
+                vec![1002, 1003],
+                vec![103, 104],
+            ]
+        );
+        writer.shutdown().await.unwrap();
+    }
+
+    /// A draining writer is woken by a send as well as by a dropped permit,
+    /// however far below its ring point the lane is.
+    #[tokio::test(start_paused = true)]
+    async fn a_single_send_during_the_drain_completes_it() {
+        let sink = Arc::new(Recording::default());
+        let (recorder, writer) = spawn(&sink, 256, 64, 4);
+        let permit = recorder.try_reserve().unwrap();
+        let began = tokio::time::Instant::now();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            permit.record(event(1));
+        });
+        let stats = writer.shutdown().await.unwrap();
+        release.await.unwrap();
+        assert_eq!((stats.accepted, stats.unresolved), (1, 0));
+        assert_eq!(
+            began.elapsed(),
+            Duration::from_millis(50),
+            "woken, not timed out"
+        );
+    }
+
+    /// A writer that dies closes the queue: requests are shed rather than
+    /// admitted against slots nothing will read, and only the permits still
+    /// outstanding count as held.
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_writer_closes_the_queue() {
+        let sink = Arc::new(Recording::default());
+        let (recorder, writer) = spawn(&sink, 256, 64, 4);
+        let outstanding = recorder.try_reserve().unwrap();
+        for id in 0..3 {
+            recorder.try_reserve().unwrap().record(event(id));
+        }
+        assert!(!recorder.is_closed());
+        drop(writer);
+        tokio::time::timeout(Duration::from_millis(1), recorder.closed())
+            .await
+            .expect("the aborted writer closes the queue");
+        assert!(recorder.is_closed());
+        assert_eq!(
+            recorder.try_reserve().err(),
+            Some(DenyReason::AccountingBackpressure)
+        );
+        let health = recorder.health();
+        assert_eq!((health.queue_depth, health.unaccounted), (1, 3));
+        drop(outstanding);
+        assert_eq!(recorder.health().queue_depth, 0);
     }
 
     /// Dropping every recorder handle stops the writer without a tick: the

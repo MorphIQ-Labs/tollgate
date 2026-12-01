@@ -733,7 +733,17 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    record. The queue is partitioned into lanes
    by request locality, and "full" means every lane is full: a request whose
    own lane is full takes a slot in another before it sheds, so the shed
-   point is exactly the configured `queue_capacity` (GL-137). Shutdown closes
+   point is exactly the configured `queue_capacity` (GL-137). Reserving,
+   releasing and sending take no lock of Tollgate's or of a primitive it calls
+   (5): a lane is a count of held slots and a preallocated lock-free queue, and
+   the wake it sends the writer is a pair of atomics, followed by the runtime's
+   own scheduling, which is not Tollgate's to characterise. It sends one once
+   per lane fill, and on every resolved permit only while the writer drains.
+   The writer starts each batch at the lane after the one that filled the last,
+   and reads first a lane the batch had no room to read, so a lane that never
+   empties delays another lane's events by at most one batch per lane. A writer
+   that ends without draining closes the queue, which sheds. Enforcement is
+   component-owned, in the queue and its writer. Shutdown closes
    every lane (new reservations refuse from that instant), then drains until
    every lane is empty and every outstanding permit has resolved by sending
    or dropping — a lane that is merely momentarily empty is not drained — bounded by
@@ -787,6 +797,12 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    `the_shed_point_is_the_whole_queue_across_lanes`,
    `the_drain_delivers_every_lane_and_reports_every_lanes_permits`,
    `a_resolving_permit_in_any_lane_completes_the_drain`,
+   `a_single_send_during_the_drain_completes_it`,
+   `a_dead_writer_closes_the_queue`,
+   `a_lane_that_never_empties_does_not_starve_the_others`,
+   `a_slot_is_held_until_released_or_taken`,
+   `a_closed_lane_refuses_reservations_and_still_takes_what_is_held`,
+   `concurrent_holders_never_exceed_the_capacity`,
    `a_failing_sink_does_not_advance_the_last_ingest_time`,
    `rejected_events_are_visible_while_running`,
    `a_held_account_delays_no_other_accounts_billing`,

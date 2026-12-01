@@ -8,8 +8,8 @@
 #          API, which GitHub signs; main requires signed commits.
 # tag      When that pull request lands, `tag-release.sh` tags the release
 #          commit and creates the GitHub release from its CHANGELOG section.
-# publish  Publishes the crates for a tag cut in this run, from that tag's own
-#          commit. A manual run can name a tag to retry a failed publish.
+# publish  Publishes the crates for a tag cut or completed in this run, from
+#          that tag's own commit. A manual run can name a tag to retry a failed publish.
 #
 # Every step is idempotent. Third-party actions are pinned to commit SHAs.
 

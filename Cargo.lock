@@ -2801,6 +2801,7 @@ dependencies = [
  "async-trait",
  "atomic-waker",
  "criterion",
+ "crossbeam-queue",
  "jiff",
  "proptest",
  "reqwest",

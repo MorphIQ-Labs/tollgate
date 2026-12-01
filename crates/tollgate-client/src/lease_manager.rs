@@ -50,7 +50,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use atomic_waker::AtomicWaker;
 use jiff::SignedDuration;
 use tokio::sync::watch;
 use tracing::Instrument as _;
@@ -60,6 +59,8 @@ use tollgate_core::{AccountId, CostUnits, LeaseGrant, LocalLease, RefillSignal, 
 use tollgate_store::{AllocateError, LeaseAllocator};
 
 use tollgate_store::Clock;
+
+use crate::doorbell::Doorbell;
 
 /// One account's refill settings: how large a lease to hold, when to replace
 /// it, how long it lives, and how patiently to talk to the allocator.
@@ -274,57 +275,11 @@ impl LeaseManagerConfig {
     }
 }
 
-/// The refill task's doorbell: rung by the debit that drains a lease past low
-/// water, answered by the loop below.
-///
-/// Lock-free by construction, because [`RefillSignal::request_refill`] runs on
-/// the request path (INVARIANTS.md GL-5, GL-6). `AtomicWaker` is the primitive
-/// built for exactly this handoff; tokio's `Notify` was rejected because
-/// `notify_one` takes an internal mutex whenever a waiter is parked, which is
-/// the normal state of this task.
-///
-/// The claim is bounded and worth stating precisely: *this code* takes no
-/// lock. `Waker::wake` then enters the runtime's scheduler, whose internals
-/// are not ours to characterise. What is ours is that the handoff is a pair of
-/// atomics and that it happens at most once per lease rotation.
-#[derive(Debug, Default)]
-struct RefillRequests {
-    waker: AtomicWaker,
-    pending: AtomicBool,
-}
-
-impl RefillSignal for RefillRequests {
+/// A debit that drains a lease past low water rings the refill task's
+/// doorbell, from the request path.
+impl RefillSignal for Doorbell {
     fn request_refill(&self) {
-        // Release/Acquire pairs with `requested`: the flag must be visible
-        // before the wake, or the woken task could observe neither.
-        self.pending.store(true, Ordering::Release);
-        self.waker.wake();
-    }
-}
-
-impl RefillRequests {
-    /// Wait for a lease to ask for replacement.
-    ///
-    /// Cancel-safe, which matters because this is one arm of a `select!`: a
-    /// request is consumed only on the path that returns `Ready`, so losing
-    /// the race to another arm cannot swallow it.
-    async fn requested(&self) {
-        std::future::poll_fn(|cx| {
-            if self.pending.swap(false, Ordering::Acquire) {
-                return std::task::Poll::Ready(());
-            }
-            self.waker.register(cx.waker());
-            // Re-check after registering. A request landing between the first
-            // check and the registration would otherwise be waited on
-            // forever — the poll interval would eventually cover it, but the
-            // whole point of GL-10 is not to wait for that.
-            if self.pending.swap(false, Ordering::Acquire) {
-                std::task::Poll::Ready(())
-            } else {
-                std::task::Poll::Pending
-            }
-        })
-        .await;
+        self.ring();
     }
 }
 
@@ -700,7 +655,7 @@ async fn run(
     // backstop for the two cases no debit can announce: a cold start, where
     // there is no lease to spend, and a usability-window rollover, where the
     // lease lapses rather than drains.
-    let refill = Arc::new(RefillRequests::default());
+    let refill = Arc::new(Doorbell::default());
     // Superseded leases waiting for quiescence before their unspent units go
     // back to the allocator.
     let mut parked: Vec<Arc<LocalLease>> = Vec::new();
@@ -711,7 +666,7 @@ async fn run(
             // deliberately doing nothing here. An arm that returned or
             // continued early would reintroduce review finding GL-2, where a
             // shutdown observed concurrently is consumed and never acted on.
-            () = refill.requested() => {}
+            () = refill.rung() => {}
             changed = shutdown.changed() => {
                 // Err = handle dropped without shutdown(); stop rather than
                 // spin against a dead channel.
@@ -1040,7 +995,7 @@ fn install_lease(
     grant: LeaseGrant,
     config: &LeaseManagerConfig,
     slot: &Arc<LeaseSlot>,
-    refill: &Arc<RefillRequests>,
+    refill: &Arc<Doorbell>,
 ) -> Arc<LocalLease> {
     let low_water = CostUnits(
         config
@@ -1139,7 +1094,7 @@ async fn consolidate_live_lease(
     clock: &Arc<dyn Clock>,
     config: &LeaseManagerConfig,
     slot: &Arc<LeaseSlot>,
-    refill: &Arc<RefillRequests>,
+    refill: &Arc<Doorbell>,
     health: &watch::Sender<bool>,
     counters: &LeaseCounters,
     shutdown: &mut watch::Receiver<bool>,
@@ -1551,10 +1506,10 @@ mod tests {
     /// Signal first, then wait — the request must survive until someone asks.
     #[tokio::test]
     async fn a_request_raised_before_the_wait_is_not_lost() {
-        let refill = RefillRequests::default();
+        let refill = Doorbell::default();
         refill.request_refill();
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), refill.requested())
+        tokio::time::timeout(std::time::Duration::from_secs(5), refill.rung())
             .await
             .expect("a request raised before the wait must complete it");
     }
@@ -1563,14 +1518,14 @@ mod tests {
     /// and the debit wakes it.
     #[tokio::test]
     async fn a_request_raised_during_the_wait_wakes_it() {
-        let refill = Arc::new(RefillRequests::default());
+        let refill = Arc::new(Doorbell::default());
         let signal = Arc::clone(&refill);
         tokio::spawn(async move {
             tokio::task::yield_now().await;
             signal.request_refill();
         });
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), refill.requested())
+        tokio::time::timeout(std::time::Duration::from_secs(5), refill.rung())
             .await
             .expect("a request raised while waiting must wake the waiter");
     }
@@ -1580,12 +1535,12 @@ mod tests {
     /// would spin the refill loop forever.
     #[tokio::test(start_paused = true)]
     async fn a_request_is_consumed_by_the_wait_it_completes() {
-        let refill = RefillRequests::default();
+        let refill = Doorbell::default();
         refill.request_refill();
-        refill.requested().await;
+        refill.rung().await;
 
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), refill.requested())
+            tokio::time::timeout(std::time::Duration::from_secs(5), refill.rung())
                 .await
                 .is_err(),
             "the request was already answered; waiting again must block"
@@ -1596,14 +1551,14 @@ mod tests {
     /// counterpart to `LocalLease` signalling at most once per lease.
     #[tokio::test(start_paused = true)]
     async fn repeated_requests_collapse_into_one_wake() {
-        let refill = RefillRequests::default();
+        let refill = Doorbell::default();
         for _ in 0..10 {
             refill.request_refill();
         }
-        refill.requested().await;
+        refill.rung().await;
 
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), refill.requested())
+            tokio::time::timeout(std::time::Duration::from_secs(5), refill.rung())
                 .await
                 .is_err(),
             "ten requests are still one outstanding refill, not ten"
@@ -1813,7 +1768,7 @@ mod tests {
             &clock(),
             &harness.config,
             &harness.slot,
-            &Arc::new(RefillRequests::default()),
+            &Arc::new(Doorbell::default()),
             &harness.health,
             &harness.counters,
             &mut shutdown,
@@ -2093,7 +2048,7 @@ mod tests {
             &clock(),
             &harness.config,
             &harness.slot,
-            &Arc::new(RefillRequests::default()),
+            &Arc::new(Doorbell::default()),
             &harness.health,
             &harness.counters,
             &mut shutdown,
