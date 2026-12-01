@@ -1,14 +1,58 @@
 # Crediting a committed charge
 
 A charge commits when execution starts and is never cancelled. When the work then
-fails for a reason the operator is responsible for, the operator can **credit**
-the charge: a second record that offsets it. The usage event stays as it was.
-The contract is [invariant 44](../INVARIANTS.md).
+fails for a reason the serving side is responsible for, the charge can be
+**credited**: a second record offsets it, and the usage event stays as it was.
+Either the application
+[reports the failure](#reporting-a-failure-from-the-application) while it still
+holds the charge, or an operator [credits it afterwards](#issuing-a-credit). The
+contracts are [invariants 44 and 48](../INVARIANTS.md).
+
+## Reporting a failure from the application
+
+Mark the committed guard before dropping it, with a code of your own:
+
+```rust
+let mut committed = ready.commit(request_id, now)?;
+if let Err(error) = run_kernel() {
+    committed.mark_failed(FailureCode(error.code()));
+}
+drop(committed); // emits the usage event, carrying the code
+```
+
+The Axum adapter takes a rule instead, applied to what `execute` returned:
+
+```rust
+let adapter = adapter.with_failure_codes(|outcome| match outcome {
+    Ok(response) if response.status().is_server_error() => {
+        Some(FailureCode(response.status().as_u16()))
+    }
+    Ok(_) => None,
+    Err(_) => Some(FailureCode(500)),
+});
+```
+
+The ingest that records the event credits it in the same transaction. The record
+names `Instance` authority, the instance's control-plane identity (or `unnamed
+instance` for a direct ingest) and `reported failure code N`.
+
+**Mark only failures you are responsible for.** A code for anything a caller can
+provoke, such as an invalid input your kernel rejects late, makes that work free
+to them. Panics, cancellation and client disconnects mark nothing, so they stay
+charged.
+
+A marked charge is billed **without** a credit when its lease was already settled
+by an expiry reclaim, which happens when usage is delayed past the lease's grace
+window. It is also left standing if the credit cannot be applied. Watch the
+usage writer's `failures_declined` counter, and credit those as an operator: the
+server logs each one with its account and request ID, and the usage read shows
+its `failure` code. Alert on `failures_credited` too. Nothing limits it, because
+an instance could withhold as much by not reporting at all.
 
 ## Issuing a credit
 
 Both routes admit the `operator` role only. A credit is funding, so neither an
-application instance nor a provisioner may issue one.
+application instance nor a provisioner may credit a charge through them.
 
 Name the charge by its account and the usage event's request ID, which is the ID
 the application passed to `commit`.
@@ -117,3 +161,15 @@ ledgers and has no migration to undo.
 
 Application instances are unaffected by either step. The credit routes and the
 account fields are additions to the HTTP API.
+
+### Reported failures (schema 0026-0027)
+
+Upgrade every server, and every process that opens the store directly, before an
+application marks a charge. An earlier release records a marked event as charged
+and reports nothing, and the credit cannot be applied afterwards except by an
+operator.
+
+Migration 0026 adds a nullable `failure_code` to usage events and admits
+`Instance` as a credit authority; 0027 validates both. No existing row changes.
+An earlier binary cannot cold-start against the new schema. Operator tooling that
+decodes a credit's `authority` must accept `Instance`.

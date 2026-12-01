@@ -2299,6 +2299,8 @@ impl<S: UsageSlot, P: CapacityPermit> Committed<S, P> {
     pub fn policy_revision(&self) -> PolicyRevision;
     pub fn estimate_remaining(&self) -> Option<CostUnits>;
     pub fn observed_budget(&self) -> Option<BudgetView>;
+    pub fn mark_failed(&mut self, code: FailureCode);
+    pub fn failure(&self) -> Option<FailureCode>;
     pub fn is_cancelled(&self) -> bool;
 }
 ```
@@ -9727,8 +9729,8 @@ after the account lock, so a racing call sees the committed one. The primary key
 makes a second row impossible whatever the code does.
 
 **Operator only, in two layers.** The routes sit on the operator-only router,
-and the store's input type has no way to name another authority. Automatic
-service credits would need their own narrow role and ceiling.
+and a caller naming a recorded charge has no way to state another authority. The
+one automatic credit is of a charge as its holder reports it, below.
 
 **No pending credits.** An event that has not been ingested is refused and
 nothing is remembered. A recorded intention would need expiry, ownership checks
@@ -9954,4 +9956,34 @@ rolling upgrade earlier servers neither compare nor stamp.
 **Siblings searched.** The account's other shared facts, status, capacity class
 and budget, already have one writer. The split ceiling and heaviest quote
 admission derives from snapshots only narrow, whatever order they arrive in.
+
+## A holder reports its own failures (GH-140)
+
+Operator credits need a person for every failed charge, after ingestion has
+caught up. The application knows at once, while it still holds the charge.
+
+**On the event, not a second call.** The code travels on the usage event and the
+sink credits it in the recording transaction, so there is no window between a
+charge and its credit, nothing pending to expire, and no second writer. The
+request ID already makes both happen once.
+
+**What it gives an instance.** An instance may already choose not to report a
+charge and release the lease with those units unspent, so crediting a charge on
+an active or released lease widens nothing, and a report leaves more evidence
+than silence does. After an expiry reclaim that stops being true: the units are
+forfeited and no holder can return them, so the sink declines. Events that arrive
+after a release are the ordinary straggler path and are credited.
+
+**Declined, never refused.** A credit that cannot apply must not cost the bill.
+
+**No cap.** A per-account ceiling would add configuration without closing a gap
+an instance does not already have; the counters are the control.
+
+**No version negotiation.** A server that predates the field ignores it and
+bills the event. Upgrade order is the operator's: servers first.
+
+**Set-wise in PostgreSQL.** An application outage marks whole batches, so the
+credits of a batch cost two statements and a lease update, not four per event,
+inside the ingest transaction's bounded waits. Both backends split a lease with
+the one rule operator credits use.
 

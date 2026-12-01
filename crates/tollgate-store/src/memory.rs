@@ -68,6 +68,7 @@ use crate::traits::{
     RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError,
     StoreHealth, UsageSink, pushes_exceed_capacity,
 };
+use crate::{IngestOutcome, ReportedFailures, Reporter};
 
 /// An account's balance, split by what expires and what does not (GL-97).
 ///
@@ -569,6 +570,95 @@ fn plan_credit(inner: &Inner, event: &UsageEvent) -> Result<CreditPlan, CreditEr
         .ok_or_else(|| unrepresentable("lease credits"))?;
     plan.lease = Some((lease_id, restored, restored_topup));
     Ok(plan)
+}
+
+/// Move what `plan` decided and keep its audit record. Cannot fail: every
+/// value was computed by [`plan_credit`] under the same guard.
+fn apply_credit(
+    inner: &mut Inner,
+    event: &UsageEvent,
+    plan: CreditPlan,
+    note: &CreditNote,
+    now: Timestamp,
+) -> UsageCredit {
+    if let Some((lease_id, restored, restored_topup)) = plan.lease {
+        let lease = inner
+            .leases
+            .get_mut(lease_id)
+            .expect("planned against a lease that exists");
+        lease.restored = restored;
+        lease.restored_topup = restored_topup;
+    }
+    let record = inner
+        .accounts
+        .get_mut(&event.account_id)
+        .expect("planned against an account that exists");
+    record.funding = plan.funding;
+    record.balance.topup = plan.topup;
+    record.balance.allowance = plan.allowance;
+    record.expired = plan.expired;
+    record.overage_forgiven = plan.overage_forgiven;
+    let credit = UsageCredit {
+        request_id: event.request_id,
+        account_id: event.account_id,
+        units: event.units,
+        amounts: plan.amounts,
+        authority: note.authority(),
+        actor: note.actor().to_owned(),
+        reason: note.reason().to_owned(),
+        credited_at: now,
+    };
+    inner.credits.insert(event.request_id, credit.clone());
+    credit
+}
+
+/// Credit, in event order, each newly recorded charge that declared a failure
+/// (INVARIANTS.md 48). Called after the batch's usage is applied, under the same
+/// guard. A charge whose lease an expiry reclaim forfeited stays standing, as
+/// does one whose credit cannot be applied: billing never waits on a credit.
+fn credit_reported_failures(
+    inner: &mut Inner,
+    accepted: &[UsageEvent],
+    reporter: &Reporter,
+    now: Timestamp,
+) -> ReportedFailures {
+    let mut failures = ReportedFailures::default();
+    for event in accepted {
+        let Some(code) = event.failure else {
+            continue;
+        };
+        let forfeited = event.source.lease_id().is_some_and(|lease_id| {
+            inner
+                .leases
+                .get(lease_id)
+                .expect("an accepted leased event names a retained lease")
+                .is_forfeited()
+        });
+        let plan = if forfeited {
+            None
+        } else {
+            plan_credit(inner, event).ok()
+        };
+        match plan {
+            Some(plan) => {
+                let note = CreditNote::reported_failure(reporter, code);
+                apply_credit(inner, event, plan, &note, now);
+                failures.record_credit(event.units);
+            }
+            None => {
+                tracing::warn!(
+                    account = %event.account_id,
+                    request_id = %event.request_id,
+                    units = event.units.0,
+                    code = code.0,
+                    forfeited,
+                    "a reported failure was recorded without a credit"
+                );
+                failures.declined += 1;
+            }
+        }
+    }
+    failures
 }
 
 fn credits_audit(record: &AccountRecord) -> AdminState {
@@ -2107,35 +2197,8 @@ impl AdminStore for MemoryStore {
         }
         // Planned first, applied second; nothing below the plan can fail.
         let plan = plan_credit(&inner, &event)?;
-        if let Some((lease_id, restored, restored_topup)) = plan.lease {
-            let lease = inner
-                .leases
-                .get_mut(lease_id)
-                .expect("planned against a lease that exists");
-            lease.restored = restored;
-            lease.restored_topup = restored_topup;
-        }
-        let record = inner
-            .accounts
-            .get_mut(&account)
-            .expect("the account was found under this same guard");
-        record.funding = plan.funding;
-        record.balance.topup = plan.topup;
-        record.balance.allowance = plan.allowance;
-        record.expired = plan.expired;
-        record.overage_forgiven = plan.overage_forgiven;
-        let after = credits_audit(record);
-        let credit = UsageCredit {
-            request_id,
-            account_id: account,
-            units: event.units,
-            amounts: plan.amounts,
-            authority: note.authority(),
-            actor: note.actor().to_owned(),
-            reason: note.reason().to_owned(),
-            credited_at: now,
-        };
-        inner.credits.insert(request_id, credit.clone());
+        let credit = apply_credit(&mut inner, &event, plan, note, now);
+        let after = credits_audit(&inner.accounts[&account]);
         let outcome = CreditOutcome {
             credit,
             applied: true,
@@ -2160,6 +2223,7 @@ impl AdminStore for MemoryStore {
             lease_id: event.source.lease_id(),
             policy_revision: event.policy_revision,
             key_id: event.key_id,
+            failure: event.failure,
             credit: inner.credits.get(&request_id).cloned(),
         })
     }
@@ -2274,7 +2338,30 @@ impl UsageSink for MemoryStore {
     async fn ingest(
         &self,
         events: &[UsageEvent],
-        _now: Timestamp,
+        now: Timestamp,
+    ) -> Result<IngestReport, IngestError> {
+        self.record_usage(&Reporter::unnamed(), events, now)
+    }
+
+    async fn ingest_from(
+        &self,
+        reporter: &Reporter,
+        events: &[UsageEvent],
+        _defer_held: bool,
+        now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        // One mutex holds every record, so there is never an account to defer.
+        self.record_usage(reporter, events, now)
+            .map(IngestOutcome::complete)
+    }
+}
+
+impl MemoryStore {
+    fn record_usage(
+        &self,
+        reporter: &Reporter,
+        events: &[UsageEvent],
+        now: Timestamp,
     ) -> Result<IngestReport, IngestError> {
         let mut inner = self.lock();
 
@@ -2490,9 +2577,10 @@ impl UsageSink for MemoryStore {
                 .expect("planned against an account that exists")
                 .settlement_loss = value;
         }
-        for event in accepted {
-            inner.usage.insert(event.request_id, event);
+        for event in &accepted {
+            inner.usage.insert(event.request_id, *event);
         }
+        report.failures = credit_reported_failures(&mut inner, &accepted, reporter, now);
         for (key_id, at) in activity {
             inner
                 .credential_activity

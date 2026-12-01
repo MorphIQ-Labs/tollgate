@@ -621,6 +621,7 @@ fn attribution_sink(
                             1 => Some(events.len() as u64),
                             _ => None,
                         },
+                        failures: Default::default(),
                     })
                 }
             },

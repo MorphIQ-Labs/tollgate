@@ -104,6 +104,12 @@ impl LeaseRecord {
         self
     }
 
+    /// Whether an expiry reclaim settled this lease, forfeiting what its holder
+    /// had not reported.
+    pub(crate) fn is_forfeited(&self) -> bool {
+        self.state == LeaseState::Settled(Settled::Expired)
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.state == LeaseState::Active
     }

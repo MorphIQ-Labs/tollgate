@@ -59,6 +59,12 @@ impl BufferedResponse {
         })
     }
 
+    /// The status the response will be sent with.
+    #[must_use]
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
     /// Serialize before returning, while the wrapper still owns the guard.
     pub fn json<T: Serialize>(status: StatusCode, value: &T) -> Result<Self, ResponseError> {
         let body = serde_json::to_vec(value).map_err(|_| ResponseError::Serialization)?;

@@ -33,7 +33,7 @@ pub mod traits;
 #[cfg(feature = "wire")]
 pub mod wire;
 
-pub use audit::{AdminAuthority, AdminReceipt, AdminState};
+pub use audit::{AdminAuthority, AdminReceipt, AdminState, CreditAuthority};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use credentials::{
     CredentialRecord, CredentialSet, DEFAULT_KEY_PAGE_LIMIT, KeyPage, KeyPageBuilder, KeySource,
@@ -42,7 +42,8 @@ pub use credentials::{
 };
 pub use credit::{
     CreditAmounts, CreditError, CreditNote, CreditOutcome, CreditSplit, CreditTextError,
-    LeaseCredits, MAX_CREDIT_ACTOR_BYTES, MAX_CREDIT_REASON_BYTES, RecordedCharge, UsageCredit,
+    LeaseCredits, MAX_CREDIT_ACTOR_BYTES, MAX_CREDIT_REASON_BYTES, RecordedCharge, Reporter,
+    UsageCredit,
 };
 pub use memory::{MemoryStore, StoredRecords};
 pub use traits::{
@@ -51,8 +52,8 @@ pub use traits::{
     DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, GrantPolicy, GrantPolicyError,
     IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError,
     KeySummary, LeaseAllocator, MAX_INGEST_BATCH, PUSH_CHANNEL_CAPACITY, PublishSnapshotError,
-    ReclaimBatch, ReclaimError, ReclaimedLease, Revocation, RolledAccount, RolloverBatch,
-    RolloverError, SetLimitsError, SetStatusError, SnapshotPush, SnapshotResolution,
+    ReclaimBatch, ReclaimError, ReclaimedLease, ReportedFailures, Revocation, RolledAccount,
+    RolloverBatch, RolloverError, SetLimitsError, SetStatusError, SnapshotPush, SnapshotResolution,
     SnapshotSource, StatusChange, StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
     pushes_exceed_capacity,
 };

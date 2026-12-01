@@ -12,6 +12,7 @@ const ADMISSION_STATE: &str = "crates/tollgate-admission/src/state.rs";
 const ADMISSION_ENGINE: &str = "crates/tollgate-admission/src/engine.rs";
 const CORE_LEASE: &str = "crates/tollgate-core/src/lease.rs";
 const AXUM_AUTH: &str = "crates/tollgate-axum/src/auth.rs";
+const AXUM_ROUTE: &str = "crates/tollgate-axum/src/route.rs";
 const CLIENT_HTTP: &str = "crates/tollgate-client/src/http.rs";
 const CLIENT_HTTP_SECURITY: &str = "crates/tollgate-client/src/http_security.rs";
 const CLIENT_KEY_MANAGER: &str = "crates/tollgate-client/src/key_manager.rs";
@@ -1566,6 +1567,79 @@ pub const CATALOG: &[Mutant] = &[
         replace: "bounded_begin_sql(PROBE_WAIT.as_millis() * 0)",
         witnesses: &[
             store_postgres(Target::Test("postgres_suite"), "every_write_gives_up_on_a_held_table_and_changes_nothing"),
+        ],
+    },
+    // ---- Reported failures (#140) ----
+    Mutant {
+        id: "memory-reported-credit",
+        disables: "crediting a reported failure as it is recorded",
+        file: STORE_MEMORY,
+        find: "report.failures = credit_reported_failures(&mut inner, &accepted, reporter, now);",
+        replace: "let _ = (reporter, now);",
+        witnesses: &[
+            store(Target::Test("store_suite"), "a_reported_failure_is_billed_and_credited_by_the_same_ingest"),
+        ],
+    },
+    Mutant {
+        id: "memory-reported-forfeit",
+        disables: "declining a reported failure on a reclaimed lease",
+        file: STORE_MEMORY,
+        find: "let plan = if forfeited {",
+        replace: "let plan = if false && forfeited {",
+        witnesses: &[
+            store(Target::Test("store_suite"), "a_failure_on_a_reclaimed_lease_is_billed_and_left_to_an_operator"),
+        ],
+    },
+    Mutant {
+        id: "postgres-reported-credit",
+        disables: "writing the credits of reported failures",
+        file: STORE_POSTGRES_LIB,
+        find: "credits.write(&mut tx, now).await?;",
+        replace: "let _ = (&credits, now);",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_reported_failure_is_billed_and_credited_by_the_same_ingest"),
+        ],
+    },
+    Mutant {
+        id: "postgres-reported-forfeit",
+        disables: "declining a reported failure on a reclaimed lease",
+        file: STORE_POSTGRES_LIB,
+        find: "Some(lease) if lease.forfeited => None,",
+        replace: "Some(lease) if false && lease.forfeited => None,",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_failure_on_a_reclaimed_lease_is_billed_and_left_to_an_operator"),
+        ],
+    },
+    Mutant {
+        id: "server-reporter-identity",
+        disables: "recording the authenticated instance as the actor of its credits",
+        file: SERVER_LIB,
+        find: "    let reporter = Reporter::new(identity.0.name())
+        .expect(\"a control identity's name is 1 to 128 bytes of printable ASCII\");",
+        replace: "    let _ = identity;
+    let reporter = Reporter::unnamed();",
+        witnesses: &[
+            server(Target::Test("api"), "a_reported_failure_is_credited_over_http_under_the_instance_identity"),
+        ],
+    },
+    Mutant {
+        id: "admission-first-failure",
+        disables: "keeping the first failure code a charge is marked with",
+        file: ADMISSION_ENGINE,
+        find: "event.failure.get_or_insert(code);",
+        replace: "event.failure = Some(code);",
+        witnesses: &[
+            admission(Target::Lib, "engine::tests::only_a_marked_guard_emits_a_failure_and_the_first_code_stands"),
+        ],
+    },
+    Mutant {
+        id: "axum-failure-rule",
+        disables: "marking the outcomes the application names as failed",
+        file: AXUM_ROUTE,
+        find: "committed.mark_failed(code);",
+        replace: "let _ = (&mut committed, code);",
+        witnesses: &[
+            axum(Target::Test("routes"), "only_outcomes_the_applications_rule_names_are_reported_as_failed"),
         ],
     },
     // ---- Axum adapter ----

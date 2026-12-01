@@ -290,7 +290,11 @@ A snapshot stays pinned during the body read; a later policy/revocation update
 governs the next request. Snapshot expiry and commit-time funding validity are
 still checked by the existing core transitions.
 
-After commit, handler errors, timeouts and task cancellation are billable.
+After commit, handler errors, timeouts and task cancellation are billable. To
+credit the failures your service is responsible for, give the adapter a rule with
+`with_failure_codes`
+([reporting a failure](USAGE_CREDITS.md#reporting-a-failure-from-the-application));
+it never applies to a request dropped before its work returned.
 Panic unwinding drops the guard and records once; process abort/crash is not
 unwinding and retains Tollgate's existing crash/accounting guarantees.
 Serialize output through `BufferedResponse` before returning it. This keeps

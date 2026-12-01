@@ -517,7 +517,9 @@ pub(crate) async fn authorize(
     );
     match identity.grant.clone() {
         Grant::Instance => {
-            request.extensions_mut().insert(InstanceIdentity);
+            request
+                .extensions_mut()
+                .insert(InstanceIdentity(identity.clone()));
         }
         Grant::Operator => {
             request
@@ -537,7 +539,7 @@ pub(crate) async fn authorize(
 // Requiring the proof in handler arguments also fails closed if someone wires
 // a handler without its router layer. Constructors stay private to this module.
 #[derive(Clone)]
-pub(crate) struct InstanceIdentity;
+pub(crate) struct InstanceIdentity(pub ControlIdentity);
 #[derive(Clone)]
 pub(crate) struct OperatorIdentity(pub ControlIdentity);
 /// Evidence for a route operators and provisioners share. The router decided

@@ -3655,8 +3655,9 @@ suites, each at its backend's highest storable total),
 
     **Derived, never supplied.** The amount is the event's recorded units. The
     caller supplies only who is crediting and why, both bounded in bytes and
-    printable, and the authority is operator: no value of the caller's
-    vocabulary states another.
+    printable. A caller crediting a recorded charge does so with operator
+    authority: no value of its vocabulary states another. The one other issuer
+    is the instance reporting a charge as it is recorded (48).
 
     **At most once.** The event's request ID is the idempotency key and the
     first credit wins. A later call, with any actor or reason, moves nothing and
@@ -3840,3 +3841,70 @@ suites, each at its backend's highest storable total),
     over HTTP,
     `an_accounts_limits_change_over_http_and_publications_must_carry_them`.
 
+48. **A failure the holder reports credits only the charge being recorded, and
+    only while the holder could still have given its units back.** The holder of
+    a committed charge may declare that the work failed on the application's
+    side, with a code of the application's own. Only that explicit call marks a
+    charge: the first code stands, and a guard that is dropped, unwound through
+    or cancelled without it leaves the charge as charged. An adapter marks only
+    what a rule the application supplied names, and never a request dropped
+    before its work returned. The usage event carries the code.
+
+    **In one transaction.** A sink records the event and, for a marked one,
+    applies the credit of invariant 44 with it: the same amounts, destinations
+    and record, under `Instance` authority, naming the reporting instance and
+    the code. Events of one batch are credited in order, after the batch's usage
+    is recorded. The state this leaves is the one recording the charge and then
+    crediting it would leave.
+
+    **Only what it records.** A duplicate, a rejected event and an event of a
+    batch that fails credit nothing, so the first record of a request stands with
+    what it declared: a replay neither adds a failure nor withdraws one. An
+    instance can credit no charge but the one it is reporting. Over HTTP the
+    actor is the identity the server authenticated, never a name in the request;
+    a direct ingest that names none is recorded as `unnamed instance`.
+
+    **Only while the units were the holder's to return.** A charge whose lease is
+    active, or was released, and an overage charge are credited. A holder of such
+    a lease could have withheld the charge and returned or never owed those
+    units. A charge whose lease an expiry reclaim settled is billed and left
+    standing: reclaim forfeited the unreported units (9), and crediting them
+    would let a late report undo that.
+
+    **Billing never waits for a credit.** A credit that is declined, or cannot be
+    applied, leaves the event recorded with its code, is counted in the ingest
+    report and the writer's counters, and is logged. An operator may credit it
+    under invariant 44. There is no limit on credited units: an instance can
+    already withhold as much by not reporting. A rise is visible in
+    `failures_credited`.
+
+    The claim does not cover a sink from an earlier release, which records a
+    marked event as charged and reports nothing about it.
+
+    Enforcement: the committed guard owns the mark; the store owns which charges
+    it credits, in the transaction that records them. *Proof:*
+    `formal/lean/Tollgate/UsageCredit.lean`:
+    `a_recorded_charge_is_kept_and_counted`, `only_a_reclaimed_lease_forfeits`,
+    `a_replayed_report_changes_nothing`,
+    `a_report_for_an_unknown_account_changes_nothing`,
+    `an_unmarked_report_is_billed_without_a_credit`,
+    `a_forfeited_report_is_billed_and_declined`,
+    `a_credited_report_is_a_record_then_a_credit` and
+    `a_report_credits_only_its_own_charge`. The model takes one event as one
+    atomic transition; batches, backends and finite widths are test evidence.
+    *Tests:* mirrored in both store suites,
+    `a_reported_failure_is_billed_and_credited_by_the_same_ingest`,
+    `a_replayed_charge_keeps_its_first_declaration`,
+    `a_report_credits_only_the_charges_it_records`,
+    `a_failure_on_a_reclaimed_lease_is_billed_and_left_to_an_operator`,
+    `a_failure_reported_after_a_release_is_credited`,
+    `failures_in_one_batch_split_their_lease_in_order` and
+    `a_direct_ingest_credits_an_unnamed_instance`; the property
+    `a_reported_failure_moves_what_a_later_credit_would`;
+    `reported_failure_upgrade_preserves_history_and_bounds_what_it_adds`
+    (PostgreSQL); at admission,
+    `only_a_marked_guard_emits_a_failure_and_the_first_code_stands`; in the
+    adapter,
+    `only_outcomes_the_applications_rule_names_are_reported_as_failed`; over
+    HTTP,
+    `a_reported_failure_is_credited_over_http_under_the_instance_identity`.

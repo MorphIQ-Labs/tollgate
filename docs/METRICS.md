@@ -124,6 +124,9 @@ From `WriterHealth`, the usage writer's live health.
 |---|---|---|---|---|
 | `accepted` | counter | events | Events the sink recorded. | Normal billing flow. |
 | `duplicate` | counter | events | Events whose request id the sink had already recorded. | Idempotent replay after a lost acknowledgement, not loss. |
+| `failures_credited` | counter | events | Newly billed charges the application [reported as failed](USAGE_CREDITS.md#reporting-a-failure-from-the-application) that were credited. | Money returned on the application's word. Alarm on a rise. |
+| `failure_units_credited` | counter | units | The units of those charges. | As above, in units. |
+| `failures_declined` | counter | events | Charges reported as failed that were billed without a credit. | Usually usage delayed past a lease's reclaim. An operator decides whether to credit them. |
 | `rejected` | counter | events | Events the sink refused: unknown lease, lease-capability mismatch, or no remaining lease capacity. | Bounded billing loss that has already happened. Normal is zero. Readiness drops while it is non-zero. |
 | `lost` | counter | events | Events the sink refused outright as a batch, plus events a final flush could not deliver, held ones included. | Committed charges that never reached the ledger. A running writer retries an unavailable sink, and a deferred account, forever, so while running it moves only when the sink refuses events it would refuse again; investigate that at once. |
 | `unaccounted` | gauge | events | Charges queued with no billing outcome yet. | Work in flight to the sink. Growing with `ingest_age_seconds` means the sink is not answering. |

@@ -1065,6 +1065,11 @@ pub struct Accounting {
     /// Events whose request id the sink had already recorded — idempotent
     /// replay, not loss (INVARIANTS.md GL-7).
     pub duplicate: u64,
+    /// Failed charges credited as they were billed, their units, and failed
+    /// charges billed without a credit.
+    pub failures_credited: u64,
+    pub failure_units_credited: u64,
+    pub failures_declined: u64,
     /// Events the sink *refused*: unknown lease, lease-capability mismatch,
     /// or no remaining lease capacity. Bounded billing loss, and the number
     /// reconciliation watches.
@@ -1162,6 +1167,9 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
             Accounting {
                 accepted: health.stats.accepted,
                 duplicate: health.stats.duplicate,
+                failures_credited: health.stats.failures_credited,
+                failure_units_credited: health.stats.failure_units_credited,
+                failures_declined: health.stats.failures_declined,
                 rejected: health.stats.rejected,
                 lost: health.stats.lost,
                 unaccounted: health.unaccounted,

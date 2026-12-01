@@ -154,6 +154,13 @@ impl UsageSource {
     }
 }
 
+/// The consuming application's own code for why work it was charged for failed
+/// on its side (INVARIANTS.md 48). Tollgate records it and never interprets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct FailureCode(pub u16);
+
 /// One committed charge. Produced only from a committed
 /// [`crate::reservation::Reservation`]; there is deliberately no public
 /// constructor path for uncommitted work.
@@ -203,6 +210,17 @@ pub struct UsageEvent {
     /// is never authorization evidence; the sink checks account ownership.
     #[cfg_attr(feature = "serde", serde(default))]
     pub key_id: Option<KeyId>,
+    /// Set when the holder of the committed charge declared that the work
+    /// failed on the application's side, which asks the sink to credit this
+    /// charge as it records it (INVARIANTS.md 48). Absent, the charge stands.
+    ///
+    /// Omitted from the wire when absent, so an unmarked event is spelled as it
+    /// was before the field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub failure: Option<FailureCode>,
 }
 
 impl UsageEvent {
@@ -235,6 +253,7 @@ impl UsageEvent {
             occurred_at,
             policy_revision,
             key_id,
+            failure: None,
         }
     }
 }

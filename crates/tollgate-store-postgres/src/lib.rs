@@ -54,20 +54,20 @@ use tokio::sync::broadcast;
 
 use tollgate_core::{
     AccountId, AccountLimits, AccountSnapshot, AccountStatus, BudgetSchedule, BudgetView,
-    CapacityClass, CostTable, CostUnits, EnforcementMode, FencingToken, Generation, KeyId,
-    LeaseGrant, LeaseId, Period, PermissionBits, PolicyRevision, Principal, PublishableSnapshot,
-    RequestId, ResolvedLimits, Rollover, UsageEvent,
+    CapacityClass, CostTable, CostUnits, EnforcementMode, FailureCode, FencingToken, Generation,
+    KeyId, LeaseGrant, LeaseId, Period, PermissionBits, PolicyRevision, Principal,
+    PublishableSnapshot, RequestId, ResolvedLimits, Rollover, UsageEvent,
 };
 use tollgate_store::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt,
     AdminState, AdminStore, AllocateError, Allocation, BudgetError, Conservation,
-    CreateAccountError, CreditAmounts, CreditError, CreditNote, CreditOutcome, GrantPolicy,
-    IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError,
-    KeySummary, LeaseAllocator, LeaseCredits, PUSH_CHANNEL_CAPACITY, PublishSnapshotError,
-    ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Revocation, RolledAccount,
-    RolloverBatch, RolloverError, SetLimitsError, SetStatusError, SnapshotPush, SnapshotResolution,
-    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageCredit, UsageSink,
-    pushes_exceed_capacity, validate_key_page_limit,
+    CreateAccountError, CreditAmounts, CreditAuthority, CreditError, CreditNote, CreditOutcome,
+    GrantPolicy, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord,
+    KeySnapshotError, KeySummary, LeaseAllocator, LeaseCredits, PUSH_CHANNEL_CAPACITY,
+    PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Reporter,
+    Revocation, RolledAccount, RolloverBatch, RolloverError, SetLimitsError, SetStatusError,
+    SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
+    UsageCredit, UsageSink, pushes_exceed_capacity, validate_key_page_limit,
 };
 
 const STATE_ACTIVE: i16 = 0;
@@ -1228,7 +1228,8 @@ const ACCOUNT_DUE_LEASES: NameableSelection = due_selection!(
 macro_rules! ingest_leases {
     ($lock:literal) => {
         concat!(
-            "SELECT lease_id, account_id, fencing_token, granted, used, credited, state
+            "SELECT lease_id, account_id, fencing_token, granted, used, credited, state,
+                    from_allowance, restored, restored_topup, period_start_us
                  FROM tollgate_leases
                  WHERE lease_id = ANY($1)
                  ORDER BY account_id, lease_id FOR UPDATE",
@@ -3092,8 +3093,10 @@ impl PostgresStore {
     /// held, which is none under [`HeldRows::Wait`].
     async fn record_batch(
         &self,
+        reporter: &Reporter,
         events: &[UsageEvent],
         held_rows: HeldRows,
+        now: Timestamp,
     ) -> Result<(IngestReport, BTreeSet<AccountId>), IngestFailure> {
         // One transaction per *batch* (review finding GL-8): leases are locked
         // in a single sorted ANY() query (sorted to keep concurrent batches
@@ -3148,6 +3151,8 @@ impl PostgresStore {
             .map_err(|error| IngestFailure::from(storage(error)))?;
         // Set when the database ends one of this transaction's waits.
         let mut gave_up = false;
+        // Logged only once the transaction that recorded them has committed.
+        let mut declined: Vec<(UsageEvent, FailureCode, bool)> = Vec::new();
         let result: Result<_, IngestError> = async {
             // Lock every referenced lease in one global account/lease order.
             // A cycle needs two waiters that each hold a row: release touches
@@ -3170,6 +3175,16 @@ impl PostgresStore {
                 used_delta: Option<NonZeroI64>,
                 credited: i64,
                 settled: bool,
+                /// An expiry reclaim settled it, forfeiting what its holder
+                /// had not reported: no reported failure credits it.
+                forfeited: bool,
+                /// A reported failure in this batch credited one of its charges.
+                credited_now: bool,
+                /// What a credit of this lease's charges splits against.
+                from_allowance: i64,
+                restored: i64,
+                restored_topup: i64,
+                period_start_us: i64,
             }
             // A skipping selection leaves a held lease out, so below it reads
             // as unknown: its account's events are removed first, and what is
@@ -3200,6 +3215,12 @@ impl PostgresStore {
                         used_delta: None,
                         credited,
                         settled: row.get::<i16, _>(6) != STATE_ACTIVE,
+                        forfeited: row.get::<i16, _>(6) == STATE_EXPIRED,
+                        credited_now: false,
+                        from_allowance: row.get(7),
+                        restored: row.get(8),
+                        restored_topup: row.get(9),
+                        period_start_us: row.get(10),
                     },
                 );
             }
@@ -3452,7 +3473,18 @@ impl PostgresStore {
             }
 
             // Bulk insert the accepted events.
-            let (mut rid, mut acct, mut lease, mut fence, mut units, mut at, mut revision, mut keys) = (
+            let (
+                mut rid,
+                mut acct,
+                mut lease,
+                mut fence,
+                mut units,
+                mut at,
+                mut revision,
+                mut keys,
+                mut failures,
+            ) = (
+                Vec::with_capacity(accepted.len()),
                 Vec::with_capacity(accepted.len()),
                 Vec::with_capacity(accepted.len()),
                 Vec::with_capacity(accepted.len()),
@@ -3478,6 +3510,7 @@ impl PostgresStore {
                 // above this needs no width conversion — the Rust type is
                 // already the stored representation.
                 revision.push(event.event.policy_revision.as_bytes().to_vec());
+                failures.push(event.event.failure.map(|code| i32::from(code.0)));
                 if accepted_event.overage {
                     debug_assert!(
                         event.lease_id.is_none() && accepted_event.fence.is_none(),
@@ -3512,8 +3545,8 @@ impl PostgresStore {
             }
             let inserted = sqlx::query(
                 "INSERT INTO tollgate_usage_events
-                 (request_id, account_id, lease_id, fencing_token, units, occurred_at_us, policy_revision, key_id)
-                 SELECT * FROM UNNEST($1::bytea[], $2::bytea[], $3::bytea[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bytea[], $8::bytea[])",
+                 (request_id, account_id, lease_id, fencing_token, units, occurred_at_us, policy_revision, key_id, failure_code)
+                 SELECT * FROM UNNEST($1::bytea[], $2::bytea[], $3::bytea[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bytea[], $8::bytea[], $9::integer[])",
             )
             .bind(&rid)
             .bind(&acct)
@@ -3523,6 +3556,7 @@ impl PostgresStore {
             .bind(&at)
             .bind(&revision)
             .bind(&keys)
+            .bind(&failures)
             .execute(&mut *tx)
             .await
             .map_err(noting_waits(&mut gave_up))?;
@@ -3586,7 +3620,8 @@ impl PostgresStore {
             // order and preventing concurrent multi-account batches from
             // forming a deadlock cycle.
             let selection = sqlx::query(
-                "SELECT account_id, usage_recorded, settlement_loss, overage_recorded
+                "SELECT account_id, usage_recorded, settlement_loss, overage_recorded,
+                        period_start_us
                  FROM tollgate_accounts
                  WHERE account_id = ANY($1)
                  ORDER BY account_id FOR UPDATE",
@@ -3603,6 +3638,9 @@ impl PostgresStore {
                 ))));
             }
 
+            let mut periods: std::collections::BTreeMap<Vec<u8>, i64> =
+                std::collections::BTreeMap::new();
+
             // Validate every account before the set-wise mutation. The
             // per-lease fit check bounds each straggler by the provisional
             // loss its own release recorded, so a short account loss means
@@ -3615,6 +3653,7 @@ impl PostgresStore {
                 to_units(usage_recorded, "account usage_recorded")?;
                 to_units(settlement_loss, "account settlement_loss")?;
                 to_units(overage_recorded, "account overage_recorded")?;
+                periods.insert(account_id.clone(), row.get(4));
                 let account_number = stored_id(&account_id, "account identifier")?;
                 let delta = account_deltas.get(&account_id).ok_or_else(|| {
                     StoreError(format!(
@@ -3674,6 +3713,108 @@ impl PostgresStore {
                 ))));
             }
 
+            // After the usage updates: a credit is bounded by the usage its
+            // lease and account have recorded, this batch's included.
+            if failures.iter().any(Option::is_some) {
+                let mut credits = ReportedCredits::default();
+                for accepted_event in &accepted {
+                    let event = &prepared[accepted_event.event_index];
+                    let Some(code) = event.event.failure else {
+                        continue;
+                    };
+                    let lease = match event.lease_id.as_deref() {
+                        Some(key) => Some(
+                            leases
+                                .get_mut(key)
+                                .ok_or_else(|| StoreError("an accepted lease vanished".into()))?,
+                        ),
+                        None => None,
+                    };
+                    let amounts = match &lease {
+                        Some(lease) if lease.forfeited => None,
+                        Some(lease) => {
+                            let account_period =
+                                periods.get(&event.account_id).ok_or_else(|| {
+                                    StoreError("an accepted account was not locked".into())
+                                })?;
+                            let used = lease
+                                .used
+                                .checked_add(lease.used_delta.map_or(0, NonZeroI64::get))
+                                .ok_or_else(|| StoreError("lease usage overflow".into()))?;
+                            LeaseColumns {
+                                used,
+                                from_allowance: lease.from_allowance,
+                                restored: lease.restored,
+                                restored_topup: lease.restored_topup,
+                            }
+                            .credit(
+                                event.event.units,
+                                *account_period > lease.period_start_us,
+                            )
+                            .ok()
+                        }
+                        None => Some(CreditAmounts {
+                            forgiven: event.event.units,
+                            ..CreditAmounts::default()
+                        }),
+                    };
+                    let Some(amounts) = amounts else {
+                        let forfeited = lease.is_some_and(|lease| lease.forfeited);
+                        declined.push((*event.event, code, forfeited));
+                        report.failures.declined += 1;
+                        continue;
+                    };
+                    let restored = accepted_event.units
+                        - to_i64(amounts.forgiven, "credit amount")?;
+                    if let Some(lease) = lease {
+                        lease.restored = lease
+                            .restored
+                            .checked_add(restored)
+                            .ok_or_else(|| StoreError("lease credits overflow".into()))?;
+                        lease.restored_topup = lease
+                            .restored_topup
+                            .checked_add(to_i64(amounts.to_topup, "credit amount")?)
+                            .ok_or_else(|| StoreError("lease credits overflow".into()))?;
+                        lease.credited_now = true;
+                    }
+                    credits.push(
+                        event.request_id.clone(),
+                        event.account_id.clone(),
+                        accepted_event.units,
+                        amounts,
+                        &CreditNote::reported_failure(reporter, code),
+                    )?;
+                    report.failures.record_credit(event.event.units);
+                }
+                let changed: Vec<(&Vec<u8>, &LeaseRow)> =
+                    leases.iter().filter(|(_, row)| row.credited_now).collect();
+                if !changed.is_empty() {
+                    let ids: Vec<Vec<u8>> = changed.iter().map(|(id, _)| (*id).clone()).collect();
+                    let restored: Vec<i64> = changed.iter().map(|(_, row)| row.restored).collect();
+                    let topup: Vec<i64> =
+                        changed.iter().map(|(_, row)| row.restored_topup).collect();
+                    let updated = sqlx::query(
+                        "UPDATE tollgate_leases AS lease
+                         SET restored = credit.restored, restored_topup = credit.restored_topup
+                         FROM UNNEST($1::bytea[], $2::bigint[], $3::bigint[])
+                              AS credit(lease_id, restored, restored_topup)
+                         WHERE lease.lease_id = credit.lease_id",
+                    )
+                    .bind(&ids)
+                    .bind(&restored)
+                    .bind(&topup)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                    if updated.rows_affected() != ids.len() as u64 {
+                        return Err(IngestError::Unavailable(StoreError(
+                            "ingest could not credit every locked lease".into(),
+                        )));
+                    }
+                }
+                credits.write(&mut tx, now).await?;
+            }
+
             // Legacy/unscoped batches cannot name activity. Their complete
             // attribution result is already known, so avoid an empty database
             // round trip while the ledger transaction still commits normally.
@@ -3716,8 +3857,76 @@ impl PostgresStore {
         // and stored-corruption errors remain retryable, and rollback must
         // complete before either outcome becomes observable.
         match finish_transaction(tx, result).await {
-            Ok(report) => Ok((report, held)),
+            Ok(report) => {
+                for (event, code, forfeited) in declined {
+                    tracing::warn!(
+                        account = %event.account_id,
+                        request_id = %event.request_id,
+                        units = event.units.0,
+                        code = code.0,
+                        forfeited,
+                        "a reported failure was recorded without a credit"
+                    );
+                }
+                Ok((report, held))
+            }
             Err(error) => Err(IngestFailure { error, gave_up }),
+        }
+    }
+
+    /// Record the whole batch, or nothing.
+    async fn record_all(
+        &self,
+        reporter: &Reporter,
+        events: &[UsageEvent],
+        now: Timestamp,
+    ) -> Result<IngestReport, IngestError> {
+        match self
+            .record_batch(reporter, events, HeldRows::Wait, now)
+            .await
+        {
+            Ok((report, _)) => Ok(report),
+            Err(failure) => Err(self.ingest_error(failure, events).await),
+        }
+    }
+
+    /// Record the batch, deferring the accounts whose rows stay held.
+    async fn record_free(
+        &self,
+        reporter: &Reporter,
+        events: &[UsageEvent],
+        now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        match self
+            .record_batch(reporter, events, HeldRows::Wait, now)
+            .await
+        {
+            Ok((report, _)) => return Ok(IngestOutcome::complete(report)),
+            Err(failure) if !failure.gave_up => return Err(failure.error),
+            Err(_) => {}
+        }
+        match self
+            .record_batch(reporter, events, HeldRows::Skip, now)
+            .await
+        {
+            Ok((report, held)) => {
+                if !held.is_empty() {
+                    let held_accounts = held.len();
+                    let account_ids = held
+                        .iter()
+                        .map(AccountId::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    tracing::warn!(
+                        operation = "ingest",
+                        held_accounts,
+                        %account_ids,
+                        "ingest deferred the events of accounts whose rows another session holds"
+                    );
+                }
+                Ok(IngestOutcome::deferring(report, held))
+            }
+            Err(failure) => Err(self.ingest_error(failure, events).await),
         }
     }
 
@@ -3751,12 +3960,9 @@ impl UsageSink for PostgresStore {
     async fn ingest(
         &self,
         events: &[UsageEvent],
-        _now: Timestamp,
+        now: Timestamp,
     ) -> Result<IngestReport, IngestError> {
-        match self.record_batch(events, HeldRows::Wait).await {
-            Ok((report, _)) => Ok(report),
-            Err(failure) => Err(self.ingest_error(failure, events).await),
-        }
+        self.record_all(&Reporter::unnamed(), events, now).await
     }
 
     /// Waits first, exactly as [`ingest`](UsageSink::ingest) does, so ordinary
@@ -3765,32 +3971,24 @@ impl UsageSink for PostgresStore {
     async fn ingest_deferring(
         &self,
         events: &[UsageEvent],
-        _now: Timestamp,
+        now: Timestamp,
     ) -> Result<IngestOutcome, IngestError> {
-        match self.record_batch(events, HeldRows::Wait).await {
-            Ok((report, _)) => return Ok(IngestOutcome::complete(report)),
-            Err(failure) if !failure.gave_up => return Err(failure.error),
-            Err(_) => {}
-        }
-        match self.record_batch(events, HeldRows::Skip).await {
-            Ok((report, held)) => {
-                if !held.is_empty() {
-                    let held_accounts = held.len();
-                    let account_ids = held
-                        .iter()
-                        .map(AccountId::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    tracing::warn!(
-                        operation = "ingest",
-                        held_accounts,
-                        %account_ids,
-                        "ingest deferred the events of accounts whose rows another session holds"
-                    );
-                }
-                Ok(IngestOutcome::deferring(report, held))
-            }
-            Err(failure) => Err(self.ingest_error(failure, events).await),
+        self.record_free(&Reporter::unnamed(), events, now).await
+    }
+
+    async fn ingest_from(
+        &self,
+        reporter: &Reporter,
+        events: &[UsageEvent],
+        defer_held: bool,
+        now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        if defer_held {
+            self.record_free(reporter, events, now).await
+        } else {
+            self.record_all(reporter, events, now)
+                .await
+                .map(IngestOutcome::complete)
         }
     }
 }
@@ -3843,6 +4041,18 @@ fn decode_authority(stored: String) -> Result<AdminAuthority, StoreError> {
     }
 }
 
+/// Who a stored credit was issued by, refusing a spelling outside the
+/// vocabulary.
+fn decode_credit_authority(stored: String) -> Result<CreditAuthority, StoreError> {
+    match stored.as_str() {
+        s if s == CreditAuthority::Operator.as_str() => Ok(CreditAuthority::Operator),
+        s if s == CreditAuthority::Instance.as_str() => Ok(CreditAuthority::Instance),
+        other => Err(StoreError(format!(
+            "unrecognized credit authority {other:?}"
+        ))),
+    }
+}
+
 /// Rebuild an account's schedule from its three stored columns.
 ///
 /// `None` is "no schedule", and it is only reachable when all three are NULL:
@@ -3887,7 +4097,7 @@ fn decode_schedule(
 /// A recorded charge beside its credit. The event's columns are aliased where
 /// the credit's share a name; the credit's are all `NULL` when there is none.
 const CHARGE_SQL: &str = "SELECT e.account_id AS event_account, e.units AS event_units,
-            e.lease_id, e.occurred_at_us, e.policy_revision, e.key_id,
+            e.lease_id, e.occurred_at_us, e.policy_revision, e.key_id, e.failure_code,
             c.account_id, c.units, c.to_topup, c.to_allowance, c.expired, c.forgiven,
             c.authority, c.actor, c.reason, c.credited_at_floor_us, c.credited_at_submicro_ns
      FROM tollgate_usage_events e
@@ -3913,7 +4123,7 @@ fn decode_credit(
             expired: units("expired")?,
             forgiven: units("forgiven")?,
         },
-        authority: decode_authority(row.get("authority"))?,
+        authority: decode_credit_authority(row.get("authority"))?,
         actor: row.get("actor"),
         reason: row.get("reason"),
         credited_at: StoredInstant {
@@ -3922,6 +4132,152 @@ fn decode_credit(
         }
         .timestamp()?,
     })
+}
+
+/// The lease counters a credit of a leased charge splits against, in storage
+/// form.
+struct LeaseColumns {
+    used: i64,
+    from_allowance: i64,
+    restored: i64,
+    restored_topup: i64,
+}
+
+impl LeaseColumns {
+    /// Where `units` of this lease's charges go: [`LeaseCredits::split`], then
+    /// the boundary rule settlement applies. `lapsed` is whether the account's
+    /// period has moved past the one that funded the lease.
+    fn credit(&self, units: CostUnits, lapsed: bool) -> Result<CreditAmounts, StoreError> {
+        let split = LeaseCredits {
+            used: to_units(self.used, "lease used")?,
+            from_allowance: to_units(self.from_allowance, "lease from_allowance")?,
+            restored: to_units(self.restored, "lease restored")?,
+            restored_topup: to_units(self.restored_topup, "lease restored_topup")?,
+        }
+        .split(units)?;
+        let mut amounts = CreditAmounts {
+            to_topup: split.topup,
+            ..CreditAmounts::default()
+        };
+        if lapsed {
+            amounts.expired = split.allowance;
+        } else {
+            amounts.to_allowance = split.allowance;
+        }
+        Ok(amounts)
+    }
+}
+
+/// The credits one ingest batch applies, gathered into the columns of two
+/// set-wise statements so a batch of failures costs no more round trips than
+/// one.
+#[derive(Default)]
+struct ReportedCredits {
+    request_ids: Vec<Vec<u8>>,
+    account_ids: Vec<Vec<u8>>,
+    units: Vec<i64>,
+    to_topup: Vec<i64>,
+    to_allowance: Vec<i64>,
+    expired: Vec<i64>,
+    forgiven: Vec<i64>,
+    actors: Vec<String>,
+    reasons: Vec<String>,
+}
+
+impl ReportedCredits {
+    fn push(
+        &mut self,
+        request_id: Vec<u8>,
+        account_id: Vec<u8>,
+        units: i64,
+        amounts: CreditAmounts,
+        note: &CreditNote,
+    ) -> Result<(), StoreError> {
+        let amount = |units: CostUnits| to_i64(units, "credit amount");
+        self.to_topup.push(amount(amounts.to_topup)?);
+        self.to_allowance.push(amount(amounts.to_allowance)?);
+        self.expired.push(amount(amounts.expired)?);
+        self.forgiven.push(amount(amounts.forgiven)?);
+        self.request_ids.push(request_id);
+        self.account_ids.push(account_id);
+        self.units.push(units);
+        self.actors.push(note.actor().to_owned());
+        self.reasons.push(note.reason().to_owned());
+        Ok(())
+    }
+
+    /// Insert the audit records and move each account by their sums. The
+    /// caller holds every account row.
+    async fn write(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        if self.request_ids.is_empty() {
+            return Ok(());
+        }
+        let at = StoredInstant::from(now);
+        sqlx::query(
+            "INSERT INTO tollgate_usage_credits
+             (request_id, account_id, units, to_topup, to_allowance, expired, forgiven,
+              authority, actor, reason, credited_at_floor_us, credited_at_submicro_ns)
+             SELECT request_id, account_id, units, to_topup, to_allowance, expired, forgiven,
+                    $8, actor, reason, $11, $12
+             FROM UNNEST($1::bytea[], $2::bytea[], $3::bigint[], $4::bigint[], $5::bigint[],
+                         $6::bigint[], $7::bigint[], $9::text[], $10::text[])
+                  AS credit(request_id, account_id, units, to_topup, to_allowance, expired,
+                            forgiven, actor, reason)",
+        )
+        .bind(&self.request_ids)
+        .bind(&self.account_ids)
+        .bind(&self.units)
+        .bind(&self.to_topup)
+        .bind(&self.to_allowance)
+        .bind(&self.expired)
+        .bind(&self.forgiven)
+        .bind(CreditAuthority::Instance.as_str())
+        .bind(&self.actors)
+        .bind(&self.reasons)
+        .bind(at.micros)
+        .bind(at.submicro_nanos)
+        .execute(&mut **tx)
+        .await
+        .map_err(storage)?;
+        // The restored units are a leased charge's whole amount, and zero for
+        // overage, which is forgiven instead. Summed in `numeric` and stored
+        // back into columns that refuse what they cannot hold.
+        sqlx::query(
+            "UPDATE tollgate_accounts AS account SET
+                 balance = account.balance + total.to_topup + total.to_allowance,
+                 allowance_balance = account.allowance_balance + total.to_allowance,
+                 expired = account.expired + total.expired,
+                 restored = account.restored + total.restored,
+                 overage_forgiven = account.overage_forgiven + total.forgiven
+             FROM (
+                 SELECT account_id,
+                        SUM(to_topup)::bigint AS to_topup,
+                        SUM(to_allowance)::bigint AS to_allowance,
+                        SUM(expired)::bigint AS expired,
+                        SUM(units - forgiven)::bigint AS restored,
+                        SUM(forgiven)::bigint AS forgiven
+                 FROM UNNEST($1::bytea[], $2::bigint[], $3::bigint[], $4::bigint[],
+                             $5::bigint[], $6::bigint[])
+                      AS credit(account_id, units, to_topup, to_allowance, expired, forgiven)
+                 GROUP BY account_id
+             ) AS total
+             WHERE account.account_id = total.account_id",
+        )
+        .bind(&self.account_ids)
+        .bind(&self.units)
+        .bind(&self.to_topup)
+        .bind(&self.to_allowance)
+        .bind(&self.expired)
+        .bind(&self.forgiven)
+        .execute(&mut **tx)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
 }
 
 /// One compensating credit, inside a caller-owned transaction (#98).
@@ -4022,22 +4378,17 @@ async fn credit_in_tx(
     match &lease {
         None => amounts.forgiven = units,
         Some(row) => {
-            let column = |name: &'static str| to_units(row.get::<i64, _>(name), name);
-            let split = LeaseCredits {
-                used: column("used")?,
-                from_allowance: column("from_allowance")?,
-                restored: column("restored")?,
-                restored_topup: column("restored_topup")?,
+            // Against the account row this transaction holds.
+            amounts = LeaseColumns {
+                used: row.get("used"),
+                from_allowance: row.get("from_allowance"),
+                restored: row.get("restored"),
+                restored_topup: row.get("restored_topup"),
             }
-            .split(units)?;
-            amounts.to_topup = split.topup;
-            // The same boundary rule settlement applies, against the account
-            // row this transaction holds.
-            if ledger.get::<i64, _>("period_start_us") > row.get::<i64, _>("period_start_us") {
-                amounts.expired = split.allowance;
-            } else {
-                amounts.to_allowance = split.allowance;
-            }
+            .credit(
+                units,
+                ledger.get::<i64, _>("period_start_us") > row.get::<i64, _>("period_start_us"),
+            )?;
         }
     }
     let amount = |units: CostUnits| to_i64(units, "credit amount");
@@ -4857,6 +5208,14 @@ impl AdminStore for PostgresStore {
             key_id: row
                 .get::<Option<Vec<u8>>, _>("key_id")
                 .map(|id| stored_id(&id, "stored usage key").map(KeyId))
+                .transpose()?,
+            failure: row
+                .get::<Option<i32>, _>("failure_code")
+                .map(|code| {
+                    u16::try_from(code)
+                        .map(FailureCode)
+                        .map_err(|_| StoreError("stored failure code is out of range".into()))
+                })
                 .transpose()?,
             credit,
         })

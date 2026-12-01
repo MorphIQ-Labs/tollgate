@@ -1232,6 +1232,7 @@ fn rejecting_sink(permanent: bool) -> Arc<DelegatingStore<RejectingStore>> {
                         accepted: 0,
                         duplicate: 0,
                         rejected: events.len() as u64,
+                        failures: Default::default(),
                     })
                 }
             },

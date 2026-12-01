@@ -353,7 +353,7 @@ async fn credit_schema_refuses_what_no_credit_may_record() {
         ),
         (
             "'Operator'",
-            "'Instance'",
+            "'Admin'",
             "tollgate_usage_credits_authority_known",
         ),
         ("'ops'", "''", "tollgate_usage_credits_actor_bounded"),
@@ -394,5 +394,55 @@ async fn credit_schema_refuses_what_no_credit_may_record() {
     sqlx::query(CREDIT).execute(&mut connection).await.unwrap();
     // At most one credit per event, whatever the writer does.
     refuses(&mut connection, CREDIT, "tollgate_usage_credits_pkey").await;
+    cleanup(connection, &schema).await;
+}
+
+/// #140: the upgrade leaves history as it was, both added guards are validated,
+/// a release already running keeps writing, and an older one refuses a cold
+/// start against the newer catalogue.
+#[tokio::test]
+async fn reported_failure_upgrade_preserves_history_and_bounds_what_it_adds() {
+    let _guard = DB_LOCK.lock().await;
+    let Some((mut connection, schema)) = legacy_fixture().await else {
+        return;
+    };
+    catalogue(25).run(&mut connection).await.unwrap();
+    let before: Vec<StoredUsage> = sqlx::query_as(
+        "SELECT request_id, lease_id, fencing_token, units FROM tollgate_usage_events ORDER BY request_id"
+    ).fetch_all(&mut connection).await.unwrap();
+    sqlx::migrate!("./migrations")
+        .run(&mut connection)
+        .await
+        .unwrap();
+    let after: Vec<StoredUsage> = sqlx::query_as(
+        "SELECT request_id, lease_id, fencing_token, units FROM tollgate_usage_events ORDER BY request_id"
+    ).fetch_all(&mut connection).await.unwrap();
+    assert_eq!(before, after);
+    let validated: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND convalidated AND conname IN ('tollgate_usage_events_failure_code_domain', 'tollgate_usage_credits_authority_known')"
+    ).fetch_one(&mut connection).await.unwrap();
+    assert_eq!(validated, 2);
+    for statement in [
+        "UPDATE tollgate_usage_events SET failure_code = -1",
+        "UPDATE tollgate_usage_events SET failure_code = 65536",
+    ] {
+        refuses(
+            &mut connection,
+            statement,
+            "tollgate_usage_events_failure_code_domain",
+        )
+        .await;
+    }
+    sqlx::query("UPDATE tollgate_usage_events SET failure_code = 65535")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    // The insert a release already running makes, naming no failure.
+    sqlx::query("INSERT INTO tollgate_usage_events (request_id, account_id, lease_id, fencing_token, units, occurred_at_us) VALUES ($1, $2, NULL, NULL, 0, 0)")
+        .bind(vec![3u8; 16]).bind(vec![1u8; 16]).execute(&mut connection).await.unwrap();
+    assert!(matches!(
+        catalogue(25).run(&mut connection).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(26))
+    ));
     cleanup(connection, &schema).await;
 }

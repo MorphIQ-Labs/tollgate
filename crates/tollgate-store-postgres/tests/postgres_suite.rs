@@ -18,15 +18,17 @@ use tokio::sync::Mutex;
 
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, BudgetSchedule, BudgetView, CapacityClass,
-    CostTable, CostUnits, FencingToken, Generation, KeyId, LeaseId, PermissionBits, PolicyRevision,
-    Principal, PublishableSnapshot, RequestId, ResolvedLimits, UsageEvent, UsageSource,
+    CostTable, CostUnits, FailureCode, FencingToken, Generation, KeyId, LeaseId, PermissionBits,
+    PolicyRevision, Principal, PublishableSnapshot, RequestId, ResolvedLimits, UsageEvent,
+    UsageSource,
 };
 use tollgate_store::{
     AccountConfig, AdminAuthority, AdminState, AdminStore, AllocateError, BudgetError,
-    Conservation, CreateAccountError, CreditAmounts, CreditError, CreditNote, CreditOutcome,
-    DEFAULT_RECLAIM_BATCH_LIMIT, GrantPolicy, KeyDirectory, KeyError, KeyRecord, KeySnapshotError,
-    LeaseAllocator, PublishSnapshotError, RecordedCharge, Revocation, RolledAccount,
-    SetLimitsError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, UsageSink,
+    Conservation, CreateAccountError, CreditAmounts, CreditAuthority, CreditError, CreditNote,
+    CreditOutcome, DEFAULT_RECLAIM_BATCH_LIMIT, GrantPolicy, IngestReport, KeyDirectory, KeyError,
+    KeyRecord, KeySnapshotError, LeaseAllocator, PublishSnapshotError, RecordedCharge,
+    ReportedFailures, Reporter, Revocation, RolledAccount, SetLimitsError, SetStatusError,
+    SnapshotPush, SnapshotResolution, SnapshotSource, UsageSink,
 };
 use tollgate_store_postgres::test_support::{queue_nothing, wait_patiently};
 use tollgate_store_postgres::{PoolConfig, PostgresStore};
@@ -12140,6 +12142,7 @@ async fn a_deferring_ingest_with_nothing_held_records_what_ingest_records() {
             duplicate: 1,
             rejected: 1,
             unattributed: Some(2),
+            failures: Default::default(),
         })
     );
     let replay = UsageSink::ingest(&*store, &batch[..2], t(2)).await.unwrap();
@@ -12242,7 +12245,7 @@ async fn a_charge_is_credited_once_and_the_event_never_changes() {
     assert_eq!(first.credit.account_id, ACCOUNT);
     assert_eq!(first.credit.units, CostUnits(100));
     assert_eq!(first.credit.amounts, amounts(100, 0, 0, 0));
-    assert_eq!(first.credit.authority, AdminAuthority::Operator);
+    assert_eq!(first.credit.authority, CreditAuthority::Operator);
     assert_eq!(first.credit.actor, "alice");
     assert_eq!(first.credit.reason, "worker crashed");
     assert_eq!(first.credit.credited_at, t(3));
@@ -13169,4 +13172,295 @@ async fn a_limit_change_counts_the_snapshots_it_cannot_read() {
             generation: Generation(1)
         }
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Reported failures (#140, INVARIANTS.md 48). Mirrored by name.
+// ---------------------------------------------------------------------------
+
+fn failed(mut event: UsageEvent, code: u16) -> UsageEvent {
+    event.failure = Some(FailureCode(code));
+    event
+}
+
+async fn report(store: &PostgresStore, events: &[UsageEvent], at: i64) -> IngestReport {
+    let reporter = Reporter::new("worker-7").unwrap();
+    let outcome = UsageSink::ingest_from(store, &reporter, events, false, t(at))
+        .await
+        .expect("the batch is recorded");
+    let mut batch = events.to_vec();
+    outcome.settle(&mut batch).expect("nothing is deferred")
+}
+
+async fn charge(store: &PostgresStore, request: u128) -> RecordedCharge {
+    AdminStore::recorded_charge(store, ACCOUNT, RequestId(request))
+        .await
+        .expect("the charge is recorded")
+}
+
+fn tally(credited: u64, credited_units: u64, declined: u64) -> ReportedFailures {
+    ReportedFailures {
+        credited,
+        credited_units,
+        declined,
+    }
+}
+
+/// The charge is billed as reported and credited by the same ingest, on the
+/// reporting instance's authority; an unmarked neighbour stands.
+#[tokio::test]
+async fn a_reported_failure_is_billed_and_credited_by_the_same_ingest() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let answer = report(
+        &store,
+        &[
+            failed(usage(&lease, 1, 30, 1), 7),
+            usage(&lease, 2, 20, 1),
+            failed(overage_usage(ACCOUNT, 3, 5, 1), 8),
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(answer.accepted, 3);
+    assert_eq!(answer.failures, tally(2, 35, 0));
+
+    let marked = charge(&store, 1).await;
+    assert_eq!(marked.units, CostUnits(30));
+    assert_eq!(marked.failure, Some(FailureCode(7)));
+    let credit = marked.credit.expect("credited as it was recorded");
+    assert_eq!(credit.amounts, amounts(30, 0, 0, 0));
+    assert_eq!(credit.authority, CreditAuthority::Instance);
+    assert_eq!(credit.actor, "worker-7");
+    assert_eq!(credit.reason, "reported failure code 7");
+    assert_eq!(credit.credited_at, t(2));
+    let unmarked = charge(&store, 2).await;
+    assert_eq!((unmarked.failure, unmarked.credit), (None, None));
+    assert_eq!(
+        charge(&store, 3).await.credit.expect("forgiven").amounts,
+        amounts(0, 0, 0, 5)
+    );
+
+    let ledger = credited_ledger(&store).await;
+    assert_eq!(ledger.restored, CostUnits(30));
+    assert_eq!(ledger.balance, CostUnits(30));
+    // The lease still returns only what it never spent.
+    store
+        .release(lease.lease_id, lease.fencing_token, CostUnits(50), t(3))
+        .await
+        .unwrap();
+    let settled = credited_ledger(&store).await;
+    assert_eq!(settled.balance, CostUnits(80));
+    assert_eq!(settled.settled_usage, CostUnits(55), "usage stays gross");
+    // An operator finds the charge already credited.
+    assert!(!credit_again(&store, 1).await);
+}
+
+async fn credit_again(store: &PostgresStore, request: u128) -> bool {
+    credit(store, request, 10).await.applied
+}
+
+/// The first record of a request stands, with what it declared: a replay can
+/// neither add a failure nor withdraw one, within a batch or across batches.
+#[tokio::test]
+async fn a_replayed_charge_keeps_its_first_declaration() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let plain = usage(&lease, 1, 10, 1);
+    let marked = usage(&lease, 2, 20, 1);
+    let first = report(
+        &store,
+        &[plain, failed(marked, 1), failed(plain, 2), marked],
+        2,
+    )
+    .await;
+    assert_eq!((first.accepted, first.duplicate), (2, 2));
+    assert_eq!(first.failures, tally(1, 20, 0));
+    let before = credited_ledger(&store).await;
+
+    let replay = report(&store, &[failed(plain, 3), failed(marked, 4), marked], 3).await;
+    assert_eq!((replay.accepted, replay.duplicate), (0, 3));
+    assert_eq!(replay.failures, tally(0, 0, 0));
+    assert_eq!(credited_ledger(&store).await, before);
+    let plain = charge(&store, 1).await;
+    assert_eq!((plain.failure, plain.credit), (None, None));
+    let marked = charge(&store, 2).await;
+    assert_eq!(marked.failure, Some(FailureCode(1)));
+    assert_eq!(marked.credit.unwrap().reason, "reported failure code 1");
+}
+
+/// A failure credits nothing the same ingest does not record: not a refused
+/// event, and not a charge that was recorded without one.
+#[tokio::test]
+async fn a_report_credits_only_the_charges_it_records() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(50), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    report(&store, &[usage(&lease, 1, 10, 1)], 1).await;
+    let before = credited_ledger(&store).await;
+    let mut wrong_token = usage(&lease, 2, 10, 2);
+    wrong_token.source = UsageSource::Leased {
+        lease_id: lease.lease_id,
+        fencing_token: FencingToken(lease.fencing_token.0 + 1),
+    };
+    let answer = report(
+        &store,
+        &[
+            failed(usage(&lease, 1, 10, 1), 1),
+            failed(wrong_token, 1),
+            failed(usage(&lease, 3, 41, 2), 1),
+            failed(overage_usage(AccountId(u128::MAX), 4, 5, 2), 1),
+        ],
+        2,
+    )
+    .await;
+    assert_eq!((answer.duplicate, answer.rejected), (1, 3));
+    assert_eq!(answer.failures, tally(0, 0, 0));
+    assert_eq!(credited_ledger(&store).await, before);
+    assert_eq!(charge(&store, 1).await.credit, None);
+}
+
+/// An expiry reclaim forfeited what the holder had not reported. A failure
+/// reported afterwards is billed and recorded, returns nothing, and is still an
+/// operator's to credit.
+#[tokio::test]
+async fn a_failure_on_a_reclaimed_lease_is_billed_and_left_to_an_operator() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    assert_eq!(store.reclaim_expired(t(120)).await.unwrap().len(), 1);
+    let answer = report(&store, &[failed(usage(&lease, 1, 30, 1), 9)], 121).await;
+    assert_eq!(answer.accepted, 1);
+    assert_eq!(answer.failures, tally(0, 0, 1));
+    let recorded = charge(&store, 1).await;
+    assert_eq!(
+        (recorded.failure, recorded.credit),
+        (Some(FailureCode(9)), None)
+    );
+    let ledger = credited_ledger(&store).await;
+    assert_eq!(ledger.balance, CostUnits::ZERO);
+    assert_eq!(ledger.settlement_loss, CostUnits(70));
+    assert!(credit(&store, 1, 122).await.applied);
+    assert_eq!(credited_ledger(&store).await.balance, CostUnits(30));
+}
+
+/// A release leaves usage still in flight to be recorded later. Its holder could
+/// have returned those units, so a failure reported then is credited.
+#[tokio::test]
+async fn a_failure_reported_after_a_release_is_credited() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    store
+        .release(lease.lease_id, lease.fencing_token, CostUnits(60), t(1))
+        .await
+        .unwrap();
+    let answer = report(&store, &[failed(usage(&lease, 1, 40, 1), 1)], 2).await;
+    assert_eq!(answer.failures, tally(1, 40, 0));
+    let ledger = credited_ledger(&store).await;
+    assert_eq!(ledger.balance, CostUnits(100));
+    assert_eq!(ledger.settlement_loss, CostUnits::ZERO);
+}
+
+/// Several failures of one lease in one batch split it exactly as credits made
+/// one at a time would: proven top-up spend first, and allowance of a closed
+/// period expired.
+#[tokio::test]
+async fn failures_in_one_batch_split_their_lease_in_order() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
+        .await
+        .unwrap();
+    roll(&store, JAN + 1).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(160), TTL, t(JAN + 2))
+        .await
+        .unwrap()
+        .grant;
+    roll(&store, FEB).await;
+    let answer = report(
+        &store,
+        &[
+            failed(usage(&lease, 1, 70, JAN + 3), 1),
+            usage(&lease, 2, 20, JAN + 3),
+            failed(usage(&lease, 3, 50, JAN + 3), 1),
+            failed(usage(&lease, 4, 20, JAN + 3), 1),
+        ],
+        FEB + 1,
+    )
+    .await;
+    assert_eq!(answer.failures, tally(3, 140, 0));
+    // All 160 units were spent, 100 of them proven to be top-up.
+    assert_eq!(
+        charge(&store, 1).await.credit.unwrap().amounts,
+        amounts(70, 0, 0, 0)
+    );
+    assert_eq!(
+        charge(&store, 3).await.credit.unwrap().amounts,
+        amounts(30, 0, 20, 0)
+    );
+    assert_eq!(
+        charge(&store, 4).await.credit.unwrap().amounts,
+        amounts(0, 0, 20, 0)
+    );
+    let ledger = credited_ledger(&store).await;
+    assert_eq!(ledger.restored, CostUnits(140));
+}
+
+/// A direct ingest names no instance, and says so in the record.
+#[tokio::test]
+async fn a_direct_ingest_credits_an_unnamed_instance() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let event = failed(overage_usage(ACCOUNT, 1, 5, 1), 0);
+    let answer = UsageSink::ingest(&*store, &[event], t(1)).await.unwrap();
+    assert_eq!(answer.failures, tally(1, 5, 0));
+    assert_eq!(
+        charge(&store, 1).await.credit.unwrap().actor,
+        "unnamed instance"
+    );
+    let deferring = failed(overage_usage(ACCOUNT, 2, 5, 1), 0);
+    UsageSink::ingest_deferring(&*store, &[deferring], t(1))
+        .await
+        .unwrap()
+        .settle(&mut vec![deferring])
+        .unwrap();
+    assert!(charge(&store, 2).await.credit.is_some());
 }

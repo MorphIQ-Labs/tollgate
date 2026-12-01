@@ -65,9 +65,9 @@ use tollgate_store::wire::{
 };
 use tollgate_store::{
     AccountConfig, AdminState, AdminStore, Clock, CreditNote, DEFAULT_KEY_PAGE_LIMIT,
-    DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, IngestOutcome, KeyDirectory,
-    KeyRecord, KeySource, LeaseAllocator, ReclaimBatch, ReclaimedLease, RolloverBatch,
-    SnapshotResolution, SnapshotSource, StoreError, StoreHealth, UsageSink,
+    DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, KeyDirectory, KeyRecord, KeySource,
+    LeaseAllocator, ReclaimBatch, ReclaimedLease, Reporter, RolloverBatch, SnapshotResolution,
+    SnapshotSource, StoreError, StoreHealth, UsageSink,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
@@ -783,7 +783,7 @@ async fn list_principals<S: Backend>(
 }
 
 async fn ingest<S: Backend>(
-    _identity: InstanceIdentity,
+    identity: InstanceIdentity,
     State(state): State<ServerState<S>>,
     body: Result<ApiJson<IngestRequest>, ApiError>,
 ) -> Result<Json<IngestResponse>, ApiError> {
@@ -801,11 +801,13 @@ async fn ingest<S: Backend>(
     let now = state.clock.now();
     // A deferral is answered only to a sender that asked for one: to any other,
     // success means every event was classified.
-    let outcome = if request.defer_held {
-        state.store.ingest_deferring(&request.events, now).await?
-    } else {
-        IngestOutcome::complete(state.store.ingest(&request.events, now).await?)
-    };
+    // The authenticated name is the actor of any credit this batch applies.
+    let reporter = Reporter::new(identity.0.name())
+        .expect("a control identity's name is 1 to 128 bytes of printable ASCII");
+    let outcome = state
+        .store
+        .ingest_from(&reporter, &request.events, request.defer_held, now)
+        .await?;
     Ok(Json(outcome.into()))
 }
 

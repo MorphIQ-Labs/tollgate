@@ -361,7 +361,7 @@ where
             Ok(ready) => ready,
             Err((reason, _released)) => return refuse(Rejection::Denied(reason)),
         };
-        let committed = match ready.commit(id, self.config.clock.now()) {
+        let mut committed = match ready.commit(id, self.config.clock.now()) {
             Ok(committed) => committed,
             Err((error, _released)) => return refuse(Rejection::Commit(error)),
         };
@@ -372,7 +372,13 @@ where
         };
         // Construct the callback future only after commit. Drop owns all exits,
         // including factory panic, async cancellation and serialization errors.
-        let response = match execute(input.input, charge, budget).await {
+        let outcome = execute(input.input, charge, budget).await;
+        if let Some(classify) = &self.failure_codes
+            && let Some(code) = classify(outcome.as_ref())
+        {
+            committed.mark_failed(code);
+        }
+        let response = match outcome {
             Ok(response) => response,
             Err(error) => error_handler(&Rejection::Response(error), Some(charge), budget),
         };

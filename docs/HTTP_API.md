@@ -303,6 +303,13 @@ Request `IngestRequest`:
 units admitted under elastic enforcement without one. `policy_revision` and
 `key_id` may be omitted.
 
+`failure`, an integer from 0 to 65535 on an event, is the application's code for
+work that [failed on its side](USAGE_CREDITS.md#reporting-a-failure-from-the-application).
+A newly recorded event that carries it is credited in the same transaction, under
+the caller's identity. When a batch newly records such events, the report adds
+`"failures": {"credited": 1, "credited_units": 64, "declined": 0}`. A server
+that predates the field ignores it and bills the event.
+
 `defer_held`, a boolean beside `events`, may be omitted and is then `false`.
 `true` says the caller accepts a response that
 [defers accounts](USAGE_ACCOUNTING.md#a-row-another-session-holds) and will send
@@ -463,10 +470,12 @@ one consistent read.
 ```json
 {"request_id": "…", "account_id": "…", "units": 40,
  "occurred_at": "…", "lease_id": "…", "policy_revision": "…", "key_id": null,
- "credit": null}
+ "failure": null, "credit": null}
 ```
 
-`lease_id` is `null` for overage. `occurred_at` is at microsecond precision.
+`lease_id` is `null` for overage. `failure` is the code the event declared, or
+`null`; a credit's `authority` is `Operator`, or `Instance` for a reported
+failure. `occurred_at` is at microsecond precision.
 Errors, checked in this order: `404 unknown-account`; `409 usage-not-recorded`
 while no event with this request ID has been ingested; `404 unknown-usage` when
 it belongs to another account.

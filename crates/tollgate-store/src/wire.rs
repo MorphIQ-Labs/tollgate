@@ -47,15 +47,16 @@ pub const API_PREFIX: &str = "/v1";
 /// of carrying it on the wire in its canonical spelling, and it is recorded
 /// here rather than discovered when a maximal batch starts being refused.
 /// GL-105 adds the optional key ID and includes expanded negative years and
-/// nine fractional digits in the fixture: measured maximum 410 bytes.
-pub const MAX_USAGE_EVENT_BYTES: usize = 410;
+/// nine fractional digits in the fixture. #140 adds the optional failure code:
+/// measured maximum 426 bytes.
+pub const MAX_USAGE_EVENT_BYTES: usize = 426;
 
 /// The body limit `/v1/usage/ingest` is served with, in bytes.
 ///
 /// Derived from the two constants above rather than chosen: a full batch of
 /// the widest events is `MAX_INGEST_BATCH * (MAX_USAGE_EVENT_BYTES + 1)` — the
 /// `+ 1` being each event's separating comma — plus `{"events":[]}`. That is
-/// about 1.61 MiB, and 2 MiB still leaves room to
+/// about 1.67 MiB, and 2 MiB still leaves room to
 /// spare, so a legitimate maximal batch is never refused for want of a byte.
 /// The headroom is checked by
 /// `a_full_batch_of_the_widest_events_fits_the_declared_body_limit`, not
@@ -67,10 +68,10 @@ pub const MAX_USAGE_EVENT_BYTES: usize = 410;
 /// reported as malformed JSON when it bit (GL-61).
 pub const MAX_INGEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// Four maximal u64 counters plus field names and framing. Includes a
-/// present attribution count; legacy missing/null values are shorter.
+/// Seven maximal u64 counters plus field names and framing. Includes the
+/// reported-failure counts and a present attribution count; legacy missing/null values are shorter.
 /// Pinned by the maximal acknowledgement serialization witness.
-pub const MAX_INGEST_REPORT_BYTES: usize = 134;
+pub const MAX_INGEST_REPORT_BYTES: usize = 249;
 
 /// The largest [`IngestResponse`], in bytes: a report that also defers a
 /// full batch's worth of accounts, each 34 bytes and a comma, beside the field
@@ -763,7 +764,7 @@ pub struct CreditRecord {
     /// Overage no longer owed.
     pub forgiven: tollgate_core::CostUnits,
     /// The authority that issued the credit.
-    pub authority: crate::AdminAuthority,
+    pub authority: crate::CreditAuthority,
     /// The name of the identity that issued it.
     pub actor: String,
     /// Why.
@@ -819,6 +820,9 @@ pub struct UsageResponse {
     pub policy_revision: tollgate_core::PolicyRevision,
     /// The credential it names, or `null`.
     pub key_id: Option<tollgate_core::KeyId>,
+    /// The failure its holder declared when reporting it, or `null`.
+    #[serde(default)]
+    pub failure: Option<tollgate_core::FailureCode>,
     /// The compensating credit against this charge, or `null`.
     pub credit: Option<CreditRecord>,
 }
@@ -833,6 +837,7 @@ impl From<crate::RecordedCharge> for UsageResponse {
             lease_id: charge.lease_id,
             policy_revision: charge.policy_revision,
             key_id: charge.key_id,
+            failure: charge.failure,
             credit: charge.credit.map(CreditRecord::from),
         }
     }

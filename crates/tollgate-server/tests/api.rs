@@ -319,6 +319,68 @@ async fn a_charge_is_credited_and_read_back_over_http() {
     assert_eq!(view["balance"], balance);
 }
 
+/// #140: an instance reports a failed charge, the same ingest credits it under
+/// the verified identity, and a charge without a mark answers as it always has.
+#[tokio::test]
+async fn a_reported_failure_is_credited_over_http_under_the_instance_identity() {
+    let (store, router) = state();
+    make_account(&store, 1).await;
+    let balance = store.balance(AccountId(1)).get();
+    charge_over_http(&router, 7, 40).await;
+    let (status, grant) = call(
+        &router,
+        "POST",
+        &api("/leases/acquire"),
+        Some(json!({"account_id": id(1), "requested": 25, "ttl_seconds": 60})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+    let event = json!({
+        "request_id": id(8),
+        "account_id": id(1),
+        "source": {"Leased": {
+            "lease_id": grant["lease_id"], "fencing_token": grant["fencing_token"]
+        }},
+        "units": 25,
+        "occurred_at": "1970-01-01T00:00:00Z",
+        "failure": 503
+    });
+    let (status, report) = call(
+        &router,
+        "POST",
+        &api("/usage/ingest"),
+        Some(json!({"events": [event]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(
+        report["failures"],
+        json!({"credited": 1, "credited_units": 25, "declined": 0})
+    );
+    let (status, charge) = call(
+        &router,
+        "GET",
+        &api(&format!("/admin/accounts/{}/usage/{}", id(1), id(8))),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(charge["failure"], 503);
+    assert_eq!(charge["credit"]["authority"], "Instance");
+    assert_eq!(charge["credit"]["actor"], "test-instance");
+    assert_eq!(charge["credit"]["reason"], "reported failure code 503");
+    let (_, unmarked) = call(
+        &router,
+        "GET",
+        &api(&format!("/admin/accounts/{}/usage/{}", id(1), id(7))),
+        None,
+    )
+    .await;
+    assert_eq!(unmarked["failure"], Value::Null);
+    assert_eq!(unmarked["credit"], Value::Null);
+    assert_eq!(store.balance(AccountId(1)).get(), balance - 40 - 25 + 25);
+}
+
 /// Every refusal of the two routes keeps its stable code and moves nothing. An
 /// amount in the body is refused rather than ignored.
 #[tokio::test]
