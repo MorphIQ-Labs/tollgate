@@ -9733,3 +9733,71 @@ service credits would need their own narrow role and ceiling.
 **No pending credits.** An event that has not been ingested is refused and
 nothing is remembered. A recorded intention would need expiry, ownership checks
 against an event that does not exist yet, and a second writer on the ingest path.
+
+## The usage queue takes no lock and starves no lane (GH-142, GH-143, 2026-11-30)
+
+**Starvation.** Every collection read the lanes from lane zero and stopped when
+the batch was full. While earlier lanes refilled during each ingest, later
+lanes were never read, behind a healthy sink. The writer now keeps a cursor:
+the next collection starts at the lane after one that filled the batch, or at
+the lane the batch had no room to read.
+
+**Locks.** GL-137 kept a `tokio::mpsc` channel per lane for its owned permits.
+Releasing a permit locks the channel's semaphore, and the writer's doorbell was
+a `Notify`, whose `notify_one` locks whenever the writer is parked. Both ran on
+request completion and refusal. A lane is now one atomic word, the closed bit
+and the count of held slots, beside a `crossbeam_queue::ArrayQueue` of the
+lane's size. The doorbell is the lease manager's, an `AtomicWaker` and a flag,
+now shared by both.
+
+**Why nothing caught it.** The lane tests drained a fixed number of events, so
+every lane was reached in the end. The locking rule was checked by latency and
+allocation measurements, which an uncontended mutex passes. The property now
+rests on what the lane is built from, in one small module.
+
+**Closing is one word.** `close` sets a bit in the word reservations
+compare-exchange, so no reservation follows it, and a release learns from its
+own decrement whether the writer is waiting. A send reads the word with a
+read-modify-write after queueing, so either it sees the close and rings, or the
+close follows it and the drain sees the event.
+
+Rejected alternatives:
+
+- An unbounded tokio channel behind our own count avoids the semaphore, but
+  allocates blocks on the send path, and its receiver can park behind a sender
+  that must then wake it through a lock.
+- Dropping the wake and polling on a shorter tick removes the runtime's
+  scheduler from the request path too, at the price of a writer that never
+  sleeps or a burst that sheds before it is read.
+
+**Cost.** A lane allocates its slots when the writer starts, where the channel
+allocated blocks as the queue grew: `queue_capacity` events of memory for the
+writer's lifetime. `crossbeam-queue` (MIT or Apache-2.0) was already in the
+lockfile.
+
+**Compatibility.** No public API, wire, schema or configuration change. A
+`queue_capacity` far above what a deployment fills now costs its memory at
+startup.
+
+**Siblings searched.** The other request-path signal, the lease refill, already
+used the lock-free doorbell. The runtime's readiness and account reports take
+locks and are documented as diagnostics, not admission.
+
+## A release is its tag and its GitHub release (GH-144, 2026-11-30)
+
+`tag-release.sh` exited successfully when the tag existed. A run that pushed the
+tag and then failed to create the release was therefore reported complete on
+retry: no release, and no output to start publication. The tests ran only the
+dry run, which never reaches either step.
+
+The script now checks the remote tag and the release separately, creates what is
+missing, and refuses a tag that is not on the release commit or an answer it
+cannot read. A run of the release commit itself reports a finished release
+again, so a response lost after creation still publishes; publication skips
+crates already on crates.io. Later commits' runs report nothing, and a failed
+publication after them is retried with `publish_tag`. The recovery tests run the
+script against a local `origin` with a stand-in `gh`.
+
+**Siblings searched.** `prepare-release.sh` re-creates the pull request when only
+its commit exists, and `publish-crates.sh` skips each published version.
+

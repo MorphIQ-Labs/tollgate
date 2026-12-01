@@ -18,6 +18,7 @@ tollgate-admission = { path = "../tollgate-admission", version = "=0.35.0" }
 tollgate-store = { path = "../tollgate-store", version = "=0.35.0" }
 async-trait = { workspace = true }
 atomic-waker = { workspace = true }
+crossbeam-queue = { workspace = true }
 jiff = { workspace = true }
 reqwest = { workspace = true, optional = true }
 arc-swap = { workspace = true }

@@ -81,6 +81,10 @@ async-trait = "0.1"
 # waiter is parked — which is exactly our case, since the refill task is
 # normally waiting.
 atomic-waker = "1.1"
+# The usage queue's slots (#143). Its `ArrayQueue` is allocated once and takes
+# no lock to push or pop, where releasing a tokio channel permit takes the
+# semaphore's mutex on the request path. Already in the lockfile via sqlx.
+crossbeam-queue = "0.3"
 # The request path's map hasher (GL-9). `Principal` is a fingerprint of an
 # already-verified credential, so its bits cannot be steered by a caller and
 # SipHash's flooding resistance buys nothing there. foldhash is a

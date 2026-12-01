@@ -47,7 +47,9 @@
 
 #![deny(missing_docs)]
 
+mod doorbell;
 pub mod key_manager;
+mod lane;
 pub mod lease_manager;
 pub mod period_roller;
 mod registry;
