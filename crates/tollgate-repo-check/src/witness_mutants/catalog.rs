@@ -680,6 +680,16 @@ pub const CATALOG: &[Mutant] = &[
         ],
     },
     Mutant {
+        id: "server-first-load-requires-google",
+        disables: "refusing a first load while no signing key has been fetched",
+        file: SERVER_CONFIG,
+        find: "None if self.digest.is_none() => {",
+        replace: "None if false => {",
+        witnesses: &[
+            server(Target::Lib, "config::tests::initial_signing_key_failure_preserves_the_dependency_error"),
+        ],
+    },
+    Mutant {
         id: "server-reload-without-google",
         disables: "reloading while no signing key has been fetched",
         file: SERVER_CONFIG,

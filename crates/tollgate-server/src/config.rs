@@ -876,14 +876,24 @@ mod tests {
             r#"{"google":{"audience":"https://control.example.test","subjects":[]}}"#,
         )
         .unwrap();
-        let error = SecurityLoader::new(path)
-            .load_with_keys(Timestamp::from_second(100).unwrap(), || async {
+        let mut loader = SecurityLoader::new(path);
+        let now = Timestamp::from_second(100).unwrap();
+        let error = loader
+            .load_with_keys(now, || async {
                 Err(SecurityError("fixture initial outage"))
             })
             .await
             .err()
             .unwrap();
         assert_eq!(error.0, "fixture initial outage");
+        // Nothing has been installed, so a load made before the next fetch is
+        // due is refused too, rather than staged without the identities.
+        let error = loader
+            .load_with_keys(now, || async { panic!("fetched before the backoff") })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.0, "Google signing keys unavailable");
     }
 
     #[tokio::test]
