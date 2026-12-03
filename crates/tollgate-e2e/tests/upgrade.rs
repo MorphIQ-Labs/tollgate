@@ -30,30 +30,34 @@ struct Release {
     /// Whether it carries GH-77: budget figures ordered by ledger totals and
     /// refreshed on every read.
     orders_budget_figures: bool,
-    /// Whether its server reads a credited ledger, so a deployment that has
-    /// recorded a credit may be rolled back to it (INVARIANTS.md 44).
-    reads_credits: bool,
+    /// Whether its server starts over the schema this build migrates to, so a
+    /// deployment that has recorded a credit may be rolled back to it
+    /// (INVARIANTS.md 44). Migration 0025 gave accounts their limits, and an
+    /// earlier binary refuses a schema that holds a migration it does not know,
+    /// so no earlier release qualifies: a rollback needs a build that knows
+    /// every migration, which is not a release this suite can name.
+    can_roll_back: bool,
 }
 
 const V0_34_2: Release = Release {
     tag: "v0.34.2",
     version: "0.34.2",
     orders_budget_figures: true,
-    reads_credits: true,
+    can_roll_back: false,
 };
 
 const V0_33_0: Release = Release {
     tag: "v0.33.0",
     version: "0.33.0",
     orders_budget_figures: true,
-    reads_credits: false,
+    can_roll_back: false,
 };
 
 const V0_32_2: Release = Release {
     tag: "v0.32.2",
     version: "0.32.2",
     orders_budget_figures: false,
-    reads_credits: false,
+    can_roll_back: false,
 };
 
 /// Short enough to be renewed many times, small enough that instances keep
@@ -290,8 +294,11 @@ async fn upgrade_from(release: &Release) {
     watched.served_by_this_server(&plane, &mut fleet).await;
     // They accept what it publishes, `consumed` and all, and the credentials
     // it issues.
+    // Above generation 2, which is what the server's first start leaves each
+    // snapshot at: it restamps them to carry the account's limits (INVARIANTS.md
+    // 47), and a publication that is not newer than what is stored is not applied.
     let policy = Policy {
-        generation: 2,
+        generation: 3,
         request_price: 60,
         ..Policy::INITIAL
     };
@@ -359,7 +366,7 @@ async fn upgrade_from(release: &Release) {
         BALANCE - doomed_charged + early.units,
         "{closed:?}"
     );
-    if release.reads_credits {
+    if release.can_roll_back {
         rolled_back_with_a_credit(&mut plane, &old, &newcomer, newcomer_tally.charged()).await;
     }
 }
