@@ -37,11 +37,12 @@ use tollgate_core::{
 use tollgate_store::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminReceipt, AdminStore,
     AllocateError, Allocation, BudgetError, CreateAccountError, CredentialActivity, CreditError,
-    CreditNote, CreditOutcome, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError,
-    KeyPage, KeyRecord, KeySnapshotError, KeySource, LeaseAllocator, PublishSnapshotError,
-    ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Reporter, Revocation,
-    RolloverBatch, RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource,
-    StatusChange, StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
+    CreditNote, CreditOutcome, ForfeitScope, IngestError, IngestOutcome, IngestReport,
+    KeyDirectory, KeyError, KeyPage, KeyRecord, KeySnapshotError, KeySource, LeaseAllocator,
+    PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Reporter,
+    RestoreError, RestoreOutcome, Revocation, RolloverBatch, RolloverError, SetStatusError,
+    SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
+    UsageSink, drain_reclaim_expired,
 };
 
 /// A hook's future. Owned and `'static`: nothing borrowed from the wrapper
@@ -897,6 +898,17 @@ where
         }
     }
 
+    async fn restore_forfeited(
+        &self,
+        account: AccountId,
+        scope: ForfeitScope,
+        note: &CreditNote,
+        limit: NonZeroUsize,
+        now: Timestamp,
+    ) -> Result<AdminReceipt<RestoreOutcome>, RestoreError> {
+        AdminStore::restore_forfeited(&*self.inner, account, scope, note, limit, now).await
+    }
+
     async fn recorded_charge(
         &self,
         account: AccountId,
@@ -1266,6 +1278,17 @@ impl AdminStore for RejectingStore {
         _now: Timestamp,
     ) -> Result<AdminReceipt<CreditOutcome>, CreditError> {
         unreachable!("{}: AdminStore::credit_usage", self.reason)
+    }
+
+    async fn restore_forfeited(
+        &self,
+        _account: AccountId,
+        _scope: ForfeitScope,
+        _note: &CreditNote,
+        _limit: NonZeroUsize,
+        _now: Timestamp,
+    ) -> Result<AdminReceipt<RestoreOutcome>, RestoreError> {
+        unreachable!("{}: AdminStore::restore_forfeited", self.reason)
     }
 
     async fn recorded_charge(

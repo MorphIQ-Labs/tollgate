@@ -114,6 +114,15 @@ impl LeaseRecord {
         self.state == LeaseState::Active
     }
 
+    /// What an expiry reclaim forfeited that no usage or restoration has since
+    /// accounted for: `granted - used - credited`. `None` if the counters
+    /// contradict one another.
+    pub(crate) fn unaccounted(&self) -> Option<CostUnits> {
+        self.granted
+            .checked_sub(self.used)
+            .and_then(|rest| rest.checked_sub(self.credited))
+    }
+
     pub(crate) fn credited(&self) -> CostUnits {
         self.credited
     }
@@ -126,6 +135,9 @@ pub(crate) struct Leases {
     /// that is not due instead of filtering the whole table — the shape GL-22
     /// used for the snapshot manager's deadline indexes.
     active_by_expiry: BTreeSet<(Timestamp, LeaseId)>,
+    /// Leases an expiry reclaim settled, ordered by expiry: what an operator
+    /// restores, oldest first (#141).
+    forfeited_by_expiry: BTreeSet<(Timestamp, LeaseId)>,
     /// Lease records examined by [`Leases::reclaimable`] and
     /// [`Leases::active_of`] since construction.
     ///
@@ -173,9 +185,43 @@ impl Leases {
             return false;
         }
         self.active_by_expiry.remove(&(record.expires_at, lease_id));
+        if settled == Settled::Expired {
+            self.forfeited_by_expiry
+                .insert((record.expires_at, lease_id));
+        }
         record.state = LeaseState::Settled(settled);
         record.credited = credited;
         true
+    }
+
+    /// Units of a forfeited lease returned to the account: they are accounted
+    /// for, so no later usage fits them. Returns `false` unless an expiry
+    /// reclaim settled the lease.
+    pub(crate) fn restore_forfeit(&mut self, lease_id: LeaseId, units: CostUnits) -> bool {
+        let Some(record) = self.records.get_mut(&lease_id) else {
+            return false;
+        };
+        if !record.is_forfeited() {
+            return false;
+        }
+        match record.credited.checked_add(units) {
+            Some(credited) => {
+                record.credited = credited;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The leases of `account` an expiry reclaim settled, oldest expiry first.
+    pub(crate) fn forfeited_of(
+        &self,
+        account: AccountId,
+    ) -> impl Iterator<Item = (LeaseId, &LeaseRecord)> {
+        self.forfeited_by_expiry.iter().filter_map(move |(_, id)| {
+            let record = self.records.get(id)?;
+            (record.account_id == account).then_some((*id, record))
+        })
     }
 
     /// Active leases whose grace window has closed by `now`, oldest first, at

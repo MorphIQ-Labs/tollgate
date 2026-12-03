@@ -26,6 +26,7 @@ const SERVER_LIB: &str = "crates/tollgate-server/src/lib.rs";
 const SERVER_TRANSPORT: &str = "crates/tollgate-server/src/transport.rs";
 const STORE_POSTGRES_LIB: &str = "crates/tollgate-store-postgres/src/lib.rs";
 const STORE_MEMORY: &str = "crates/tollgate-store/src/memory.rs";
+const STORE_LEASES: &str = "crates/tollgate-store/src/leases.rs";
 const EXAMPLE_LIB: &str = "examples/pricing-api/src/lib.rs";
 
 const fn client(target: Target, test: &'static str) -> Witness {
@@ -1640,6 +1641,69 @@ pub const CATALOG: &[Mutant] = &[
         replace: "let _ = (&mut committed, code);",
         witnesses: &[
             axum(Target::Test("routes"), "only_outcomes_the_applications_rule_names_are_reported_as_failed"),
+        ],
+    },
+    // ---- Restoring forfeited units (#141) ----
+    Mutant {
+        id: "memory-restore-accounts-lease",
+        disables: "accounting a restored lease so later usage is refused",
+        file: STORE_LEASES,
+        find: "Some(credited) => {\n                record.credited = credited;",
+        replace: "Some(credited) => {\n                let _ = credited;",
+        witnesses: &[
+            store(Target::Test("store_suite"), "a_forfeited_lease_is_restored_once_and_late_usage_is_refused"),
+        ],
+    },
+    Mutant {
+        id: "memory-restore-reclaimed-only",
+        disables: "refusing to restore a lease no expiry reclaim settled",
+        file: STORE_MEMORY,
+        find: "if !lease.is_forfeited() {
+                    return Err(RestoreError::NotReclaimed);",
+        replace: "if false && !lease.is_forfeited() {
+                    return Err(RestoreError::NotReclaimed);",
+        witnesses: &[
+            store(Target::Test("store_suite"), "a_restore_names_only_reclaimed_leases_with_something_left"),
+        ],
+    },
+    Mutant {
+        id: "memory-restore-period",
+        disables: "expiring a closed period's allowance share of a restore",
+        file: STORE_MEMORY,
+        find: "let lapsed = allowance_lapsed(record, lease.period_start);",
+        replace: "let lapsed = false && allowance_lapsed(record, lease.period_start);",
+        witnesses: &[
+            store(Target::Test("store_suite"), "a_restore_splits_a_lease_like_a_release"),
+        ],
+    },
+    Mutant {
+        id: "postgres-restore-accounts-lease",
+        disables: "accounting a restored lease so later usage is refused",
+        file: STORE_POSTGRES_LIB,
+        find: "SET credited = lease.credited + restored.units",
+        replace: "SET credited = lease.credited + 0 * restored.units",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_forfeited_lease_is_restored_once_and_late_usage_is_refused"),
+        ],
+    },
+    Mutant {
+        id: "postgres-restore-reclaimed-only",
+        disables: "refusing to restore a lease no expiry reclaim settled",
+        file: STORE_POSTGRES_LIB,
+        find: "if row.get::<i16, _>(\"state\") != STATE_EXPIRED {",
+        replace: "if false && row.get::<i16, _>(\"state\") != STATE_EXPIRED {",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_restore_names_only_reclaimed_leases_with_something_left"),
+        ],
+    },
+    Mutant {
+        id: "postgres-restore-period",
+        disables: "expiring a closed period's allowance share of a restore",
+        file: STORE_POSTGRES_LIB,
+        find: "units,\n            account_period > lease.period_start_us,",
+        replace: "units,\n            false && account_period > lease.period_start_us,",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_restore_splits_a_lease_like_a_release"),
         ],
     },
     // ---- Axum adapter ----

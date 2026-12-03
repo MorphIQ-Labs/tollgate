@@ -15,12 +15,13 @@ use tollgate_core::{
     UsageSource,
 };
 use tollgate_store::{
-    AccountConfig, AdminAuthority, AdminState, AdminStore, AllocateError, BudgetError,
-    Conservation, CreateAccountError, CreditAmounts, CreditAuthority, CreditError, CreditNote,
-    CreditOutcome, GrantPolicy, IngestReport, KeyDirectory, KeyError, KeyRecord, LeaseAllocator,
-    MemoryStore, PublishSnapshotError, ReclaimBatch, ReclaimedLease, RecordedCharge,
-    ReportedFailures, Reporter, Revocation, RolledAccount, SetLimitsError, SetStatusError,
-    SnapshotResolution, SnapshotSource, UsageSink,
+    AccountConfig, AdminAuthority, AdminReceipt, AdminState, AdminStore, AllocateError,
+    BudgetError, Conservation, CreateAccountError, CreditAmounts, CreditAuthority, CreditError,
+    CreditNote, CreditOutcome, ForfeitScope, GrantPolicy, IngestReport, KeyDirectory, KeyError,
+    KeyRecord, LeaseAllocator, MemoryStore, PublishSnapshotError, ReclaimBatch, ReclaimedLease,
+    RecordedCharge, ReportedFailures, Reporter, RestoreError, RestoreOutcome, RestoredAmounts,
+    Revocation, RolledAccount, SetLimitsError, SetStatusError, SnapshotResolution, SnapshotSource,
+    UsageSink,
 };
 
 fn t(secs: i64) -> Timestamp {
@@ -7100,4 +7101,381 @@ async fn a_reported_failure_returns_current_allowance_and_the_lease_remembers_it
     );
     let ledger = credited_ledger(&store).await;
     assert_eq!(ledger.restored, CostUnits(150));
+}
+
+// ---------------------------------------------------------------------------
+// Restoring forfeited lease units (#141, INVARIANTS.md 49). Mirrored by name.
+// ---------------------------------------------------------------------------
+
+fn restore_limit(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).unwrap()
+}
+
+async fn restore_lease(
+    store: &MemoryStore,
+    lease: LeaseId,
+    at: i64,
+) -> Result<AdminReceipt<RestoreOutcome>, RestoreError> {
+    AdminStore::restore_forfeited(
+        store,
+        ACCOUNT,
+        ForfeitScope::Lease(lease),
+        &note("ops", "the holder died"),
+        restore_limit(10),
+        t(at),
+    )
+    .await
+}
+
+async fn restore_expired_before(
+    store: &MemoryStore,
+    cutoff: i64,
+    limit: usize,
+    at: i64,
+) -> AdminReceipt<RestoreOutcome> {
+    AdminStore::restore_forfeited(
+        store,
+        ACCOUNT,
+        ForfeitScope::ExpiredBefore(t(cutoff)),
+        &note("ops", "the holder died"),
+        restore_limit(limit),
+        t(at),
+    )
+    .await
+    .expect("the sweep is accepted")
+}
+
+fn forfeited_loss(units: u64) -> AdminState {
+    AdminState::Forfeit {
+        settlement_loss: CostUnits(units),
+    }
+}
+
+fn restored_amounts(topup: u64, allowance: u64, expired: u64) -> RestoredAmounts {
+    RestoredAmounts {
+        to_topup: CostUnits(topup),
+        to_allowance: CostUnits(allowance),
+        expired: CostUnits(expired),
+    }
+}
+
+/// The units a dead holder never reported come back once, from the loss, and
+/// the lease has no capacity left: usage that arrives afterwards is refused,
+/// never billed, so no unit is both returned and billed.
+#[tokio::test]
+async fn a_forfeited_lease_is_restored_once_and_late_usage_is_refused() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    store
+        .ingest(&[usage(&lease, 1, 30, 1)], t(1))
+        .await
+        .unwrap();
+    assert_eq!(store.reclaim_expired(t(400)).await.unwrap().len(), 1);
+    // Usage that outlived the holder's outage is billed against the forfeit.
+    store
+        .ingest(&[usage(&lease, 2, 20, 2)], t(401))
+        .await
+        .unwrap();
+    let before = credited_ledger(&store).await;
+    assert_eq!(
+        (before.settlement_loss, before.balance),
+        (CostUnits(50), CostUnits::ZERO)
+    );
+
+    let receipt = restore_lease(&store, lease.lease_id, 402).await.unwrap();
+    assert_eq!(
+        (receipt.before, receipt.after),
+        (forfeited_loss(50), forfeited_loss(0))
+    );
+    let [restored] = receipt.outcome.leases.as_slice() else {
+        panic!("one lease: {:?}", receipt.outcome);
+    };
+    assert!(restored.applied && !receipt.outcome.more);
+    assert_eq!(restored.restoration.lease_id, lease.lease_id);
+    assert_eq!(restored.restoration.account_id, ACCOUNT);
+    assert_eq!(restored.restoration.units, CostUnits(50));
+    assert_eq!(restored.restoration.amounts, restored_amounts(50, 0, 0));
+    assert_eq!(restored.restoration.actor, "ops");
+    assert_eq!(restored.restoration.reason, "the holder died");
+    assert_eq!(restored.restoration.restored_at, t(402));
+    let after = credited_ledger(&store).await;
+    assert_eq!(
+        after,
+        Conservation {
+            settlement_loss: CostUnits::ZERO,
+            balance: CostUnits(50),
+            ..before
+        }
+    );
+    assert_eq!(after.settled_usage, CostUnits(50), "usage stays billed");
+
+    // Late usage finds no capacity.
+    let late = store
+        .ingest(&[usage(&lease, 3, 1, 3)], t(403))
+        .await
+        .unwrap();
+    assert_eq!((late.accepted, late.rejected), (0, 1));
+    assert_eq!(credited_ledger(&store).await, after);
+
+    // A repeat reports the original and moves nothing.
+    let again = AdminStore::restore_forfeited(
+        &*store,
+        ACCOUNT,
+        ForfeitScope::Lease(lease.lease_id),
+        &note("someone", "again"),
+        restore_limit(10),
+        t(500),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (again.before, again.after),
+        (forfeited_loss(0), forfeited_loss(0))
+    );
+    let [repeat] = again.outcome.leases.as_slice() else {
+        panic!("one lease");
+    };
+    assert!(!repeat.applied);
+    assert_eq!(repeat.restoration, restored.restoration);
+    assert_eq!(credited_ledger(&store).await, after);
+    // The restored units are spendable.
+    assert_eq!(
+        store
+            .acquire(ACCOUNT, CostUnits(50), TTL, t(501))
+            .await
+            .unwrap()
+            .grant
+            .units,
+        CostUnits(50)
+    );
+}
+
+/// Only a lease an expiry reclaim settled, with something left, is restorable.
+#[tokio::test]
+async fn a_restore_names_only_reclaimed_leases_with_something_left() {
+    let store = store_with_balance(full_grant_policy(), 400).await;
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: AccountId(2),
+            initial_balance: CostUnits(100),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    let active = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let released = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    store
+        .release(
+            released.lease_id,
+            released.fencing_token,
+            CostUnits(10),
+            t(1),
+        )
+        .await
+        .unwrap();
+    let spent = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    store
+        .ingest(&[usage(&spent, 1, 100, 1)], t(1))
+        .await
+        .unwrap();
+    let other = store
+        .acquire(AccountId(2), CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let ledger = credited_ledger(&store).await;
+
+    let unknown_account = AdminStore::restore_forfeited(
+        &*store,
+        AccountId(99),
+        ForfeitScope::Lease(active.lease_id),
+        &note("ops", "r"),
+        restore_limit(1),
+        t(2),
+    )
+    .await;
+    assert_eq!(unknown_account.unwrap_err(), RestoreError::UnknownAccount);
+    assert_eq!(
+        restore_lease(&store, LeaseId(u128::MAX), 2)
+            .await
+            .unwrap_err(),
+        RestoreError::UnknownLease
+    );
+    assert_eq!(
+        restore_lease(&store, other.lease_id, 2).await.unwrap_err(),
+        RestoreError::OtherAccount
+    );
+    for lease in [&active, &released] {
+        assert_eq!(
+            restore_lease(&store, lease.lease_id, 2).await.unwrap_err(),
+            RestoreError::NotReclaimed
+        );
+    }
+    store.reclaim_expired(t(400)).await.unwrap();
+    // The released lease's remainder is what its holder declared spent.
+    assert_eq!(
+        restore_lease(&store, released.lease_id, 401)
+            .await
+            .unwrap_err(),
+        RestoreError::NotReclaimed
+    );
+    assert_eq!(
+        restore_lease(&store, spent.lease_id, 401)
+            .await
+            .unwrap_err(),
+        RestoreError::NothingForfeited
+    );
+    let after = credited_ledger(&store).await;
+    // Reclaim forfeited the active lease's 100 and nothing of the spent one.
+    assert_eq!(
+        after.settlement_loss,
+        CostUnits(ledger.settlement_loss.0 + 100)
+    );
+    assert_eq!(after.balance, ledger.balance);
+}
+
+/// The split is the one a release applies: top-up first, the allowance
+/// returning while its period is current and expiring once it has closed.
+#[tokio::test]
+async fn a_restore_splits_a_lease_like_a_release() {
+    for closed in [false, true] {
+        let store = store_with_balance(full_grant_policy(), 100).await;
+        AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
+            .await
+            .unwrap();
+        roll(&store, JAN + 1).await;
+        let lease = store
+            .acquire(ACCOUNT, CostUnits(160), TTL, t(JAN + 2))
+            .await
+            .unwrap()
+            .grant;
+        store
+            .ingest(&[usage(&lease, 1, 30, JAN + 3)], t(JAN + 3))
+            .await
+            .unwrap();
+        store.reclaim_expired(t(JAN + 500)).await.unwrap();
+        if closed {
+            roll(&store, FEB).await;
+        }
+        let before = credited_ledger(&store).await;
+        let receipt = restore_lease(&store, lease.lease_id, JAN + 600)
+            .await
+            .unwrap();
+        let [restored] = receipt.outcome.leases.as_slice() else {
+            panic!("one lease");
+        };
+        // 130 are forfeited: 100 of top-up and 30 of allowance.
+        let expected = if closed {
+            restored_amounts(100, 0, 30)
+        } else {
+            restored_amounts(100, 30, 0)
+        };
+        assert_eq!(restored.restoration.amounts, expected, "closed: {closed}");
+        let after = credited_ledger(&store).await;
+        assert_eq!(after.settlement_loss, CostUnits::ZERO);
+        assert_eq!(
+            after.expired,
+            CostUnits(before.expired.0 + expected.expired.0)
+        );
+        assert_eq!(
+            after.balance,
+            CostUnits(before.balance.0 + expected.to_topup.0 + expected.to_allowance.0)
+        );
+        assert_eq!(
+            (after.deposited, after.overage_recorded, after.restored),
+            (before.deposited, before.overage_recorded, before.restored),
+            "no funding term moves"
+        );
+    }
+}
+
+/// A sweep takes the account's reclaimed leases that expired before its cutoff,
+/// oldest first and within its limit, and skips what was restored.
+#[tokio::test]
+async fn a_sweep_restores_the_oldest_first_within_its_limit() {
+    let store = store_with_balance(full_grant_policy(), 400).await;
+    let mut leases = Vec::new();
+    for (at, ttl) in [(0, 30), (0, 10), (0, 20), (0, 250), (0, 5)] {
+        leases.push(
+            store
+                .acquire(
+                    ACCOUNT,
+                    CostUnits(50),
+                    SignedDuration::from_secs(ttl),
+                    t(at),
+                )
+                .await
+                .unwrap()
+                .grant,
+        );
+    }
+    // The last lease's usage accounts for its whole grant, and it expires first.
+    store
+        .ingest(&[usage(&leases[4], 1, 50, 1)], t(1))
+        .await
+        .unwrap();
+    store.reclaim_expired(t(1_000)).await.unwrap();
+
+    // Three expired before 100; the limit takes the two oldest.
+    let first = restore_expired_before(&store, 100, 2, 1_001).await;
+    let ids: Vec<LeaseId> = first
+        .outcome
+        .leases
+        .iter()
+        .map(|lease| lease.restoration.lease_id)
+        .collect();
+    assert_eq!(ids, [leases[1].lease_id, leases[2].lease_id]);
+    assert!(first.outcome.more);
+    assert_eq!(
+        (first.before, first.after),
+        (forfeited_loss(200), forfeited_loss(100))
+    );
+
+    let second = restore_expired_before(&store, 100, 1, 1_002).await;
+    let ids: Vec<LeaseId> = second
+        .outcome
+        .leases
+        .iter()
+        .map(|lease| lease.restoration.lease_id)
+        .collect();
+    assert_eq!(ids, [leases[0].lease_id]);
+    assert!(!second.outcome.more);
+
+    // Nothing left before the cutoff; the later lease is untouched.
+    let third = restore_expired_before(&store, 250, 2, 1_003).await;
+    assert!(third.outcome.leases.is_empty() && !third.outcome.more);
+    assert_eq!(
+        (third.before, third.after),
+        (forfeited_loss(50), forfeited_loss(50))
+    );
+    let ledger = credited_ledger(&store).await;
+    assert_eq!(
+        (ledger.settlement_loss, ledger.balance),
+        (CostUnits(50), CostUnits(300))
+    );
+    let rest = restore_expired_before(&store, 10_000, 5, 1_004).await;
+    assert_eq!(rest.outcome.leases.len(), 1);
+    assert_eq!(
+        credited_ledger(&store).await.settlement_loss,
+        CostUnits::ZERO
+    );
 }

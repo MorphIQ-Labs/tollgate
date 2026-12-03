@@ -446,3 +446,102 @@ async fn reported_failure_upgrade_preserves_history_and_bounds_what_it_adds() {
     ));
     cleanup(connection, &schema).await;
 }
+
+/// #141: the schema refuses every restoration no operator may record, keeps
+/// one per lease, and an older release refuses a cold start against it.
+#[tokio::test]
+async fn lease_restoration_schema_refuses_what_no_restoration_may_record() {
+    let _guard = DB_LOCK.lock().await;
+    let Some((mut connection, schema)) = legacy_fixture().await else {
+        return;
+    };
+    catalogue(27).run(&mut connection).await.unwrap();
+    sqlx::migrate!("./migrations")
+        .run(&mut connection)
+        .await
+        .unwrap();
+    const RESTORATION: &str = "INSERT INTO tollgate_lease_restorations
+        (lease_id, account_id, units, to_topup, to_allowance, expired, actor, reason,
+         restored_at_floor_us, restored_at_submicro_ns)
+        VALUES (decode(repeat('01', 16), 'hex'), decode(repeat('01', 16), 'hex'),
+                5, 2, 2, 1, 'ops', 'the holder died', 0, 0)";
+    for (find, replace, constraint) in [
+        (
+            "5, 2, 2, 1,",
+            "5, 2, 2, 0,",
+            "tollgate_lease_restorations_amounts_add_up",
+        ),
+        (
+            "5, 2, 2, 1,",
+            "5, 6, -1, 0,",
+            "tollgate_lease_restorations_amounts_nonneg",
+        ),
+        (
+            "5, 2, 2, 1,",
+            "0, 0, 0, 0,",
+            "tollgate_lease_restorations_amounts_nonneg",
+        ),
+        ("'ops'", "''", "tollgate_lease_restorations_actor_bounded"),
+        (
+            "'ops'",
+            "repeat('a', 129)",
+            "tollgate_lease_restorations_actor_bounded",
+        ),
+        (
+            "'the holder died'",
+            "''",
+            "tollgate_lease_restorations_reason_bounded",
+        ),
+        (
+            "'the holder died'",
+            "repeat('a', 513)",
+            "tollgate_lease_restorations_reason_bounded",
+        ),
+        (
+            "0, 0)",
+            "0, 1000)",
+            "tollgate_lease_restorations_instant_domain",
+        ),
+        (
+            "VALUES (decode(repeat('01', 16)",
+            "VALUES (decode(repeat('09', 16)",
+            "tollgate_lease_restorations_lease_id_fkey",
+        ),
+    ] {
+        let statement = RESTORATION.replacen(find, replace, 1);
+        assert_ne!(statement, RESTORATION, "{find}");
+        let error = sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&mut connection)
+            .await
+            .expect_err(replace);
+        assert_eq!(
+            error.as_database_error().unwrap().constraint(),
+            Some(constraint),
+            "{replace}: {error}"
+        );
+    }
+    sqlx::query(RESTORATION)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    // At most one restoration per lease, whatever the writer does.
+    refuses(
+        &mut connection,
+        RESTORATION,
+        "tollgate_lease_restorations_pkey",
+    )
+    .await;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index
+         WHERE indexrelid = 'tollgate_leases_account_forfeited'::regclass",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    assert!(valid);
+    assert!(matches!(
+        catalogue(27).run(&mut connection).await,
+        Err(sqlx::migrate::MigrateError::VersionMissing(28))
+    ));
+    cleanup(connection, &schema).await;
+}

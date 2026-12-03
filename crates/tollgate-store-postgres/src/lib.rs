@@ -62,9 +62,10 @@ use tollgate_store::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt,
     AdminState, AdminStore, AllocateError, Allocation, BudgetError, Conservation,
     CreateAccountError, CreditAmounts, CreditAuthority, CreditError, CreditNote, CreditOutcome,
-    GrantPolicy, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord,
-    KeySnapshotError, KeySummary, LeaseAllocator, LeaseCredits, PUSH_CHANNEL_CAPACITY,
-    PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Reporter,
+    ForfeitScope, GrantPolicy, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError,
+    KeyRecord, KeySnapshotError, KeySummary, LeaseAllocator, LeaseCredits, LeaseRestoration,
+    PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease,
+    RecordedCharge, Reporter, RestoreError, RestoreOutcome, RestoredAmounts, RestoredLease,
     Revocation, RolledAccount, RolloverBatch, RolloverError, SetLimitsError, SetStatusError,
     SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
     UsageCredit, UsageSink, pushes_exceed_capacity, validate_key_page_limit,
@@ -4279,6 +4280,325 @@ impl ReportedCredits {
     }
 }
 
+/// One lease restoration's columns, decoded.
+fn decode_restoration(
+    lease_id: LeaseId,
+    row: &sqlx::postgres::PgRow,
+) -> Result<LeaseRestoration, StoreError> {
+    let units = |column: &'static str| to_units(row.get::<i64, _>(column), column);
+    Ok(LeaseRestoration {
+        lease_id,
+        account_id: AccountId(stored_id(
+            &row.get::<Vec<u8>, _>("account_id"),
+            "stored restoration account",
+        )?),
+        units: units("units")?,
+        amounts: RestoredAmounts {
+            to_topup: units("to_topup")?,
+            to_allowance: units("to_allowance")?,
+            expired: units("expired")?,
+        },
+        actor: row.get("actor"),
+        reason: row.get("reason"),
+        restored_at: StoredInstant {
+            micros: row.get("restored_at_floor_us"),
+            submicro_nanos: row.get("restored_at_submicro_ns"),
+        }
+        .timestamp()?,
+    })
+}
+
+/// A forfeited lease the restore selected, with the counters its remainder and
+/// its split come from.
+struct ForfeitedLease {
+    lease_id: LeaseId,
+    lease_bytes: Vec<u8>,
+    granted: i64,
+    remainder: i64,
+    from_allowance: i64,
+    period_start_us: i64,
+}
+
+impl ForfeitedLease {
+    fn decode(row: &sqlx::postgres::PgRow) -> Result<Self, StoreError> {
+        let lease_bytes: Vec<u8> = row.get("lease_id");
+        let (granted, used, credited): (i64, i64, i64) =
+            (row.get("granted"), row.get("used"), row.get("credited"));
+        let remainder = granted
+            .checked_sub(used)
+            .and_then(|rest| rest.checked_sub(credited))
+            .filter(|rest| *rest >= 0)
+            .ok_or_else(|| {
+                StoreError(format!(
+                    "lease accounting exceeds grant: granted {granted}, used {used}, \
+                     credited {credited}"
+                ))
+            })?;
+        Ok(ForfeitedLease {
+            lease_id: LeaseId(stored_id(&lease_bytes, "lease identifier")?),
+            lease_bytes,
+            granted,
+            remainder,
+            from_allowance: row.get("from_allowance"),
+            period_start_us: row.get("period_start_us"),
+        })
+    }
+}
+
+const FORFEITED_COLUMNS: &str =
+    "lease_id, account_id, granted, used, credited, state, from_allowance, period_start_us";
+
+/// Restore forfeited units inside a caller-owned transaction (#141).
+///
+/// Locks the leases and then the account, the order release and ingest take.
+/// The account lock serializes restores of one account, and the lease's primary
+/// key in the restoration table is the backstop for at most one per lease.
+async fn restore_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    scope: ForfeitScope,
+    note: &CreditNote,
+    limit: NonZeroUsize,
+    now: Timestamp,
+    wait: Duration,
+) -> Result<AdminReceipt<RestoreOutcome>, RestoreError> {
+    let known = sqlx::query("SELECT 1 FROM tollgate_accounts WHERE account_id = $1")
+        .bind(id_bytes(account.0))
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(storage)?;
+    if known.is_none() {
+        return Err(RestoreError::UnknownAccount);
+    }
+    let mut more = false;
+    let rows = match scope {
+        ForfeitScope::Lease(lease_id) => {
+            let sql = format!(
+                "SELECT {FORFEITED_COLUMNS} FROM tollgate_leases WHERE lease_id = $1 FOR UPDATE"
+            );
+            let row = lock_row(
+                tx,
+                sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id_bytes(lease_id.0)),
+                wait,
+            )
+            .await
+            .map_err(storage)?
+            .ok_or(RestoreError::UnknownLease)?;
+            if row.get::<Vec<u8>, _>("account_id") != id_bytes(account.0) {
+                return Err(RestoreError::OtherAccount);
+            }
+            vec![row]
+        }
+        ForfeitScope::ExpiredBefore(cutoff) => {
+            let at = StoredInstant::from(cutoff);
+            let fetch = i64::try_from(limit.get())
+                .ok()
+                .and_then(|limit| limit.checked_add(1))
+                .ok_or_else(|| StoreError("restore limit exceeds i64 range".into()))?;
+            let sql = format!(
+                "SELECT {FORFEITED_COLUMNS} FROM tollgate_leases AS lease
+                 WHERE account_id = $1 AND state = $2
+                   AND (expires_at_floor_us, expires_at_submicro_ns) < ($3, $4)
+                   AND granted > used + credited
+                   AND NOT EXISTS (SELECT 1 FROM tollgate_lease_restorations AS done
+                                   WHERE done.lease_id = lease.lease_id)
+                 ORDER BY expires_at_floor_us, expires_at_submicro_ns, lease_id
+                 LIMIT $5 FOR UPDATE OF lease"
+            );
+            let mut rows = lock_rows_bounded(
+                tx,
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(id_bytes(account.0))
+                    .bind(STATE_EXPIRED)
+                    .bind(at.micros)
+                    .bind(at.submicro_nanos)
+                    .bind(fetch),
+                wait,
+            )
+            .await
+            .map_err(storage)?;
+            more = rows.len() > limit.get();
+            rows.truncate(limit.get());
+            rows
+        }
+    };
+    let ledger = lock_row(
+        tx,
+        sqlx::query(
+            "SELECT settlement_loss, period_start_us FROM tollgate_accounts
+             WHERE account_id = $1 FOR UPDATE",
+        )
+        .bind(id_bytes(account.0)),
+        wait,
+    )
+    .await
+    .map_err(storage)?
+    .ok_or_else(|| StoreError("a known account has no row to lock".into()))?;
+    let loss = |row: &sqlx::postgres::PgRow| -> Result<CostUnits, StoreError> {
+        to_units(row.get("settlement_loss"), "settlement_loss")
+    };
+    let before = AdminState::Forfeit {
+        settlement_loss: loss(&ledger)?,
+    };
+    let account_period: i64 = ledger.get("period_start_us");
+
+    let mut plans: Vec<(ForfeitedLease, CostUnits, RestoredAmounts)> = Vec::new();
+    let mut total: i64 = 0;
+    for row in &rows {
+        let lease = ForfeitedLease::decode(row)?;
+        if let ForfeitScope::Lease(lease_id) = scope {
+            let earlier = sqlx::query(
+                "SELECT account_id, units, to_topup, to_allowance, expired, actor, reason,
+                        restored_at_floor_us, restored_at_submicro_ns
+                 FROM tollgate_lease_restorations WHERE lease_id = $1",
+            )
+            .bind(id_bytes(lease_id.0))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(storage)?;
+            if let Some(earlier) = earlier {
+                let outcome = RestoreOutcome {
+                    leases: vec![RestoredLease {
+                        restoration: decode_restoration(lease_id, &earlier)?,
+                        applied: false,
+                    }],
+                    more: false,
+                };
+                return Ok(AdminReceipt::new(outcome, before, before));
+            }
+            if row.get::<i16, _>("state") != STATE_EXPIRED {
+                return Err(RestoreError::NotReclaimed);
+            }
+            if lease.remainder == 0 {
+                return Err(RestoreError::NothingForfeited);
+            }
+        }
+        let units = to_units(lease.remainder, "forfeited remainder")?;
+        let from_topup = lease
+            .granted
+            .checked_sub(lease.from_allowance)
+            .filter(|from_topup| *from_topup >= 0)
+            .ok_or_else(|| {
+                StoreError(format!(
+                    "lease allowance funding {} exceeds its grant {}",
+                    lease.from_allowance, lease.granted
+                ))
+            })?;
+        let amounts = RestoredAmounts::split(
+            to_units(from_topup, "lease top-up funding")?,
+            units,
+            account_period > lease.period_start_us,
+        );
+        total = total
+            .checked_add(lease.remainder)
+            .ok_or_else(|| StoreError("restored units overflow".into()))?;
+        plans.push((lease, units, amounts));
+    }
+
+    let shown = |restored: &[LeaseRestoration]| RestoreOutcome {
+        leases: restored
+            .iter()
+            .cloned()
+            .map(|restoration| RestoredLease {
+                restoration,
+                applied: true,
+            })
+            .collect(),
+        more,
+    };
+    if plans.is_empty() {
+        return Ok(AdminReceipt::new(shown(&[]), before, before));
+    }
+    if to_i64(loss(&ledger)?, "settlement_loss")? < total {
+        return Err(RestoreError::Storage(StoreError(format!(
+            "settlement loss of account {account} is short of its forfeited leases"
+        ))));
+    }
+
+    let mut restorations = Vec::with_capacity(plans.len());
+    let (mut ids, mut units, mut topups, mut allowances, mut expireds) =
+        (vec![], vec![], vec![], vec![], vec![]);
+    for (lease, forfeited, amounts) in &plans {
+        ids.push(lease.lease_bytes.clone());
+        units.push(to_i64(*forfeited, "restored units")?);
+        topups.push(to_i64(amounts.to_topup, "restored units")?);
+        allowances.push(to_i64(amounts.to_allowance, "restored units")?);
+        expireds.push(to_i64(amounts.expired, "restored units")?);
+        restorations.push(LeaseRestoration {
+            lease_id: lease.lease_id,
+            account_id: account,
+            units: *forfeited,
+            amounts: *amounts,
+            actor: note.actor().to_owned(),
+            reason: note.reason().to_owned(),
+            restored_at: now,
+        });
+    }
+    let (topup, allowance, expired) = (
+        topups.iter().sum::<i64>(),
+        allowances.iter().sum::<i64>(),
+        expireds.iter().sum::<i64>(),
+    );
+    let at = StoredInstant::from(now);
+    let accounted = sqlx::query(
+        "UPDATE tollgate_leases AS lease SET credited = lease.credited + restored.units
+         FROM UNNEST($1::bytea[], $2::bigint[]) AS restored(lease_id, units)
+         WHERE lease.lease_id = restored.lease_id",
+    )
+    .bind(&ids)
+    .bind(&units)
+    .execute(&mut **tx)
+    .await
+    .map_err(storage)?;
+    if accounted.rows_affected() != ids.len() as u64 {
+        return Err(RestoreError::Storage(StoreError(
+            "restore could not account for every locked lease".into(),
+        )));
+    }
+    sqlx::query(
+        "INSERT INTO tollgate_lease_restorations
+         (lease_id, account_id, units, to_topup, to_allowance, expired, actor, reason,
+          restored_at_floor_us, restored_at_submicro_ns)
+         SELECT lease_id, $6, units, to_topup, to_allowance, expired, $7, $8, $9, $10
+         FROM UNNEST($1::bytea[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[])
+              AS restored(lease_id, units, to_topup, to_allowance, expired)",
+    )
+    .bind(&ids)
+    .bind(&units)
+    .bind(&topups)
+    .bind(&allowances)
+    .bind(&expireds)
+    .bind(id_bytes(account.0))
+    .bind(note.actor())
+    .bind(note.reason())
+    .bind(at.micros)
+    .bind(at.submicro_nanos)
+    .execute(&mut **tx)
+    .await
+    .map_err(storage)?;
+    let updated = sqlx::query(
+        "UPDATE tollgate_accounts SET
+             balance = balance + $2 + $3,
+             allowance_balance = allowance_balance + $3,
+             expired = expired + $4,
+             settlement_loss = settlement_loss - $5
+         WHERE account_id = $1
+         RETURNING settlement_loss",
+    )
+    .bind(id_bytes(account.0))
+    .bind(topup)
+    .bind(allowance)
+    .bind(expired)
+    .bind(total)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(storage)?;
+    let after = AdminState::Forfeit {
+        settlement_loss: loss(&updated)?,
+    };
+    Ok(AdminReceipt::new(shown(&restorations), before, after))
+}
+
 /// One compensating credit, inside a caller-owned transaction (#98).
 ///
 /// Locks the lease row and then the account row, the order `release` and
@@ -5155,6 +5475,19 @@ impl AdminStore for PostgresStore {
     ) -> Result<AdminReceipt<CreditOutcome>, CreditError> {
         let mut tx = self.begin_write().await.map_err(storage)?;
         let result = credit_in_tx(&mut tx, account, request_id, note, now, self.waits.row).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn restore_forfeited(
+        &self,
+        account: AccountId,
+        scope: ForfeitScope,
+        note: &CreditNote,
+        limit: NonZeroUsize,
+        now: Timestamp,
+    ) -> Result<AdminReceipt<RestoreOutcome>, RestoreError> {
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = restore_in_tx(&mut tx, account, scope, note, limit, now, self.waits.row).await;
         finish_transaction(tx, result).await
     }
 

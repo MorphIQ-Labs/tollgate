@@ -52,7 +52,7 @@ use tracing::Instrument as _;
 
 use tollgate_auth::CredentialIssuer;
 use tollgate_core::{
-    AccountId, AccountLimits, AccountStatus, CapacityClass, CostUnits, KeyId, Principal,
+    AccountId, AccountLimits, AccountStatus, CapacityClass, CostUnits, KeyId, LeaseId, Principal,
     PublishableSnapshot, RequestId,
 };
 use tollgate_store::wire::{
@@ -60,14 +60,16 @@ use tollgate_store::wire::{
     AcquireResponse, ConsolidateRequest, ConsolidateResponse, CreateAccountRequest, CreditRequest,
     CreditResponse, DepositRequest, IngestRequest, IngestResponse, IssueKeyRequest,
     IssuedKeyResponse, MAX_INGEST_BODY_BYTES, MAX_SNAPSHOT_BODY_BYTES, PrincipalsResponse,
-    PublishSnapshotRequest, ReleaseRequest, RevokeKeyResponse, SetBudgetRequest, SetBudgetResponse,
+    PublishSnapshotRequest, ReleaseRequest, RestoreExpiredRequest, RestoreLeaseRequest,
+    RestoreResponse, RevokeKeyResponse, SetBudgetRequest, SetBudgetResponse,
     SetCapacityClassRequest, SetStatusRequest, SetStatusResponse, UsageResponse,
 };
 use tollgate_store::{
     AccountConfig, AdminState, AdminStore, Clock, CreditNote, DEFAULT_KEY_PAGE_LIMIT,
-    DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, KeyDirectory, KeyRecord, KeySource,
-    LeaseAllocator, ReclaimBatch, ReclaimedLease, Reporter, RolloverBatch, SnapshotResolution,
-    SnapshotSource, StoreError, StoreHealth, UsageSink,
+    DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_RESTORE_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT,
+    ForfeitScope, KeyDirectory, KeyRecord, KeySource, LeaseAllocator, ReclaimBatch, ReclaimedLease,
+    Reporter, RolloverBatch, SnapshotResolution, SnapshotSource, StoreError, StoreHealth,
+    UsageSink,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
@@ -189,6 +191,14 @@ fn router_with_maintenance<S: Backend>(
         .route(
             "/accounts/{account}/usage/{request_id}/credit",
             post(credit_usage::<S>),
+        )
+        .route(
+            "/accounts/{account}/leases/{lease_id}/restore-forfeited",
+            post(restore_lease::<S>),
+        )
+        .route(
+            "/accounts/{account}/restore-forfeited",
+            post(restore_expired::<S>),
         )
         .route(
             "/snapshots/{principal}",
@@ -974,6 +984,68 @@ async fn credit_usage<S: Backend>(
         applied: outcome.applied,
         credit: outcome.credit.into(),
     }))
+}
+
+/// Restore the units an expiry reclaim forfeited on one lease (INVARIANTS.md
+/// 49). Audited, with the account's settlement loss before and after.
+async fn restore_lease<S: Backend>(
+    operator: OperatorIdentity,
+    State(state): State<ServerState<S>>,
+    ApiPath((account, lease_id)): ApiPath<(AccountId, LeaseId)>,
+    ApiJson(request): ApiJson<RestoreLeaseRequest>,
+) -> Result<Json<RestoreResponse>, ApiError> {
+    restore(
+        &operator,
+        &state,
+        account,
+        ForfeitScope::Lease(lease_id),
+        request.reason,
+        format!("{account}/leases/{lease_id}"),
+    )
+    .await
+}
+
+/// Restore every reclaimed lease of an account that expired before an instant,
+/// a bounded batch at a time.
+async fn restore_expired<S: Backend>(
+    operator: OperatorIdentity,
+    State(state): State<ServerState<S>>,
+    ApiPath(account): ApiPath<AccountId>,
+    ApiJson(request): ApiJson<RestoreExpiredRequest>,
+) -> Result<Json<RestoreResponse>, ApiError> {
+    restore(
+        &operator,
+        &state,
+        account,
+        ForfeitScope::ExpiredBefore(request.expired_before),
+        request.reason,
+        format!("{account}/forfeited"),
+    )
+    .await
+}
+
+async fn restore<S: Backend>(
+    operator: &OperatorIdentity,
+    state: &ServerState<S>,
+    account: AccountId,
+    scope: ForfeitScope,
+    reason: String,
+    target: String,
+) -> Result<Json<RestoreResponse>, ApiError> {
+    let note = CreditNote::operator(operator.0.name(), reason)?;
+    let limit = std::num::NonZeroUsize::new(DEFAULT_RESTORE_BATCH_LIMIT)
+        .expect("the restore batch limit is positive");
+    let outcome = operator
+        .run(
+            "restore_forfeited",
+            target,
+            state.clock.as_ref(),
+            state
+                .store
+                .restore_forfeited(account, scope, &note, limit, state.clock.now()),
+        )
+        .await?;
+    Ok(Json(outcome.into()))
 }
 
 async fn set_status<S: Backend>(

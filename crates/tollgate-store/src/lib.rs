@@ -27,6 +27,7 @@ pub mod audit;
 pub mod clock;
 pub mod credentials;
 pub mod credit;
+pub mod forfeit;
 mod leases;
 pub mod memory;
 pub mod traits;
@@ -44,6 +45,10 @@ pub use credit::{
     CreditAmounts, CreditError, CreditNote, CreditOutcome, CreditSplit, CreditTextError,
     LeaseCredits, MAX_CREDIT_ACTOR_BYTES, MAX_CREDIT_REASON_BYTES, RecordedCharge, Reporter,
     UsageCredit,
+};
+pub use forfeit::{
+    DEFAULT_RESTORE_BATCH_LIMIT, ForfeitScope, LeaseRestoration, RestoreError, RestoreOutcome,
+    RestoredAmounts, RestoredLease,
 };
 pub use memory::{MemoryStore, StoredRecords};
 pub use traits::{

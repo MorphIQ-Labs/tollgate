@@ -17,7 +17,7 @@ use tollgate_store::IngestError;
 use tollgate_store::wire::{self, Problem};
 use tollgate_store::{
     AllocateError, CreateAccountError, CreditError, CreditTextError, PublishSnapshotError,
-    SetLimitsError, SetStatusError, StoreError,
+    RestoreError, SetLimitsError, SetStatusError, StoreError,
 };
 
 /// A refused control-plane request, rendered as an RFC-7807
@@ -325,6 +325,30 @@ impl From<CreditError> for ApiError {
             CreditError::OtherAccount => (StatusCode::NOT_FOUND, "unknown-usage"),
             CreditError::FundingOverflow => (StatusCode::UNPROCESSABLE_ENTITY, "balance-overflow"),
             CreditError::Storage(inner) => return ApiError::from(inner),
+        };
+        ApiError {
+            status,
+            code,
+            title: e.to_string(),
+            generation: None,
+            balance_exhaustion: None,
+            balance_shortfall: None,
+        }
+    }
+}
+
+impl From<RestoreError> for ApiError {
+    fn from(e: RestoreError) -> Self {
+        let (status, code) = match e {
+            RestoreError::UnknownAccount => (StatusCode::NOT_FOUND, "unknown-account"),
+            RestoreError::UnknownLease | RestoreError::OtherAccount => {
+                (StatusCode::NOT_FOUND, "unknown-lease")
+            }
+            // Not retryable as it stands: the holder may still release it, or
+            // declared its remainder spent.
+            RestoreError::NotReclaimed => (StatusCode::CONFLICT, "lease-not-reclaimed"),
+            RestoreError::NothingForfeited => (StatusCode::CONFLICT, "nothing-forfeited"),
+            RestoreError::Storage(inner) => return ApiError::from(inner),
         };
         ApiError {
             status,

@@ -68,7 +68,10 @@ use crate::traits::{
     RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError,
     StoreHealth, UsageSink, pushes_exceed_capacity,
 };
-use crate::{IngestOutcome, ReportedFailures, Reporter};
+use crate::{
+    ForfeitScope, IngestOutcome, LeaseRestoration, ReportedFailures, Reporter, RestoreError,
+    RestoreOutcome, RestoredAmounts, RestoredLease,
+};
 
 /// An account's balance, split by what expires and what does not (GL-97).
 ///
@@ -420,6 +423,8 @@ struct Inner {
     usage: HashMap<tollgate_core::RequestId, UsageEvent>,
     /// One compensating credit per credited event, never replaced (#98).
     credits: HashMap<tollgate_core::RequestId, UsageCredit>,
+    /// One restoration per forfeited lease, never replaced (#141).
+    restorations: HashMap<LeaseId, LeaseRestoration>,
     credential_activity: HashMap<KeyId, Timestamp>,
     /// Credential records, live and retired alike. A revocation sets
     /// `revoked_at` rather than removing the row: the tombstone is what makes
@@ -659,6 +664,125 @@ fn credit_reported_failures(
         }
     }
     failures
+}
+
+fn forfeit_audit(record: &AccountRecord) -> AdminState {
+    AdminState::Forfeit {
+        settlement_loss: record.settlement_loss,
+    }
+}
+
+/// One forfeited lease's restoration, decided before anything moves.
+struct RestorePlan {
+    lease_id: LeaseId,
+    units: CostUnits,
+    amounts: RestoredAmounts,
+}
+
+/// Decide the restoration of `lease_id`'s forfeited remainder, or `None` when
+/// nothing is left to restore.
+fn plan_restoration(
+    inner: &Inner,
+    account: AccountId,
+    lease_id: LeaseId,
+) -> Result<Option<RestorePlan>, RestoreError> {
+    let lease = inner.leases.get(lease_id).expect("named by the caller");
+    let units = lease.unaccounted().ok_or_else(|| {
+        RestoreError::Storage(StoreError(format!(
+            "lease accounting exceeds grant for {:#034x}",
+            lease_id.0
+        )))
+    })?;
+    if units.is_zero() {
+        return Ok(None);
+    }
+    let record = &inner.accounts[&account];
+    let lapsed = allowance_lapsed(record, lease.period_start);
+    Ok(Some(RestorePlan {
+        lease_id,
+        units,
+        amounts: RestoredAmounts::split(lease.funding.from_topup, units, lapsed),
+    }))
+}
+
+/// Move the units of `plans`, which together fit the account's settlement
+/// loss, and write each lease's record. Cannot fail: [`restore_all`] checked
+/// every sum under the guard this runs under.
+fn apply_restorations(
+    inner: &mut Inner,
+    account: AccountId,
+    plans: &[RestorePlan],
+    note: &CreditNote,
+    now: Timestamp,
+) -> Vec<LeaseRestoration> {
+    let mut restorations = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let lease = inner.leases.get(plan.lease_id).expect("planned");
+        let record = inner.accounts.get_mut(&account).expect("planned");
+        record.settlement_loss = record
+            .settlement_loss
+            .checked_sub(plan.units)
+            .expect("the loss was checked to hold these units");
+        record.balance.topup = record
+            .balance
+            .topup
+            .checked_add(plan.amounts.to_topup)
+            .expect("restored units fit the funding total");
+        record.balance.allowance = record
+            .balance
+            .allowance
+            .checked_add(plan.amounts.to_allowance)
+            .expect("restored units fit the funding total");
+        record.expired = record
+            .expired
+            .checked_add(plan.amounts.expired)
+            .expect("restored units fit the funding total");
+        let restoration = LeaseRestoration {
+            lease_id: plan.lease_id,
+            account_id: lease.account_id,
+            units: plan.units,
+            amounts: plan.amounts,
+            actor: note.actor().to_owned(),
+            reason: note.reason().to_owned(),
+            restored_at: now,
+        };
+        assert!(
+            inner.leases.restore_forfeit(plan.lease_id, plan.units),
+            "planned against a forfeited lease"
+        );
+        inner
+            .restorations
+            .insert(plan.lease_id, restoration.clone());
+        restorations.push(restoration);
+    }
+    restorations
+}
+
+/// Plan every lease of `leases`, check that the account's loss holds their
+/// sum, then apply them: all or none.
+fn restore_all(
+    inner: &mut Inner,
+    account: AccountId,
+    leases: &[LeaseId],
+    note: &CreditNote,
+    now: Timestamp,
+) -> Result<Vec<LeaseRestoration>, RestoreError> {
+    let mut plans = Vec::with_capacity(leases.len());
+    let mut total = CostUnits::ZERO;
+    for lease_id in leases {
+        if let Some(plan) = plan_restoration(inner, account, *lease_id)? {
+            total = total.checked_add(plan.units).ok_or_else(|| {
+                RestoreError::Storage(StoreError("restored units overflow".into()))
+            })?;
+            plans.push(plan);
+        }
+    }
+    if inner.accounts[&account].settlement_loss < total {
+        return Err(RestoreError::Storage(StoreError(format!(
+            "settlement loss of account {account} is short of its forfeited leases"
+        ))));
+    }
+    Ok(apply_restorations(inner, account, &plans, note, now))
 }
 
 fn credits_audit(record: &AccountRecord) -> AdminState {
@@ -2202,6 +2326,81 @@ impl AdminStore for MemoryStore {
         let outcome = CreditOutcome {
             credit,
             applied: true,
+        };
+        Ok(AdminReceipt::new(outcome, before, after))
+    }
+
+    async fn restore_forfeited(
+        &self,
+        account: AccountId,
+        scope: ForfeitScope,
+        note: &CreditNote,
+        limit: NonZeroUsize,
+        now: Timestamp,
+    ) -> Result<crate::AdminReceipt<RestoreOutcome>, RestoreError> {
+        // One guard over the decision and its application.
+        let mut inner = self.lock();
+        let before = forfeit_audit(
+            inner
+                .accounts
+                .get(&account)
+                .ok_or(RestoreError::UnknownAccount)?,
+        );
+        let (leases, more) = match scope {
+            ForfeitScope::Lease(lease_id) => {
+                let lease = inner
+                    .leases
+                    .get(lease_id)
+                    .ok_or(RestoreError::UnknownLease)?;
+                if lease.account_id != account {
+                    return Err(RestoreError::OtherAccount);
+                }
+                if let Some(earlier) = inner.restorations.get(&lease_id) {
+                    let outcome = RestoreOutcome {
+                        leases: vec![RestoredLease {
+                            restoration: earlier.clone(),
+                            applied: false,
+                        }],
+                        more: false,
+                    };
+                    return Ok(AdminReceipt::new(outcome, before, before));
+                }
+                if !lease.is_forfeited() {
+                    return Err(RestoreError::NotReclaimed);
+                }
+                if lease.unaccounted().is_some_and(CostUnits::is_zero) {
+                    return Err(RestoreError::NothingForfeited);
+                }
+                (vec![lease_id], false)
+            }
+            ForfeitScope::ExpiredBefore(cutoff) => {
+                // Already oldest first: the index is ordered by expiry.
+                let mut due: Vec<(Timestamp, LeaseId)> = inner
+                    .leases
+                    .forfeited_of(account)
+                    .filter(|(id, lease)| {
+                        lease.expires_at < cutoff
+                            && !inner.restorations.contains_key(id)
+                            && lease.unaccounted() != Some(CostUnits::ZERO)
+                    })
+                    .map(|(id, lease)| (lease.expires_at, id))
+                    .collect();
+                let more = due.len() > limit.get();
+                due.truncate(limit.get());
+                (due.into_iter().map(|(_, id)| id).collect(), more)
+            }
+        };
+        let restored = restore_all(&mut inner, account, &leases, note, now)?;
+        let after = forfeit_audit(&inner.accounts[&account]);
+        let outcome = RestoreOutcome {
+            leases: restored
+                .into_iter()
+                .map(|restoration| RestoredLease {
+                    restoration,
+                    applied: true,
+                })
+                .collect(),
+            more,
         };
         Ok(AdminReceipt::new(outcome, before, after))
     }

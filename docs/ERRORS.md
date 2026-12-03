@@ -94,7 +94,9 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `balance-overflow` | 422 | a deposit exceeds the backend's unit domain or would overflow the top-up balance, the lifetime deposited total or the funding total (`deposited + overage_recorded + restored`), or a credit's restored units would overflow that total; nothing changes | never |
 | `usage-not-recorded` | 409 | no usage event with this request ID has been ingested; nothing is remembered | yes, with backoff; an event that was lost or rejected never arrives |
 | `unknown-usage` | 404 | the request ID names another account's charge | no — fix the account or request ID |
-| `invalid-reason` | 422 | a credit's reason is blank, over 512 bytes or contains control characters | no — fix the reason |
+| `lease-not-reclaimed` | 409 | a restore named a lease that is active or was released | no — only an expiry reclaim's forfeit is restorable |
+| `nothing-forfeited` | 409 | a restore named a lease whose recorded usage already accounts for its whole grant | no |
+| `invalid-reason` | 422 | a credit's or restore's reason is blank, over 512 bytes or contains control characters | no — fix the reason |
 | `unknown-credential` | 404 | no such credential for this account, including another account's key | no |
 | `credential-exists` | 409 | this `key_id` is already recorded | no — the first issuance succeeded; its secret is not disclosed again |
 | `active-key-limit` | 409 | the account already holds `max_active_keys` live credentials | after revoking one |

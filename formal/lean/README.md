@@ -103,7 +103,10 @@ This Lean package contains exact models for critical contracts:
   domain, no other modeled transition moves that total, and on a ledger that
   holds, a bounded total bounds the balance, grants and consumed sums;
   nonnegative `BIGINT` columns whose overage and restored units fit within
-  recorded usage always satisfy the `u64` bound.
+  recorded usage always satisfy the `u64` bound. Restoring the units an expiry
+  reclaim forfeited preserves the equation, moves no funding term and no billed
+  usage, returns each share to its bucket by the release rule, and leaves a
+  lease with no capacity for later usage.
 - [`UsageCredit`](Tollgate/UsageCredit.lean) models the compensating credit: the
   order of its answers, that a charge is credited at most once and a repeat
   reports the first record, that every unit of the charge is accounted for, that

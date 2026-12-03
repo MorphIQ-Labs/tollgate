@@ -19,8 +19,8 @@ use tollgate_core::{
     PublishableSnapshot, RequestId, ResolvedLimits, UsageEvent, UsageSource,
 };
 use tollgate_store::{
-    AccountConfig, AdminStore, AllocateError, CreditNote, GrantPolicy, LeaseAllocator, MemoryStore,
-    SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
+    AccountConfig, AdminStore, AllocateError, CreditNote, ForfeitScope, GrantPolicy,
+    LeaseAllocator, MemoryStore, SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
 };
 
 const TTL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
@@ -728,6 +728,204 @@ proptest! {
                 let ledger = reported.conservation(account).unwrap();
                 prop_assert!(ledger.holds(), "{:?} after {:?}", ledger, step);
                 prop_assert_eq!(ledger, credited.conservation(account).unwrap());
+            }
+            Ok(())
+        })?;
+    }
+}
+
+/// One step of a walk over leases that die, restores of what they forfeited,
+/// and usage that outlives them.
+#[derive(Debug, Clone, Copy)]
+enum Forfeiting {
+    Acquire(u64),
+    Charge(usize, u64),
+    Release(usize),
+    Reclaim,
+    Rollover,
+    /// Restore one lease, perhaps again, perhaps one that is not restorable.
+    Restore(usize),
+    /// Restore every reclaimed lease, a few at a time.
+    Sweep(usize),
+}
+
+fn any_forfeiting() -> impl Strategy<Value = Forfeiting> {
+    prop_oneof![
+        3 => (1u64..60).prop_map(Forfeiting::Acquire),
+        4 => (any::<usize>(), 0u64..40).prop_map(|(lease, units)| Forfeiting::Charge(lease, units)),
+        1 => any::<usize>().prop_map(Forfeiting::Release),
+        2 => Just(Forfeiting::Reclaim),
+        1 => Just(Forfeiting::Rollover),
+        3 => any::<usize>().prop_map(Forfeiting::Restore),
+        2 => (1usize..4).prop_map(Forfeiting::Sweep),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// #141: over any interleaving of grants, usage, settlement, rollover and
+    /// restores, the ledger balances after every step; a restore moves exactly
+    /// the lease's unaccounted remainder out of the loss and into the balance
+    /// or the expired term, moves no funding term and no billed usage; a lease
+    /// is restored once; and usage for a restored lease is refused.
+    #[test]
+    fn restoring_forfeited_units_conserves_and_closes_the_lease(
+        steps in prop::collection::vec(any_forfeiting(), 1..60),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime");
+        runtime.block_on(async {
+            let account = AccountId(1);
+            let store = walked_store(account).await;
+            let mut month: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+            let mut leases = Vec::new();
+            let mut restored = std::collections::BTreeSet::new();
+            let mut next_request = 0u128;
+            let note = CreditNote::operator("ops", "walk").unwrap();
+            for step in steps {
+                let before = store.conservation(account).unwrap();
+                match step {
+                    Forfeiting::Acquire(units) => {
+                        if let Ok(allocation) = store
+                            .acquire(account, CostUnits(units), TTL, month)
+                            .await
+                        {
+                            leases.push(allocation.grant);
+                        }
+                    }
+                    Forfeiting::Charge(lease, units) => {
+                        if leases.is_empty() {
+                            continue;
+                        }
+                        let lease = &leases[lease % leases.len()];
+                        next_request += 1;
+                        let event = UsageEvent::new(
+                            RequestId(next_request),
+                            account,
+                            UsageSource::Leased {
+                                lease_id: lease.lease_id,
+                                fencing_token: lease.fencing_token,
+                            },
+                            CostUnits(units),
+                            month,
+                            PolicyRevision::UNSTATED,
+                            None,
+                        );
+                        let report = store.ingest(&[event], month).await.unwrap();
+                        if restored.contains(&lease.lease_id) && units > 0 {
+                            prop_assert_eq!(report.accepted, 0, "a restored lease takes no usage");
+                        }
+                    }
+                    Forfeiting::Release(lease) => {
+                        if leases.is_empty() {
+                            continue;
+                        }
+                        let lease = &leases[lease % leases.len()];
+                        for unspent in (0..=lease.units.get()).rev() {
+                            match store
+                                .release(lease.lease_id, lease.fencing_token, CostUnits(unspent), month)
+                                .await
+                            {
+                                Err(AllocateError::InvalidRelease) => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                    Forfeiting::Reclaim => {
+                        let later = month
+                            .checked_add(jiff::SignedDuration::from_secs(3_600))
+                            .unwrap();
+                        store.reclaim_expired(later).await.unwrap();
+                    }
+                    Forfeiting::Rollover => {
+                        month = Period::UtcCalendarMonth.end_after(month);
+                        AdminStore::roll_due_periods(
+                            &*store,
+                            month,
+                            NonZeroUsize::new(8).unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Forfeiting::Restore(lease) => {
+                        if leases.is_empty() {
+                            continue;
+                        }
+                        let lease = &leases[lease % leases.len()];
+                        let answer = AdminStore::restore_forfeited(
+                            &*store,
+                            account,
+                            ForfeitScope::Lease(lease.lease_id),
+                            &note,
+                            NonZeroUsize::new(1).unwrap(),
+                            month,
+                        )
+                        .await;
+                        let after = store.conservation(account).unwrap();
+                        match answer {
+                            Ok(receipt) => {
+                                let [one] = receipt.outcome.leases.as_slice() else {
+                                    prop_assert!(false, "one lease: {:?}", receipt.outcome);
+                                    unreachable!()
+                                };
+                                prop_assert_eq!(one.applied, restored.insert(lease.lease_id));
+                                if one.applied {
+                                    prop_assert_eq!(
+                                        before.settlement_loss.get() - after.settlement_loss.get(),
+                                        one.restoration.units.get()
+                                    );
+                                } else {
+                                    prop_assert_eq!(after, before);
+                                }
+                            }
+                            Err(_) => prop_assert_eq!(after, before),
+                        }
+                    }
+                    Forfeiting::Sweep(limit) => {
+                        let later = month
+                            .checked_add(jiff::SignedDuration::from_secs(7_200))
+                            .unwrap();
+                        let receipt = AdminStore::restore_forfeited(
+                            &*store,
+                            account,
+                            ForfeitScope::ExpiredBefore(later),
+                            &note,
+                            NonZeroUsize::new(limit).unwrap(),
+                            month,
+                        )
+                        .await
+                        .unwrap();
+                        prop_assert!(receipt.outcome.leases.len() <= limit);
+                        let mut units = 0;
+                        for one in &receipt.outcome.leases {
+                            prop_assert!(one.applied);
+                            prop_assert!(restored.insert(one.restoration.lease_id));
+                            let a = one.restoration.amounts;
+                            prop_assert_eq!(
+                                a.to_topup.get() + a.to_allowance.get() + a.expired.get(),
+                                one.restoration.units.get()
+                            );
+                            units += one.restoration.units.get();
+                        }
+                        let after = store.conservation(account).unwrap();
+                        prop_assert_eq!(
+                            before.settlement_loss.get() - after.settlement_loss.get(),
+                            units
+                        );
+                    }
+                }
+                let ledger = store.conservation(account).unwrap();
+                prop_assert!(ledger.holds(), "{:?} after {:?}", ledger, step);
+                if matches!(step, Forfeiting::Restore(_) | Forfeiting::Sweep(_)) {
+                    prop_assert_eq!(
+                        (ledger.deposited, ledger.overage_recorded, ledger.restored),
+                        (before.deposited, before.overage_recorded, before.restored)
+                    );
+                    prop_assert_eq!(ledger.settled_usage, before.settled_usage);
+                    prop_assert_eq!(ledger.active_lease_grants, before.active_lease_grants);
+                }
             }
             Ok(())
         })?;
