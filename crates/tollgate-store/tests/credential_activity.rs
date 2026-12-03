@@ -47,24 +47,28 @@ fn malformed_usage_acknowledgements_are_never_complete_evidence() {
             duplicate: 1,
             rejected: 1,
             unattributed: Some(0),
+            failures: Default::default(),
         },
         IngestReport {
             accepted: 0,
             duplicate: 0,
             rejected: 0,
             unattributed: None,
+            failures: Default::default(),
         },
         IngestReport {
             accepted: u64::MAX,
             duplicate: 1,
             rejected: 0,
             unattributed: Some(0),
+            failures: Default::default(),
         },
         IngestReport {
             accepted: 0,
             duplicate: 1,
             rejected: 0,
             unattributed: Some(1),
+            failures: Default::default(),
         },
     ] {
         assert!(report.validate(1).is_err());
@@ -74,6 +78,7 @@ fn malformed_usage_acknowledgements_are_never_complete_evidence() {
         duplicate: 1,
         rejected: 1,
         unattributed: Some(1),
+        failures: Default::default(),
     }
     .validate(3)
     .unwrap();

@@ -15,8 +15,8 @@ use std::num::NonZeroUsize;
 
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, BudgetSchedule, CapacityClass, CostTable, CostUnits,
-    Generation, Period, PermissionBits, PolicyRevision, Principal, PublishableSnapshot, RequestId,
-    ResolvedLimits, UsageEvent, UsageSource,
+    FailureCode, Generation, Period, PermissionBits, PolicyRevision, Principal,
+    PublishableSnapshot, RequestId, ResolvedLimits, UsageEvent, UsageSource,
 };
 use tollgate_store::{
     AccountConfig, AdminStore, AllocateError, CreditNote, GrantPolicy, LeaseAllocator, MemoryStore,
@@ -496,6 +496,238 @@ proptest! {
                     .unwrap();
                 prop_assert_eq!(ledger.restored.get(), total(false));
                 prop_assert_eq!(view.overage_forgiven.get(), total(true));
+            }
+            Ok(())
+        })?;
+    }
+}
+
+/// A charge as the ledger holds it, if it does.
+async fn recorded(
+    store: &MemoryStore,
+    account: AccountId,
+    request: RequestId,
+) -> Option<tollgate_store::RecordedCharge> {
+    AdminStore::recorded_charge(store, account, request)
+        .await
+        .ok()
+}
+
+/// One account on a monthly budget, ready for a walk.
+async fn walked_store(account: AccountId) -> Arc<MemoryStore> {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: account,
+            initial_balance: CostUnits(200),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        account,
+        Some(BudgetSchedule::monthly(CostUnits(100))),
+    )
+    .await
+    .unwrap();
+    store
+}
+
+/// A step whose usage arrives in batches that may declare failures.
+#[derive(Debug, Clone)]
+enum Reporting {
+    Acquire(u64),
+    /// Charges as `(lease, units, failed)`; a lease index past those opened is
+    /// overage.
+    Batch(Vec<(usize, u64, bool)>),
+    Release(usize),
+    Reclaim,
+    Rollover,
+}
+
+fn any_reporting() -> impl Strategy<Value = Reporting> {
+    prop_oneof![
+        3 => (1u64..60).prop_map(Reporting::Acquire),
+        5 => prop::collection::vec((0usize..6, 0u64..30, any::<bool>()), 1..8)
+            .prop_map(Reporting::Batch),
+        2 => any::<usize>().prop_map(Reporting::Release),
+        1 => Just(Reporting::Reclaim),
+        1 => Just(Reporting::Rollover),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// #140: over any interleaving of grants, settlement and rollover, an ingest
+    /// of marked charges leaves exactly the ledger and the credits that
+    /// recording them unmarked and then crediting, in order, each recorded one
+    /// whose lease no reclaim forfeited would leave. A replay moves nothing.
+    #[test]
+    fn a_reported_failure_moves_what_a_later_credit_would(
+        steps in prop::collection::vec(any_reporting(), 1..40),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime");
+        runtime.block_on(async {
+            let account = AccountId(1);
+            let reported = walked_store(account).await;
+            let credited = walked_store(account).await;
+            let mut month: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+            // Both stores take the same calls, so their grants are the same.
+            let mut leases: Vec<(tollgate_core::LeaseGrant, bool, bool)> = Vec::new();
+            let mut next_request = 0u128;
+            for step in steps {
+                match &step {
+                    Reporting::Acquire(units) => {
+                        let units = CostUnits(*units);
+                        let one = reported.acquire(account, units, TTL, month).await;
+                        let two = credited.acquire(account, units, TTL, month).await;
+                        prop_assert_eq!(&one, &two);
+                        if let Ok(allocation) = one {
+                            leases.push((allocation.grant, true, false));
+                        }
+                    }
+                    Reporting::Batch(charges) => {
+                        let batch: Vec<UsageEvent> = charges
+                            .iter()
+                            .map(|&(lease, units, failed)| {
+                                next_request += 1;
+                                let source = leases.get(lease).map_or(
+                                    UsageSource::Overage,
+                                    |(lease, ..)| UsageSource::Leased {
+                                        lease_id: lease.lease_id,
+                                        fencing_token: lease.fencing_token,
+                                    },
+                                );
+                                let mut event = UsageEvent::new(
+                                    RequestId(next_request),
+                                    account,
+                                    source,
+                                    CostUnits(units),
+                                    month,
+                                    PolicyRevision::UNSTATED,
+                                    None,
+                                );
+                                event.failure = failed.then_some(FailureCode(1));
+                                event
+                            })
+                            .collect();
+                        let unmarked: Vec<UsageEvent> = batch
+                            .iter()
+                            .map(|event| UsageEvent::new(
+                                event.request_id,
+                                event.account_id,
+                                event.source,
+                                event.units,
+                                event.occurred_at,
+                                event.policy_revision,
+                                event.key_id,
+                            ))
+                            .collect();
+                        let answer = reported.ingest(&batch, month).await.unwrap();
+                        let plain = credited.ingest(&unmarked, month).await.unwrap();
+                        prop_assert_eq!(answer.accepted, plain.accepted);
+                        let mut expected = tollgate_store::ReportedFailures::default();
+                        for event in &batch {
+                            if event.failure.is_none()
+                                || recorded(&credited, account, event.request_id)
+                                    .await
+                                    .is_none()
+                            {
+                                continue;
+                            }
+                            let forfeited = event.source.lease_id().is_some_and(|id| {
+                                leases.iter().any(|(lease, _, lost)| lease.lease_id == id && *lost)
+                            });
+                            if forfeited {
+                                expected.declined += 1;
+                                continue;
+                            }
+                            let note = CreditNote::operator("ops", "walk").unwrap();
+                            AdminStore::credit_usage(
+                                &*credited, account, event.request_id, &note, month,
+                            )
+                            .await
+                            .unwrap();
+                            expected.record_credit(event.units);
+                        }
+                        prop_assert_eq!(answer.failures, expected);
+                        for event in &batch {
+                            let one = recorded(&reported, account, event.request_id)
+                                .await;
+                            let two = recorded(&credited, account, event.request_id)
+                                .await;
+                            prop_assert_eq!(
+                                one.map(|charge| charge.credit.map(|c| c.amounts)),
+                                two.map(|charge| charge.credit.map(|c| c.amounts))
+                            );
+                        }
+                        let before = reported.conservation(account).unwrap();
+                        let replay = reported.ingest(&batch, month).await.unwrap();
+                        prop_assert!(replay.failures.is_empty());
+                        // A rejected event claimed no request id and is refused again.
+                        prop_assert_eq!(replay.accepted, 0);
+                        prop_assert_eq!(reported.conservation(account).unwrap(), before);
+                    }
+                    Reporting::Release(index) => {
+                        if leases.is_empty() {
+                            continue;
+                        }
+                        let index = index % leases.len();
+                        let grant = leases[index].0;
+                        for unspent in (0..=grant.units.get()).rev() {
+                            let one = reported
+                                .release(grant.lease_id, grant.fencing_token, CostUnits(unspent), month)
+                                .await;
+                            let two = credited
+                                .release(grant.lease_id, grant.fencing_token, CostUnits(unspent), month)
+                                .await;
+                            prop_assert_eq!(&one, &two);
+                            match one {
+                                Err(AllocateError::InvalidRelease) => {}
+                                Ok(()) => {
+                                    leases[index].1 = false;
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Reporting::Reclaim => {
+                        let later = month
+                            .checked_add(jiff::SignedDuration::from_secs(3_600))
+                            .unwrap();
+                        reported.reclaim_expired(later).await.unwrap();
+                        credited.reclaim_expired(later).await.unwrap();
+                        for lease in &mut leases {
+                            if lease.1 {
+                                lease.1 = false;
+                                lease.2 = true;
+                            }
+                        }
+                    }
+                    Reporting::Rollover => {
+                        month = Period::UtcCalendarMonth.end_after(month);
+                        for store in [&reported, &credited] {
+                            AdminStore::roll_due_periods(
+                                &**store,
+                                month,
+                                NonZeroUsize::new(8).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                }
+                let ledger = reported.conservation(account).unwrap();
+                prop_assert!(ledger.holds(), "{:?} after {:?}", ledger, step);
+                prop_assert_eq!(ledger, credited.conservation(account).unwrap());
             }
             Ok(())
         })?;

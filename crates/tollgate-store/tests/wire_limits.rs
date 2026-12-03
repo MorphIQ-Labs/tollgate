@@ -8,9 +8,9 @@
 
 use jiff::Timestamp;
 use tollgate_core::{
-    AccountId, AccountSnapshot, AccountStatus, CostTable, CostUnits, FencingToken, Generation,
-    KeyId, LeaseId, PermissionBits, PolicyRevision, RequestId, ResolvedLimits, UsageEvent,
-    UsageSource,
+    AccountId, AccountSnapshot, AccountStatus, CostTable, CostUnits, FailureCode, FencingToken,
+    Generation, KeyId, LeaseId, PermissionBits, PolicyRevision, RequestId, ResolvedLimits,
+    UsageEvent, UsageSource,
 };
 use tollgate_store::MAX_INGEST_BATCH;
 use tollgate_store::wire::{
@@ -22,7 +22,7 @@ use tollgate_store::wire::{
 /// the timestamp at the far end of the representable range. The leased form,
 /// which carries a lease id and fencing token the overage form does not.
 fn widest_event() -> UsageEvent {
-    UsageEvent::new(
+    let mut event = UsageEvent::new(
         RequestId(u128::MAX),
         AccountId(u128::MAX),
         UsageSource::Leased {
@@ -35,7 +35,9 @@ fn widest_event() -> UsageEvent {
             .unwrap(),
         PolicyRevision([0xff; 32]),
         Some(KeyId(u128::MAX)),
-    )
+    );
+    event.failure = Some(FailureCode(u16::MAX));
+    event
 }
 
 #[test]
@@ -119,6 +121,11 @@ fn maximal_usage_acknowledgement_fits_its_declared_limit() {
         duplicate: u64::MAX,
         rejected: u64::MAX,
         unattributed: Some(u64::MAX),
+        failures: tollgate_store::ReportedFailures {
+            credited: u64::MAX,
+            credited_units: u64::MAX,
+            declined: u64::MAX,
+        },
     };
     // A representation bound, not a claim that this is a valid batch report.
     let encoded = serde_json::to_vec(&report).unwrap();
@@ -142,6 +149,11 @@ fn a_maximal_deferring_acknowledgement_fits_its_declared_limit() {
         duplicate: u64::MAX,
         rejected: u64::MAX,
         unattributed: Some(u64::MAX),
+        failures: tollgate_store::ReportedFailures {
+            credited: u64::MAX,
+            credited_units: u64::MAX,
+            declined: u64::MAX,
+        },
     };
     let accounts = (0..MAX_INGEST_BATCH).map(|n| AccountId(u128::MAX - n as u128));
     let response = IngestResponse::from(tollgate_store::IngestOutcome::deferring(report, accounts));
@@ -296,4 +308,35 @@ fn maximal_key_pages_fit_the_derived_envelope_and_digests_are_canonical() {
     let mut page = serde_json::to_value(page).unwrap();
     page.as_object_mut().unwrap().remove("next_after");
     assert!(serde_json::from_value::<KeysResponse>(page).is_err());
+}
+
+fn count() -> impl proptest::strategy::Strategy<Value = u64> {
+    use proptest::prelude::*;
+    prop_oneof![Just(0), Just(1), any::<u64>()]
+}
+
+proptest::proptest! {
+    /// The failure counts are left off the wire only when every one is zero, so
+    /// no combination of them is lost in transit (INVARIANTS.md 48).
+    #[test]
+    fn reported_failure_counts_survive_the_wire(
+        credited in count(), credited_units in count(), declined in count(),
+    ) {
+        let failures = tollgate_store::ReportedFailures {
+            credited,
+            credited_units,
+            declined,
+        };
+        let report = tollgate_store::IngestReport {
+            failures,
+            ..Default::default()
+        };
+        let sent = serde_json::to_value(report).unwrap();
+        proptest::prop_assert_eq!(
+            sent.get("failures").is_none(),
+            (credited, credited_units, declined) == (0, 0, 0)
+        );
+        let received: tollgate_store::IngestReport = serde_json::from_value(sent).unwrap();
+        proptest::prop_assert_eq!(received, report);
+    }
 }

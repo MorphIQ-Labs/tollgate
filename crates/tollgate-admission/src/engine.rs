@@ -7,8 +7,8 @@ use jiff::Timestamp;
 
 use tollgate_core::{
     AccountSnapshot, BudgetView, CancelHandle, CommitError, CommitFunding, CostQuote, CostUnits,
-    DenyReason, Generation, Locality, OpIndex, PermissionBits, PolicyRevision, QuoteError,
-    RequestId, Reservation, SharedCharge, UsageEvent, UsageSlot, UsageSource,
+    DenyReason, FailureCode, Generation, Locality, OpIndex, PermissionBits, PolicyRevision,
+    QuoteError, RequestId, Reservation, SharedCharge, UsageEvent, UsageSlot, UsageSource,
 };
 
 use crate::capacity::{CapacityEvidence, CapacityGate, CapacityPermit};
@@ -766,6 +766,30 @@ impl<S: UsageSlot, P: CapacityPermit> Committed<S, P> {
         self._concurrency.state().observed_budget()
     }
 
+    /// Declare that the work this charge paid for failed on the application's
+    /// side, which asks the ledger to credit it as it records it
+    /// (INVARIANTS.md 48). The charge stays committed and is still billed; the
+    /// credit offsets it.
+    ///
+    /// The first code stands. Nothing else marks a charge: dropping the guard,
+    /// unwinding through it or cancelling the request leaves it as charged. Call
+    /// it only for a failure the application is responsible for, never for one a
+    /// caller can bring about, which would make the work free to them.
+    ///
+    /// Like the drop path, this takes no lock, allocates nothing and cannot
+    /// fail.
+    pub fn mark_failed(&mut self, code: FailureCode) {
+        if let Some(event) = self.event.as_mut() {
+            event.failure.get_or_insert(code);
+        }
+    }
+
+    /// The code [`mark_failed`](Self::mark_failed) recorded, if any.
+    #[must_use]
+    pub fn failure(&self) -> Option<FailureCode> {
+        self.event.as_ref().and_then(|event| event.failure)
+    }
+
     /// Whether someone has asked for this request to stop since it started.
     ///
     /// The charge is settled and stands in full either way — commit won its
@@ -1223,6 +1247,66 @@ mod tests {
             assert_eq!(state.account_concurrency_in_flight(), others, "{way}");
         }
         drop(occupying);
+    }
+
+    /// Only an explicit mark declares a failure (INVARIANTS.md 48): the first
+    /// code stands, the event carries it when the guard drops, and unwinding
+    /// through an unmarked guard leaves the charge as charged.
+    #[test]
+    fn only_a_marked_guard_emits_a_failure_and_the_first_code_stands() {
+        #[derive(Debug)]
+        struct Capture(std::sync::mpsc::Sender<UsageEvent>);
+        impl UsageSlot for Capture {
+            fn record(self, event: UsageEvent) {
+                self.0.send(event).unwrap();
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let engine = engine_with_limits(ResolvedLimits::new(64));
+        let committed = |request: u128| {
+            engine
+                .begin(Principal(1), PermissionBits::bit(0), t(0))
+                .unwrap()
+                .admit(&[(Op::Price, 1)], Capture(tx.clone()), t(0))
+                .unwrap()
+                .acquire_capacity(&NoGate)
+                .unwrap()
+                .commit(RequestId(request), t(1))
+                .unwrap()
+        };
+        let mut marked = committed(1);
+        assert_eq!(marked.failure(), None);
+        marked.mark_failed(FailureCode(7));
+        marked.mark_failed(FailureCode(9));
+        assert_eq!(marked.failure(), Some(FailureCode(7)));
+        let units = marked.units();
+        assert!(rx.try_recv().is_err(), "marking emits nothing");
+        drop(marked);
+        let event = rx.try_recv().unwrap();
+        assert_eq!((event.failure, event.units), (Some(FailureCode(7)), units));
+
+        drop(committed(2));
+        assert_eq!(rx.try_recv().unwrap().failure, None);
+
+        let unwound = committed(3);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _held = unwound;
+                panic!("the kernel failed");
+            }))
+            .is_err()
+        );
+        assert_eq!(rx.try_recv().unwrap().failure, None);
+
+        let mut then_unwound = committed(4);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                then_unwound.mark_failed(FailureCode(2));
+                panic!("after the mark");
+            }))
+            .is_err()
+        );
+        assert_eq!(rx.try_recv().unwrap().failure, Some(FailureCode(2)));
     }
 
     #[test]

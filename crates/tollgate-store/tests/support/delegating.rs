@@ -39,9 +39,9 @@ use tollgate_store::{
     AllocateError, Allocation, BudgetError, CreateAccountError, CredentialActivity, CreditError,
     CreditNote, CreditOutcome, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError,
     KeyPage, KeyRecord, KeySnapshotError, KeySource, LeaseAllocator, PublishSnapshotError,
-    ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Revocation, RolloverBatch,
-    RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange,
-    StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
+    ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Reporter, Revocation,
+    RolloverBatch, RolloverError, SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource,
+    StatusChange, StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
 };
 
 /// A hook's future. Owned and `'static`: nothing borrowed from the wrapper
@@ -747,6 +747,25 @@ where
             (None, None) => UsageSink::ingest_deferring(&*self.inner, events, now).await,
         }
     }
+
+    // Hooks answer as above, without the reporter their signatures predate.
+    async fn ingest_from(
+        &self,
+        reporter: &Reporter,
+        events: &[UsageEvent],
+        defer_held: bool,
+        now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        if self.ingest.is_none() && self.ingest_deferring.is_none() {
+            UsageSink::ingest_from(&*self.inner, reporter, events, defer_held, now).await
+        } else if defer_held {
+            UsageSink::ingest_deferring(self, events, now).await
+        } else {
+            UsageSink::ingest(self, events, now)
+                .await
+                .map(IngestOutcome::complete)
+        }
+    }
 }
 
 #[async_trait]
@@ -1139,6 +1158,16 @@ impl UsageSink for RejectingStore {
         _now: Timestamp,
     ) -> Result<IngestOutcome, IngestError> {
         unreachable!("{}: UsageSink::ingest_deferring", self.reason)
+    }
+
+    async fn ingest_from(
+        &self,
+        _reporter: &Reporter,
+        _events: &[UsageEvent],
+        _defer_held: bool,
+        _now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        unreachable!("{}: UsageSink::ingest_from", self.reason)
     }
 }
 

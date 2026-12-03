@@ -6,7 +6,7 @@ and the ledger always balances. This page explains how each kind of claim is
 checked, maps the whole contract to its proofs, and states what is *not*
 established.
 
-The contract itself is [the invariants](../INVARIANTS.md): 47 numbered
+The contract itself is [the invariants](../INVARIANTS.md): 48 numbered
 statements, each naming how it is enforced and the tests that witness it.
 Violating one is a defect even if every test passes.
 
@@ -33,7 +33,7 @@ Tests verify enforcement; they don't replace it.
 | Unit, property and integration tests | The behavior. Property tests (`proptest`) cover the interleavings fixed tests miss. | Every pull request |
 | Backend parity | `MemoryStore` is the executable specification. `PostgresStore` passes the same scenario suite, test by test and name by name, and a check fails if a mirrored test drives a different contract on each side. | Every pull request |
 | Mutation testing | Code a pull request changes is mutated with `cargo-mutants`. A mutant that no test catches fails the build, so a test that doesn't bite can't pass as coverage. A test that merely runs out of time does not count as catching it: the mutant is run again, and a hang is accepted only by name, with a written reason. | Every pull request |
-| Machine-checked proofs | 26 Lean 4 modules with 415 theorems prove exact models of the critical accounting and concurrency state machines. The gate rejects any `sorry` or `admit`. | Every pull request |
+| Machine-checked proofs | 26 Lean 4 modules with 423 theorems prove exact models of the critical accounting and concurrency state machines. The gate rejects any `sorry` or `admit`. | Every pull request |
 | Proof mutation testing | Every transition in the Lean models is mutated, one change at a time: a flipped guard, a dropped update, a loosened bound. Some theorem must fail for each, so a proof cannot pass against a model it doesn't pin down. An equivalent mutant is excused only by name, with a written reason. | Every pull request |
 | Allocation assertions | The steady-state admission path allocates nothing it owns; counted deterministically. | Every pull request |
 | Performance gates | Hot-path benchmarks and loopback load tests against calibrated thresholds, with the host and revision recorded. See [performance](PERFORMANCE.md). | Locally, on a controlled host |
@@ -47,7 +47,7 @@ allocation counts.
 
 ## The invariant map
 
-Each invariant, and the Lean modules whose theorems it cites. 28 of the 47
+Each invariant, and the Lean modules whose theorems it cites. 29 of the 48
 rest partly on a machine-checked proof. The others are enforced by types, by
 their owning component, or by tested convention, as each one states. A dash
 means no proof is claimed, not that the invariant is unchecked.
@@ -106,6 +106,7 @@ theorem or invariant count stated on this page or in the README goes stale.
 | 45 | A committed charge is given up only for a stated reason. | — |
 | 46 | An HTTP request presents one unambiguous credential or none. | — |
 | 47 | An account's limits have one writer and one order. | — |
+| 48 | A failure the holder reports credits only the charge being recorded, and only while the holder could still have given its units back. | [UsageCredit](../formal/lean/Tollgate/UsageCredit.lean) |
 <!-- invariant-map:end -->
 
 ## What the proofs cover, and what they don't

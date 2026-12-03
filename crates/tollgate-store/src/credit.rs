@@ -3,14 +3,46 @@
 //! (INVARIANTS.md 44).
 
 use jiff::Timestamp;
-use tollgate_core::{AccountId, CostUnits, KeyId, LeaseId, PolicyRevision, RequestId};
+use tollgate_core::{AccountId, CostUnits, FailureCode, KeyId, LeaseId, PolicyRevision, RequestId};
 
-use crate::{AdminAuthority, StoreError};
+use crate::{CreditAuthority, StoreError};
 
 /// The longest actor name a credit records, in bytes.
 pub const MAX_CREDIT_ACTOR_BYTES: usize = 128;
 /// The longest reason a credit records, in bytes.
 pub const MAX_CREDIT_REASON_BYTES: usize = 512;
+
+/// The name recorded for an instance whose caller supplied none.
+const UNNAMED_REPORTER: &str = "unnamed instance";
+
+/// The instance submitting usage: the actor of any credit its ingest applies
+/// (INVARIANTS.md 48). A server supplies the identity it authenticated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reporter(String);
+
+impl Reporter {
+    /// The instance named `name`.
+    ///
+    /// # Errors
+    ///
+    /// A [`CreditTextError`] when `name` is blank, contains a control
+    /// character, or exceeds [`MAX_CREDIT_ACTOR_BYTES`].
+    pub fn new(name: impl Into<String>) -> Result<Self, CreditTextError> {
+        audit_text(name.into(), MAX_CREDIT_ACTOR_BYTES).map(Reporter)
+    }
+
+    /// The reporter of a direct ingest call that states no name.
+    #[must_use]
+    pub fn unnamed() -> Self {
+        Reporter(UNNAMED_REPORTER.to_owned())
+    }
+
+    /// The recorded name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
 
 /// A credit's audit text that cannot be recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,10 +85,12 @@ fn audit_text(text: String, max: usize) -> Result<String, CreditTextError> {
 /// Why a charge is being credited, and by whom: the part of a credit its caller
 /// supplies. Everything else is derived from the recorded charge.
 ///
-/// A credit is funding, so only operator authority issues one, and the type has
-/// no way to state any other.
+/// A credit is funding. An operator issues one for any recorded charge; the one
+/// other issuer is the instance reporting a failed charge, whose note only a
+/// [`Reporter`] and the event's [`FailureCode`] can build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreditNote {
+    authority: CreditAuthority,
     actor: String,
     reason: String,
 }
@@ -74,15 +108,26 @@ impl CreditNote {
         reason: impl Into<String>,
     ) -> Result<Self, CreditTextError> {
         Ok(CreditNote {
+            authority: CreditAuthority::Operator,
             actor: audit_text(actor.into(), MAX_CREDIT_ACTOR_BYTES)?,
             reason: audit_text(reason.into(), MAX_CREDIT_REASON_BYTES)?,
         })
     }
 
+    /// The credit an ingest applies to a charge `reporter` declared failed.
+    #[must_use]
+    pub fn reported_failure(reporter: &Reporter, code: FailureCode) -> Self {
+        CreditNote {
+            authority: CreditAuthority::Instance,
+            actor: reporter.name().to_owned(),
+            reason: format!("reported failure code {}", code.0),
+        }
+    }
+
     /// The authority a credit is recorded under.
     #[must_use]
-    pub const fn authority(&self) -> AdminAuthority {
-        AdminAuthority::Operator
+    pub const fn authority(&self) -> CreditAuthority {
+        self.authority
     }
 
     /// Who issued the credit.
@@ -125,7 +170,7 @@ pub struct UsageCredit {
     /// Where they went.
     pub amounts: CreditAmounts,
     /// The authority that issued the credit.
-    pub authority: AdminAuthority,
+    pub authority: CreditAuthority,
     /// Who issued it.
     pub actor: String,
     /// Why.
@@ -163,6 +208,9 @@ pub struct RecordedCharge {
     pub policy_revision: PolicyRevision,
     /// The credential it names, if it named one.
     pub key_id: Option<KeyId>,
+    /// The failure its holder declared when reporting it, whether or not that
+    /// applied a credit.
+    pub failure: Option<FailureCode>,
     /// The compensating credit against this charge, if any.
     pub credit: Option<UsageCredit>,
 }
@@ -317,7 +365,7 @@ mod tests {
         let note = CreditNote::operator("ops", "r".repeat(MAX_CREDIT_REASON_BYTES)).unwrap();
         assert_eq!(note.actor(), "ops");
         assert_eq!(note.reason().len(), MAX_CREDIT_REASON_BYTES);
-        assert_eq!(note.authority(), AdminAuthority::Operator);
+        assert_eq!(note.authority(), CreditAuthority::Operator);
         assert!(CreditNote::operator("a".repeat(MAX_CREDIT_ACTOR_BYTES), "r").is_ok());
         for (actor, reason, error) in [
             ("", "r", CreditTextError::Blank),

@@ -34,6 +34,30 @@ impl AdminAuthority {
     }
 }
 
+/// Who a credit was issued by (INVARIANTS.md 44, 48).
+///
+/// Separate from [`AdminAuthority`] because an instance has no administrative
+/// authority: it can credit only a charge it is reporting as failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
+pub enum CreditAuthority {
+    /// An operator, or a direct store caller, naming a recorded charge.
+    Operator,
+    /// The instance that reported the charge, in the ingest that recorded it.
+    Instance,
+}
+
+impl CreditAuthority {
+    /// The one spelling used in storage and on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CreditAuthority::Operator => "Operator",
+            CreditAuthority::Instance => "Instance",
+        }
+    }
+}
+
 /// The fields one administrative operation owns, as an [`AdminReceipt`]
 /// records them before and after (INVARIANTS.md 33).
 ///

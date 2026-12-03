@@ -16,7 +16,7 @@ use tollgate_axum::{
     RequestIdUnavailable, ResponseError, Tollgate, Validated, render_rejection,
 };
 use tollgate_core::{
-    AccountId, CapacityClass, CostUnits, LocalSharding, PermissionBits, RequestId,
+    AccountId, CapacityClass, CostUnits, FailureCode, LocalSharding, PermissionBits, RequestId,
 };
 use tower::ServiceExt;
 
@@ -164,6 +164,73 @@ async fn body_and_fixed_quantities_preserve_committed_metadata_and_charge_errors
     assert_eq!(event.units, charge.units_charged);
     assert_eq!(event.policy_revision, charge.policy_revision);
     assert!(store.settled_event(RequestId(2)).is_some());
+}
+
+/// The application's rule marks the outcomes it names and nothing else
+/// (INVARIANTS.md 48): a request dropped while its work runs stays charged, as
+/// does every request of an adapter without a rule.
+#[tokio::test(start_paused = true)]
+async fn only_outcomes_the_applications_rule_names_are_reported_as_failed() {
+    let (base, runtime, store, _) = fixture_with(NoGate, 8, CapacityClass::Assured).await;
+    let ruled = base.clone().with_failure_codes(|outcome| match outcome {
+        Ok(response) => response
+            .status()
+            .is_server_error()
+            .then(|| FailureCode(response.status().as_u16())),
+        Err(_) => Some(FailureCode(1)),
+    });
+    let route = |adapter: &Adapter| {
+        adapter.post_json(
+            Op,
+            PermissionBits::bit(0),
+            limits(100),
+            validate,
+            |items, _| async move {
+                match items {
+                    1 => BufferedResponse::bytes(StatusCode::OK, "done"),
+                    2 => BufferedResponse::bytes(StatusCode::BAD_GATEWAY, "upstream"),
+                    3 => BufferedResponse::bytes(StatusCode::CONTINUE, "refused"),
+                    _ => std::future::pending().await,
+                }
+            },
+        )
+    };
+    let app = Router::new()
+        .route("/", route(&ruled))
+        .route("/unruled", route(&base));
+    let send = |path: &'static str, items: u64| {
+        let mut req = request(Body::from(format!(r#"{{"items":{items}}}"#)));
+        *req.uri_mut() = path.parse().unwrap();
+        app.clone().oneshot(req)
+    };
+    for (path, items) in [("/", 1), ("/", 2), ("/", 3), ("/unruled", 2)] {
+        send(path, items).await.unwrap();
+    }
+    // The caller goes away while the work is still running.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), send("/", 4))
+            .await
+            .is_err()
+    );
+    let stats = runtime.shutdown().await.unwrap().usage.unwrap();
+    assert_eq!(stats.accepted, 5);
+    assert_eq!(
+        (stats.failures_credited, stats.failure_units_credited),
+        (2, 5)
+    );
+    let marked: Vec<_> = (1..=5)
+        .map(|id| store.settled_event(RequestId(id)).unwrap().failure)
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            None,
+            Some(FailureCode(502)),
+            Some(FailureCode(1)),
+            None,
+            None
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]

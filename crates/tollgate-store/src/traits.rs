@@ -13,7 +13,7 @@ use tollgate_core::{
     RelimitError, RequestId, UsageEvent,
 };
 
-use crate::{CreditError, CreditNote, CreditOutcome, RecordedCharge};
+use crate::{CreditError, CreditNote, CreditOutcome, RecordedCharge, Reporter};
 
 /// Backend failure unrelated to domain rules (connection lost, transaction
 /// aborted). Callers treat it as retryable-with-backoff; it must never be
@@ -1794,6 +1794,42 @@ pub struct IngestReport {
     /// not that every event was attributed.
     #[cfg_attr(feature = "wire", serde(default))]
     pub unattributed: Option<u64>,
+    /// What became of the newly accepted events that declared a failure
+    /// (INVARIANTS.md 48). Omitted from the wire when the batch had none.
+    #[cfg_attr(
+        feature = "wire",
+        serde(default, skip_serializing_if = "ReportedFailures::is_empty")
+    )]
+    pub failures: ReportedFailures,
+}
+
+/// What an ingest did with the newly accepted events that declared a failure.
+/// Duplicates are counted in neither: the first record stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReportedFailures {
+    /// Charges credited as they were recorded.
+    pub credited: u64,
+    /// The units of those charges. Saturates rather than wraps.
+    pub credited_units: u64,
+    /// Charges recorded and left standing: an expiry reclaim had forfeited the
+    /// lease, or the credit could not be applied. An operator may still credit
+    /// them (INVARIANTS.md 44).
+    pub declined: u64,
+}
+
+impl ReportedFailures {
+    /// Whether no newly accepted event declared a failure.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.credited == 0 && self.credited_units == 0 && self.declined == 0
+    }
+
+    /// Count one credit of `units`.
+    pub fn record_credit(&mut self, units: CostUnits) {
+        self.credited += 1;
+        self.credited_units = self.credited_units.saturating_add(units.0);
+    }
 }
 
 impl IngestReport {
@@ -1806,6 +1842,11 @@ impl IngestReport {
             .and_then(|n| n.checked_add(self.rejected));
         if !total.is_some_and(|n| u64::try_from(submitted) == Ok(n))
             || self.unattributed.is_some_and(|n| n > self.accepted)
+            || !self
+                .failures
+                .credited
+                .checked_add(self.failures.declined)
+                .is_some_and(|n| n <= self.accepted)
         {
             return Err(StoreError(
                 "invalid usage acknowledgement cardinality".into(),
@@ -1927,6 +1968,29 @@ pub trait UsageSink: Send + Sync {
         now: Timestamp,
     ) -> Result<IngestOutcome, IngestError> {
         self.ingest(events, now).await.map(IngestOutcome::complete)
+    }
+
+    /// [`ingest`](Self::ingest), or with `defer_held`
+    /// [`ingest_deferring`](Self::ingest_deferring), on behalf of `reporter`:
+    /// the actor of any credit applied to an event that declares a failure
+    /// (INVARIANTS.md 48). A server calls this with the identity it
+    /// authenticated.
+    ///
+    /// The default ignores `reporter`. A sink that records credits overrides
+    /// it, and a wrapper around such a sink forwards it.
+    async fn ingest_from(
+        &self,
+        reporter: &Reporter,
+        events: &[UsageEvent],
+        defer_held: bool,
+        now: Timestamp,
+    ) -> Result<IngestOutcome, IngestError> {
+        let _ = reporter;
+        if defer_held {
+            self.ingest_deferring(events, now).await
+        } else {
+            self.ingest(events, now).await.map(IngestOutcome::complete)
+        }
     }
 }
 

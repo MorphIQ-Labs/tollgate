@@ -206,6 +206,7 @@ fn old_consumers_ignore_additive_attribution_fields() {
         duplicate: 1,
         rejected: 0,
         unattributed: Some(1),
+        failures: Default::default(),
     })
     .unwrap();
     let old: OldReport = serde_json::from_value(value).unwrap();

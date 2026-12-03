@@ -110,7 +110,11 @@ This Lean package contains exact models for critical contracts:
   overage is forgiven without granting anything, that a leased charge returns the
   top-up share first and neither bucket more than recorded usage proves, that a
   closed period's allowance share expires, and that the ledger movement is
-  `Conservation.restore`. It assumes each transition is atomic.
+  `Conservation.restore`. For a reported failure it proves that a recorded
+  request changes nothing, an unmarked charge and one on a forfeited lease are
+  billed without a credit, no other request is credited, and a credited report
+  leaves the state that recording and then crediting would. It assumes each
+  transition is atomic.
 - `OveragePublication` models the observer-visible split between pending and
   committed overage and the publication marker around the reservation phase
   CAS. It proves an in-flight commit is never reported as refundable, stable

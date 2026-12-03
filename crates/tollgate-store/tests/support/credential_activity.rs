@@ -91,6 +91,7 @@ pub async fn committed_usage_attributes_each_event_and_preserves_replay_identity
             duplicate: 0,
             rejected: 0,
             unattributed: Some(0),
+            failures: Default::default(),
         },
         "an empty batch confirms zero attribution loss, not unavailable reporting",
     );

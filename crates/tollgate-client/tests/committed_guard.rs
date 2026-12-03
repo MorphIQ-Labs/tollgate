@@ -45,6 +45,7 @@ fn accept_all() -> Arc<DelegatingStore<RejectingStore>> {
                     accepted: u64::try_from(events.len()).unwrap(),
                     duplicate: 0,
                     rejected: 0,
+                    failures: Default::default(),
                 })
             },
         ),

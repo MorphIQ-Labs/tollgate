@@ -277,6 +277,9 @@ pub struct WriterCounters {
     accepted: AtomicU64,
     duplicate: AtomicU64,
     rejected: AtomicU64,
+    failures_credited: AtomicU64,
+    failure_units_credited: AtomicU64,
+    failures_declined: AtomicU64,
     lost: AtomicU64,
     unresolved: AtomicU64,
     /// When the sink last answered an ingest, in milliseconds since the epoch.
@@ -308,6 +311,9 @@ impl WriterCounters {
             accepted: AtomicU64::new(0),
             duplicate: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
+            failures_credited: AtomicU64::new(0),
+            failure_units_credited: AtomicU64::new(0),
+            failures_declined: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             unresolved: AtomicU64::new(0),
             last_ingest_ms: AtomicI64::new(i64::MIN),
@@ -326,6 +332,10 @@ impl WriterCounters {
         self.add_outcome(&self.accepted, report.accepted);
         self.add_outcome(&self.duplicate, report.duplicate);
         self.add_outcome(&self.rejected, report.rejected);
+        let failures = &report.failures;
+        self.add_outcome(&self.failures_credited, failures.credited);
+        self.add_outcome(&self.failure_units_credited, failures.credited_units);
+        self.add_outcome(&self.failures_declined, failures.declined);
         match report.unattributed {
             Some(n) => self.add_outcome(&self.unattributed, n),
             None => self.add_outcome(&self.attribution_unreported_batches, 1),
@@ -398,7 +408,7 @@ impl WriterCounters {
         self.shed.bump(1);
     }
 
-    /// The five numbers [`UsageWriter::shutdown`] reports.
+    /// The numbers [`UsageWriter::shutdown`] reports.
     #[must_use]
     pub fn stats(&self) -> WriterStats {
         WriterStats {
@@ -410,6 +420,9 @@ impl WriterCounters {
             accepted: self.accepted.load(Ordering::Relaxed),
             duplicate: self.duplicate.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
+            failures_credited: self.failures_credited.load(Ordering::Relaxed),
+            failure_units_credited: self.failure_units_credited.load(Ordering::Relaxed),
+            failures_declined: self.failures_declined.load(Ordering::Relaxed),
             lost: self.lost.load(Ordering::Relaxed),
             unresolved: self.unresolved.load(Ordering::Relaxed),
         }
@@ -700,6 +713,15 @@ pub struct WriterStats {
     /// after their lease settled, so the drain deadline sits too close to
     /// `expiry_safety_margin + reclaim_grace`.
     pub rejected: u64,
+    /// Newly billed charges declared failed that the sink credited as it
+    /// recorded them (INVARIANTS.md 48). Alert on a rise: it is money returned
+    /// on this application's own word.
+    pub failures_credited: u64,
+    /// The units of those charges.
+    pub failure_units_credited: u64,
+    /// Charges declared failed that the sink billed without a credit. An
+    /// operator may still credit them.
+    pub failures_declined: u64,
     /// Events that will never reach the ledger: batches the sink refused
     /// with a non-retryable error, and events the final flush could not
     /// deliver before its deadline, a deferred account's among them. Any nonzero value is committed charges
@@ -721,6 +743,9 @@ impl WriterStats {
         accepted: 0,
         duplicate: 0,
         rejected: 0,
+        failures_credited: 0,
+        failure_units_credited: 0,
+        failures_declined: 0,
         lost: 0,
         unresolved: 0,
     };
@@ -1791,6 +1816,9 @@ mod layout_tests {
             &counters.accepted,
             &counters.duplicate,
             &counters.rejected,
+            &counters.failures_credited,
+            &counters.failure_units_credited,
+            &counters.failures_declined,
             &counters.lost,
             &counters.unattributed,
             &counters.attribution_unreported_batches,
@@ -1810,6 +1838,11 @@ mod layout_tests {
                 duplicate: 2,
                 rejected: 1,
                 unattributed: Some(3),
+                failures: tollgate_store::ReportedFailures {
+                    credited: 2,
+                    credited_units: 50,
+                    declined: 1,
+                },
             },
             Timestamp::UNIX_EPOCH,
         );
@@ -1818,6 +1851,14 @@ mod layout_tests {
             Timestamp::UNIX_EPOCH,
         );
         let stats = counters.stats();
+        assert_eq!(
+            (
+                stats.failures_credited,
+                stats.failure_units_credited,
+                stats.failures_declined,
+            ),
+            (2, 50, 1)
+        );
         assert_eq!(
             (
                 stats.accepted,

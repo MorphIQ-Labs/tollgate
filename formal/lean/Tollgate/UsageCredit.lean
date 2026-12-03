@@ -20,6 +20,12 @@ within the lease's recorded usage. `an_uncredited_charge_fits` is why they do:
 usage is the sum of the accepted charges, and the credited ones are a subset
 that excludes the one being credited.
 
+A reported failure (INVARIANTS.md 48) records a charge and credits it in one
+transition. The model proves that a request already recorded changes nothing,
+that an unmarked charge and one on a forfeited lease are billed without a
+credit, that no other request is credited, and that the state a credited report
+leaves is the one recording the charge and crediting it afterwards would leave.
+
 Each transition is assumed atomic, which `MemoryStore` gets from one mutex and
 `PostgresStore` from one transaction holding the lease and account rows. Units
 are natural numbers; finite widths, SQL and the request path are outside the
@@ -309,5 +315,130 @@ theorem a_leased_credit_preserves_conservation (s : State) (lease : Nat) (c : Ch
   have none := (a_leased_credit_restores_its_units s 0 lease c leased).2.2.2.2.2
   unfold Record.units at total
   omega
+
+/-- A new usage event reaching the ledger: it is kept, and a leased one adds to
+its lease's recorded usage. -/
+def record (s : State) (id : Nat) (c : Charge) : State :=
+  match c.source with
+  | .overage => { s with events := set s.events id (some c) }
+  | .leased lease =>
+    { s with
+      events := set s.events id (some c),
+      leases := set s.leases lease (ingest (s.leases lease) c.units) }
+
+/-- Whether an expiry reclaim forfeited the lease that funded `c`. -/
+def forfeits (forfeited : Nat → Bool) (c : Charge) : Bool :=
+  match c.source with
+  | .overage => false
+  | .leased lease => forfeited lease
+
+inductive Reported
+  | duplicate
+  | rejected
+  | billed
+  | declined
+  | credited (record : Record)
+  deriving DecidableEq, Repr
+
+/-- One event of an ingest, which `failed` marks as a failure its holder
+reports. -/
+def report (s : State) (forfeited : Nat → Bool) (id : Nat) (c : Charge) (failed : Bool) :
+    State × Reported :=
+  match s.events id with
+  | some _ => (s, .duplicate)
+  | none =>
+    if s.accounts c.account then
+      let kept := record s id c
+      if failed then
+        if forfeits forfeited c then (kept, .declined)
+        else (move kept id c, .credited (recordOf kept c))
+      else (kept, .billed)
+    else (s, .rejected)
+
+theorem a_recorded_charge_is_kept_and_counted (s : State) (id : Nat) (c : Charge) :
+    (record s id c).events id = some c ∧
+      (∀ other, other ≠ id → (record s id c).events other = s.events other) ∧
+      (record s id c).accounts = s.accounts ∧ (record s id c).credits = s.credits ∧
+      (record s id c).restored = s.restored ∧ (record s id c).forgiven = s.forgiven ∧
+      (∀ lease, c.source = .leased lease →
+        (record s id c).leases lease = ingest (s.leases lease) c.units ∧
+          ∀ other, other ≠ lease → (record s id c).leases other = s.leases other) ∧
+      (c.source = .overage → (record s id c).leases = s.leases) := by
+  unfold record
+  cases h : c.source with
+  | overage => simp [set]; intro other ne; simp [ne]
+  | leased lease =>
+    refine ⟨by simp [set], fun other ne => by simp [set, ne], rfl, rfl, rfl, rfl, ?_, ?_⟩
+    · intro l same
+      cases same
+      exact ⟨by simp [set], fun other ne => by simp [set, ne]⟩
+    · intro impossible
+      cases impossible
+
+theorem only_a_reclaimed_lease_forfeits (forfeited : Nat → Bool) (c : Charge) :
+    (c.source = .overage → forfeits forfeited c = false) ∧
+      (∀ lease, c.source = .leased lease → forfeits forfeited c = forfeited lease) := by
+  constructor
+  · intro h
+    simp [forfeits, h]
+  · intro lease h
+    simp [forfeits, h]
+
+/-- The first record of a request stands, whatever a replay declares. -/
+theorem a_replayed_report_changes_nothing (s : State) (forfeited : Nat → Bool) (id : Nat)
+    (c first : Charge) (failed : Bool) (recorded : s.events id = some first) :
+    report s forfeited id c failed = (s, .duplicate) := by
+  simp [report, recorded]
+
+theorem a_report_for_an_unknown_account_changes_nothing (s : State) (forfeited : Nat → Bool)
+    (id : Nat) (c : Charge) (failed : Bool) (fresh : s.events id = none)
+    (unknown : s.accounts c.account = false) :
+    report s forfeited id c failed = (s, .rejected) := by
+  simp [report, fresh, unknown]
+
+theorem an_unmarked_report_is_billed_without_a_credit (s : State) (forfeited : Nat → Bool)
+    (id : Nat) (c : Charge) (fresh : s.events id = none)
+    (known : s.accounts c.account = true) :
+    report s forfeited id c false = (record s id c, .billed) := by
+  simp [report, fresh, known]
+
+theorem a_forfeited_report_is_billed_and_declined (s : State) (forfeited : Nat → Bool)
+    (id : Nat) (c : Charge) (fresh : s.events id = none) (known : s.accounts c.account = true)
+    (lost : forfeits forfeited c = true) :
+    report s forfeited id c true = (record s id c, .declined) := by
+  simp [report, fresh, known, lost]
+
+/-- A credited report leaves the state that recording the charge and then
+crediting it would, and writes that credit's record. -/
+theorem a_credited_report_is_a_record_then_a_credit (s : State) (forfeited : Nat → Bool)
+    (id : Nat) (c : Charge) (fresh : s.events id = none) (uncredited : s.credits id = none)
+    (known : s.accounts c.account = true) (kept : forfeits forfeited c = false) :
+    (report s forfeited id c true).1 = (credit (record s id c) c.account id).1 ∧
+      (report s forfeited id c true).2 = .credited (recordOf (record s id c) c) ∧
+      (credit (record s id c) c.account id).2 = .applied (recordOf (record s id c) c) := by
+  have stored := a_recorded_charge_is_kept_and_counted s id c
+  have applied : credit (record s id c) c.account id =
+      (move (record s id c) id c, .applied (recordOf (record s id c) c)) :=
+    a_first_credit_is_applied _ _ _ c (by rw [stored.2.2.1]; exact known) stored.1 rfl
+      (by rw [stored.2.2.2.1]; exact uncredited)
+  rw [applied]
+  simp [report, fresh, known, kept]
+
+/-- Whatever it answers, a report credits no other request. -/
+theorem a_report_credits_only_its_own_charge (s : State) (forfeited : Nat → Bool)
+    (id other : Nat) (c : Charge) (failed : Bool) (ne : other ≠ id) :
+    (report s forfeited id c failed).1.credits other = s.credits other := by
+  have stored := (a_recorded_charge_is_kept_and_counted s id c).2.2.2.1
+  unfold report
+  split
+  · rfl
+  · split
+    · split
+      · split
+        · exact congrFun stored other
+        · rw [(a_move_records_the_credit_and_keeps_the_charges _ id c).2.2.2 other ne]
+          exact congrFun stored other
+      · exact congrFun stored other
+    · rfl
 
 end Tollgate.UsageCredit
