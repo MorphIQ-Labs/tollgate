@@ -8,6 +8,32 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.2...v0.36.0) - 2026-12-03
+
+### Upgrading
+
+- Upgrade every server before any account limit is changed or any other writer is pointed at the new one. An older server bills a charge its holder marks as failed without crediting it, and does not know the account limits.
+- **Accounts own their limits** (#162). The first start of this release adopts the newest snapshot's limits onto each account (migration 0025) and restamps every live snapshot once, which moves its generation up by one and logs a `differing` warning when an account's snapshots disagreed. A publication whose generation is not above the stored one is not applied, so publish above it after upgrading. Change an account's limits only through `POST /v1/admin/accounts/{account}/limits`; a snapshot carrying different limits is refused with `409 snapshot-account-limits-mismatch`.
+- **Publishing requires an existing account** (#163): a publication for an unknown account is refused with `404 unknown-account`. A Google key outage no longer blocks snapshot reloads, and consolidation runs once per poll interval.
+- **Failed charges are credited** (#140). A holder marks a charge failed with `Committed::mark_failed(FailureCode)`; the server credits it when it ingests the event, under the instance's own authority. Migrations 0026 and 0027 add the columns and their validation. Breaking for embedders: `UsageEvent.failure`, `IngestReport.failures`, `RecordedCharge.failure`, the new `WriterStats` fields, `UsageCredit.authority` now a `CreditAuthority` (operator tooling must decode `Instance`), and `UsageSink::ingest_from`.
+- **Forfeited units can be restored** (#141). Two operator routes, `POST /v1/admin/accounts/{account}/leases/{lease_id}/restore-forfeited` and `POST /v1/admin/accounts/{account}/restore-forfeited`, return what a reclaimed lease left unaccounted. Migrations 0028 and 0029 (a table and a concurrent index). Breaking for implementors: `AdminStore::restore_forfeited` and `AdminState::Forfeit`. Nothing restores automatically.
+- **No earlier release can be rolled back to** once this one has migrated the database: an older binary refuses a schema holding migrations it does not know. Roll back with a build that knows migrations 0025 to 0029.
+- No recorded performance baseline was enforced for this release, and the request path is unchanged.
+
+### Added
+
+- *(store)* #141 restore the units a dead holder forfeited (#172)
+- *(store)* [**breaking**] #140 credit a charge its holder reports as failed (#171)
+
+### Fixed
+
+- *(admission)* [**breaking**] #162 give account limits one writer and one order (#169)
+- *(store)* [**breaking**] #163 require an account to publish, reload through a key outage, pace consolidation (#168)
+
+### Other
+
+- *(e2e)* publish above the restamped generation, and stop rolling back past migration 0025 (#173)
+
 ## [0.35.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.1...v0.35.2) - 2026-12-01
 
 ### Upgrading
