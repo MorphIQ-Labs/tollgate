@@ -13,7 +13,10 @@ use tollgate_core::{
     RelimitError, RequestId, UsageEvent,
 };
 
-use crate::{CreditError, CreditNote, CreditOutcome, RecordedCharge, Reporter};
+use crate::{
+    CreditError, CreditNote, CreditOutcome, ForfeitScope, RecordedCharge, Reporter, RestoreError,
+    RestoreOutcome,
+};
 
 /// Backend failure unrelated to domain rules (connection lost, transaction
 /// aborted). Callers treat it as retryable-with-backoff; it must never be
@@ -1749,6 +1752,42 @@ pub trait AdminStore: Send + Sync {
         note: &CreditNote,
         now: Timestamp,
     ) -> Result<crate::AdminReceipt<CreditOutcome>, CreditError>;
+
+    /// Return the units an expiry reclaim forfeited to the account (INVARIANTS.md
+    /// 49): the lease's granted units less what was recorded against it, which
+    /// no unit could be proven unspent for. Once per lease, and only for a
+    /// lease an expiry reclaim settled.
+    ///
+    /// The units come out of the account's settlement loss and go where
+    /// releasing them would have sent them: the top-up share first, then the
+    /// allowance, which expires instead when the period that funded the lease
+    /// has closed. The lease is then fully accounted, so usage that arrives for
+    /// it afterwards is refused, never billed. Nothing else changes: recorded
+    /// usage, billed totals and every funding term stay as they were.
+    ///
+    /// `scope` names one lease or sweeps the account's leases that expired
+    /// before an instant, at most `limit` of them, oldest first. Rules, decided
+    /// and applied at one serialization point:
+    /// - A missing account is [`RestoreError::UnknownAccount`].
+    /// - For one lease: an unknown lease is [`RestoreError::UnknownLease`],
+    ///   another account's is [`RestoreError::OtherAccount`], a restored one
+    ///   reports its original record with `applied: false`, one no expiry
+    ///   reclaim settled is [`RestoreError::NotReclaimed`], and one with nothing
+    ///   left is [`RestoreError::NothingForfeited`].
+    /// - A sweep skips leases already restored or with nothing left, and
+    ///   reports whether it stopped at `limit`.
+    ///
+    /// Account status is not a condition. `now` is recorded as the restoration's
+    /// instant. The receipt carries
+    /// [`AdminState::Forfeit`](crate::AdminState::Forfeit) before and after.
+    async fn restore_forfeited(
+        &self,
+        account: AccountId,
+        scope: ForfeitScope,
+        note: &CreditNote,
+        limit: NonZeroUsize,
+        now: Timestamp,
+    ) -> Result<crate::AdminReceipt<RestoreOutcome>, RestoreError>;
 
     /// One recorded charge of `account` and its credit, if any, from one
     /// consistent read. Refuses as [`credit_usage`](Self::credit_usage) does

@@ -381,6 +381,159 @@ async fn a_reported_failure_is_credited_over_http_under_the_instance_identity() 
     assert_eq!(store.balance(AccountId(1)).get(), balance - 40 - 25 + 25);
 }
 
+/// #141: an operator returns what a dead holder forfeited, by lease or by
+/// sweep, under the verified identity, and the refusals keep stable codes.
+#[tokio::test]
+async fn forfeited_units_are_restored_over_http_under_the_operator_identity() {
+    let (store, router) = state();
+    make_account(&store, 1).await;
+    make_account(&store, 2).await;
+    let mut grants = Vec::new();
+    for _ in 0..4 {
+        let (status, grant) = call(
+            &router,
+            "POST",
+            &api("/leases/acquire"),
+            Some(json!({"account_id": id(1), "requested": 100, "ttl_seconds": 60})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{grant}");
+        grants.push(grant);
+    }
+    // The last lease's usage accounts for its whole grant.
+    let event = json!({
+        "request_id": id(7),
+        "account_id": id(1),
+        "source": {"Leased": {
+            "lease_id": grants[3]["lease_id"], "fencing_token": grants[3]["fencing_token"]
+        }},
+        "units": 100,
+        "occurred_at": "1970-01-01T00:00:00Z"
+    });
+    let (status, report) = call(
+        &router,
+        "POST",
+        &api("/usage/ingest"),
+        Some(json!({"events": [event]})),
+    )
+    .await;
+    assert_eq!((status, &report["accepted"]), (StatusCode::OK, &json!(1)));
+    let (_, foreign) = call(
+        &router,
+        "POST",
+        &api("/leases/acquire"),
+        Some(json!({"account_id": id(2), "requested": 100, "ttl_seconds": 60})),
+    )
+    .await;
+    let lease = |n: usize| {
+        api(&format!(
+            "/admin/accounts/{}/leases/{}/restore-forfeited",
+            id(1),
+            grants[n]["lease_id"].as_str().unwrap()
+        ))
+    };
+    let sweep = api(&format!("/admin/accounts/{}/restore-forfeited", id(1)));
+    let body = json!({"reason": "the holder died"});
+
+    // Nothing is forfeited while the holder can still release.
+    let (status, problem) = call(&router, "POST", &lease(0), Some(body.clone())).await;
+    assert_eq!(
+        (status, &problem["code"]),
+        (StatusCode::CONFLICT, &json!("lease-not-reclaimed"))
+    );
+    store.reclaim_expired(t(10_000)).await.unwrap();
+
+    let (status, restored) = call(&router, "POST", &lease(0), Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["more"], false);
+    assert_eq!(
+        restored["leases"],
+        json!([{
+            "lease_id": grants[0]["lease_id"],
+            "account_id": id(1),
+            "units": 100,
+            "to_topup": 100,
+            "to_allowance": 0,
+            "expired": 0,
+            "actor": "test-operator",
+            "reason": "the holder died",
+            "restored_at": "1970-01-01T00:00:00Z",
+            "applied": true
+        }])
+    );
+    let (_, repeat) = call(&router, "POST", &lease(0), Some(json!({"reason": "again"}))).await;
+    assert_eq!(repeat["leases"][0]["applied"], false);
+    assert_eq!(repeat["leases"][0]["reason"], "the holder died");
+
+    let (status, swept) = call(
+        &router,
+        "POST",
+        &sweep,
+        Some(json!({"expired_before": "1970-01-01T01:00:00Z", "reason": "sweep"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{swept}");
+    assert_eq!(swept["leases"].as_array().unwrap().len(), 2);
+    assert!(
+        swept["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["applied"] == true)
+    );
+    let (_, view) = call(
+        &router,
+        "GET",
+        &api(&format!("/admin/accounts/{}", id(1))),
+        None,
+    )
+    .await;
+    assert_eq!(view["settlement_loss"], 0);
+    assert_eq!(view["balance"], 1_000 - 100);
+    let (status, problem) = call(&router, "POST", &lease(3), Some(body.clone())).await;
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (StatusCode::CONFLICT, Some("nothing-forfeited"))
+    );
+
+    for (path, expected, code) in [
+        (
+            api(&format!(
+                "/admin/accounts/{}/leases/{}/restore-forfeited",
+                id(1),
+                foreign["lease_id"].as_str().unwrap()
+            )),
+            StatusCode::NOT_FOUND,
+            "unknown-lease",
+        ),
+        (
+            api(&format!(
+                "/admin/accounts/{}/leases/{}/restore-forfeited",
+                id(9),
+                grants[0]["lease_id"].as_str().unwrap()
+            )),
+            StatusCode::NOT_FOUND,
+            "unknown-account",
+        ),
+    ] {
+        let (status, problem) = call(&router, "POST", &path, Some(body.clone())).await;
+        assert_eq!((status, problem["code"].as_str()), (expected, Some(code)));
+    }
+    let (status, problem) = call(&router, "POST", &lease(1), Some(json!({"reason": ""}))).await;
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid-reason"))
+    );
+    let (status, _) = call(
+        &router,
+        "POST",
+        &lease(1),
+        Some(json!({"reason": "r", "units": 5})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 /// Every refusal of the two routes keeps its stable code and moves nothing. An
 /// amount in the body is refused rather than ignored.
 #[tokio::test]

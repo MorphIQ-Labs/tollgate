@@ -11,6 +11,7 @@
 - [Account administration](ACCOUNT_ADMINISTRATION.md)
 - [Usage accounting](USAGE_ACCOUNTING.md)
 - [Crediting a charge](USAGE_CREDITS.md)
+- [Restoring forfeited units](FORFEITED_UNITS.md)
 - [Snapshot operations](SNAPSHOT_OPERATIONS.md)
 - [Lease timing](LEASE_TIMING.md)
 - [Lease ownership and test support](LEASE_OWNERSHIP.md)

@@ -380,7 +380,8 @@ releases. Its committed-but-unflushed usage also dies with it, so nobody can
 prove any of its units unspent. After `expires_at + reclaim_grace`, server
 maintenance sweeps such a lease and forfeits its whole unaccounted remainder
 as settlement loss: nothing is credited back, and executed work cannot become
-spendable again (INVARIANTS.md GL-9, GL-136). The same applies to a lease a
+spendable again unless an operator [restores the forfeit](FORFEITED_UNITS.md)
+(INVARIANTS.md GL-9, GL-136, 49). The same applies to a lease a
 graceful shutdown abandoned because its release deadline lapsed.
 
 - **Cost:** a hard kill forfeits the unspent remainder of every lease the

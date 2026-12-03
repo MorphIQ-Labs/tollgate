@@ -107,6 +107,8 @@ A provisioner's argument and account limits are listed under
 | POST | /v1/admin/accounts/{account}/deposit | operator |
 | GET | /v1/admin/accounts/{account}/usage/{request_id} | operator |
 | POST | /v1/admin/accounts/{account}/usage/{request_id}/credit | operator |
+| POST | /v1/admin/accounts/{account}/leases/{lease_id}/restore-forfeited | operator |
+| POST | /v1/admin/accounts/{account}/restore-forfeited | operator |
 | POST | /v1/admin/accounts/{account}/status | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/capacity-class | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/limits | operator |
@@ -359,7 +361,7 @@ written to the audit log with the actor, the role and the action.
 | `POST …/capacity-class` | `BestEffort` | `Assured` |
 | `PUT …/budget` | an allowance up to its `max_budget_allowance`, or `null` | a larger allowance |
 | `PUT …/keys/{key}/snapshot` | a `Strict` snapshot with a store-allocated generation | `Elastic`, which extends unfunded credit |
-| `POST …/deposit`, `…/usage/{request_id}`, `…/credit`, `/snapshots/{principal}` | nothing | every call |
+| `POST …/deposit`, `…/usage/{request_id}`, `…/credit`, `…/restore-forfeited`, `/snapshots/{principal}` | nothing | every call |
 
 Every route that names an account also requires that a provisioner created it.
 An account an operator created — every account that predates the role
@@ -479,6 +481,38 @@ failure. `occurred_at` is at microsecond precision.
 Errors, checked in this order: `404 unknown-account`; `409 usage-not-recorded`
 while no event with this request ID has been ingested; `404 unknown-usage` when
 it belongs to another account.
+
+### `POST /v1/admin/accounts/{account}/leases/{lease_id}/restore-forfeited`
+
+Role `operator` only. Return the units an expiry reclaim forfeited on one lease
+([restoring forfeited units](FORFEITED_UNITS.md)): the grant less recorded
+usage, once. Usage reaching the lease afterwards is refused.
+
+Request `RestoreLeaseRequest`: `{"reason": "…"}`, bounded as a credit's reason.
+
+`200` with `RestoreResponse`:
+
+```json
+{"leases": [{"lease_id": "…", "account_id": "…", "units": 100,
+             "to_topup": 100, "to_allowance": 0, "expired": 0,
+             "actor": "billing-operator", "reason": "…",
+             "restored_at": "…", "applied": true}],
+ "more": false}
+```
+
+A repeat answers `200` with `applied: false` and the original record. Errors:
+`404 unknown-account`, `404 unknown-lease` (also another account's lease),
+`409 lease-not-reclaimed`, `409 nothing-forfeited`, `422 invalid-reason`.
+
+### `POST /v1/admin/accounts/{account}/restore-forfeited`
+
+Role `operator` only. Restore every reclaimed lease of the account whose expiry
+is before `expired_before`, oldest first, at most 100 per call.
+
+Request `RestoreExpiredRequest`: `{"expired_before": "…", "reason": "…"}`.
+`200` with `RestoreResponse`, listing the leases this call restored; `more` is
+`true` when it stopped at its limit, so repeat the call. Leases already restored
+or with nothing left are skipped.
 
 ### `POST /v1/admin/accounts/{account}/usage/{request_id}/credit`
 

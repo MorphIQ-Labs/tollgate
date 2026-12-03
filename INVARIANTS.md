@@ -851,8 +851,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    equation is unchanged, because loss is already one of its terms. The cost
    is bounded by what the holder held: a crash or a shutdown whose release
    deadline lapsed forfeits the unspent remainder of its outstanding grants.
-   Only a release returns units. Enforcement: the allocator owns settlement
-   in both backends, and no caller can request a credit. Each reclaim
+   Only a release returns units, until an operator restores the forfeit
+   (49). Enforcement: the allocator owns settlement in both backends, and no
+   caller can request a credit at reclaim. Each reclaim
    transaction is bounded; the server fixes one expiry
    cutoff and drains saturated batches immediately, so bounding lock scope
    never caps the legitimate backlog that returns. A bounded batch is also the
@@ -3911,3 +3912,62 @@ suites, each at its backend's highest storable total),
     `only_outcomes_the_applications_rule_names_are_reported_as_failed`; over
     HTTP,
     `a_reported_failure_is_credited_over_http_under_the_instance_identity`.
+
+49. **Forfeited lease units return only by an operator's explicit restore,
+    once per lease, and the lease then takes no more usage.** The unreported
+    remainder of a lease an expiry reclaim settled stays settlement loss (9)
+    until an operator names the lease, or sweeps an account's reclaimed leases
+    that expired before an instant of the operator's choosing, and restores it.
+    Nothing restores automatically, and no instance, provisioner or default
+    does.
+
+    **What moves.** The lease's unaccounted remainder, its grant less recorded
+    usage less units already restored, leaves the account's settlement loss and
+    goes where releasing it would have gone: the top-up share first, to the
+    top-up balance, and the rest to the allowance while the period that funded
+    the lease is current, otherwise to `expired` (28). No funding term moves and
+    no recorded or billed usage changes, so the ledger equation closes and
+    `settled_usage` stays gross. The restoration is recorded atomically with the
+    movement, with its amounts by destination, the operator, the instant and the
+    reason, and is never replaced.
+
+    **Never both returned and billed.** The restored units are added to the
+    lease's `credited`, so the lease has no capacity left and usage reaching it
+    afterwards is rejected under the ordinary capacity rule (4), counted in the
+    writer's `rejected`. Usage recorded before the restore stays billed and only
+    what it left is restored. Restoring a lease whose remainder is zero changes
+    nothing.
+
+    **Once per lease, and only for a reclaimed one.** A repeat reports the
+    original record with `applied: false` and moves nothing. A released lease's
+    remainder is what its holder declared spent, and an active lease can still be
+    released; both refuse. A sweep takes at most a bounded number of leases, oldest
+    expiry first, and reports whether more remain. Every refusal changes nothing.
+
+    The claim does not cover a holder that did serve the restored units: the
+    operator accepts that, and it is bounded by the leases they restore.
+
+    Enforcement: the store owns the operation and decides and applies it at one
+    serialization point; `RestoredAmounts::split` is the one split rule both
+    backends call. PostgreSQL locks the leases and then the account, the order
+    release and ingest take, with the restoration's primary key, its foreign key
+    to the lease and its amount constraints behind it. *Proof:*
+    `formal/lean/Tollgate/Conservation.lean`:
+    `restore_forfeited_preserves_conservation`,
+    `restore_forfeited_funds_and_bills_nothing`,
+    `restore_forfeited_returns_each_share_to_its_bucket`,
+    `restoring_nothing_is_inert`,
+    `unrecorded_forfeit_restoration_always_breaks_conservation`,
+    `unaccounted_is_what_usage_and_restoration_leave` and
+    `a_restored_lease_takes_no_more_usage`. The model takes the shares as
+    parameters, as `settle` does; the split, SQL and finite widths are test
+    evidence. *Tests:* mirrored in both store suites,
+    `a_forfeited_lease_is_restored_once_and_late_usage_is_refused`,
+    `a_restore_names_only_reclaimed_leases_with_something_left`,
+    `a_restore_splits_a_lease_like_a_release` and
+    `a_sweep_restores_the_oldest_first_within_its_limit`; the property
+    `restoring_forfeited_units_conserves_and_closes_the_lease`;
+    `the_split_returns_top_up_first_and_expires_a_closed_periods_allowance`;
+    `lease_restoration_schema_refuses_what_no_restoration_may_record`
+    (PostgreSQL); over HTTP,
+    `forfeited_units_are_restored_over_http_under_the_operator_identity`.

@@ -744,6 +744,95 @@ pub struct CreditRequest {
     pub reason: String,
 }
 
+/// Restore the units an expiry reclaim forfeited on one lease (INVARIANTS.md 49).
+/// The account and the lease are named by the path. There is no amount: it is
+/// what the lease's recorded usage leaves of its grant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreLeaseRequest {
+    /// Why the units are being restored, recorded with the restoration: bounded
+    /// as a credit's reason is.
+    pub reason: String,
+}
+
+/// Restore the units forfeited on every lease of an account that an expiry
+/// reclaim settled and whose expiry is before `expired_before`.
+///
+/// The instant is the operator's grace for late usage to arrive: usage for a
+/// restored lease is refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreExpiredRequest {
+    /// Only leases that expired before this instant are restored.
+    pub expired_before: jiff::Timestamp,
+    /// Why the units are being restored.
+    pub reason: String,
+}
+
+/// The durable record of one lease's restoration; see
+/// [`LeaseRestoration`](crate::LeaseRestoration). `to_topup`, `to_allowance` and
+/// `expired` add up to `units`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRestorationRecord {
+    /// The reclaimed lease.
+    pub lease_id: tollgate_core::LeaseId,
+    /// Its account.
+    pub account_id: tollgate_core::AccountId,
+    /// The forfeited remainder returned.
+    pub units: tollgate_core::CostUnits,
+    /// Returned to the top-up balance.
+    pub to_topup: tollgate_core::CostUnits,
+    /// Returned to the current period's allowance.
+    pub to_allowance: tollgate_core::CostUnits,
+    /// Allowance of a closed period, expired instead of returned.
+    pub expired: tollgate_core::CostUnits,
+    /// The name of the identity that restored the units.
+    pub actor: String,
+    /// Why.
+    pub reason: String,
+    /// When.
+    pub restored_at: jiff::Timestamp,
+    /// `true` if this call restored the lease; `false` if it had been, in which
+    /// case nothing moved and this is the original record.
+    pub applied: bool,
+}
+
+/// What a restore call did: the leases it restored, oldest expiry first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreResponse {
+    /// The leases restored.
+    pub leases: Vec<LeaseRestorationRecord>,
+    /// Whether a sweep stopped at its limit: call again for the rest.
+    pub more: bool,
+}
+
+impl From<crate::RestoreOutcome> for RestoreResponse {
+    fn from(outcome: crate::RestoreOutcome) -> Self {
+        RestoreResponse {
+            leases: outcome
+                .leases
+                .into_iter()
+                .map(|lease| {
+                    let restoration = lease.restoration;
+                    LeaseRestorationRecord {
+                        lease_id: restoration.lease_id,
+                        account_id: restoration.account_id,
+                        units: restoration.units,
+                        to_topup: restoration.amounts.to_topup,
+                        to_allowance: restoration.amounts.to_allowance,
+                        expired: restoration.amounts.expired,
+                        actor: restoration.actor,
+                        reason: restoration.reason,
+                        restored_at: restoration.restored_at,
+                        applied: lease.applied,
+                    }
+                })
+                .collect(),
+            more: outcome.more,
+        }
+    }
+}
+
 /// The durable record of one credit; see [`UsageCredit`](crate::UsageCredit).
 /// `units` is the event's recorded amount, and `to_topup`, `to_allowance`,
 /// `expired` and `forgiven` add up to it.

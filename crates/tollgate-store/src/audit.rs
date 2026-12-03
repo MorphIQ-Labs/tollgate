@@ -100,6 +100,14 @@ pub enum AdminState {
         /// [`AccountView::overage_forgiven`](crate::AccountView::overage_forgiven).
         overage_forgiven: CostUnits,
     },
+    /// The settlement loss an account holds around a restore of forfeited
+    /// units (INVARIANTS.md 49). Equal when nothing was restored. The records,
+    /// with their amounts and reason, are the operation's result and are
+    /// durable in the store.
+    Forfeit {
+        /// [`Conservation::settlement_loss`](crate::Conservation::settlement_loss).
+        settlement_loss: CostUnits,
+    },
     /// An account's administrative status around a status change.
     Status {
         /// The status the ledger holds.

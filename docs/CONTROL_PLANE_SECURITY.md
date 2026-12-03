@@ -101,7 +101,7 @@ Use separate instance, operator and provisioner identities. Roles are disjoint:
 | Role | Routes under `/v1` |
 | --- | --- |
 | `instance` | `POST /leases/{acquire,release,consolidate,reclaim}`, `GET /snapshots`, `GET /snapshots/{principal}`, `GET /keys`, `POST /usage/ingest` |
-| `operator` | `POST /admin/accounts`, `GET /admin/accounts/{id}`, `POST /admin/accounts/{id}/{deposit,status,capacity-class}`, `GET /admin/accounts/{id}/usage/{request}`, `POST /admin/accounts/{id}/usage/{request}/credit`, `PUT /admin/accounts/{id}/budget`, `POST`/`GET /admin/accounts/{id}/keys`, `DELETE /admin/accounts/{id}/keys/{key}`, `PUT`/`DELETE /admin/accounts/{id}/keys/{key}/snapshot`, `PUT /admin/snapshots/{principal}`, `DELETE /admin/snapshots/{principal}` |
+| `operator` | `POST /admin/accounts`, `GET /admin/accounts/{id}`, `POST /admin/accounts/{id}/{deposit,status,capacity-class}`, `GET /admin/accounts/{id}/usage/{request}`, `POST /admin/accounts/{id}/usage/{request}/credit`, `POST /admin/accounts/{id}/leases/{lease}/restore-forfeited`, `POST /admin/accounts/{id}/restore-forfeited`, `PUT /admin/accounts/{id}/budget`, `POST`/`GET /admin/accounts/{id}/keys`, `DELETE /admin/accounts/{id}/keys/{key}`, `PUT`/`DELETE /admin/accounts/{id}/keys/{key}/snapshot`, `PUT /admin/snapshots/{principal}`, `DELETE /admin/snapshots/{principal}` |
 | `provisioner` | every `operator` route except `POST /admin/accounts/{id}/deposit`, the two `/admin/accounts/{id}/usage/…` routes and `/admin/snapshots/{principal}`, within the [provisioner scope](HTTP_API.md#the-provisioner-scope) |
 
 **Give an internet-facing account service a `provisioner`, never an
@@ -387,7 +387,9 @@ leases, task failures and usage-drain counters. Uncertainty is a count of
 possible grants, not a unit amount or proof that each call committed. Such units
 remain in active grants until server maintenance sweeps them after expiry and
 grace, when they are forfeited as settlement loss rather than returned (GL-136).
-Do not credit them manually: nobody can prove them unspent. Nor should you
+Do not credit them by guesswork: nobody can prove them unspent. An operator
+who accepts that risk can [restore them](FORFEITED_UNITS.md) once the sweep has
+forfeited them. Nor should you
 classify the liquidity difference alone as lost billing, because late usage for
 the lease still bills against the forfeit. Reconcile recorded usage and ledger conservation both before
 and after reclamation. Expiry does not erase the runtime's historical counters.

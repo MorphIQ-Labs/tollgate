@@ -331,6 +331,85 @@ theorem straggler_preserves_conservation
   simp only [Ledger.holds, Ledger.funded, Ledger.held, Ledger.balance, ingestStraggler] at *
   omega
 
+/-- An operator returning the units an expiry reclaim forfeited (#141). The
+units leave the settlement loss and rest where releasing them would have put
+them: the top-up share in its bucket, the allowance share in the allowance while
+its period is current and in `expired` once it has closed. No funding term and
+no billed usage moves. -/
+def restoreForfeited (l : Ledger) (toTopup toAllowance : Nat) (samePeriod : Bool) : Ledger :=
+  { l with
+    loss := l.loss - (toTopup + toAllowance),
+    topupBalance := l.topupBalance + toTopup,
+    allowanceBalance := if samePeriod then l.allowanceBalance + toAllowance
+                        else l.allowanceBalance,
+    expired := if samePeriod then l.expired else l.expired + toAllowance }
+
+theorem restore_forfeited_preserves_conservation
+    (l : Ledger) (toTopup toAllowance : Nat) (samePeriod : Bool)
+    (within_loss : toTopup + toAllowance ≤ l.loss) (h : l.holds) :
+    (restoreForfeited l toTopup toAllowance samePeriod).holds := by
+  cases samePeriod <;>
+    · simp only [Ledger.holds, Ledger.funded, Ledger.held, Ledger.balance, restoreForfeited,
+        Bool.false_eq_true, if_true, if_false] at *
+      omega
+
+theorem restore_forfeited_funds_and_bills_nothing
+    (l : Ledger) (toTopup toAllowance : Nat) (samePeriod : Bool) :
+    (restoreForfeited l toTopup toAllowance samePeriod).funded = l.funded ∧
+      (restoreForfeited l toTopup toAllowance samePeriod).settledUsage = l.settledUsage ∧
+      (restoreForfeited l toTopup toAllowance samePeriod).activeGrants = l.activeGrants := by
+  simp [Ledger.funded, restoreForfeited]
+
+/-- The top-up share always returns to its bucket and never expires; the
+allowance share returns only while its period is current. -/
+theorem restore_forfeited_returns_each_share_to_its_bucket
+    (l : Ledger) (toTopup toAllowance : Nat) :
+    (restoreForfeited l toTopup toAllowance true).topupBalance = l.topupBalance + toTopup ∧
+      (restoreForfeited l toTopup toAllowance true).allowanceBalance =
+        l.allowanceBalance + toAllowance ∧
+      (restoreForfeited l toTopup toAllowance true).expired = l.expired ∧
+      (restoreForfeited l toTopup toAllowance false).topupBalance = l.topupBalance + toTopup ∧
+      (restoreForfeited l toTopup toAllowance false).allowanceBalance = l.allowanceBalance ∧
+      (restoreForfeited l toTopup toAllowance false).expired = l.expired + toAllowance := by
+  simp [restoreForfeited]
+
+/-- Restoring nothing changes nothing, which is what a second restore of one
+lease does: its remainder is gone. -/
+theorem restoring_nothing_is_inert (l : Ledger) (samePeriod : Bool) :
+    restoreForfeited l 0 0 samePeriod = l := by
+  cases samePeriod <;> simp [restoreForfeited]
+
+/-- Returning forfeited units without taking them from the loss: the equation
+is long by exactly those units, so the loss reduction is what keeps the
+restoration from creating funds. -/
+def restoreForfeitedUnrecorded (l : Ledger) (units : Nat) : Ledger :=
+  { l with topupBalance := l.topupBalance + units }
+
+theorem unrecorded_forfeit_restoration_always_breaks_conservation
+    (l : Ledger) (units : Nat) (h : l.holds) (positive : 0 < units) :
+    ¬ (restoreForfeitedUnrecorded l units).holds := by
+  simp only [Ledger.holds, Ledger.funded, Ledger.held, Ledger.balance,
+    restoreForfeitedUnrecorded] at *
+  omega
+
+/-- What a lease can still record: its grant less what usage and restorations
+have accounted for. -/
+def unaccounted (granted used credited : Nat) : Nat := granted - used - credited
+
+theorem unaccounted_is_what_usage_and_restoration_leave
+    (granted used credited : Nat) (fits : used + credited ≤ granted) :
+    unaccounted granted used credited + used + credited = granted := by
+  unfold unaccounted
+  omega
+
+/-- Restoring a lease's remainder accounts for all of it, so usage that arrives
+afterwards finds no capacity and is refused rather than billed. -/
+theorem a_restored_lease_takes_no_more_usage
+    (granted used credited units : Nat) (fits : used + credited ≤ granted) (positive : 0 < units) :
+    ¬ units ≤ unaccounted granted used (credited + unaccounted granted used credited) := by
+  unfold unaccounted
+  omega
+
 /-- Overage: the transition GL-1 adds. It belongs to no lease, so it settles the
 moment it is recorded -- and it moves *two* columns, funding on the left and
 billing on the right, in one transaction. -/
