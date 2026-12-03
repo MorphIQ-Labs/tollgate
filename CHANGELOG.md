@@ -8,6 +8,22 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.2...v0.36.0) - 2026-12-03
+
+### Added
+
+- *(store)* #141 restore the units a dead holder forfeited (#172)
+- *(store)* [**breaking**] #140 credit a charge its holder reports as failed (#171)
+
+### Fixed
+
+- *(admission)* [**breaking**] #162 give account limits one writer and one order (#169)
+- *(store)* [**breaking**] #163 require an account to publish, reload through a key outage, pace consolidation (#168)
+
+### Other
+
+- *(e2e)* publish above the restamped generation, and stop rolling back past migration 0025 (#173)
+
 ## [0.35.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.1...v0.35.2) - 2026-12-01
 
 ### Upgrading
