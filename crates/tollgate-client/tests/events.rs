@@ -460,6 +460,10 @@ async fn healthy_refill_emits_no_warning() {
 
 /// A sink that fails a fixed number of times, then delegates.
 /// Fails a fixed number of ingests, then behaves like the store it wraps.
+#[allow(
+    deprecated,
+    reason = "`try_update` is unstable on the minimum supported Rust 1.94"
+)]
 fn flaky_sink(store: Arc<MemoryStore>, failures: u32) -> Arc<DelegatingStore<MemoryStore>> {
     let failures_left = Arc::new(std::sync::atomic::AtomicU32::new(failures));
     Arc::new(

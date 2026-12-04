@@ -2885,6 +2885,10 @@ impl ReservationSizes {
 }
 
 impl SnapshotMap for ReservationSizes {
+    #[allow(
+        deprecated,
+        reason = "`try_update` is unstable on the minimum supported Rust 1.94"
+    )]
     fn prepare_refreshes(
         &self,
         principals: &[Principal],

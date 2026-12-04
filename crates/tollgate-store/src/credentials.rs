@@ -488,7 +488,10 @@ mod digest_hex {
             ));
         }
         let mut digest = [0; 32];
-        for (byte, pair) in digest.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        // Sixty-four hexadecimal characters were checked above, so there is no
+        // remainder to ignore.
+        let (pairs, _) = text.as_bytes().as_chunks::<2>();
+        for (byte, pair) in digest.iter_mut().zip(pairs) {
             let pair = std::str::from_utf8(pair).map_err(serde::de::Error::custom)?;
             *byte = u8::from_str_radix(pair, 16).map_err(serde::de::Error::custom)?;
         }
