@@ -538,6 +538,10 @@ type SweepStore = DelegatingStore<MemoryStore>;
 /// out to the `/reclaim` route. A hand-written delegation would naturally
 /// forward `reclaim_expired` to the inner store instead, and the failure would
 /// vanish with no compile error (GL-83).
+#[allow(
+    deprecated,
+    reason = "`try_update` is unstable on the minimum supported Rust 1.94"
+)]
 fn flaky(inner: Arc<MemoryStore>, state: &Arc<SweepState>) -> Arc<SweepStore> {
     let (batch, rollover, ping) = (Arc::clone(state), Arc::clone(state), Arc::clone(state));
     Arc::new(

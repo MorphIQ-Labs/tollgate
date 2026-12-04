@@ -910,6 +910,10 @@ async fn shutdown_flushes_in_configured_batch_sizes() {
 }
 
 /// Fails a fixed number of ingests, then behaves like the store it wraps.
+#[allow(
+    deprecated,
+    reason = "`try_update` is unstable on the minimum supported Rust 1.94"
+)]
 fn flaky_sink(
     store: &Arc<MemoryStore>,
     failures_left: &Arc<AtomicU32>,
@@ -963,6 +967,10 @@ async fn writer_retries_through_outage_without_losing_events() {
 /// the sink answers again. The final flush bounds its calls separately, so the
 /// delivery is asserted before shutdown.
 #[tokio::test(start_paused = true)]
+#[allow(
+    deprecated,
+    reason = "`try_update` is unstable on the minimum supported Rust 1.94"
+)]
 async fn a_hung_ingest_is_abandoned_and_delivered_while_the_writer_runs() {
     let store = store(10_000);
     let lease = store
@@ -1485,6 +1493,10 @@ async fn drain_deadline_reports_every_unresolved_permit() {
 
 /// A sink that panics once it has been called `panic_after` times.
 /// Panics once its budget of clean calls runs out.
+#[allow(
+    deprecated,
+    reason = "`try_update` is unstable on the minimum supported Rust 1.94"
+)]
 fn panicking_sink(
     store: &Arc<MemoryStore>,
     calls_before_panic: u32,

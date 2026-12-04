@@ -361,6 +361,10 @@ impl WriterCounters {
 
     // Off-path cumulative outcomes saturate visibly. The request-side queue
     // accounting counters retain their existing mechanism and budget.
+    #[allow(
+        deprecated,
+        reason = "`try_update` is unstable on the minimum supported Rust 1.94"
+    )]
     fn add_outcome(&self, counter: &AtomicU64, delta: u64) {
         if counter
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {

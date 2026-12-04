@@ -1067,6 +1067,10 @@ impl LocalLease {
         self.credit_to(debit.shard, debit.units);
     }
 
+    #[allow(
+        deprecated,
+        reason = "`try_update` is unstable on the minimum supported Rust 1.94"
+    )]
     fn credit_to(&self, shard: usize, units: u64) {
         self.inner.balance.as_slice()[shard]
             .remaining

@@ -1457,7 +1457,7 @@ fn quote_weight(maximum_quote: Option<CostUnits>) -> std::num::NonZeroU32 {
 }
 
 fn shard_ceiling_for(burst: u32, maximum_weight: std::num::NonZeroU32) -> usize {
-    usize::try_from(burst / maximum_weight.get())
+    usize::try_from(burst / maximum_weight)
         .unwrap_or(usize::MAX)
         .max(1)
 }

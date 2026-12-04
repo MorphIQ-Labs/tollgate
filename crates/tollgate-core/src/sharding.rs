@@ -69,7 +69,7 @@ impl LocalSharding {
     pub const fn new(shards: NonZeroUsize) -> Self {
         Self {
             shards,
-            mask: if shards.get().is_power_of_two() {
+            mask: if shards.is_power_of_two() {
                 shards.get() - 1
             } else {
                 Self::NOT_A_MASK
