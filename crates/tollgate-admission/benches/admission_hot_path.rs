@@ -479,13 +479,21 @@ fn admit_and_start_once<G: CapacityGate>(
 /// One admission refused by the capacity gate: the whole request path up to the
 /// gate, then the refusal and the shed tally it records. The gate in the
 /// benchmark is saturated, so the refusal is the only thing that varies.
+///
+/// One item, so a 51-unit quote. A refusal returns in under 100ns, and the
+/// weighted-rate token it takes is never given back, so the quote is what sets
+/// how fast the bucket drains. The fixture's limit is `u32::MAX` units a
+/// second, but governor replenishes on a one-nanosecond quantum, which makes the
+/// sustained rate one unit per nanosecond: the 114 units the other rows quote
+/// would drain this loop's burst in about eleven seconds, inside a measurement,
+/// and the row would fail `RateLimited` on a fast enough host.
 fn shed_once<G: CapacityGate>(
     engine: &AdmissionEngine<ArcSwapSnapshotMap>,
     gate: &G,
     principal: Principal,
     now: Timestamp,
 ) {
-    let admitted = staged_admission(engine, principal, 64, now).unwrap();
+    let admitted = staged_admission(engine, principal, 1, now).unwrap();
     black_box(admitted.acquire_capacity(gate).err());
 }
 
@@ -1114,9 +1122,12 @@ fn bench_capacity(c: &mut Criterion) {
                 .expect("a valid capacity configuration")
                 .expect("an enabled mode builds a gate"),
         );
+        // Its own engine, so the earlier rows' draw on the weighted-rate bucket
+        // does not count against this one's.
+        let shedding = engine(LocalSharding::SINGLE);
         let holding: Vec<_> = (0..8)
             .map(|_| {
-                let Ok(ready) = staged_admission(&uncontended, Principal(97), 64, now)
+                let Ok(ready) = staged_admission(&shedding, Principal(97), 64, now)
                     .unwrap()
                     .acquire_capacity(saturated.as_ref())
                 else {
@@ -1131,14 +1142,7 @@ fn bench_capacity(c: &mut Criterion) {
             "the shed rows must measure a refusal, not an admission"
         );
         group.bench_function("shed", |b| {
-            b.iter(|| {
-                shed_once(
-                    &uncontended,
-                    saturated.as_ref(),
-                    black_box(Principal(97)),
-                    now,
-                )
-            })
+            b.iter(|| shed_once(&shedding, saturated.as_ref(), black_box(Principal(97)), now))
         });
         let background = Arc::clone(&saturated);
         let contended = spawn_contenders_with(
