@@ -12,10 +12,10 @@ keywords = ["axum", "quota", "metering", "billing"]
 categories = ["web-programming", "asynchronous"]
 
 [dependencies]
-tollgate-core = { path = "../tollgate-core", version = "=0.36.0" }
-tollgate-admission = { path = "../tollgate-admission", version = "=0.36.0" }
-tollgate-auth = { path = "../tollgate-auth", version = "=0.36.0" }
-tollgate-client = { path = "../tollgate-client", version = "=0.36.0" }
+tollgate-core = { path = "../tollgate-core", version = "=0.36.1" }
+tollgate-admission = { path = "../tollgate-admission", version = "=0.36.1" }
+tollgate-auth = { path = "../tollgate-auth", version = "=0.36.1" }
+tollgate-client = { path = "../tollgate-client", version = "=0.36.1" }
 axum = { workspace = true }
 http-body-util = { workspace = true }
 jiff = { workspace = true }
@@ -27,13 +27,13 @@ tokio = { workspace = true }
 proptest = { workspace = true }
 # The loopback HttpStore witness must compile when this package is tested
 # alone, without borrowing the client's HTTP feature from workspace peers.
-tollgate-client = { path = "../tollgate-client", version = "=0.36.0", features = ["http"] }
+tollgate-client = { path = "../tollgate-client", version = "=0.36.1", features = ["http"] }
 uuid = { workspace = true, features = ["fast-rng"] }
 criterion = { workspace = true }
 tollgate-server = { path = "../tollgate-server" }
 tollgate-alloc-count = { workspace = true }
 http-body = { workspace = true }
-tollgate-store = { path = "../tollgate-store", version = "=0.36.0" }
+tollgate-store = { path = "../tollgate-store", version = "=0.36.1" }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 
