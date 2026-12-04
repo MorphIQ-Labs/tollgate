@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -306,6 +306,39 @@ mod tests {
         reason = "unit tests that build an arbitrary `now` the assertions are relative to; \
                   no assertion here depends on what the clock actually said"
     )]
+    use super::HmacRegistry;
+
+    fn hex32(text: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        }
+        out
+    }
+
+    /// A stored credential digest is an HMAC-SHA-256 value, so a dependency
+    /// move that changed one would orphan every credential in a database. RFC
+    /// 4231 test cases 1 and 2, whose expected values come from the RFC and
+    /// from `openssl`, not from this code (#176).
+    #[test]
+    fn credential_digests_are_the_rfc_4231_hmac_sha256_values() {
+        let (_, digest) = HmacRegistry::new(&[0x0b; 20]).digest_credential(b"Hi There");
+        assert_eq!(
+            digest,
+            hex32("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+        );
+        let (principal, digest) =
+            HmacRegistry::new(b"Jefe").digest_credential(b"what do ya want for nothing?");
+        assert_eq!(
+            digest,
+            hex32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        );
+        assert_eq!(
+            principal.0, 0x5bdc_c146_bf60_754e_6a04_2426_0895_75c7_u128,
+            "the principal is the digest's leading 128 bits"
+        );
+    }
+
     #[test]
     fn credential_diagnostics_never_disclose_issuer_or_customer_secrets() {
         let secret = b"fixture-debug-redaction-hmac-secret-108";

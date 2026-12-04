@@ -1,9 +1,9 @@
 //! Credential verification for latency-critical services.
 //!
 //! On the development host (Apple M1 Pro), Tollgate's admission path costs
-//! about 107 ns. Verifying a credential to reach it costs 800 ns to 2 µs —
-//! seven to twenty times everything the rest of the stack does. Absolute
-//! values are host-dependent; the ratio is the point. A library that tunes the 107 ns while leaving the 2 µs
+//! about 103 ns. Verifying a credential to reach it costs 190 ns to 480 ns —
+//! two to five times everything the rest of the stack does. Absolute
+//! values are host-dependent; the ratio is the point. A library that tunes the 103 ns while leaving the 480 ns
 //! to each embedder is tuning the wrong end, so this crate owns the
 //! credential step too.
 //!
