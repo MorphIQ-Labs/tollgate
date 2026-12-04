@@ -10,6 +10,14 @@ and the GitHub release from that section.
 
 ## [0.36.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.36.0...v0.36.1) - 2026-12-04
 
+### Upgrading
+
+- No API, wire, schema or configuration change. Upgrade in any order.
+- A snapshot write that the generation order refuses, such as a source restating the generation an entry already holds, no longer counts as a use of that entry in the Moka snapshot map, so it no longer keeps a cold entry cached ahead of ones requests are asking for (#160). The request path is unchanged.
+- Documentation now installs the crates with `cargo add` instead of a version pin, which had said `0.30` (#175). `AGENTS.md` now says to repeat the `Closes` keyword for every issue a pull request resolves, because GitHub closes only the first.
+- For maintainers: the `tollgate-axum` first-publication bootstrap is gone (#178). Every crate publishes under the release workflow's own credential, so a crate name that does not yet exist on crates.io needs its first publication done by hand with a scoped token before this job can release it.
+- No recorded performance baseline was enforced for this release.
+
 ### Fixed
 
 - *(admission)* #160 a refused snapshot write is not a cache use (#174)
