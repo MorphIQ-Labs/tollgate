@@ -617,10 +617,10 @@
       "max_ratio": 3.0
     },
     {
-      "_comment": "#140: how many per-account lines an admission migrates. Rotating over pinned measured x8.4-x9.5; each additional per-account line written per admission adds roughly x0.6-x0.8 (70-100ns on the controlled host), so x12 rejects a change that adds several without failing on the host's own spread.",
+      "_comment": "#140: how many per-account lines an admission migrates. Each additional per-account line written per admission adds roughly x0.6-x0.8 (70-100ns on the controlled host). The ratio's spread is its denominator's: the pinned contended row is bimodal, 111-157ns across runs on rustc 1.100.1 with a trusted interval in both modes, against a rotating numerator of 1.31-1.41us, so the ratio reads x5.7-x12.6 with no code change (it read x8.4-x9.5 on 1.97.1, the range this bound was first sized to). x15 clears the widest reading by 19% and still rejects a change that adds three or four lines.",
       "numerator": "admission/full_check_contended_8_distinct_accounts_rotating",
       "denominator": "admission/full_check_contended_8_distinct_accounts",
-      "max_ratio": 12.0
+      "max_ratio": 15.0
     }
   ]
 }
