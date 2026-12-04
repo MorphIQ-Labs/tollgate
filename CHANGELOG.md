@@ -8,6 +8,17 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.36.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.36.0...v0.36.1) - 2026-12-04
+
+### Fixed
+
+- *(admission)* #160 a refused snapshot write is not a cache use (#174)
+
+### Other
+
+- *(release)* #178 remove the tollgate-axum first-publication bootstrap (#179)
+- #175 small corrections found during v0.36.0 (#177)
+
 ## [0.36.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.35.2...v0.36.0) - 2026-12-03
 
 ### Upgrading
