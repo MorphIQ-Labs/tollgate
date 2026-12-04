@@ -8,6 +8,14 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.36.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.36.1...v0.36.2) - 2026-12-04
+
+### Other
+
+- *(auth)* #176 move the credential step to the RustCrypto 0.11 line sqlx already builds (#185)
+- *(admission)* #166 stop every permit and every shed contending on one shared line (#184)
+- #181 move the pinned toolchain to Rust 1.100.1 (#182)
+
 ## [0.36.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.36.0...v0.36.1) - 2026-12-04
 
 ### Upgrading
