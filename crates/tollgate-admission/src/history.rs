@@ -166,6 +166,10 @@ struct Entry {
     watermark: Option<Watermark>,
     initialized: bool,
     invalidated: bool,
+    /// Whether the last write left a positive snapshot installed. A map that
+    /// cannot ask its store without counting the question as a use keeps this
+    /// instead; the store still decides whether the entry survived eviction.
+    positive: bool,
 }
 
 pub(crate) struct GenerationHistory {
@@ -254,8 +258,27 @@ impl GenerationHistory {
                 watermark: None,
                 initialized,
                 invalidated: false,
+                positive: false,
             },
         );
+    }
+
+    /// Record whether `principal`'s newest installed entry is a positive
+    /// snapshot. Nothing to record for a principal the history does not hold:
+    /// with no watermark there is no equal generation to be refused.
+    pub(crate) fn set_positive(&mut self, principal: Principal, positive: bool) {
+        if let Some(entry) = self.by_principal.get_mut(&principal) {
+            entry.positive = positive;
+        }
+    }
+
+    /// Whether the last write left `principal` a positive snapshot. Evicted
+    /// entries still read `true`; the caller asks its store whether one is
+    /// still there.
+    pub(crate) fn is_positive(&self, principal: &Principal) -> bool {
+        self.by_principal
+            .get(principal)
+            .is_some_and(|entry| entry.positive)
     }
 
     pub(crate) fn prepare(

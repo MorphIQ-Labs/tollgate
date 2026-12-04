@@ -5,7 +5,7 @@
 //! (control-plane pushes), reads are every request — both structures are
 //! chosen for that asymmetry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
@@ -189,7 +189,7 @@ fn apply_prepared(
 /// in the same batch never become visible, so they must not become account
 /// policy authorities either.
 fn accept_updates(
-    map: &PrincipalMap,
+    is_visible: impl Fn(&Principal) -> bool,
     watermarks: &mut GenerationHistory,
     updates: impl IntoIterator<Item = InstallUpdate>,
 ) -> Vec<InstallUpdate> {
@@ -203,12 +203,10 @@ fn accept_updates(
             | InstallUpdate::Revoked { principal, .. }
             | InstallUpdate::Unknown { principal, .. } => *principal,
         };
-        let was_visible = visible.get(&principal).copied().unwrap_or_else(|| {
-            matches!(
-                map.get(&principal),
-                Some(StoredEntry::Present(_) | StoredEntry::ShardedPresent(_))
-            )
-        });
+        let was_visible = visible
+            .get(&principal)
+            .copied()
+            .unwrap_or_else(|| is_visible(&principal));
         let is_accepted = match &update {
             InstallUpdate::Present { snapshot, .. } => {
                 watermarks.accept_positive(principal, snapshot.generation, was_visible)
@@ -573,18 +571,36 @@ impl MokaSnapshotMap {
     fn write(&self, batch: InstallBatch, _now: Option<Timestamp>) -> Result<(), PublicationError> {
         let mut history = self.watermarks.lock().expect("watermarks poisoned");
         let updates = batch.prepare(&mut history)?;
-        let mut visible = PrincipalMap::default();
+        // Which principals hold a visible positive entry, asked without
+        // reading the cache: a read is a use, and a refused update must not
+        // refresh an entry's eviction frequency. The history knows what the
+        // last write left; `contains_key` is not a use and says whether the
+        // entry has since been evicted or invalidated.
+        let mut visible: HashSet<Principal, PrincipalHasher> = HashSet::default();
         for update in &updates {
             let principal = match update {
                 InstallUpdate::Present { principal, .. }
                 | InstallUpdate::Revoked { principal, .. }
                 | InstallUpdate::Unknown { principal, .. } => *principal,
             };
-            if let Some(entry) = self.cache.get(&principal) {
-                visible.insert(principal, entry);
+            if history.is_positive(&principal) && self.cache.contains_key(&principal) {
+                visible.insert(principal);
             }
         }
-        let accepted = accept_updates(&visible, &mut history, updates);
+        let accepted = accept_updates(
+            |principal| visible.contains(principal),
+            &mut history,
+            updates,
+        );
+        for update in &accepted {
+            match update {
+                InstallUpdate::Present { principal, .. } => history.set_positive(*principal, true),
+                InstallUpdate::Revoked { principal, .. }
+                | InstallUpdate::Unknown { principal, .. } => {
+                    history.set_positive(*principal, false)
+                }
+            }
+        }
         let prepared = prepare_accepted(&self.states, accepted);
         // Only final accepted mutations are inserted; a refused update must
         // neither refresh cache frequency nor become account policy authority.
@@ -732,7 +748,16 @@ impl ArcSwapSnapshotMap {
                 |_, entry| !matches!(entry, StoredEntry::NegativeUntil { until } if *until <= now),
             );
         }
-        let accepted = accept_updates(&next, &mut watermarks, updates);
+        let accepted = accept_updates(
+            |principal| {
+                matches!(
+                    next.get(principal),
+                    Some(StoredEntry::Present(_) | StoredEntry::ShardedPresent(_))
+                )
+            },
+            &mut watermarks,
+            updates,
+        );
         let prepared = prepare_accepted(&self.states, accepted);
         apply_prepared(&mut next, &prepared, self.sharding, &self.counters);
         trim_negatives(&mut next, self.max_negative_entries);
@@ -1236,6 +1261,81 @@ mod tests {
     #[test]
     fn moka_map_contract() {
         exercises_map(MokaSnapshotMap::new(1_000));
+    }
+
+    /// A write that refuses an update must leave the entry's eviction
+    /// frequency alone, because `Cache::get` records a read. Here `x` is only
+    /// ever offered the generation it already holds, while `y` is really read.
+    /// Counted as uses, those refusals would make `x` the hotter entry, and the
+    /// newcomer, asked for more often than `x` ever was, would be turned away
+    /// rather than take its place.
+    #[test]
+    fn moka_a_refused_write_does_not_refresh_an_entrys_eviction_frequency() {
+        let map = MokaSnapshotMap::with_capacities(
+            2,
+            LocalSharding::SINGLE,
+            NonZeroUsize::new(16).unwrap(),
+        );
+        let (x, y, newcomer) = (Principal(1), Principal(2), Principal(3));
+        let slot = || LeaseSlot::for_account(AccountId(1));
+        map.install(x, snapshot(1), slot()).unwrap();
+        map.install(y, snapshot(1), slot()).unwrap();
+        map.cache.run_pending_tasks();
+
+        for _ in 0..8 {
+            assert!(map.get(&y).is_some());
+        }
+        for _ in 0..40 {
+            map.install(x, snapshot(1), slot()).unwrap();
+        }
+        for _ in 0..4 {
+            assert!(map.get(&newcomer).is_none());
+        }
+        map.cache.run_pending_tasks();
+
+        map.install(newcomer, snapshot(1), slot()).unwrap();
+        map.cache.run_pending_tasks();
+        assert!(
+            map.cache.contains_key(&newcomer),
+            "the newcomer displaces the entry nothing has read"
+        );
+        assert!(!map.cache.contains_key(&x));
+        assert!(map.cache.contains_key(&y));
+    }
+
+    /// The visibility the write consults is the entry's polarity, not merely
+    /// its presence: a principal an absence replaced is not visible, so the
+    /// generation it held is accepted again once the source speaks.
+    #[test]
+    fn moka_a_positive_returns_at_its_own_generation_after_an_absence() {
+        let map = MokaSnapshotMap::new(16);
+        let p = Principal(1);
+        let slot = || LeaseSlot::for_account(AccountId(1));
+        map.install(p, snapshot(4), slot()).unwrap();
+        map.install_unknown(p, t(100)).unwrap();
+        assert!(
+            map.get(&p)
+                .is_some_and(|e| matches!(e, MapEntry::NegativeUntil { .. }))
+        );
+        map.install(p, snapshot(4), slot()).unwrap();
+        assert_eq!(generation_of(&map, &p), Some(4));
+    }
+
+    /// The history says what the last write left; only the cache says whether
+    /// the entry is still there. An entry the cache no longer holds is not
+    /// visible, so the source's repair at the generation it already holds is
+    /// accepted rather than refused as already installed.
+    #[test]
+    fn moka_a_dropped_entry_is_accepted_again_at_its_own_generation() {
+        let map = MokaSnapshotMap::new(16);
+        let slot = || LeaseSlot::for_account(AccountId(1));
+        let p = Principal(1);
+        map.install(p, snapshot(3), slot()).unwrap();
+        map.cache.invalidate(&p);
+        map.cache.run_pending_tasks();
+        assert!(map.get(&p).is_none());
+        map.install(p, snapshot(3), slot()).unwrap();
+        assert_eq!(generation_of(&map, &p), Some(3));
     }
 
     #[test]
