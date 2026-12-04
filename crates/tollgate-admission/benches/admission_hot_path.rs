@@ -476,6 +476,19 @@ fn admit_and_start_once<G: CapacityGate>(
     black_box(ready.cancel());
 }
 
+/// One admission refused by the capacity gate: the whole request path up to the
+/// gate, then the refusal and the shed tally it records. The gate in the
+/// benchmark is saturated, so the refusal is the only thing that varies.
+fn shed_once<G: CapacityGate>(
+    engine: &AdmissionEngine<ArcSwapSnapshotMap>,
+    gate: &G,
+    principal: Principal,
+    now: Timestamp,
+) {
+    let admitted = staged_admission(engine, principal, 64, now).unwrap();
+    black_box(admitted.acquire_capacity(gate).err());
+}
+
 fn staged_admission(
     engine: &AdmissionEngine<ArcSwapSnapshotMap>,
     principal: Principal,
@@ -1089,6 +1102,65 @@ fn bench_capacity(c: &mut Criterion) {
                 )
             })
         });
+    }
+
+    // The refusal path, which is the one an overloaded instance runs on every
+    // request it sheds: a saturated gate, so every acquisition is refused and
+    // records the shed tally. Held permits keep it saturated for the whole
+    // measurement; the pool is one unit per shard so no sibling has room.
+    {
+        let saturated = Arc::new(
+            ExecutionCapacityGate::new(ExecutionCapacityMode::Uniform { total: units(8) }, sharded)
+                .expect("a valid capacity configuration")
+                .expect("an enabled mode builds a gate"),
+        );
+        let holding: Vec<_> = (0..8)
+            .map(|_| {
+                let Ok(ready) = staged_admission(&uncontended, Principal(97), 64, now)
+                    .unwrap()
+                    .acquire_capacity(saturated.as_ref())
+                else {
+                    panic!("the pool had room while it was filled");
+                };
+                ready
+            })
+            .collect();
+        assert_eq!(
+            saturated.occupancy().shared_available,
+            0,
+            "the shed rows must measure a refusal, not an admission"
+        );
+        group.bench_function("shed", |b| {
+            b.iter(|| {
+                shed_once(
+                    &uncontended,
+                    saturated.as_ref(),
+                    black_box(Principal(97)),
+                    now,
+                )
+            })
+        });
+        let background = Arc::clone(&saturated);
+        let contended = spawn_contenders_with(
+            distinct_engine(LocalSharding::SINGLE),
+            sharded,
+            (1..=7).map(Principal),
+            move |engine, principal, now| {
+                shed_once(engine, background.as_ref(), principal, now);
+            },
+        );
+        group.bench_function("full_check_contended_8_distinct_accounts_shed", |b| {
+            b.iter(|| {
+                shed_once(
+                    contended.engine(),
+                    saturated.as_ref(),
+                    black_box(Principal(0)),
+                    now,
+                )
+            })
+        });
+        drop(contended);
+        drop(holding);
     }
 
     group.finish();

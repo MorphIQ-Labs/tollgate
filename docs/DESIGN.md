@@ -7151,7 +7151,9 @@ reduction is always a mask and never a division. `execution_started_by_class`
 moved into the shards with `execution_started`, because every executed request
 bumps it; sheds, abandoned contexts, commit refusals and the overage
 qualifiers stay inline, as bounded exceptions whose paths already serialize or
-run far below the admission rate. There is no inline variant left, which also
+run far below the admission rate. (Sheds were wrong in that list: GH-166
+measured them at eight times the uncontended cost under contention and
+sharded them.) There is no inline variant left, which also
 removes the single-versus-sharded branch from every record call.
 
 **The contended fixtures now pin against the tally layout.** They pinned only
@@ -9992,4 +9994,50 @@ bills the event. Upgrade order is the operator's: servers first.
 credits of a batch cost two statements and a lease update, not four per event,
 inside the ingest transaction's bounded waits. Both backends split a lease with
 the one rule operator credits use.
+
+## The capacity gate's contended cost was one reference count (GH-166, 2026-12-04)
+
+The issue asked for a measurement before any change: each execution-capacity
+permit cloned one shared `Arc`, and the shed counters were two shared lines. The
+gated rows had already recorded the cost without naming it, as "the gate's own
+contended cost": eight threads through the gate took 1.29us against 153ns
+without it, x6 to x10, and the ratio bound was sized to that spread.
+
+**Where it went.** An interleaved A/B on the controlled host, four rounds,
+sequential, AC power, with a Virtualization VM holding about one core throughout
+(`admission/full_check` held 102.9-104.0ns across every run, so the host was
+steady enough to compare):
+
+| Variant, eight threads through the gate | `capacity/full_check_contended_8_distinct_accounts_uniform` |
+|---|---|
+| A: permit holds the pool's `Arc` (as shipped) | 1.28-1.33us |
+| B: permit holds a `&'static` pool, no count (lower bound, leaks, not shippable) | 128-181ns |
+| C: permit holds the `Arc` of its own padded shard | 139-196ns |
+
+The reference count was the whole cost. It sat in the allocation beside the
+`Pools` fields every acquisition reads, so each increment and decrement on any
+core also evicted those fields from every other core's cache. The shards were
+already padded to 128 bytes and never the problem.
+
+**The fix.** A permit holds `Arc<CapacityShard>` for the shard it drew from,
+which only its own locality touches. That also removes a pool-kind and index
+from the permit and the panic arm that found a permit's pool again
+(`expect("a reserve permit implies a reserve pool")`). Uncontended it costs
+about 2ns (128.7 against 126.8ns) for the count it still takes on a line the
+thread already owns.
+
+**The shed path.** Measured because the issue named it, and because a shed is
+what every request does while an instance is overloaded: 82ns on one thread,
+605-668ns with eight, x8. The total and the per-class breakdown were two shared
+`Padded` lines. They are now one per-locality shard each, appended after the
+older fields so the calibrated layout does not move: `admission/full_check`
+measured 102.9-104.0ns before and 103.0-103.4ns after. Eight threads now shed in
+96-100ns.
+
+**Held.** Two rows (`capacity/shed` and its eight-thread form) and their ratio
+(x3.0) pin the shed path; the contended gate ratios drop from x12 to x4.0, which
+the old shared count cleared on every run (x6 and above) and the fix does not
+approach (x1.0 to x1.6, the spread being the ungated denominator's). Tests pin
+that a permit returns to its own shard and outlives the gate, and that a shed
+from any locality is summed.
 

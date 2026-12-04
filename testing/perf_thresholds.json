@@ -251,16 +251,28 @@
       "threshold_ns": 260.0
     },
     {
-      "_comment": "#99 eight simultaneous requests across eight accounts, every one through the gate, against `admission/full_check_contended_8_distinct_accounts` as the same-workload denominator. The map stays on its shipped single-counter default; the pool is sharded eight ways, because the two are independent axes \u2014 the map partitions per-account state, while the gate is one instance-global pool every request of every account touches. Measured 1.453us against that benchmark's 680.69ns. A separate paired run put the sharded pool at x2.11 and an unsharded one at x2.83 over the same denominator, which is what the sharding buys. #123 pins these threads against the *pool's* eight-way layout rather than the map's single counter: `ExecutionCapacityGate::try_acquire` starts its walk at `locality.index`, so this row carried the same unpinned mapping as the two above even though its map does not shard.",
+      "_comment": "#99 eight simultaneous requests across eight accounts, every one through the gate, against `admission/full_check_contended_8_distinct_accounts` as the same-workload denominator. The map stays on its shipped single-counter default; the pool is sharded eight ways, because the two are independent axes \u2014 the map partitions per-account state, while the gate is one instance-global pool every request of every account touches. #123 pins these threads against the *pool's* eight-way layout rather than the map's single counter. #166 found the cost this row had recorded as the gate's own (1.29us, x6-x10 over the denominator) was one shared reference count: every permit held an `Arc` of the whole pool, so every acquisition and release of every thread was an atomic on one line, beside the fields each acquisition reads. A permit now holds the `Arc` of the one padded shard it drew from, which only its own locality touches. Interleaved A/B on the controlled host: 1.30-1.33us before, 140-190ns after, against a lower bound of 128-181ns for a permit with no count at all. The absolute threshold rejects the old regime on any host.",
       "id": "capacity/full_check_contended_8_distinct_accounts_uniform",
-      "target_ns": 1600.0,
-      "threshold_ns": 5000.0
+      "target_ns": 200.0,
+      "threshold_ns": 600.0
     },
     {
-      "_comment": "#99 the same fixture with a reserve configured. Measured 1.457us: reserved costs contended throughput nothing over uniform, because both classes take shared first and only a saturated shared pool reaches the second lookup. #123 pins its thread-to-shard mapping against the pool, as the uniform row above describes.",
+      "_comment": "#99 the same fixture with a reserve configured. Reserved and uniform are one acquisition path and measure the same under load (#166: 1.29us before the permit held its own shard, about 140-190ns after); only a saturated shared pool reaches the second lookup. #123 pins its thread-to-shard mapping against the pool, as the uniform row above describes.",
       "id": "capacity/full_check_contended_8_distinct_accounts_reserved",
-      "target_ns": 1600.0,
-      "threshold_ns": 5000.0
+      "target_ns": 200.0,
+      "threshold_ns": 600.0
+    },
+    {
+      "_comment": "#166 the refusal path, which an overloaded instance runs on every request it sheds: the whole request up to the gate, then a saturated gate refusing and the shed tally recording it. The pool holds one unit per shard and the benchmark holds them all, so every acquisition is refused. Measured 82ns, which is less than an admitted request because nothing is started or cancelled.",
+      "id": "capacity/shed",
+      "target_ns": 90.0,
+      "threshold_ns": 200.0
+    },
+    {
+      "_comment": "#166 eight threads shedding at once, each through its own account, against the same refusal on one thread. The shed total and its per-class breakdown were two shared lines every refusal wrote: 605-668ns here, x8 the uncontended 82ns, at exactly the moment an instance is overloaded. They are now per-locality shards, summed on read: 96-100ns, x1.2. The absolute threshold rejects a return of the shared lines on any host.",
+      "id": "capacity/full_check_contended_8_distinct_accounts_shed",
+      "target_ns": 110.0,
+      "threshold_ns": 400.0
     },
     {
       "_comment": "Added by #2, and measured in `tollgate-auth` where the mechanism lives. The credential step after a cache hit: one atomic load and one constant-time comparison. Gated because a regression here is otherwise invisible \u2014 if the cache stops being consulted every test still passes and only the clock changes, while the uncached path measures ~800ns, 50x this. The threshold catches that collapse, not tens of nanoseconds. Laptop numbers, provisional like every other absolute here.",
@@ -497,16 +509,22 @@
       "max_ratio": 1.25
     },
     {
-      "_comment": "Enabling the gate under eight-way different-account contention, against the same workload without it. Measured x2.13 (uniform) and x2.14 (reserved) on the controlled host; a separate paired run put an unsharded pool at x2.83 against x2.11 sharded. The 4.0 bound is the cross-host allowance the other contention ratios use \u2014 a shared runner exposes contention differently \u2014 while still rejecting a gate that serialized the instance. #132 removed the shared tally line from the denominator (680ns to 120-192ns on the controlled host), exposing the gate's own contended cost. Five trusted controlled-host full runs measured x6.05-x9.80 uniform and x6.20-x9.76 reserved; the spread is the denominator's (120-192ns, about 25% run to run), which is small enough now that its noise dominates the ratio. A gate that serialized the instance would approach same-account contention, about 3us or x20; x12 clears the measured spread by 22% and still rejects that.",
+      "_comment": "Enabling the gate under eight-way different-account contention, against the same workload without it. Before #166 this measured x6-x10, because every permit's reference count was one shared line; a permit now holds the count of its own locality's shard and the controlled host measures x1.0-x1.6, the spread being the denominator's (113-195ns, bimodal run to run). 4.0 is the cross-host allowance the other contention ratios use, and rejects a return of the shared count, which sat above x6 on every run.",
       "numerator": "capacity/full_check_contended_8_distinct_accounts_uniform",
       "denominator": "admission/full_check_contended_8_distinct_accounts",
-      "max_ratio": 12.0
+      "max_ratio": 4.0
     },
     {
-      "_comment": "The reserved gate under the same contention, against the same denominator. Measured x2.14 \u2014 reserved and uniform are one acquisition path, and this is what says so under load rather than only at rest. #132 removed the shared tally line from the denominator (680ns to 120-192ns on the controlled host), exposing the gate's own contended cost. Five trusted controlled-host full runs measured x6.05-x9.80 uniform and x6.20-x9.76 reserved; the spread is the denominator's (120-192ns, about 25% run to run), which is small enough now that its noise dominates the ratio. A gate that serialized the instance would approach same-account contention, about 3us or x20; x12 clears the measured spread by 22% and still rejects that.",
+      "_comment": "The reserved gate under the same contention, against the same denominator: one acquisition path, so the same bound as uniform (#166).",
       "numerator": "capacity/full_check_contended_8_distinct_accounts_reserved",
       "denominator": "admission/full_check_contended_8_distinct_accounts",
-      "max_ratio": 12.0
+      "max_ratio": 4.0
+    },
+    {
+      "_comment": "Shedding under eight-way contention against shedding alone. Measured x1.2 (96-100ns against 82ns). The shed counters used to be one shared pair of lines and measured x7-x8 (605-668ns); 3.0 rejects their return and leaves room for a host that exposes contention more than the controlled one.",
+      "numerator": "capacity/full_check_contended_8_distinct_accounts_shed",
+      "denominator": "capacity/shed",
+      "max_ratio": 3.0
     },
     {
       "_comment": "#92 the fold is O(distinct classes), not O(table). Eight classes measured 3.56x one class, sub-linear because the fixed term and the call dominate. Six permits host variance and a future per-class check; a scan of the compiled table would miss this by orders of magnitude, which is the failure this ratio exists to catch.",
