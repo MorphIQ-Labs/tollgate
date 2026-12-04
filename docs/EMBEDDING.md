@@ -19,17 +19,15 @@ carries the same version, and they depend on each other at exactly that
 version, so Cargo resolves a consistent set. Depend on the same `0.x` series
 for each:
 
-```toml
-[dependencies]
-tollgate-core = "0.30"
-tollgate-admission = "0.30"
+```sh
+cargo add tollgate-core tollgate-admission
 # Only if you want the managed runtime — see "Two ways in" below.
-tollgate-client = "0.30"
+cargo add tollgate-client
 ```
 
 Under `0.x`, a breaking change moves the minor version, so a caret requirement
 never crosses one. Pin the exact version your conformance run was recorded
-against (`"=0.30.1"`), and move it deliberately.
+against (`"=<version>"`), and move it deliberately.
 
 ## Two ways in
 

@@ -27,14 +27,10 @@ transport-neutral lifecycle.
 
 ## Dependencies
 
-```toml
-[dependencies]
-tollgate-core = "0.30"
-tollgate-admission = "0.30"
-tollgate-client = "0.30"
-tollgate-store = "0.30"
-jiff = "0.2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+```sh
+cargo add tollgate-core tollgate-admission tollgate-client tollgate-store
+cargo add jiff
+cargo add tokio --features macros,rt-multi-thread,time
 ```
 
 Tollgate takes timestamps as arguments and never reads a clock on the request

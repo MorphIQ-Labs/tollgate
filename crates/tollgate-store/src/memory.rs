@@ -2712,11 +2712,18 @@ impl MemoryStore {
                 let loss = *settlement_loss
                     .get(&account_id)
                     .unwrap_or(&record.settlement_loss);
-                settlement_loss.insert(
-                    account_id,
-                    loss.checked_sub(event.units)
-                        .expect("straggler fits within recorded loss"),
-                );
+                // The grant check above admits the event only to the units its
+                // lease forfeited, and the loss holds them. A loss that does
+                // not is a corrupt ledger, surfaced like a lease that exceeds
+                // its grant rather than panicking the writer's thread.
+                let remaining = loss.checked_sub(event.units).ok_or_else(|| {
+                    IngestError::Unavailable(StoreError(format!(
+                        "settlement loss exceeds the account's: account {:#034x} holds {loss}, \
+                         a straggler on {:#034x} converts {}",
+                        account_id.0, lease_id.0, event.units
+                    )))
+                })?;
+                settlement_loss.insert(account_id, remaining);
             }
             planned.insert(event.request_id);
             accepted.push(*event);
@@ -3262,6 +3269,48 @@ mod tests {
             tollgate_core::PolicyRevision::UNSTATED,
             None,
         )
+    }
+
+    /// A straggler converts forfeited units from provisional loss to billed
+    /// usage, so the loss must hold them. A ledger whose loss does not is
+    /// corrupt, and is reported as one rather than taken down with it: the
+    /// batch is refused whole, with nothing recorded, as for a lease that
+    /// exceeds its grant.
+    #[tokio::test]
+    async fn a_straggler_the_settlement_loss_cannot_hold_fails_the_batch_whole() {
+        let store = store_with(100);
+        let lease = store
+            .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+            .await
+            .expect("funded")
+            .grant;
+        store.reclaim_expired(t(120)).await.expect("reclaimed");
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .accounts
+            .get_mut(&ACCOUNT)
+            .expect("the account")
+            .settlement_loss = CostUnits::ZERO;
+        let straggler = UsageEvent::new(
+            tollgate_core::RequestId(1),
+            ACCOUNT,
+            UsageSource::Leased {
+                lease_id: lease.lease_id,
+                fencing_token: lease.fencing_token,
+            },
+            CostUnits(10),
+            t(1),
+            tollgate_core::PolicyRevision::UNSTATED,
+            None,
+        );
+        let refused = store.ingest(&[straggler], t(121)).await;
+        assert!(
+            matches!(refused, Err(IngestError::Unavailable(_))),
+            "{refused:?}"
+        );
+        assert_eq!(store.usage_recorded(ACCOUNT), CostUnits::ZERO);
     }
 
     /// #98: restored units are funding on every path that derives one — the
