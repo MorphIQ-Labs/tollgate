@@ -10,6 +10,13 @@ and the GitHub release from that section.
 
 ## [0.36.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.36.1...v0.36.2) - 2026-12-04
 
+### Upgrading
+
+- No API, wire, schema or configuration change. Upgrade in any order.
+- **Faster credential verification on aarch64** (#176). `tollgate-auth` moves to `sha2` 0.11 and `hmac` 0.13, whose aarch64 SHA-256 hardware backend is on by default; 0.10 compiled it only with a feature the workspace never enabled. On an Apple M1 Pro the HMAC-SHA-256 digest went from 750 ns to 126 ns, the uncached credential check from 800 ns to 190 ns, and a cold session from 1,017 ns to 402 ns. The cached paths are unchanged (16 ns and 38 ns). x86-64 already had a hardware backend and was not measured. Stored credential digests, Google principals and pinned certificate fingerprints are unchanged: known-answer tests pin them against RFC 4231, FIPS 180-4 and `openssl`.
+- **No more contention on the execution-capacity gate** (#166). A permit held a reference count shared by every thread of every account, and the shed counters were two shared lines. Eight threads through the gate went from 1.3 µs to about 150 ns a request, and eight threads shedding from 640 ns to 96 ns; one thread is within 2 ns of before. The exported shed totals and per-class counts are the same numbers.
+- For maintainers: the pinned toolchain is Rust 1.100.1 (#181; the minimum supported Rust is still 1.94), and the performance baseline is re-recorded and enforced on the controlled host. The recording was taken on a busier host than the previous one, so its allowances are about 3.5% looser; the pull request for #176 has the figures.
+
 ### Other
 
 - *(auth)* #176 move the credential step to the RustCrypto 0.11 line sqlx already builds (#185)
