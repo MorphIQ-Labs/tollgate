@@ -8345,6 +8345,12 @@ configure the new crate's trusted publisher for `MorphIQ-Labs/tollgate`, workflo
 `release.yml`, environment `crates-io`, then remove the bootstrap secret. A
 package dry run does not prove this external permission exists.
 
+`tollgate-axum` has since been published and its trusted publisher configured,
+so the bootstrap branch of `publish-crates.sh`, its workflow variable and its
+tests were removed (#178). Every crate now publishes under the workflow's own
+token; a crate name that does not yet exist on crates.io needs its first
+publication by hand, with a scoped token, before this job can release it.
+
 ### Fixed load-workload startup barrier
 
 The integration mutation baseline exposed a race in the mixed load scenario:

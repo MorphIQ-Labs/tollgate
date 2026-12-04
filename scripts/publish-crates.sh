@@ -46,26 +46,13 @@ on_crates_io() {
   esac
 }
 
-# Trusted Publishing cannot create a new crate name. Validate the one-time
-# credential before publishing any part of this release. It is scoped only to
-# tollgate-axum; existing crates retain the workflow's Trusted Publishing token.
-axum_bootstrap=0
-if [ "$DRY_RUN" != "1" ] && ! on_crates_io tollgate-axum; then
-  : "${TOLLGATE_AXUM_BOOTSTRAP_TOKEN:?First tollgate-axum publication needs its scoped bootstrap token}"
-  axum_bootstrap=1
-fi
-
 for crate in $ORDER; do
   if on_crates_io "$crate" "$version"; then
     echo "publish-crates: $crate $version is already on crates.io; skipping"
   elif [ "$DRY_RUN" = "1" ]; then
     echo "publish-crates: would publish $crate $version"
   else
-    if [ "$crate" = "tollgate-axum" ] && [ "$axum_bootstrap" = "1" ]; then
-      CARGO_REGISTRY_TOKEN="$TOLLGATE_AXUM_BOOTSTRAP_TOKEN" cargo publish --locked -p "$crate"
-    else
-      : "${CARGO_REGISTRY_TOKEN:?CARGO_REGISTRY_TOKEN must be set}"
-      cargo publish --locked -p "$crate"
-    fi
+    : "${CARGO_REGISTRY_TOKEN:?CARGO_REGISTRY_TOKEN must be set}"
+    cargo publish --locked -p "$crate"
   fi
 done

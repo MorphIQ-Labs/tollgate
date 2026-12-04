@@ -1,4 +1,5 @@
-//! New-name publishing must not replace existing crates' trusted credentials.
+//! Every crate publishes under the one credential the workflow hands the script,
+//! and a dry run needs none.
 #![cfg(unix)]
 use std::{
     fs,
@@ -11,7 +12,7 @@ fn executable(path: &Path, source: &str) {
     fs::write(path, source).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
-fn run(new_name: bool, bootstrap: bool, dry_run: bool) -> (Output, String) {
+fn run(token: bool, stray_bootstrap: bool, dry_run: bool) -> (Output, String) {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     fs::create_dir(root.join("scripts")).unwrap();
@@ -48,7 +49,6 @@ fi
         r#"#!/bin/sh
 for url in "$@"; do :; done
 case "$url" in
-  */tollgate-axum) if [ "$FIXTURE_NEW_NAME" = 1 ]; then printf 404; else printf 200; fi ;;
   *) printf 404 ;;
 esac
 "#,
@@ -62,26 +62,22 @@ esac
         .current_dir(root)
         .env("PATH", std::env::join_paths(paths).unwrap())
         .env("FIXTURE_LOG", &log)
-        .env("FIXTURE_NEW_NAME", if new_name { "1" } else { "0" })
         .env("PUBLISH_DRY_RUN", if dry_run { "1" } else { "0" })
-        .env("CARGO_REGISTRY_TOKEN", "fixture-trusted")
+        .env_remove("CARGO_REGISTRY_TOKEN")
         .env_remove("TOLLGATE_AXUM_BOOTSTRAP_TOKEN");
-    if bootstrap {
-        command.env("TOLLGATE_AXUM_BOOTSTRAP_TOKEN", "fixture-bootstrap");
+    if token {
+        command.env("CARGO_REGISTRY_TOKEN", "fixture-trusted");
+    }
+    if stray_bootstrap {
+        // A variable a former release left behind: it names no credential now.
+        command.env("TOLLGATE_AXUM_BOOTSTRAP_TOKEN", "fixture-stray");
     }
     let output = command.output().unwrap();
     (output, fs::read_to_string(log).unwrap_or_default())
 }
 
 #[test]
-fn missing_bootstrap_stops_before_any_partial_release() {
-    let (output, log) = run(true, false, false);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("First tollgate-axum publication"));
-    assert!(log.is_empty());
-}
-#[test]
-fn bootstrap_is_used_only_for_the_new_crate_name() {
+fn every_crate_publishes_under_the_workflows_token() {
     let (output, log) = run(true, true, false);
     assert!(
         output.status.success(),
@@ -89,28 +85,23 @@ fn bootstrap_is_used_only_for_the_new_crate_name() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(log.lines().count(), 8);
-    for line in log.lines() {
-        let (name, token) = line.split_once(' ').unwrap();
-        assert_eq!(
-            token,
-            if name == "tollgate-axum" {
-                "fixture-bootstrap"
-            } else {
-                "fixture-trusted"
-            }
-        );
-    }
+    assert!(
+        log.lines().all(|line| line.ends_with("fixture-trusted")),
+        "no crate takes a credential of its own: {log}"
+    );
 }
+
 #[test]
-fn an_existing_name_uses_trusted_publishing_even_if_bootstrap_remains() {
-    let (output, log) = run(false, true, false);
-    assert!(output.status.success());
-    assert_eq!(log.lines().count(), 8);
-    assert!(log.lines().all(|line| line.ends_with("fixture-trusted")));
+fn a_missing_token_stops_before_any_partial_release() {
+    let (output, log) = run(false, false, false);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CARGO_REGISTRY_TOKEN"));
+    assert!(log.is_empty());
 }
+
 #[test]
 fn package_dry_run_does_not_require_or_use_publishing_credentials() {
-    let (output, log) = run(true, false, true);
+    let (output, log) = run(false, false, true);
     assert!(output.status.success());
     assert!(log.is_empty());
     assert!(String::from_utf8_lossy(&output.stdout).contains("would publish tollgate-axum"));
