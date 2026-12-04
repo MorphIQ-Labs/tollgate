@@ -226,6 +226,18 @@ fn key_cache_lifetime(
 mod tests {
     use super::*;
 
+    /// Operators map a principal to a role, so the derivation is a stored
+    /// contract: the same subject must give the same principal on every build
+    /// (#176). The expected value is the first 128 bits of
+    /// `SHA-256("tollgate-control:google-sub:123456789")`, from `openssl`.
+    #[test]
+    fn a_subjects_principal_is_the_truncated_sha256_of_its_domain_string() {
+        assert_eq!(
+            GoogleVerifier::principal("123456789"),
+            Principal(0x6f79_fdd4_808d_72d7_8e21_c9ba_ba0e_55ff_u128)
+        );
+    }
+
     #[test]
     fn every_signing_key_must_independently_name_an_rs256_signature_key() {
         let fixture: serde_json::Value =

@@ -10041,3 +10041,48 @@ approach (x1.0 to x1.6, the spread being the ungated denominator's). Tests pin
 that a permit returns to its own shard and outlives the gate, and that a shed
 from any locality is summed.
 
+## The credential step moves to the RustCrypto 0.11 line (GH-176, 2026-12-04)
+
+`tollgate-auth` used `sha2` 0.10 and `hmac` 0.12 while `sqlx` 0.9 built `sha2`
+0.11 and `hmac` 0.13, so every build compiled two copies of each, with their
+own `digest`, `crypto-common` and `block-buffer`. The workspace pins moved to
+0.11 and 0.13; the lockfile now holds one of each and 347 crates, not 352. The
+source change is one import: `new_from_slice` moved to `KeyInit`.
+
+**What it cost, and what it saved.** The issue expected a credential-path
+regression to rule out. There was none. An interleaved A/B on the controlled
+host, four rounds, sequential, AC power (the round-3 reading of the old
+version was taken while the load average reached 29 and is left out of its
+median):
+
+| Row | `sha2` 0.10 / `hmac` 0.12 | `sha2` 0.11 / `hmac` 0.13 |
+|---|---|---|
+| `credential_digest/hmac_sha256` | 750ns | 126ns |
+| `credential_digest/sha256` | 185ns | 52ns |
+| `credential/verify_no_cache` | 801ns | 190ns |
+| `credential/verify_uncached` | 1,000ns | 385ns |
+| `managed_credential/cold_session` | 1,017ns | 402ns |
+| `credential/verify_cached` | 16.2ns | 16.5ns |
+| `managed_credential/cached` | 37.9ns | 38.3ns |
+
+The cause is in the dependency, not in this repository. `sha2` 0.10.9 compiles
+its aarch64 SHA-256 backend only with the `asm` feature, which the workspace
+never enabled, so on Apple Silicon the uncached credential step ran the
+software compression function. `sha2` 0.11 selects the aarch64 hardware backend
+by default, detecting the instructions at run time. Only the uncached paths
+move, because the cached ones never hash. The gain is for aarch64 hosts; x86-64
+already had a hardware backend by default in 0.10, and this change was not
+measured there.
+
+**What stays fixed.** A stored credential digest is an HMAC-SHA-256 value, a
+Google principal is a truncated SHA-256, and a pinned certificate is its
+SHA-256: a dependency move that changed any would orphan stored credentials,
+role mappings or pins. Known-answer tests pin all three against values from
+RFC 4231, FIPS 180-4 and `openssl`, not against this code.
+
+**What it changes in the gate.** The credential step is still the largest cost
+in front of admission (190ns against 103ns) but no longer by a factor of eight,
+so the figures the documents quoted are corrected. The absolute thresholds of
+the `managed_credential` rows, which sat at 2,000-3,000ns, would have accepted
+a return to the software backend at about 800ns; they are now 500-1,100ns.
+

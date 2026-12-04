@@ -73,9 +73,9 @@ Tollgate is built so that its claims are checked, not asserted:
 - **Mutation testing:** every pull request is mutation-tested, so a test that
   doesn't bite fails the build.
 - **Measured performance:** hot-path benchmarks and allocation counts are
-  gated. In September 2026, full admission measured about 134 ns on an Apple
+  gated. In December 2026, full admission measured about 103 ns on an Apple
   M1 Pro, cached credential authentication about 38 ns, and HMAC verification
-  on a cache miss about 800 ns. Those are host-specific microbenchmarks, not
+  on a cache miss about 190 ns. Those are host-specific microbenchmarks, not
   end-to-end HTTP latency; [the performance workflow](docs/PERFORMANCE.md)
   records the workloads and their limits.
 

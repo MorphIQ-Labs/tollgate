@@ -6,8 +6,8 @@ rest, and a session-scoped cache that takes the per-request digest off the
 hot path without widening the revocation window.
 
 On the development host (Apple M1 Pro), Tollgate's whole admission path
-measures about 107 ns, while verifying a credential to reach it measures 800 ns
-to 2 µs. Absolute values are host-dependent; the ratio is the point. This crate
+measures about 103 ns, while verifying a credential to reach it measures 190 ns
+to 480 ns. Absolute values are host-dependent; the ratio is the point. This crate
 owns the expensive step too, because getting its cache right is a security
 convention that drifts when every embedder writes it again.
 

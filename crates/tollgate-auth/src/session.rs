@@ -59,7 +59,7 @@ impl Drop for VerifiedCredential {
 /// not know: binding it is transport-specific, and the mechanism is not.
 ///
 /// **What this is for.** Verifying a credential costs real work — on one
-/// machine ~800 ns for an HMAC-backed scheme, against ~107 ns for an entire
+/// machine ~190 ns for an HMAC-backed scheme, against ~103 ns for an entire
 /// quota admission. Left per-request it dominates everything the rest of the
 /// stack does. Doing it once per session and comparing thereafter brings the
 /// per-request cost to ~16 ns.
