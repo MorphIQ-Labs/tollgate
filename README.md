@@ -84,12 +84,10 @@ Tollgate is built so that its claims are checked, not asserted:
 The library crates release together at one version. Depend on the ones you
 need, at the same version:
 
-```toml
-[dependencies]
-tollgate-core = "0.30"
-tollgate-admission = "0.30"
+```sh
+cargo add tollgate-core tollgate-admission
 # The managed runtime: snapshot distribution, lease renewal, usage batching.
-tollgate-client = "0.30"
+cargo add tollgate-client
 ```
 
 | Crate | Role |

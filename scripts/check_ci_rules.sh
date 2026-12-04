@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Fails if a blocking gate's triggers depend on where a change is routed.
 #
-# The assurance jobs were once restricted to merge requests targeting the
+# The assurance jobs were once restricted to pull requests targeting the
 # default branch (GL-106). That is not a skipped job with a visible state: the
 # jobs are never created, so the checks page shows a complete, green run with
 # the whole column missing, and a change could reach the default branch having

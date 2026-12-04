@@ -3,7 +3,7 @@
 # testing/perf_thresholds.json.
 #
 # Absolute-latency and recorded-baseline gating belong on a controlled host.
-# Run locally and retain the report with the merge request. `--ratios-only`
+# Run locally and retain the report with the pull request. `--ratios-only`
 # is a diagnostic mode for other hosts: every fresh measurement must exist,
 # while absolute thresholds and recorded-baseline comparisons are skipped.
 # Every complete, readable full run with recording provenance deposits its
