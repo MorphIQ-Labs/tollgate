@@ -413,9 +413,10 @@ impl<S: UsageSlot> Pending<S> {
                 // Against the class whose work was refused, so an operator can
                 // see whether the reserve is doing its job or the instance is
                 // simply too small (GL-99).
-                pending
-                    .counters()
-                    .record_capacity_shed_for(pending.concurrency.state().snapshot.capacity_class);
+                pending.counters().record_capacity_shed_for(
+                    pending.concurrency.state().snapshot.capacity_class,
+                    pending.locality,
+                );
                 pending.concurrency.mark_terminal_recorded();
                 Err((denied, Released))
             }

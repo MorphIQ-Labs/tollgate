@@ -195,14 +195,15 @@ pub struct AdmissionCounters {
     admitted_overage: Padded,
     units_admitted_overage: Padded,
     contexts_abandoned: Padded,
-    capacity_shed: Padded,
     committed_at_overage: Padded,
     units_committed_at_overage: Padded,
     commit_refusals: [Padded; CommitRefusal::COUNT],
-    /// The per-class breakdown of capacity sheds (GL-99). Inline: a shed is a
-    /// bounded exception. The per-class *starts* shard with the start total,
-    /// because every executed request bumps one.
-    capacity_shed_by_class: [Padded; CAPACITY_CLASS_COUNT],
+    /// Capacity sheds and their per-class breakdown (GL-99), one shard per
+    /// locality like the per-request tallies. A shed is not a bounded
+    /// exception: it is what every request does while an instance is
+    /// overloaded, and on one shared line eight threads shedding took 640 ns
+    /// per request against 82 ns for one (#166).
+    shed: Box<[ShedShard]>,
 }
 
 /// One locality's complete per-request tally. Different localities never
@@ -217,6 +218,24 @@ struct CounterShard {
     canceled_before_start: AtomicU64,
     denials: [AtomicU64; DenyReason::COUNT],
     execution_started_by_class: [AtomicU64; CAPACITY_CLASS_COUNT],
+}
+
+/// One locality's shed tally: the total and the per-class breakdown beside
+/// it, which the one request that is shed updates together.
+#[repr(align(128))]
+#[derive(Debug)]
+struct ShedShard {
+    total: AtomicU64,
+    by_class: [AtomicU64; CAPACITY_CLASS_COUNT],
+}
+
+impl ShedShard {
+    fn zero() -> Self {
+        Self {
+            total: AtomicU64::new(0),
+            by_class: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
 }
 
 impl CounterShard {
@@ -242,6 +261,13 @@ fn bump(counter: &AtomicU64, by: u64) {
 
 /// Wrapping, for the reason the type docs give.
 fn sum(shards: &[CounterShard], read: impl Fn(&CounterShard) -> &AtomicU64) -> u64 {
+    shards.iter().fold(0u64, |total, shard| {
+        total.wrapping_add(read(shard).load(Ordering::Relaxed))
+    })
+}
+
+/// Wrapping, as [`sum`] is.
+fn sum_shed(shards: &[ShedShard], read: impl Fn(&ShedShard) -> &AtomicU64) -> u64 {
     shards.iter().fold(0u64, |total, shard| {
         total.wrapping_add(read(shard).load(Ordering::Relaxed))
     })
@@ -274,11 +300,13 @@ impl AdmissionCounters {
             admitted_overage: Padded::zero(),
             units_admitted_overage: Padded::zero(),
             contexts_abandoned: Padded::zero(),
-            capacity_shed: Padded::zero(),
             committed_at_overage: Padded::zero(),
             units_committed_at_overage: Padded::zero(),
             commit_refusals: [const { Padded::zero() }; CommitRefusal::COUNT],
-            capacity_shed_by_class: [const { Padded::zero() }; CAPACITY_CLASS_COUNT],
+            shed: (0..layout.get())
+                .map(|_| ShedShard::zero())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         }
     }
 
@@ -363,14 +391,15 @@ impl AdmissionCounters {
     /// `admitted`; GL-99 adds the per-class breakdown on top of this total.
     #[inline]
     pub fn record_capacity_shed(&self) {
-        self.record_capacity_shed_for(CapacityClass::Assured);
+        self.record_capacity_shed_for(CapacityClass::Assured, Locality::current());
     }
 
     /// Record a shed against the class whose work was refused (GL-99).
     #[inline]
-    pub(crate) fn record_capacity_shed_for(&self, class: CapacityClass) {
-        self.capacity_shed.bump(1);
-        self.capacity_shed_by_class[class_slot(class)].bump(1);
+    pub(crate) fn record_capacity_shed_for(&self, class: CapacityClass, locality: Locality) {
+        let shard = &self.shed[locality.index(self.layout)];
+        bump(&shard.total, 1);
+        bump(&shard.by_class[class_slot(class)], 1);
     }
 
     /// Record an execution start against the class that started it (GL-99).
@@ -467,9 +496,9 @@ impl AdmissionCounters {
             execution_started: sum(shards, |shard| &shard.execution_started),
             canceled_before_start: sum(shards, |shard| &shard.canceled_before_start),
             contexts_abandoned: self.contexts_abandoned.get(),
-            capacity_shed: self.capacity_shed.get(),
+            capacity_shed: sum_shed(&self.shed, |shard| &shard.total),
             capacity_shed_by_class: std::array::from_fn(|slot| {
-                self.capacity_shed_by_class[slot].get()
+                sum_shed(&self.shed, |shard| &shard.by_class[slot])
             }),
             execution_started_by_class: std::array::from_fn(|slot| {
                 sum(shards, |shard| &shard.execution_started_by_class[slot])
@@ -690,16 +719,12 @@ mod tests {
         use std::mem::offset_of;
         let head = offset_of!(AdmissionCounters, shards);
         assert_eq!(head, 0, "the shard pointer anchors the calibrated layout");
-        let appended = offset_of!(AdmissionCounters, capacity_shed_by_class);
+        let appended = offset_of!(AdmissionCounters, shed);
         for (older, older_offset) in [
             ("layout", offset_of!(AdmissionCounters, layout)),
             (
                 "admitted_overage",
                 offset_of!(AdmissionCounters, admitted_overage),
-            ),
-            (
-                "capacity_shed",
-                offset_of!(AdmissionCounters, capacity_shed),
             ),
             (
                 "commit_refusals",
@@ -708,7 +733,7 @@ mod tests {
         ] {
             assert!(
                 appended > older_offset,
-                "capacity_shed_by_class was filed ahead of {older}, moving a counter calibrated where it is"
+                "the shed shards were filed ahead of {older}, moving a counter calibrated where it is"
             );
         }
     }
@@ -739,9 +764,9 @@ mod tests {
     fn every_capacity_class_tallies_in_its_own_slot() {
         let counters = AdmissionCounters::new();
         let locality = Locality::current();
-        counters.record_capacity_shed_for(CapacityClass::Assured);
+        counters.record_capacity_shed_for(CapacityClass::Assured, locality);
         for _ in 0..3 {
-            counters.record_capacity_shed_for(CapacityClass::BestEffort);
+            counters.record_capacity_shed_for(CapacityClass::BestEffort, locality);
         }
         for _ in 0..2 {
             counters.record_execution_started_for(CapacityClass::Assured, locality);
@@ -903,6 +928,40 @@ mod tests {
             .map(|locality| std::ptr::from_ref(counters.shard(locality)).addr())
             .collect();
         assert_eq!(used.len(), 2, "every locality landed on one shard");
+    }
+
+    /// Sheds recorded from threads on different localities all count, and a
+    /// class keeps its own slot across the shards. A reader that summed one
+    /// shard would lose every shed the other recorded, and nothing else in the
+    /// counters would notice (#166).
+    #[test]
+    fn sheds_from_every_locality_are_summed_per_class() {
+        let counters = std::sync::Arc::new(AdmissionCounters::with_layout(counter_layout(
+            LocalSharding::SINGLE,
+            LocalSharding::new(std::num::NonZeroUsize::new(2).unwrap()),
+        )));
+        for index in 0..64 {
+            let counters = std::sync::Arc::clone(&counters);
+            std::thread::spawn(move || {
+                let class = if index % 2 == 0 {
+                    CapacityClass::Assured
+                } else {
+                    CapacityClass::BestEffort
+                };
+                counters.record_capacity_shed_for(class, Locality::current());
+            })
+            .join()
+            .unwrap();
+        }
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.capacity_shed, 64);
+        assert_eq!(snapshot.capacity_shed_by_class, [32, 32]);
+        let used = counters
+            .shed
+            .iter()
+            .filter(|shard| shard.total.load(Ordering::Relaxed) > 0)
+            .count();
+        assert_eq!(used, 2, "every locality landed on one shed shard");
     }
 
     /// Each reason must land in its own slot and leave the rest alone.

@@ -214,6 +214,22 @@ impl std::error::Error for CapacityConfigError {}
 #[derive(Debug)]
 struct CapacityShard {
     free: AtomicU32,
+    /// The units this shard was allotted, which `free` never exceeds.
+    capacity: u32,
+}
+
+impl CapacityShard {
+    /// Return one unit. To *this* shard, which a permit holds: the shards are
+    /// a partition, and a release landing elsewhere would let one shard exceed
+    /// the capacity it was allotted while another sat permanently short.
+    #[inline]
+    fn release(&self) {
+        let prior = self.free.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(
+            prior < self.capacity,
+            "released more capacity than the shard was allotted"
+        );
+    }
 }
 
 /// A partitioned count of execution slots.
@@ -223,7 +239,12 @@ struct CapacityShard {
 /// of the construction rather than something to check.
 #[derive(Debug)]
 struct Pool {
-    shards: Box<[CapacityShard]>,
+    /// Each shard is its own allocation, so a permit can hold the one it drew
+    /// from. A permit holding the whole pool's `Arc` instead put every
+    /// acquisition and release of every thread on one reference count, in the
+    /// cache line beside the fields each acquisition reads: 1.3 µs per request
+    /// against 0.17 µs once that count was gone (eight threads, #166).
+    shards: Box<[Arc<CapacityShard>]>,
     /// The shard count as the non-zero it always is.
     ///
     /// Stored rather than recovered from `shards.len()` per acquisition. The
@@ -245,8 +266,12 @@ impl Pool {
         let total = total.get();
         let shards = sharding.get().min(total as usize).max(1);
         let partitioned = (0..shards)
-            .map(|index| CapacityShard {
-                free: AtomicU32::new(partition(total, shards, index)),
+            .map(|index| {
+                let capacity = partition(total, shards, index);
+                Arc::new(CapacityShard {
+                    free: AtomicU32::new(capacity),
+                    capacity,
+                })
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -268,7 +293,7 @@ impl Pool {
     /// sits there would be the sharding losing capacity that the unsharded
     /// design would have found.
     #[inline]
-    fn try_acquire(&self, locality: Locality) -> Option<usize> {
+    fn try_acquire(&self, locality: Locality) -> Option<Arc<CapacityShard>> {
         let count = self.shards.len();
         // The walk wraps by comparison rather than by `% count`. A modulo on
         // a count only known at runtime compiles to a division, and it would
@@ -277,7 +302,7 @@ impl Pool {
         let mut index = locality.index(self.sharding);
         for _ in 0..count {
             if self.take(index) {
-                return Some(index);
+                return Some(Arc::clone(&self.shards[index]));
             }
             index += 1;
             if index == count {
@@ -309,20 +334,6 @@ impl Pool {
         }
     }
 
-    /// Return one unit to the shard it came from.
-    ///
-    /// To *that* shard, not to any shard: the shards are a partition, and a
-    /// release landing elsewhere would let one shard exceed the capacity it
-    /// was allotted while another sat permanently short.
-    #[inline]
-    fn release(&self, index: usize) {
-        let prior = self.shards[index].free.fetch_add(1, Ordering::AcqRel);
-        debug_assert!(
-            prior < self.total,
-            "released more capacity than the pool was configured with"
-        );
-    }
-
     /// Units currently free, summed across shards.
     ///
     /// A live read, so it is an estimate for the same reason a sharded lease's
@@ -351,13 +362,6 @@ fn partition(total: u32, count: usize, index: usize) -> u32 {
     total / count + u32::from(index < total % count)
 }
 
-/// Which pool funded a permit, so its release returns to the right one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PoolKind {
-    Shared,
-    Reserve,
-}
-
 /// An acquired execution slot, released exactly once when dropped.
 ///
 /// Holds the pool and shard that funded it — the receipt idea a sharded
@@ -366,9 +370,7 @@ enum PoolKind {
 /// capacity the pool never issued.
 #[derive(Debug)]
 pub struct ExecutionPermit {
-    gate: Arc<Pools>,
-    pool: PoolKind,
-    shard: usize,
+    shard: Arc<CapacityShard>,
     class: CapacityClass,
 }
 
@@ -382,7 +384,7 @@ impl ExecutionPermit {
 
 impl Drop for ExecutionPermit {
     fn drop(&mut self) {
-        self.gate.pool(self.pool).release(self.shard);
+        self.shard.release();
     }
 }
 
@@ -395,18 +397,6 @@ struct Pools {
     shared: Pool,
     /// `None` under `Uniform`: one pool, and class changes no outcome.
     reserve: Option<Pool>,
-}
-
-impl Pools {
-    fn pool(&self, kind: PoolKind) -> &Pool {
-        match kind {
-            PoolKind::Shared => &self.shared,
-            PoolKind::Reserve => self
-                .reserve
-                .as_ref()
-                .expect("a reserve permit implies a reserve pool"),
-        }
-    }
 }
 
 /// An enabled execution-capacity gate.
@@ -511,12 +501,7 @@ impl CapacityGate for ExecutionCapacityGate {
         // partitioned against itself — assured work uses shared *and* reserve,
         // the entire instance.
         if let Some(shard) = self.pools.shared.try_acquire(locality) {
-            return Ok(ExecutionPermit {
-                gate: Arc::clone(&self.pools),
-                pool: PoolKind::Shared,
-                shard,
-                class,
-            });
+            return Ok(ExecutionPermit { shard, class });
         }
 
         // Only assured work falls through. This single condition is the
@@ -527,12 +512,7 @@ impl CapacityGate for ExecutionCapacityGate {
             && let Some(reserve) = self.pools.reserve.as_ref()
             && let Some(shard) = reserve.try_acquire(locality)
         {
-            return Ok(ExecutionPermit {
-                gate: Arc::clone(&self.pools),
-                pool: PoolKind::Reserve,
-                shard,
-                class,
-            });
+            return Ok(ExecutionPermit { shard, class });
         }
 
         Err(DenyReason::CapacityUnavailable)
@@ -697,6 +677,50 @@ mod tests {
                 "{total} units across {shards} shards must all be reachable"
             );
         }
+    }
+
+    /// A permit owns the shard it drew from: its unit goes back to that shard
+    /// and no other, and the shard outlives the gate that built it. The first
+    /// is what keeps the partition exact; the second is what let a permit hold
+    /// its own shard instead of the whole pool's reference count (#166).
+    #[test]
+    fn a_permit_returns_its_unit_to_its_own_shard_and_outlives_the_gate() {
+        let gate = uniform(8, 4);
+        let free = |gate: &ExecutionCapacityGate| -> Vec<u32> {
+            gate.pools
+                .shared
+                .shards
+                .iter()
+                .map(|shard| shard.free.load(Ordering::Relaxed))
+                .collect()
+        };
+        assert_eq!(free(&gate), [2, 2, 2, 2]);
+        let permit = gate.acquire(evidence(CapacityClass::Assured)).unwrap();
+        let held = free(&gate);
+        assert_eq!(held.iter().sum::<u32>(), 7);
+        assert_eq!(
+            held.iter().filter(|free| **free == 1).count(),
+            1,
+            "exactly one shard gave the unit"
+        );
+        assert_eq!(
+            Arc::strong_count(&permit.shard),
+            2,
+            "the pool's reference and the permit's"
+        );
+        let shard = Arc::clone(&permit.shard);
+        drop(gate);
+        assert_eq!(
+            Arc::strong_count(&shard),
+            2,
+            "the gate is gone; the permit and this handle remain"
+        );
+        drop(permit);
+        assert_eq!(
+            shard.free.load(Ordering::Relaxed),
+            shard.capacity,
+            "the unit returned to the shard it came from"
+        );
     }
 
     /// Shards are capped at the pool's units, so none is created empty. An
