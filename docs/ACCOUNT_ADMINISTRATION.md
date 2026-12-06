@@ -26,7 +26,8 @@ It can run this whole sequence except deposits, and nothing else: it cannot
 fund an account, credit a charge, suspend or close one, grant a capacity class
 its identity does not list (`Assured` by default), set a budget above its
 `max_budget_allowance`, publish an `Elastic` snapshot, or touch an account an
-operator or another provisioner identity created. An operator's suspension holds against it — a customer cannot
+operator created, one recorded as another provisioner identity's, or one with no
+recorded creator unless the manifest makes it their owner. An operator's suspension holds against it — a customer cannot
 undo an abuse suspension by retrying signup. The
 [provisioner scope](HTTP_API.md#the-provisioner-scope) lists every limit;
 each refusal is `403` and is audited.

@@ -267,12 +267,18 @@ impl ControlIdentity {
     /// # Errors
     ///
     /// Returns a [`SecurityError`] for a `name` [`ControlIdentity::new`]
-    /// would refuse.
+    /// would refuse, or one its accounts could not record as their creator
+    /// (#187).
     pub fn provisioner(
         name: impl Into<String>,
         limits: ProvisionerLimits,
     ) -> Result<Self, SecurityError> {
-        Self::with_grant(name.into(), Grant::Provisioner(limits))
+        let identity = Self::with_grant(name.into(), Grant::Provisioner(limits))?;
+        // Checked here so `provisioner_identity` cannot fail on a request.
+        tollgate_store::ProvisionerIdentity::new(identity.name.clone()).map_err(|_| {
+            SecurityError("a provisioner identity must be a valid account creator name")
+        })?;
+        Ok(identity)
     }
 
     fn with_grant(name: String, grant: Grant) -> Result<Self, SecurityError> {
@@ -308,7 +314,7 @@ impl ControlIdentity {
         match &self.grant {
             Grant::Provisioner(_) => Some(
                 tollgate_store::ProvisionerIdentity::new(self.name.clone())
-                    .expect("an identity name satisfies the provisioner identity rules"),
+                    .expect("`ControlIdentity::provisioner` admits only a valid creator name"),
             ),
             Grant::Instance | Grant::Operator => None,
         }
@@ -454,6 +460,9 @@ impl ServerSecurity {
     /// identity owns unattributed accounts (#187).
     pub fn new(policy: SecurityPolicy, tls: Option<TlsConfig>) -> Result<Arc<Self>, SecurityError> {
         validate(&policy, tls.as_ref())?;
+        if leaves_unattributed_unowned(&policy) {
+            warn_unattributed_unowned();
+        }
         Ok(Arc::new(Self {
             encrypted: tls.is_some(),
             current: ArcSwap::from_pointee(SecurityBundle { policy, tls }),
@@ -474,7 +483,14 @@ impl ServerSecurity {
                 "changing TLS mode requires a listener restart",
             ));
         }
+        // Warn on the transition only: a Google key refresh reinstalls an
+        // otherwise unchanged policy every few minutes.
+        let newly_unowned = leaves_unattributed_unowned(&policy)
+            && !leaves_unattributed_unowned(&self.current.load().policy);
         self.current.store(Arc::new(SecurityBundle { policy, tls }));
+        if newly_unowned {
+            warn_unattributed_unowned();
+        }
         Ok(())
     }
 
@@ -543,19 +559,35 @@ fn validate(policy: &SecurityPolicy, tls: Option<&TlsConfig>) -> Result<(), Secu
             "at most one provisioner identity may own unattributed accounts",
         ));
     }
-    // Accounts provisioned before #187 recorded no creator. Without an owner
-    // no provisioner reaches them, which an upgrade with an unchanged
-    // manifest would otherwise do silently.
-    if owners == 0 && !provisioners.is_empty() {
-        tracing::warn!(
-            reason = "unattributed-accounts-unowned",
-            provisioners = provisioners.len(),
-            "no provisioner identity owns unattributed accounts: provisioner-created \
-             accounts from before per-identity ownership are reachable only by operators; \
-             set owns_unattributed_accounts on the identity that created them"
-        );
-    }
     Ok(())
+}
+
+/// Whether `policy` maps provisioner identities but makes none the owner of
+/// unattributed accounts, the accounts provisioned before #187 recorded a
+/// creator. No provisioner reaches those, which an upgrade with an unchanged
+/// manifest would otherwise do silently.
+fn leaves_unattributed_unowned(policy: &SecurityPolicy) -> bool {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "every identity is visited and only an order-free any/all answer is kept"
+    )]
+    let mut provisioners = policy
+        .bearers
+        .iter()
+        .flat_map(|scheme| scheme.identities.values())
+        .chain(policy.certificates.values())
+        .filter_map(ControlIdentity::provisioner_limits)
+        .peekable();
+    provisioners.peek().is_some() && provisioners.all(|limits| !limits.owns_unattributed_accounts())
+}
+
+fn warn_unattributed_unowned() {
+    tracing::warn!(
+        reason = "unattributed-accounts-unowned",
+        "no provisioner identity owns unattributed accounts: provisioner-created \
+         accounts from before per-identity ownership are reachable only by operators; \
+         set owns_unattributed_accounts on the identity that created them"
+    );
 }
 
 #[derive(Clone)]
