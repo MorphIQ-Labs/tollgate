@@ -138,6 +138,26 @@ manifest naming two different identities rejects startup. Without it no
 provisioner reaches those accounts, so set it on the existing account service's
 entry when upgrading, or its earlier accounts become operator-only.
 
+**Per-identity isolation holds only once every server runs this release.** A
+server from an earlier release keeps running after a new one applies migration
+0030. It checks only that *a* provisioner created an account, so through it any
+provisioner identity reaches every provisioner-created account, including one a
+new server attributed to another identity. Roll out in this order:
+
+- **One provisioner identity**, the common case: upgrade the servers as usual,
+  then add `owns_unattributed_accounts: true` to that identity's entry. The
+  mixed-version window exposes nothing, because every provisioner-created
+  account is that identity's own.
+- **Several provisioner identities:** first reload every running server with a
+  manifest that keeps at most one provisioner entry, or stop the other account
+  services; earlier releases apply a reload without a restart. Then replace
+  every server, confirm none from an earlier release is still serving, and only
+  then restore the other entries and name the one owner of unattributed
+  accounts.
+
+Upgrade every server before adding either new key in any case: a server that
+predates the keys refuses a manifest that has them.
+
 A provisioner's key snapshot must match one complete approved template's
 `cost_table`, `limits`, `permissions` and `policy_revision`. Revision defaults
 to the unstated value when omitted. Equality compares the typed values,

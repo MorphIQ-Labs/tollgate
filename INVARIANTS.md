@@ -3560,10 +3560,16 @@ suites, each at its backend's highest storable total),
     names it, refuses another identity's with audited `403 account-not-owned`,
     and reaches an account with no recorded creator only for the one identity
     the manifest marks `owns_unattributed_accounts`. The manifest refuses the
-    flag on other roles and refuses two different identities holding it, so no
-    account has two provisioner owners. Every account-scoped handler, the
-    account read and activation included, checks this before the store call;
-    `created_by` is immutable, so the separate read cannot race a write.
+    flag on other roles, and every policy installation (`ServerSecurity::new`
+    and `replace`, so a policy built in code too) refuses two different
+    identities holding it, so no account has two provisioner owners. Every
+    account-scoped handler, the account read and activation included, checks
+    this before the store call; `created_by` is immutable, so the separate read
+    cannot race a write. The guarantee holds for a deployment whose servers all
+    run this release: an earlier server still running beside a new one checks
+    provenance alone, and `docs/CONTROL_PLANE_SECURITY.md` gives the rollout
+    order that keeps that window from exposing one identity's accounts to
+    another.
     Exact-model proof in `ControlPlane.lean`:
     `a_provisioner_reaches_what_it_created`,
     `another_provisioners_account_is_out_of_reach`,
@@ -3573,6 +3579,7 @@ suites, each at its backend's highest storable total),
     `a_provisioner_cannot_reach_another_provisioners_account`,
     `an_unattributed_account_belongs_to_the_identity_the_manifest_names`,
     `at_most_one_provisioner_identity_owns_unattributed_accounts`,
+    `a_programmatic_policy_cannot_name_two_owners_of_unattributed_accounts`,
     `a_provisioned_account_is_born_unfunded_suspended_and_best_effort` (both
     backends) and `accounts_predating_creators_are_unattributed`.
 
