@@ -1034,6 +1034,31 @@ mod tests {
 mod provisioner_policy_tests {
     use super::*;
 
+    /// `provisioner_identity` expects every name a provisioner identity can
+    /// have to be a valid recorded creator (#187). The two rules are written
+    /// in two crates, so this pins them to the same answer for every byte and
+    /// both length bounds.
+    #[test]
+    fn every_identity_name_is_a_recordable_creator() {
+        let mut names: Vec<String> = (0_u8..=255)
+            .filter_map(|byte| String::from_utf8(vec![byte]).ok())
+            .collect();
+        names.extend([String::new(), "x".repeat(128), "x".repeat(129), "é".into()]);
+        for name in names {
+            assert_eq!(
+                ControlIdentity::new(name.clone(), Role::Operator).is_ok(),
+                tollgate_store::ProvisionerIdentity::new(name.clone()).is_ok(),
+                "{name:?}"
+            );
+        }
+        let limits = ProvisionerLimits::new(CostUnits(1), vec![template(1, 1)]).unwrap();
+        let identity = ControlIdentity::provisioner("signup-service", limits).unwrap();
+        assert_eq!(
+            identity.provisioner_identity().unwrap().as_str(),
+            "signup-service"
+        );
+    }
+
     fn template(cost: u64, permissions: u64) -> ProvisionerPolicyTemplate {
         ProvisionerPolicyTemplate {
             cost_table: Arc::new(CostTable::builder(CostUnits(cost), CostUnits(cost)).build()),
