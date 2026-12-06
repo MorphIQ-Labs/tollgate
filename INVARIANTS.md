@@ -3468,8 +3468,9 @@ suites, each at its backend's highest storable total),
 
 41. **A provisioner can neither fund, close, grant a capacity class its identity
     does not list, exceed its budget ceiling, extend credit, reach an operator's
-    or another provisioner identity's account, nor undo an operator's status, exhaust snapshot generations through
-    caller-selected jumps, or publish unapproved policy.**
+    account or one recorded as another provisioner identity's, nor undo an
+    operator's status, exhaust snapshot generations through caller-selected
+    jumps, or publish unapproved policy.**
     A `provisioner` identity (#39) reaches every admin route except
     deposit, the usage and credit routes (42) and principal-snapshot
     publication. On those it reaches, it may
@@ -3570,7 +3571,13 @@ suites, each at its backend's highest storable total),
     scheme. An installation with provisioners but no owner of unattributed
     accounts logs `warn` with `reason = unattributed-accounts-unowned`, since
     an upgrade with an unchanged manifest would otherwise strand earlier
-    accounts silently. No route reassigns `created_by` (#188). Every
+    accounts silently; it is logged at startup and when a replacement newly
+    drops the owner, not on every reinstallation. The owner reaches every
+    unattributed account, including one another identity created before
+    `created_by` was recorded or that an earlier server created during a
+    mixed-version window: the store cannot tell those apart, so isolation
+    between identities covers recorded creators only. No route reassigns
+    `created_by` (#188). Every
     account-scoped handler, the account read and activation included, checks
     this before the store call; `created_by` is immutable, so the separate read
     cannot race a write. The guarantee holds for a deployment whose servers all

@@ -1156,16 +1156,18 @@ fn one_provisioner_name_grants_one_authority() {
 
 /// An upgrade with an unchanged manifest leaves accounts provisioned before
 /// #187 reachable by no provisioner. Installing such a policy says so loudly,
-/// and naming an owner, or having no provisioner, does not.
+/// once: at startup, and on a replacement that newly leaves them unowned.
+/// Reinstalling it, as every Google key refresh does, a refused replacement,
+/// naming an owner, or having no provisioner says nothing.
 #[test]
 fn a_policy_without_an_owner_of_unattributed_accounts_warns() {
-    let unowned = |security: SecurityPolicy| {
+    fn warnings<T>(install: impl FnOnce() -> T) -> (T, usize) {
         let capture = common::EventCapture::default();
-        {
+        let result = {
             let _guard = capture.on_this_thread();
-            ServerSecurity::new(security, None).unwrap();
-        }
-        capture
+            install()
+        };
+        let count = capture
             .events()
             .iter()
             .filter(|event| {
@@ -1173,30 +1175,49 @@ fn a_policy_without_an_owner_of_unattributed_accounts_warns() {
                     && event.fields.get("reason").map(String::as_str)
                         == Some("unattributed-accounts-unowned")
             })
-            .count()
-    };
+            .count();
+        (result, count)
+    }
     let provisioner = |name, limits| ControlIdentity::provisioner(name, limits).unwrap();
-    assert_eq!(
-        unowned(one_scheme_policy(vec![provisioner(
-            "signup",
-            provisioner_limits()
-        )])),
-        1
-    );
-    assert_eq!(
-        unowned(one_scheme_policy(vec![
+    let unowned = || one_scheme_policy(vec![provisioner("signup", provisioner_limits())]);
+    let owned = || {
+        one_scheme_policy(vec![
             provisioner(
                 "signup",
-                provisioner_limits().owning_unattributed_accounts()
+                provisioner_limits().owning_unattributed_accounts(),
             ),
             provisioner("other", provisioner_limits()),
-        ])),
-        0
-    );
+        ])
+    };
+    let operators =
+        || one_scheme_policy(vec![ControlIdentity::new("ops", Role::Operator).unwrap()]);
+
+    let (security, count) = warnings(|| ServerSecurity::new(unowned(), None).unwrap());
+    assert_eq!(count, 1, "startup with no owner warns");
+    let (_, count) = warnings(|| security.replace(unowned(), None).unwrap());
     assert_eq!(
-        unowned(one_scheme_policy(vec![
-            ControlIdentity::new("ops", Role::Operator).unwrap()
-        ])),
-        0
+        count, 0,
+        "reinstalling an unowned policy does not repeat it"
     );
+
+    let (security, count) = warnings(|| ServerSecurity::new(owned(), None).unwrap());
+    assert_eq!(count, 0, "a named owner is silent");
+    let conflicting = one_scheme_policy(vec![
+        provisioner("signup", provisioner_limits()),
+        provisioner(
+            "signup",
+            provisioner_limits().owning_unattributed_accounts(),
+        ),
+    ]);
+    let (refused, count) = warnings(|| security.replace(conflicting, None));
+    assert!(refused.is_err());
+    assert_eq!(
+        count, 0,
+        "a refused replacement installs nothing to warn about"
+    );
+    let (_, count) = warnings(|| security.replace(unowned(), None).unwrap());
+    assert_eq!(count, 1, "dropping the owner on reload warns");
+
+    let (_, count) = warnings(|| ServerSecurity::new(operators(), None).unwrap());
+    assert_eq!(count, 0, "no provisioner, nothing to own");
 }

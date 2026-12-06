@@ -131,43 +131,54 @@ to keep a provisioned account from serving, suspend it.
 Each provisioned account records the identity that created it, and only that
 identity administers it (#187). The identity name is therefore the ownership
 key: renaming an entry's `identity` leaves its accounts out of the renamed
-identity's reach, so keep it stable. Accounts provisioned before creators were
-recorded have none. `owns_unattributed_accounts: true` on one `provisioner`
-entry makes that identity their owner; it is refused on other roles, and a
-manifest naming two different identities rejects startup. Without it no
-provisioner reaches those accounts, so set it on the existing account service's
-entry when upgrading, or its earlier accounts become operator-only. A server
-whose manifest has provisioners but no owner logs a `warn` with
-`reason = unattributed-accounts-unowned` each time it installs that manifest. A
-deployment with no accounts from before #187 can silence it by naming its
-account service the owner, which grants nothing there.
+identity's reach, so keep it stable.
+
+Accounts provisioned before creators were recorded have none, and the database
+cannot tell which identity made them. `owns_unattributed_accounts: true` on one
+`provisioner` entry makes that identity the owner of **every** such account,
+whichever identity created it. The key is refused on other roles, and a
+manifest naming two different identities rejects startup. Without an owner, no
+provisioner reaches those accounts; only operators do. A server whose manifest
+has provisioners but no owner logs a `warn` with
+`reason = unattributed-accounts-unowned` when it starts and whenever a reload
+newly removes the owner. A deployment with no accounts from before #187 can
+silence it by naming its account service the owner, which grants nothing
+there.
 
 Every entry naming one provisioner identity, under any credential scheme, must
 carry the same limits, and no other role may use its name; startup and reload
 refuse a manifest that breaks either rule. No route reassigns an account's
-creator yet (#188). With several provisioner identities at upgrade, every
-identity but the owner loses its earlier accounts to operators, so keep one
-provisioner identity, or plan to administer those accounts as an operator.
+creator yet (#188).
 
 **Per-identity isolation holds only once every server runs this release.** A
 server from an earlier release keeps running after a new one applies migration
 0030. It checks only that *a* provisioner created an account, so through it any
 provisioner identity reaches every provisioner-created account, including one a
-new server attributed to another identity. Roll out in this order:
+new server attributed to another identity. It also creates accounts without a
+creator, so they become unattributed and pass to the owner.
 
-- **One provisioner identity**, the common case: upgrade the servers as usual,
-  then add `owns_unattributed_accounts: true` to that identity's entry. The
-  mixed-version window exposes nothing, because every provisioner-created
-  account is that identity's own.
-- **Several provisioner identities:** first reload every running server with a
-  manifest that keeps at most one provisioner entry, or stop the other account
-  services; earlier releases apply a reload without a restart. Then replace
-  every server, confirm none from an earlier release is still serving, and only
-  then restore the other entries and name the one owner of unattributed
-  accounts.
+An earlier server refuses a manifest that carries either new key. At startup
+that is fatal. On a reload, it logs a warning every five seconds and keeps its
+live configuration. So give each new server a manifest with the keys as it
+replaces an earlier one. If servers share one manifest file, add the keys when
+the first new server starts, and restart no earlier server until all are
+replaced. Adding the owner only after the upgrade would cut the account service
+off from its earlier accounts on every new server in the meantime. Roll out in
+this order:
 
-Upgrade every server before adding either new key in any case: a server that
-predates the keys refuses a manifest that has them.
+- **One provisioner identity**, the common case: name it
+  `owns_unattributed_accounts: true` in the manifest each new server starts
+  with. The mixed-version window exposes nothing, because every
+  provisioner-created account is that identity's own.
+- **Several provisioner identities:** decide which one will own the
+  unattributed accounts. It inherits every account created before #187 and
+  every account an earlier server creates during the window, whichever
+  identity created them. The others lose their earlier accounts to it and to
+  operators. Before the first new server starts, reload every running server
+  with a manifest that keeps only that identity, or stop the other account
+  services. Then replace every server, with that identity named the owner, and
+  confirm no server from an earlier release is still serving. Only then
+  restore the other entries.
 
 A provisioner's key snapshot must match one complete approved template's
 `cost_table`, `limits`, `permissions` and `policy_revision`. Revision defaults

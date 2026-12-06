@@ -7962,8 +7962,19 @@ identity could share its accounts while granting different classes or
 ownership. A manifest with provisioners but no owner of unattributed accounts
 installs with a `warn` rather than failing. A new deployment legitimately has
 no such accounts, and refusing it would force an operator to grant ownership of
-nothing. The warning is emitted only when a manifest is installed, so it does
-not repeat between changes.
+nothing. The warning is logged at startup and when a replacement newly drops the
+owner, not on every installation: each Google key refresh changes the
+manifest digest and reinstalls an otherwise unchanged policy.
+
+The owner inherits every unattributed account, including those other
+identities created before #187 and those an earlier server creates during the
+rollout. The store has no way to distinguish them. Isolation between identities
+therefore covers recorded creators, and the security guide tells a deployment
+with several identities to choose the owner deliberately. An earlier server
+refuses the new manifest keys, but only fatally at startup: a reload keeps the
+live configuration. A server can therefore take the owner key with its new
+binary, so the common single-identity upgrade does not cut the account service
+off from its earlier accounts.
 
 `created_by` has no reassignment route. `check_account` relies on the field
 never changing, and a reassignment would need the ownership check moved into

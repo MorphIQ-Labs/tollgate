@@ -99,7 +99,7 @@ theorem or invariant count stated on this page or in the README goes stale.
 | 38 | CLI information requests precede application startup and validation. | — |
 | 39 | Load execution failures remain reportable under the deployment panic policy. | — |
 | 40 | Instance-local sharding separates request-serving threads only while affinities outnumber neither the shards nor their holders. | — |
-| 41 | A provisioner can neither fund, close, grant a capacity class its identity does not list, exceed its budget ceiling, extend credit, reach an operator's or another provisioner identity's account, nor undo an operator's status, exhaust snapshot generations through caller-selected jumps, or publish unapproved policy. | [ControlPlane](../formal/lean/Tollgate/ControlPlane.lean) |
+| 41 | A provisioner can neither fund, close, grant a capacity class its identity does not list, exceed its budget ceiling, extend credit, reach an operator's account or one recorded as another provisioner identity's, nor undo an operator's status, exhaust snapshot generations through caller-selected jumps, or publish unapproved policy. | [ControlPlane](../formal/lean/Tollgate/ControlPlane.lean) |
 | 42 | Instances starting together all migrate or wait; none is aborted for waiting. | — |
 | 43 | A connection to PostgreSQL is as protected as its settings require, and an exposed one is never silent. | — |
 | 44 | A committed charge is credited at most once, for exactly its recorded units, to the funding it came from. | [ControlPlane](../formal/lean/Tollgate/ControlPlane.lean), [UsageCredit](../formal/lean/Tollgate/UsageCredit.lean) |
