@@ -676,6 +676,15 @@ theorem a_billing_start_replaces_the_allowance (a : BillingAccount) (id ends all
   have : ¬ ceiling < allowance := by omega
   simp [startPeriod, fresh, current, this, rollover]
 
+/-- With no period open, a fresh start within the ceiling starts: nothing but a
+repeat, a later open period or the ceiling refuses one. -/
+theorem a_first_billing_period_starts (a : BillingAccount) (id ends allowance ceiling : Nat)
+    (none_open : a.openUntil = none) (fresh : a.started.lookup id = none)
+    (bounded : allowance ≤ ceiling) :
+    (startPeriod a id ends allowance ceiling).openUntil = some ends := by
+  have : ¬ ceiling < allowance := by omega
+  simp [startPeriod, BillingAccount.supersedes, none_open, fresh, this]
+
 /-- Under one ceiling, the unspent allowance never exceeds it. -/
 theorem a_billing_allowance_stays_within_the_ceiling (a : BillingAccount) (id ends allowance ceiling : Nat)
     (within : a.ledger.allowanceBalance ≤ ceiling) :

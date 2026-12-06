@@ -2753,6 +2753,7 @@ suites, each at its backend's highest storable total),
     the period end and the period table; 0032 indexes the sweep. Exact-model
     proof in `Conservation.lean`: `a_billing_start_preserves_conservation`,
     `a_billing_start_replaces_the_allowance`,
+    `a_first_billing_period_starts`,
     `a_billing_allowance_stays_within_the_ceiling`,
     `a_billing_start_never_touches_a_top_up`,
     `a_started_period_never_starts_again`,
