@@ -12,8 +12,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tollgate_auth::CredentialVerifier;
 use tollgate_core::{
-    AccountId, AccountSnapshot, AccountStatus, CostTable, CostUnits, EnforcementMode, Generation,
-    PermissionBits, PolicyRevision, Principal, PublishableSnapshot, ResolvedLimits,
+    AccountId, AccountSnapshot, AccountStatus, CapacityClass, CostTable, CostUnits,
+    EnforcementMode, Generation, PermissionBits, PolicyRevision, Principal, PublishableSnapshot,
+    ResolvedLimits,
 };
 use tollgate_store::Clock;
 
@@ -33,9 +34,10 @@ pub enum Role {
     Operator,
     /// A self-service account service (#39): creates unfunded, suspended,
     /// best-effort accounts, activates them, sets budgets within its
-    /// ceiling, and manages their credentials, on accounts a provisioner
-    /// created only. It can never fund, suspend, close, grant `Assured`, or
-    /// publish principal snapshots.
+    /// ceiling, sets the capacity classes its identity lists, and manages
+    /// their credentials, on accounts a provisioner created only. It can
+    /// never fund, suspend, close, grant an unlisted class (`Assured` by
+    /// default, #186), or publish principal snapshots.
     Provisioner,
 }
 
@@ -97,11 +99,14 @@ impl ProvisionerPolicyTemplate {
 /// What a provisioner identity may grant beyond its fixed route scope.
 ///
 /// A budget ceiling and a nonempty approved policy set are mandatory. An
-/// identity without either cannot be constructed (#39, #43).
+/// identity without either cannot be constructed (#39, #43). Its capacity
+/// classes default to `BestEffort` alone, so an identity that states none
+/// grants nothing it could not before #186.
 #[derive(Debug, Clone, Eq)]
 pub struct ProvisionerLimits {
     max_budget_allowance: CostUnits,
     policy_templates: Arc<[ProvisionerPolicyTemplate]>,
+    capacity_classes: Vec<CapacityClass>,
 }
 
 // Credential schemes naming one identity must agree on its authority. List
@@ -109,6 +114,14 @@ pub struct ProvisionerLimits {
 impl PartialEq for ProvisionerLimits {
     fn eq(&self, other: &Self) -> bool {
         self.max_budget_allowance == other.max_budget_allowance
+            && self
+                .capacity_classes
+                .iter()
+                .all(|class| other.capacity_classes.contains(class))
+            && other
+                .capacity_classes
+                .iter()
+                .all(|class| self.capacity_classes.contains(class))
             && self
                 .policy_templates
                 .iter()
@@ -141,12 +154,44 @@ impl ProvisionerLimits {
         Ok(Self {
             max_budget_allowance,
             policy_templates: policy_templates.into(),
+            capacity_classes: vec![CapacityClass::BestEffort],
         })
+    }
+
+    /// Replace the capacity classes this identity may set on its accounts
+    /// (#186). Duplicates do not change the grant.
+    ///
+    /// # Errors
+    /// Refuses a set without `BestEffort`: it is the class the store gives
+    /// every provisioned account, and an identity that could not restore it
+    /// could promote an account it could never demote.
+    pub fn with_capacity_classes(
+        mut self,
+        classes: impl IntoIterator<Item = CapacityClass>,
+    ) -> Result<Self, SecurityError> {
+        let mut allowed = Vec::new();
+        for class in classes {
+            if !allowed.contains(&class) {
+                allowed.push(class);
+            }
+        }
+        if !allowed.contains(&CapacityClass::BestEffort) {
+            return Err(SecurityError(
+                "a provisioner's capacity classes must include BestEffort",
+            ));
+        }
+        self.capacity_classes = allowed;
+        Ok(self)
     }
 
     /// The largest periodic allowance this identity may set, inclusive.
     pub fn max_budget_allowance(&self) -> CostUnits {
         self.max_budget_allowance
+    }
+
+    /// Whether this identity may set `class` on an account it created.
+    pub fn allows_capacity_class(&self, class: CapacityClass) -> bool {
+        self.capacity_classes.contains(&class)
     }
 
     /// Whether one complete approved template matches this strict snapshot.
@@ -948,5 +993,46 @@ mod provisioner_policy_tests {
         let mut invalid = template(1, 1);
         invalid.limits = ResolvedLimits::new(1).with_weighted_rate(0, 1);
         assert!(ProvisionerLimits::new(CostUnits(100), vec![invalid]).is_err());
+    }
+
+    #[test]
+    fn provisioner_capacity_classes_default_to_best_effort_and_must_keep_it() {
+        let base = ProvisionerLimits::new(CostUnits(100), vec![template(1, 1)]).unwrap();
+        assert!(base.allows_capacity_class(CapacityClass::BestEffort));
+        assert!(
+            !base.allows_capacity_class(CapacityClass::Assured),
+            "an identity that lists no classes grants nothing new (#186)"
+        );
+        let assured = base
+            .clone()
+            .with_capacity_classes([CapacityClass::Assured, CapacityClass::BestEffort])
+            .unwrap();
+        assert!(assured.allows_capacity_class(CapacityClass::Assured));
+        assert!(assured.allows_capacity_class(CapacityClass::BestEffort));
+        assert_ne!(base, assured, "the class grant is part of the authority");
+        assert_eq!(
+            assured,
+            base.clone()
+                .with_capacity_classes([
+                    CapacityClass::BestEffort,
+                    CapacityClass::Assured,
+                    CapacityClass::Assured,
+                ])
+                .unwrap(),
+            "ordering and duplicates do not change the grant"
+        );
+        assert_eq!(
+            base.clone()
+                .with_capacity_classes([CapacityClass::BestEffort])
+                .unwrap(),
+            base
+        );
+        assert!(
+            base.clone()
+                .with_capacity_classes([CapacityClass::Assured])
+                .is_err(),
+            "an identity must be able to restore the class it creates accounts with"
+        );
+        assert!(base.with_capacity_classes([]).is_err());
     }
 }

@@ -19,7 +19,7 @@ use crate::security::{
     SecurityPolicy, ServerSecurity,
 };
 use crate::transport::{TlsConfig, certificate_fingerprint};
-use tollgate_core::CostUnits;
+use tollgate_core::{CapacityClass, CostUnits};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +61,9 @@ struct BearerFile {
     max_budget_allowance: Option<CostUnits>,
     /// Required nonempty template names for provisioners only (#43).
     allowed_policy_templates: Option<Vec<String>>,
+    /// Capacity classes a provisioner may set; `["BestEffort"]` when
+    /// absent, and refused on every other role (#186).
+    allowed_capacity_classes: Option<Vec<CapacityClass>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +75,9 @@ struct CertificateFile {
     max_budget_allowance: Option<CostUnits>,
     /// Required nonempty template names for provisioners only (#43).
     allowed_policy_templates: Option<Vec<String>>,
+    /// Capacity classes a provisioner may set; `["BestEffort"]` when
+    /// absent, and refused on every other role (#186).
+    allowed_capacity_classes: Option<Vec<CapacityClass>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,6 +95,9 @@ struct GoogleSubject {
     max_budget_allowance: Option<CostUnits>,
     /// Required nonempty template names for provisioners only (#43).
     allowed_policy_templates: Option<Vec<String>>,
+    /// Capacity classes a provisioner may set; `["BestEffort"]` when
+    /// absent, and refused on every other role (#186).
+    allowed_capacity_classes: Option<Vec<CapacityClass>>,
 }
 
 /// Loader state retains Google keys for at most one hour after a successful
@@ -309,6 +318,7 @@ impl SecurityLoader {
                 bearer.role,
                 bearer.max_budget_allowance,
                 bearer.allowed_policy_templates,
+                bearer.allowed_capacity_classes,
                 &manifest.policy_templates,
             )?);
             tokens.push(token);
@@ -350,6 +360,7 @@ impl SecurityLoader {
                     certificate.role,
                     certificate.max_budget_allowance,
                     certificate.allowed_policy_templates,
+                    certificate.allowed_capacity_classes,
                     &manifest.policy_templates,
                 )?,
             )?;
@@ -420,6 +431,7 @@ impl SecurityLoader {
                         subject.role,
                         subject.max_budget_allowance,
                         subject.allowed_policy_templates,
+                        subject.allowed_capacity_classes,
                         &manifest.policy_templates,
                     )?,
                 ));
@@ -460,7 +472,8 @@ impl SecurityLoader {
     }
 }
 
-/// Resolve one manifest identity's budget ceiling and approved templates.
+/// Resolve one manifest identity's budget ceiling, approved templates and
+/// capacity classes.
 /// Provisioners require both; other roles refuse either instead of silently
 /// ignoring misplaced authority (#39, #43).
 fn identity(
@@ -468,8 +481,14 @@ fn identity(
     role: Role,
     max_budget_allowance: Option<CostUnits>,
     allowed_policy_templates: Option<Vec<String>>,
+    allowed_capacity_classes: Option<Vec<CapacityClass>>,
     templates: &BTreeMap<String, ProvisionerPolicyTemplate>,
 ) -> Result<ControlIdentity, SecurityError> {
+    if role != Role::Provisioner && allowed_capacity_classes.is_some() {
+        return Err(SecurityError(
+            "provisioner limits apply only to a provisioner identity",
+        ));
+    }
     match (role, max_budget_allowance, allowed_policy_templates) {
         (Role::Provisioner, Some(max), Some(names)) => {
             let approved = names
@@ -481,7 +500,11 @@ fn identity(
                         .ok_or(SecurityError("unknown provisioner policy template"))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            ControlIdentity::provisioner(name, ProvisionerLimits::new(max, approved)?)
+            let mut limits = ProvisionerLimits::new(max, approved)?;
+            if let Some(classes) = allowed_capacity_classes {
+                limits = limits.with_capacity_classes(classes)?;
+            }
+            ControlIdentity::provisioner(name, limits)
         }
         (Role::Provisioner, _, _) => Err(SecurityError(
             "a provisioner identity requires max_budget_allowance and allowed_policy_templates",
@@ -771,7 +794,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_google_provisioner_subject_requires_its_ceiling() {
+    async fn a_google_provisioner_subject_requires_its_ceiling_and_bounds_its_classes() {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/google-tokens.json")).unwrap();
         let keys = serde_json::to_vec(&fixture["jwks"]).unwrap();
@@ -805,6 +828,22 @@ mod tests {
                 serde_json::json!({"subject": "1", "identity": "ops", "role": "operator", "allowed_policy_templates": ["standard"]}),
                 false,
             ),
+            (
+                serde_json::json!({"subject": "1", "identity": "signup", "role": "provisioner", "max_budget_allowance": 1000, "allowed_policy_templates": ["standard"], "allowed_capacity_classes": ["BestEffort", "Assured"]}),
+                true,
+            ),
+            (
+                serde_json::json!({"subject": "1", "identity": "signup", "role": "provisioner", "max_budget_allowance": 1000, "allowed_policy_templates": ["standard"], "allowed_capacity_classes": ["Assured"]}),
+                false,
+            ),
+            (
+                serde_json::json!({"subject": "1", "identity": "signup", "role": "provisioner", "max_budget_allowance": 1000, "allowed_policy_templates": ["standard"], "allowed_capacity_classes": ["Premium"]}),
+                false,
+            ),
+            (
+                serde_json::json!({"subject": "1", "identity": "ops", "role": "operator", "allowed_capacity_classes": ["BestEffort"]}),
+                false,
+            ),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("security.json");
@@ -830,6 +869,7 @@ mod tests {
             Role::Provisioner,
             Some(CostUnits(1000)),
             Some(vec!["standard".into()]),
+            None,
             &BTreeMap::from([("standard".into(), template())]),
         )
         .unwrap();
@@ -837,8 +877,20 @@ mod tests {
             provisioner.provisioner_limits(),
             Some(ProvisionerLimits::new(CostUnits(1000), vec![template()]).unwrap())
         );
+        let assured = identity(
+            "signup".into(),
+            Role::Provisioner,
+            Some(CostUnits(1000)),
+            Some(vec!["standard".into()]),
+            Some(vec![CapacityClass::BestEffort, CapacityClass::Assured]),
+            &BTreeMap::from([("standard".into(), template())]),
+        )
+        .unwrap()
+        .provisioner_limits()
+        .unwrap();
+        assert!(assured.allows_capacity_class(CapacityClass::Assured));
         for role in [Role::Instance, Role::Operator] {
-            let other = identity("ops".into(), role, None, None, &BTreeMap::new()).unwrap();
+            let other = identity("ops".into(), role, None, None, None, &BTreeMap::new()).unwrap();
             assert_eq!(other.provisioner_limits(), None);
         }
     }

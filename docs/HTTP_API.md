@@ -350,15 +350,15 @@ guide these routes serve.
 ### The provisioner scope
 
 A `provisioner` credential is what an internet-facing signup service holds, so
-compromising it must not fund, close, grant `Assured`, or reach an account an
-operator made. Its limits are enforced before any write, and every refusal is
+compromising it must not fund, close, grant a capacity class the operator has
+not listed for it, or reach an account an operator made. Its limits are enforced before any write, and every refusal is
 written to the audit log with the actor, the role and the action.
 
 | Route | A provisioner may | Refused with `403 scope-forbidden` |
 |---|---|---|
 | `POST /accounts` | `initial_balance: 0` and `status: "Suspended"`; the account is created `BestEffort` | any other balance or status |
 | `POST …/status` | `Active` | `Suspended`, `Closed` |
-| `POST …/capacity-class` | `BestEffort` | `Assured` |
+| `POST …/capacity-class` | a class its identity's `allowed_capacity_classes` lists; `BestEffort` alone by default | any other class |
 | `PUT …/budget` | an allowance up to its `max_budget_allowance`, or `null` | a larger allowance |
 | `PUT …/keys/{key}/snapshot` | a `Strict` snapshot with a store-allocated generation | `Elastic`, which extends unfunded credit |
 | `POST …/deposit`, `…/usage/{request_id}`, `…/credit`, `…/restore-forfeited`, `/snapshots/{principal}` | nothing | every call |

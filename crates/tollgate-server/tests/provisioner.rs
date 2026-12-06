@@ -1,6 +1,7 @@
 //! The `provisioner` role (#39): a self-service account service's credential,
-//! scoped so that compromising it cannot fund, close, grant `Assured`, reach
-//! an operator's accounts, or undo an operator's suspension.
+//! scoped so that compromising it cannot fund, close, grant a capacity class
+//! its identity does not list (`Assured` by default, #186), reach an
+//! operator's accounts, or undo an operator's suspension.
 mod common;
 #[path = "../../tollgate-store/tests/support/delegating.rs"]
 mod delegating;
@@ -480,6 +481,120 @@ async fn a_provisioner_cannot_reach_an_account_an_operator_created() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(problem["code"], "unknown-account");
+}
+
+/// `Assured` is a per-identity grant (#186): the identity that lists it can
+/// promote and demote its own accounts, publication then follows the ledger's
+/// class, and the identity still cannot reach an operator's account. The
+/// default identity's refusal is witnessed above.
+#[tokio::test]
+async fn a_listed_capacity_class_is_granted_only_to_its_identity() {
+    let capture = common::EventCapture::default();
+    let _guard = capture.on_this_thread();
+    let (store, app) = app();
+    let account = AccountId(186);
+    let key = provisioned(&app, account).await;
+    let base = format!("/v1/admin/accounts/{account}");
+
+    let (status, body) = call(
+        &app,
+        common::PROVISIONER,
+        "POST",
+        format!("{base}/capacity-class"),
+        json!({"capacity_class": "Assured"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "scope-forbidden");
+    assert_eq!(
+        view(&store, account).await.unwrap().capacity_class,
+        CapacityClass::BestEffort,
+        "a refused grant moves nothing"
+    );
+
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "POST",
+        format!("{base}/capacity-class"),
+        json!({"capacity_class": "Assured"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        view(&store, account).await.unwrap().capacity_class,
+        CapacityClass::Assured
+    );
+    let mut snapshot = key_snapshot(account, EnforcementMode::Strict);
+    snapshot["snapshot"]["capacity_class"] = json!("Assured");
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "PUT",
+        format!("{base}/keys/{key}/snapshot"),
+        snapshot,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "an approved template publishes at the ledger's class: {body}"
+    );
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "POST",
+        format!("{base}/capacity-class"),
+        json!({"capacity_class": "BestEffort"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        view(&store, account).await.unwrap().capacity_class,
+        CapacityClass::BestEffort
+    );
+
+    let operators = AccountId(187);
+    let (status, _) = call(
+        &app,
+        common::OPERATOR,
+        "POST",
+        "/v1/admin/accounts",
+        json!({"account_id": operators, "initial_balance": 0, "status": "Active"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = call(
+        &app,
+        common::OPERATOR,
+        "POST",
+        format!("/v1/admin/accounts/{operators}/capacity-class"),
+        json!({"capacity_class": "BestEffort"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "POST",
+        format!("/v1/admin/accounts/{operators}/capacity-class"),
+        json!({"capacity_class": "Assured"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        view(&store, operators).await.unwrap().capacity_class,
+        CapacityClass::BestEffort,
+        "a listed class reaches only provisioned accounts"
+    );
+    let refusals: Vec<_> = audit(&capture)
+        .into_iter()
+        .filter(|event| {
+            event.get("action").map(String::as_str) == Some("set_capacity_class")
+                && event.get("outcome").map(String::as_str) == Some("refused")
+        })
+        .collect();
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
 }
 
 #[tokio::test]
