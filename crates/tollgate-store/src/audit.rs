@@ -230,6 +230,27 @@ pub enum AdminState {
         /// [`Conservation::expired`](crate::Conservation::expired).
         expired: CostUnits,
     },
+    /// A schedule change that also moves the account's period (#186):
+    /// entering a billing cycle sets when the calendar allowance expires, and
+    /// leaving one expires the billing allowance, starts a new period and may
+    /// deposit. The fields are [`Budget`](Self::Budget)'s and
+    /// [`Period`](Self::Period)'s, so the receipt records the funding the
+    /// change caused. A change that moves no period field reports `Budget`.
+    BudgetPeriod {
+        /// The schedule in force, or `None` when the account has none.
+        schedule: Option<tollgate_core::BudgetSchedule>,
+        /// The first instant of the period in force.
+        period_start: jiff::Timestamp,
+        /// When the allowance expires without a new billing period, or
+        /// `None`.
+        period_end: Option<jiff::Timestamp>,
+        /// Unspent allowance.
+        allowance: CostUnits,
+        /// [`Conservation::deposited`](crate::Conservation::deposited).
+        deposited: CostUnits,
+        /// [`Conservation::expired`](crate::Conservation::expired).
+        expired: CostUnits,
+    },
 }
 
 /// A successful operation and the exact before/after states of the fields it

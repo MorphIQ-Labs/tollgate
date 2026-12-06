@@ -99,7 +99,7 @@ type SetAccountStatusHook<S> =
 type SetCapacityClassHook<S> =
     Hook<S, (AccountId, CapacityClass), Result<AdminReceipt<StatusChange>, SetStatusError>>;
 type SetBudgetScheduleHook<S> =
-    Hook<S, (AccountId, Option<BudgetSchedule>), Result<AdminReceipt<()>, BudgetError>>;
+    Hook<S, (AccountId, Option<BudgetSchedule>, Timestamp), Result<AdminReceipt<()>, BudgetError>>;
 type RollDuePeriodsHook<S> =
     Hook<S, (Timestamp, NonZeroUsize), Result<RolloverBatch, RolloverError>>;
 type PublishSnapshotHook<S> =
@@ -400,11 +400,11 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     /// Replace [`AdminStore::set_budget_schedule`].
     pub fn on_set_budget_schedule<F, Fut>(mut self, f: F) -> Self
     where
-        F: Fn(Arc<S>, AccountId, Option<BudgetSchedule>) -> Fut + Send + Sync + 'static,
+        F: Fn(Arc<S>, AccountId, Option<BudgetSchedule>, Timestamp) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<AdminReceipt<()>, BudgetError>> + Send + 'static,
     {
-        self.set_budget_schedule = Some(Arc::new(move |inner, (account, schedule)| {
-            Box::pin(f(inner, account, schedule))
+        self.set_budget_schedule = Some(Arc::new(move |inner, (account, schedule, now)| {
+            Box::pin(f(inner, account, schedule, now))
         }));
         self
     }
@@ -844,10 +844,11 @@ where
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        now: Timestamp,
     ) -> Result<AdminReceipt<()>, BudgetError> {
         match &self.set_budget_schedule {
-            Some(hook) => hook(Arc::clone(&self.inner), (account, schedule)).await,
-            None => AdminStore::set_budget_schedule(&*self.inner, account, schedule).await,
+            Some(hook) => hook(Arc::clone(&self.inner), (account, schedule, now)).await,
+            None => AdminStore::set_budget_schedule(&*self.inner, account, schedule, now).await,
         }
     }
 
@@ -1256,6 +1257,7 @@ impl AdminStore for RejectingStore {
         &self,
         _account: AccountId,
         _schedule: Option<BudgetSchedule>,
+        _now: Timestamp,
     ) -> Result<AdminReceipt<()>, BudgetError> {
         unreachable!("{}: AdminStore::set_budget_schedule", self.reason)
     }

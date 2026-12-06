@@ -1611,11 +1611,12 @@ pub trait AdminStore: Send + Sync {
 
     /// Give an account a periodic allowance, or take it away.
     ///
-    /// Setting a schedule does not deposit anything: the first allowance
-    /// arrives at the first [`roll_due_periods`](Self::roll_due_periods) pass after the
-    /// schedule exists. Depositing here would make "set a schedule" and "give
-    /// this account units now" the same operation, and an operator correcting
-    /// a mistyped allowance would fund the account twice.
+    /// Setting a schedule does not deposit anything, with the one exception
+    /// below: the first allowance arrives at the first
+    /// [`roll_due_periods`](Self::roll_due_periods) pass after the schedule
+    /// exists. Depositing here would make "set a schedule" and "give this
+    /// account units now" the same operation, and an operator correcting a
+    /// mistyped allowance would fund the account twice.
     ///
     /// `None` removes the schedule and leaves the balance alone — including
     /// any unspent allowance, which simply stops expiring. Removing a schedule
@@ -1631,12 +1632,18 @@ pub trait AdminStore: Send + Sync {
     ///   a period starts. Nothing is deposited either way; a
     ///   [`start_billing_period`](Self::start_billing_period) is what funds it.
     /// - **Out of** a billing cycle, the billing allowance expires at once and
-    ///   a new period begins one microsecond after the current start, so a
-    ///   lease funded by the billing period lapses too. A calendar target
-    ///   deposits its allowance for that period, which the roller replaces at
-    ///   the next boundary; without one, the account would hold nothing until
-    ///   then. No target deposits nothing. A repeat is not a transition, so it
-    ///   moves nothing.
+    ///   a new period begins, strictly after the current start so a lease
+    ///   funded by the billing period lapses too. For a calendar target it
+    ///   begins no earlier than that calendar's period containing `now`, and
+    ///   the target's allowance is deposited for it: the exception, so that a
+    ///   cancelled subscription starts its free plan at once rather than
+    ///   holding nothing until the next boundary, and so the roller does not
+    ///   cross that period again. No target deposits nothing. A repeat is not
+    ///   a transition, so it moves nothing; each transition out of a billing
+    ///   cycle deposits once, so leaving, re-entering and leaving again funds
+    ///   the account again, as a billing-period start does.
+    ///
+    /// `now` is used only for that transition.
     ///
     /// Changing a billing cycle's allowance applies from the next start.
     ///
@@ -1652,6 +1659,7 @@ pub trait AdminStore: Send + Sync {
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        now: Timestamp,
     ) -> Result<crate::AdminReceipt<()>, BudgetError>;
 
     /// Cross the period boundary for up to `limit` accounts that are past it:

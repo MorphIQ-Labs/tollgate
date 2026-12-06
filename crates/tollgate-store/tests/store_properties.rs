@@ -243,6 +243,7 @@ proptest! {
                             &*store,
                             account,
                             Some(BudgetSchedule::monthly(CostUnits(units))),
+                            jiff::Timestamp::UNIX_EPOCH,
                         )
                         .await
                         .unwrap();
@@ -345,6 +346,7 @@ proptest! {
                 &*store,
                 account,
                 Some(BudgetSchedule::monthly(CostUnits(100))),
+                jiff::Timestamp::UNIX_EPOCH,
             )
             .await
             .unwrap();
@@ -531,6 +533,7 @@ async fn walked_store(account: AccountId) -> Arc<MemoryStore> {
         &*store,
         account,
         Some(BudgetSchedule::monthly(CostUnits(100))),
+        jiff::Timestamp::UNIX_EPOCH,
     )
     .await
     .unwrap();

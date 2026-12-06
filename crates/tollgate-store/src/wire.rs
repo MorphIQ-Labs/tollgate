@@ -501,6 +501,7 @@ mod tests {
             created_by: None,
             budget: None,
             period_start: Timestamp::UNIX_EPOCH,
+            billing_period_end: None,
             balance: CostUnits(1),
             outstanding_lease_grants: CostUnits(2),
             settled_usage: CostUnits(3),
@@ -550,6 +551,21 @@ mod tests {
         wire.as_object_mut().unwrap().remove("created_by");
         let older: AccountResponse = serde_json::from_value(wire).unwrap();
         assert_eq!(older.created_by, None);
+    }
+
+    /// A billing period's end round-trips, and a response from a server
+    /// predating it reads as none open (#186).
+    #[test]
+    fn an_account_response_without_a_billing_period_end_reads_as_none_open() {
+        let mut response = account_response();
+        let end = Timestamp::from_second(1_800_000_000).unwrap();
+        response.billing_period_end = Some(end);
+        let mut wire = serde_json::to_value(&response).unwrap();
+        let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.billing_period_end, Some(end));
+        wire.as_object_mut().unwrap().remove("billing_period_end");
+        let older: AccountResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.billing_period_end, None);
     }
 
     fn event(seq: u128) -> UsageEvent {
@@ -724,6 +740,14 @@ pub struct AccountResponse {
     /// First instant of the period currently in force. Meaningful only
     /// alongside `budget`.
     pub period_start: jiff::Timestamp,
+    /// For a `BillingCycle` schedule (#186), when its allowance expires if no
+    /// later billing period starts: the open period's `ends_at`, or the end of
+    /// the calendar period the account carried into the cycle. `None` for a
+    /// calendar schedule and for a billing cycle with no period open, and
+    /// absent from a server predating it. A start whose `ends_at` is earlier
+    /// than an open billing period's is refused as superseded.
+    #[serde(default)]
+    pub billing_period_end: Option<jiff::Timestamp>,
     /// Still spendable. **Not** a bill, and not what has been used.
     pub balance: tollgate_core::CostUnits,
     /// Out on leases that have not settled: committed capacity, not yet spend,

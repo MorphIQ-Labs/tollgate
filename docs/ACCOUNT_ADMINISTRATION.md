@@ -22,8 +22,9 @@ reach a customer's funding position or credential list. Anonymous callers are
 refused. TLS is required outside loopback.
 
 A self-service signup service should hold a **provisioner**, not an operator.
-It can run this whole sequence except deposits, and nothing else: it cannot
-fund an account beyond starting billing periods within its ceiling, credit a charge, suspend or close one, grant a capacity class
+It can run this whole sequence except deposits, and nothing else: it funds an
+account only by refills of at most its ceiling (a billing-period start, or
+leaving a billing cycle for a calendar plan), and it cannot credit a charge, suspend or close one, grant a capacity class
 its identity does not list (`Assured` by default), set a budget above its
 `max_budget_allowance`, publish an `Elastic` snapshot, or touch an account an
 operator created, one recorded as another provisioner identity's, or one with no
@@ -130,7 +131,12 @@ refused with `409 billing-period-superseded`.
   deposits it.
 - **Cancel immediately:** set a calendar schedule, such as a free plan's
   monthly allowance, or `null`. The paid allowance expires at once, and a
-  calendar schedule deposits its allowance for the current month.
+  calendar schedule deposits its allowance for the current month, which the
+  next rollover does not repeat. Each such exit deposits once, so re-entering
+  the cycle and leaving again funds the account again.
+- **Late webhooks:** `GET /v1/admin/accounts/{account}` reports
+  `billing_period_end`, the end a new start must not precede while a billing
+  period is open.
 
 A provisioner may start periods only on its own accounts, and only while the
 schedule's allowance is within its `max_budget_allowance`.

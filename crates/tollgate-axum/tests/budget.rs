@@ -85,6 +85,7 @@ async fn scheduled<G: CapacityGate>(
         &*store,
         ACCOUNT,
         Some(BudgetSchedule::monthly(CostUnits(500))),
+        jiff::Timestamp::UNIX_EPOCH,
     )
     .await
     .unwrap();

@@ -1553,6 +1553,20 @@ pub const CATALOG: &[Mutant] = &[
         ],
     },
     Mutant {
+        id: "postgres-queued-billing-close-bound",
+        disables: "keeping a shorter configured statement timeout on a queued billing-period close",
+        file: STORE_POSTGRES_LIB,
+        find: "tighten_timeout_sql!(\"'statement_timeout'\", \"{timeout_ms}\"),
+                \"; \",
+                close_billing_periods!(",
+        replace: "\"SET LOCAL statement_timeout = {timeout_ms}\",
+                \"; \",
+                close_billing_periods!(",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_configured_statement_timeout_defers_an_ended_billing_period_too"),
+        ],
+    },
+    Mutant {
         id: "postgres-rollover-page-bound",
         disables: "bounding the rollover page's wait for a held table",
         file: STORE_POSTGRES_LIB,

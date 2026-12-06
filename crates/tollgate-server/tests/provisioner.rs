@@ -1247,6 +1247,13 @@ async fn a_provisioner_starts_bounded_idempotent_billing_periods() {
     assert_eq!(body["outcome"], "started");
     assert_eq!(body["period"]["allowance"], 600);
     assert_eq!(deposited(view(&store, account).await), CostUnits(600));
+    let ended = body["period"]["ends_at"].clone();
+    let (status, body) = call(&app, common::ASSURED_PROVISIONER, "GET", &base, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["billing_period_end"], ended,
+        "the account read reports the end a new start must not precede"
+    );
 
     let (status, body) = call(
         &app,

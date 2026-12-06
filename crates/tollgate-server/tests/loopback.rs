@@ -1424,6 +1424,7 @@ async fn authoritative_exhaustion_round_trips_over_http() {
                 &*store,
                 ACCOUNT,
                 Some(tollgate_core::BudgetSchedule::monthly(CostUnits::ZERO)),
+                jiff::Timestamp::UNIX_EPOCH,
             )
             .await
             .unwrap();

@@ -769,6 +769,7 @@ mod tests {
             &*store,
             account,
             Some(BudgetSchedule::monthly(CostUnits(100))),
+            jiff::Timestamp::UNIX_EPOCH,
         )
         .await
         .unwrap();

@@ -415,7 +415,7 @@ consistent backend snapshot as of `as_of`.
 {"account_id": "…", "as_of": "…", "status": "Active",
  "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
  "created_by": null, "budget": null, "period_start": "…",
- "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
+ "billing_period_end": null, "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
  "expired_allowance": 0, "settlement_loss": 0, "deposited": 1000,
  "overage_recorded": 0, "restored": 0, "overage_forgiven": 0}
 ```
@@ -427,6 +427,11 @@ the current status. A client reading a server that predates them sees
 account (#187), or `null` for an operator's account and for a provisioner's
 account created before creators were recorded; a server that predates it omits
 it.
+
+`billing_period_end` is set only for a `BillingCycle` schedule (#186): when its
+allowance expires if no later period starts, either the open billing period's
+`ends_at` or the end of the calendar period carried into the cycle. It is
+`null` otherwise, and a server that predates it omits it.
 
 `restored` is the third funding term and `overage_forgiven` is overage no
 longer owed ([reading an account](ACCOUNT_ADMINISTRATION.md#reading-an-account)).
@@ -463,7 +468,8 @@ the calendar. Setting it deposits nothing; each period starts with
 rollover never deposits for it. Moving into a billing cycle keeps a calendar
 allowance until that calendar period's end unless a billing period starts
 first. Moving out expires the billing allowance at once; a calendar target then
-deposits its allowance for the current period, and `null` deposits nothing.
+opens its period containing the request's time and deposits its allowance for
+it, once per exit, and `null` deposits nothing.
 
 ### `POST /v1/admin/accounts/{account}/budget/periods`
 
@@ -487,9 +493,11 @@ Request `StartBillingPeriodRequest`:
   after the period's start and at most 45 days after it, so a subscription that
   stops renewing stops funding the account within weeks. When it passes, the
   rollover expires the allowance and deposits nothing.
-- Periods are ordered by their end. A start whose `ends_at` is before the open
-  period's is a late event for an earlier cycle and is refused; an equal or
-  later end starts, so an upgrade that keeps the renewal date works.
+- Periods are ordered by their end. A start whose `ends_at` is before an open
+  billing period's (the account's `billing_period_end`) is a late event for an
+  earlier cycle and is refused; an equal or later end starts, so an upgrade
+  that keeps the renewal date works. A calendar allowance carried into the
+  cycle does not order the first start.
 - The period starts at the server's time, or one microsecond after the
   previous period's start if that is later.
 

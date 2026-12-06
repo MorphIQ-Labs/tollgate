@@ -187,8 +187,8 @@ impl std::fmt::Display for BillingPeriodError {
             BillingPeriodError::Conflict { .. } => f.write_str(
                 "the account already started a billing period with this id and a different end",
             ),
-            BillingPeriodError::Superseded { .. } => {
-                f.write_str("a billing period ending later is already open")
+            BillingPeriodError::Superseded { open_until } => {
+                write!(f, "a billing period ending at {open_until} is already open")
             }
             BillingPeriodError::EndOutOfRange { .. } => write!(
                 f,
@@ -233,6 +233,24 @@ pub fn next_period_start(now: Timestamp, previous: Timestamp) -> Result<Timestam
     Ok(now.max(successor))
 }
 
+/// Where the period opened by leaving a billing cycle for `target` starts
+/// (#186): strictly after `previous`, so a lease the billing period funded
+/// lapses, and no earlier than `target`'s calendar period containing `now`, so
+/// the roller does not cross that period again and deposit twice.
+///
+/// # Errors
+/// As [`next_period_start`].
+pub fn period_after_leaving(
+    target: Option<tollgate_core::BudgetSchedule>,
+    previous: Timestamp,
+    now: Timestamp,
+) -> Result<Timestamp, StoreError> {
+    let floor = target
+        .and_then(|calendar| calendar.period.start_of(now))
+        .unwrap_or(previous);
+    next_period_start(floor, previous)
+}
+
 /// `at` truncated to whole microseconds, the precision every backend stores
 /// billing instants at, so two backends compare a repeated `ends_at` alike.
 ///
@@ -245,6 +263,10 @@ pub fn whole_micros(at: Timestamp) -> Result<Timestamp, StoreError> {
 }
 
 /// Refuse a new period that ends before the open one (#186).
+///
+/// `open_until` is the end of the billing period in force, if one was started
+/// and is still current: not a calendar allowance carried into the cycle, and
+/// not a period the rollover has closed.
 ///
 /// # Errors
 /// [`BillingPeriodError::Superseded`] when `open_until` is later than

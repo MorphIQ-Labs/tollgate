@@ -113,9 +113,14 @@ snapshots — all on accounts this identity created (#187). It cannot deposit,
 credit a charge, suspend, close, grant a class its entry does not list
 (`Assured` by default), publish a principal snapshot, reach an account an
 operator or another provisioner identity created, or lift a status an operator
-set. A billing-period start replaces the allowance rather than adding to it,
-so compromising it can at most hold an account at one ceiling of allowance; it
-cannot otherwise fund an account or undo an abuse suspension. Keep `operator` for people and trusted tooling.
+set. It funds an account only by refills that replace the unspent allowance
+with at most its ceiling: a billing-period start, or moving a billing-cycle
+account to a calendar schedule. That bounds what an account holds, not what it
+spends over time: compromising the provisioner lets it refill an account after
+each spend, at the rate the account's approved limits allow, which an identity
+that creates accounts could reach anyway. Audit its period starts and schedule
+changes; each receipt records the deposit. It cannot undo an abuse
+suspension. Keep `operator` for people and trusted tooling.
 
 `max_budget_allowance` and a nonempty `allowed_policy_templates` list are
 required on every `provisioner` bearer, certificate or Google subject entry.

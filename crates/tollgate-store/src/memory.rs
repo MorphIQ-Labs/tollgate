@@ -223,8 +223,10 @@ use funding::Funding;
 /// One account a rollover can cross, planned under the guard it is applied
 /// under.
 struct DueAccount {
-    /// Oldest boundary first, the account id breaking ties.
-    order: (Timestamp, AccountId),
+    /// The page order `PostgresStore` sweeps in: calendar crossings first
+    /// (`false`), oldest period start first, then billing-period closures
+    /// (`true`, #186), earliest end first; the account id breaks ties.
+    order: (bool, Timestamp, AccountId),
     boundary: Timestamp,
     allowance: CostUnits,
     /// The funding terms once the allowance is deposited.
@@ -345,6 +347,19 @@ impl AccountRecord {
     }
 
     /// The fields a billing-period start owns, for its receipt (#186).
+    /// The schedule and period fields a schedule change that moves the period
+    /// owns, for its receipt (#186).
+    fn budget_period_state(&self) -> AdminState {
+        AdminState::BudgetPeriod {
+            schedule: self.schedule,
+            period_start: self.period_start,
+            period_end: self.billing_period_end,
+            allowance: self.balance.allowance,
+            deposited: self.funding.deposited(),
+            expired: self.expired,
+        }
+    }
+
     fn period_state(&self) -> AdminState {
         AdminState::Period {
             period_start: self.period_start,
@@ -1197,7 +1212,7 @@ impl MemoryStore {
             let Some(boundary) = schedule.period.start_of(now) else {
                 if let Some(end) = record.billing_period_end.filter(|end| *end <= now) {
                     due.push(DueAccount {
-                        order: (record.period_start, *account_id),
+                        order: (true, end, *account_id),
                         boundary: end,
                         allowance: CostUnits::ZERO,
                         funding: record.funding,
@@ -1209,7 +1224,7 @@ impl MemoryStore {
             if boundary <= record.period_start {
                 continue;
             }
-            let order = (record.period_start, *account_id);
+            let order = (false, record.period_start, *account_id);
             // One allowance, not one per missed boundary: an account left
             // unrolled for two months is entitled to what it has now, not to a
             // backlog.
@@ -1221,7 +1236,7 @@ impl MemoryStore {
                     funding,
                     closes_billing_period: false,
                 }),
-                None => refused.push(order),
+                None => refused.push((record.period_start, *account_id)),
             }
         }
         due.sort_unstable_by_key(|account| account.order);
@@ -1234,7 +1249,7 @@ impl MemoryStore {
         let mut rolled = Vec::with_capacity(due.len());
         let mut planned = Vec::with_capacity(due.len());
         for account in due {
-            let (_, account_id) = account.order;
+            let (_, _, account_id) = account.order;
             let record = inner
                 .accounts
                 .get(&account_id)
@@ -2185,6 +2200,7 @@ impl AdminStore for MemoryStore {
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        now: Timestamp,
     ) -> Result<crate::AdminReceipt<()>, BudgetError> {
         let mut inner = self.lock();
         let record = inner
@@ -2193,9 +2209,6 @@ impl AdminStore for MemoryStore {
             .ok_or(BudgetError::UnknownAccount)?;
         // Read before write, under the one guard, so the receipt reports what
         // this call replaced rather than what a later reader happens to find.
-        let before = AdminState::Budget {
-            schedule: record.schedule,
-        };
         let billing = |schedule: Option<BudgetSchedule>| {
             schedule.is_some_and(|schedule| schedule.period == Period::BillingCycle)
         };
@@ -2203,31 +2216,48 @@ impl AdminStore for MemoryStore {
             // Into a billing cycle: the calendar period's end is when its
             // allowance expires if no billing period starts first.
             (false, true) => {
+                let before = record.budget_period_state();
                 record.billing_period_end = record
                     .schedule
                     .and_then(|calendar| calendar.period.end_after(record.period_start));
+                record.schedule = schedule;
+                Ok(crate::AdminReceipt::new(
+                    (),
+                    before,
+                    record.budget_period_state(),
+                ))
             }
             // Out of one: the paid allowance ends now, and a calendar schedule
-            // opens its first period at once (#186).
+            // opens its period containing `now` with its allowance (#186).
             (true, false) => {
-                let started_at = record
-                    .period_start
-                    .checked_add(jiff::SignedDuration::from_micros(1))
-                    .map_err(|_| BudgetError::UnitsOutOfRange)?;
+                let before = record.budget_period_state();
+                let started_at =
+                    crate::billing::period_after_leaving(schedule, record.period_start, now)
+                        .map_err(BudgetError::Storage)?;
                 let allowance = schedule.map_or(CostUnits::ZERO, |calendar| calendar.allowance);
                 record
                     .replace_allowance(allowance, started_at)
                     .ok_or(BudgetError::UnitsOutOfRange)?;
                 record.billing_period_end = None;
+                record.schedule = schedule;
+                Ok(crate::AdminReceipt::new(
+                    (),
+                    before,
+                    record.budget_period_state(),
+                ))
             }
-            (false, false) | (true, true) => {}
+            (false, false) | (true, true) => {
+                let before = AdminState::Budget {
+                    schedule: record.schedule,
+                };
+                record.schedule = schedule;
+                Ok(crate::AdminReceipt::new(
+                    (),
+                    before,
+                    AdminState::Budget { schedule },
+                ))
+            }
         }
-        record.schedule = schedule;
-        Ok(crate::AdminReceipt::new(
-            (),
-            before,
-            AdminState::Budget { schedule },
-        ))
     }
 
     async fn roll_due_periods(
@@ -2275,7 +2305,19 @@ impl AdminStore for MemoryStore {
             .schedule
             .filter(|schedule| schedule.period == Period::BillingCycle)
             .ok_or(BillingPeriodError::NotBillingCycle)?;
-        crate::billing::check_not_superseded(record.billing_period_end, ends_at)?;
+        // Only a started period orders the next: a calendar allowance carried
+        // into the cycle has an end but is not a billing period, and must not
+        // hold off the first one (#186).
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "at most one period starts at the ledger's period start, so the search order cannot change the answer"
+        )]
+        let open_until = record
+            .billing_periods
+            .values()
+            .find(|period| period.started_at == record.period_start)
+            .map(|period| period.ends_at);
+        crate::billing::check_not_superseded(open_until, ends_at)?;
         if let Some(ceiling) = start.allowance_ceiling
             && schedule.allowance > ceiling
         {
@@ -3584,6 +3626,7 @@ mod tests {
             &*store,
             ACCOUNT,
             Some(BudgetSchedule::monthly(CostUnits(11))),
+            jiff::Timestamp::UNIX_EPOCH,
         )
         .await
         .expect("scheduled");
@@ -3632,6 +3675,7 @@ mod tests {
                 &*store,
                 account,
                 Some(BudgetSchedule::monthly(CostUnits(500))),
+                jiff::Timestamp::UNIX_EPOCH,
             )
             .await
             .expect("scheduled");

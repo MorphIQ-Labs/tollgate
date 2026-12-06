@@ -7964,6 +7964,26 @@ cancellation means. A calendar target then deposits its allowance for the
 current period, since otherwise a cancelled customer would hold nothing until
 the 1st.
 
+Review found four consequences of these transitions. Leaving a cycle started
+the calendar period one microsecond after the billing period, which could lie
+in an earlier month, so the roller crossed again and deposited twice; the
+store now takes the request's time and opens the calendar period containing
+it. The calendar allowance carried into a cycle carries an end, and comparing
+a first start against it refused short billing periods; only a started period
+now orders the next. A schedule change that moves the ledger recorded only the
+schedule in its receipt; `AdminState::BudgetPeriod` records the deposit and
+expiry too. And the memory backend ordered a bounded rollover page by start
+across both kinds, unlike PostgreSQL's calendar-then-billing sweep; both now
+use PostgreSQL's order.
+
+What the provisioner bound covers was also restated. A refill (a start, or an
+exit to a calendar plan) replaces the unspent allowance with at most the
+ceiling, so an account never holds more than one ceiling. Refills are not
+counted, though, so repeated refills fund repeated spending at the rate the
+account's limits allow. #186 accepted that rather than a per-window counter,
+because an identity that creates accounts reaches the same spend, and it
+relies on the audit trail instead.
+
 Rollback: a server older than this release reads `billing_cycle` as an unknown
 period and refuses the row, so once any account has a billing-cycle schedule, do
 not roll back. Existing calendar accounts are untouched by migrations 0031 and

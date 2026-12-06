@@ -1148,6 +1148,7 @@ async fn account<S: Backend>(
         status_set_by: view.status_set_by,
         budget: view.schedule,
         period_start: view.period_start,
+        billing_period_end: view.billing_period_end,
         balance: funding.balance,
         outstanding_lease_grants: funding.active_lease_grants,
         settled_usage: funding.settled_usage,
@@ -1211,11 +1212,12 @@ async fn set_budget<S: Backend>(
             async {
                 state
                     .store
-                    .set_budget_schedule(account, request.budget)
+                    .set_budget_schedule(account, request.budget, clock.now())
                     .await
                     .map(|receipt| {
                         let replaced = match receipt.before {
-                            AdminState::Budget { schedule } => schedule,
+                            AdminState::Budget { schedule }
+                            | AdminState::BudgetPeriod { schedule, .. } => schedule,
                             _ => None,
                         };
                         tollgate_store::AdminReceipt::new(replaced, receipt.before, receipt.after)

@@ -3089,7 +3089,7 @@ async fn roll(store: &MemoryStore, now: i64) -> Option<RolledAccount> {
 async fn setting_a_schedule_deposits_nothing() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
 
@@ -3104,7 +3104,11 @@ async fn setting_a_schedule_on_an_unknown_account_is_refused() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     assert_eq!(
         store
-            .set_budget_schedule(AccountId(999), Some(monthly(500)))
+            .set_budget_schedule(
+                AccountId(999),
+                Some(monthly(500)),
+                jiff::Timestamp::UNIX_EPOCH
+            )
             .await,
         Err(BudgetError::UnknownAccount)
     );
@@ -3117,7 +3121,7 @@ async fn setting_a_schedule_on_an_unknown_account_is_refused() {
 async fn racing_passes_cross_a_boundary_exactly_once() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
 
@@ -3150,7 +3154,7 @@ async fn racing_passes_cross_a_boundary_exactly_once() {
 async fn a_pass_inside_the_current_period_changes_nothing() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, FEB).await;
@@ -3176,7 +3180,7 @@ async fn an_account_without_a_schedule_is_untouched() {
 async fn a_top_up_survives_rollover_but_the_allowance_does_not() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -3211,7 +3215,7 @@ async fn a_top_up_survives_rollover_but_the_allowance_does_not() {
 async fn a_missed_period_does_not_accrue_a_backlog() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -3238,7 +3242,7 @@ async fn a_missed_period_does_not_accrue_a_backlog() {
 async fn a_lease_from_the_closed_period_expires_its_unspent_allowance() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -3292,7 +3296,7 @@ async fn a_lease_from_the_closed_period_expires_its_unspent_allowance() {
 async fn a_lease_funded_by_a_top_up_is_unaffected_by_a_boundary() {
     let store = store_with_balance(full_grant_policy(), 300).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
 
@@ -3332,7 +3336,7 @@ async fn a_lease_funded_by_a_top_up_is_unaffected_by_a_boundary() {
 async fn a_split_funded_lease_charges_the_allowance_half_first() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(60)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(60)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -3380,7 +3384,7 @@ async fn a_split_funded_lease_charges_the_allowance_half_first() {
 async fn reclaim_never_resurrects_a_closed_period_lease_it_sweeps() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -3423,11 +3427,14 @@ async fn reclaim_never_resurrects_a_closed_period_lease_it_sweeps() {
 async fn clearing_a_schedule_leaves_the_balance_alone() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
-    store.set_budget_schedule(ACCOUNT, None).await.unwrap();
+    store
+        .set_budget_schedule(ACCOUNT, None, jiff::Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
 
     assert_eq!(roll(&store, FEB).await, None);
     assert_eq!(store.balance(ACCOUNT), CostUnits(500));
@@ -3461,7 +3468,11 @@ async fn a_bounded_rollover_pass_takes_the_oldest_periods_not_an_arbitrary_set()
                 capacity_class: CapacityClass::Assured,
             });
             store
-                .set_budget_schedule(AccountId(id), Some(monthly(100)))
+                .set_budget_schedule(
+                    AccountId(id),
+                    Some(monthly(100)),
+                    jiff::Timestamp::UNIX_EPOCH,
+                )
                 .await
                 .unwrap();
         }
@@ -3508,7 +3519,11 @@ async fn the_rollover_pass_is_bounded_and_saturation_says_there_is_more() {
         .await
         .unwrap();
         store
-            .set_budget_schedule(AccountId(id), Some(monthly(100)))
+            .set_budget_schedule(
+                AccountId(id),
+                Some(monthly(100)),
+                jiff::Timestamp::UNIX_EPOCH,
+            )
             .await
             .unwrap();
     }
@@ -3566,9 +3581,14 @@ async fn an_allowance_the_ledger_cannot_absorb_is_refused_without_stopping_the_p
         .unwrap();
     }
     for account in refused.into_iter().chain(healthy) {
-        AdminStore::set_budget_schedule(&*store, account, Some(monthly(500)))
-            .await
-            .unwrap();
+        AdminStore::set_budget_schedule(
+            &*store,
+            account,
+            Some(monthly(500)),
+            jiff::Timestamp::UNIX_EPOCH,
+        )
+        .await
+        .unwrap();
     }
     let mut untouched = Vec::new();
     for account in refused {
@@ -3612,10 +3632,15 @@ async fn an_allowance_the_ledger_cannot_absorb_is_refused_without_stopping_the_p
 
     // An allowance that exactly fits is the operator's way out, and so is no
     // schedule at all.
-    AdminStore::set_budget_schedule(&*store, AccountId(1), Some(monthly(100)))
-        .await
-        .unwrap();
-    AdminStore::set_budget_schedule(&*store, AccountId(2), None)
+    AdminStore::set_budget_schedule(
+        &*store,
+        AccountId(1),
+        Some(monthly(100)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
+    AdminStore::set_budget_schedule(&*store, AccountId(2), None, jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     let repaired = AdminStore::roll_due_periods(&*store, t(FEB), wide)
@@ -3652,17 +3677,27 @@ async fn refused_accounts_are_reported_oldest_boundary_first() {
     .unwrap();
     // Account 2 crosses January while its allowance fits, so its boundary is
     // later than that of account 1, which never crossed.
-    AdminStore::set_budget_schedule(&*store, AccountId(2), Some(monthly(1)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        AccountId(2),
+        Some(monthly(1)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     let january = AdminStore::roll_due_periods(&*store, t(JAN + 1), NonZeroUsize::new(64).unwrap())
         .await
         .unwrap();
     assert_eq!(january.len(), 1);
     for account in [AccountId(1), AccountId(2)] {
-        AdminStore::set_budget_schedule(&*store, account, Some(monthly(500)))
-            .await
-            .unwrap();
+        AdminStore::set_budget_schedule(
+            &*store,
+            account,
+            Some(monthly(500)),
+            jiff::Timestamp::UNIX_EPOCH,
+        )
+        .await
+        .unwrap();
     }
     AdminStore::create_account(
         &*store,
@@ -3675,9 +3710,14 @@ async fn refused_accounts_are_reported_oldest_boundary_first() {
     )
     .await
     .unwrap();
-    AdminStore::set_budget_schedule(&*store, AccountId(3), Some(monthly(500)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        AccountId(3),
+        Some(monthly(500)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
 
     let batch = AdminStore::roll_due_periods(&*store, t(FEB), NonZeroUsize::new(64).unwrap())
         .await
@@ -3706,7 +3746,11 @@ async fn an_unscheduled_account_is_never_selected() {
         .unwrap();
     }
     store
-        .set_budget_schedule(AccountId(2), Some(monthly(100)))
+        .set_budget_schedule(
+            AccountId(2),
+            Some(monthly(100)),
+            jiff::Timestamp::UNIX_EPOCH,
+        )
         .await
         .unwrap();
 
@@ -3730,7 +3774,7 @@ async fn an_unscheduled_account_is_never_selected() {
 async fn a_grant_spends_the_expiring_allowance_before_a_top_up() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(60)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(60)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -3783,7 +3827,7 @@ async fn a_grant_spends_the_expiring_allowance_before_a_top_up() {
 async fn a_lease_released_inside_its_own_period_expires_nothing() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -3824,7 +3868,7 @@ async fn a_lease_released_inside_its_own_period_expires_nothing() {
 async fn consolidating_inside_a_lease_own_period_expires_nothing() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -3882,7 +3926,7 @@ async fn consolidating_across_a_boundary_regrants_only_what_the_credit_restores(
     )
     .await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -3941,9 +3985,14 @@ async fn consolidation_after_a_budget_reduction_uses_only_restored_credit_as_flo
         ..full_grant_policy()
     };
     let store = store_with_balance(policy, 0).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(500)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(500)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, JAN + 1).await;
     let old = store
         .acquire(ACCOUNT, CostUnits(500), LONG, t(JAN + 2))
@@ -3951,9 +4000,14 @@ async fn consolidation_after_a_budget_reduction_uses_only_restored_credit_as_flo
         .unwrap()
         .grant;
     assert_eq!(old.units, CostUnits(250));
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(100)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, FEB + 1).await;
     let fresh = store
         .consolidate(
@@ -3984,7 +4038,7 @@ async fn consolidation_after_a_budget_reduction_uses_only_restored_credit_as_flo
 async fn a_lease_reclaimed_inside_its_own_period_expires_nothing() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -4110,7 +4164,7 @@ async fn a_usage_event_is_ingested_with_its_revision_and_conserves() {
 async fn a_published_snapshot_carries_the_ledgers_budget() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -4313,7 +4367,7 @@ async fn a_supplied_budget_never_survives_publication() {
 async fn the_budget_view_does_not_report_expired_units_as_spendable() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
@@ -5243,9 +5297,14 @@ async fn a_partial_balance_refusal_reports_remaining_funding() {
 #[tokio::test]
 async fn shortfall_evidence_names_the_stored_period() {
     let store = store_with_balance(full_grant_policy(), 0).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(100)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, FEB).await.unwrap();
     let evidence = tollgate_core::BalanceShortfall {
         remaining: CostUnits(100),
@@ -5425,9 +5484,14 @@ async fn zero_requested_units_never_produce_exhaustion_evidence() {
 #[tokio::test]
 async fn exhaustion_evidence_names_the_stored_period_and_rollover_restores_funding() {
     let store = store_with_balance(full_grant_policy(), 0).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(100)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, FEB).await.unwrap();
     let held = store
         .acquire(ACCOUNT, CostUnits(100), TTL, t(FEB))
@@ -5749,9 +5813,14 @@ async fn read_budget(store: &MemoryStore, principal: Principal) -> BudgetView {
 async fn funding_at_the_unit_ceiling_stays_readable_and_refuses_more() {
     let store = store_with_balance(full_grant_policy(), u64::MAX - 100).await;
     let principal = publish_budget_reader(&store).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(40)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(40)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     assert!(roll(&store, JAN + 1).await.is_some());
     store
         .ingest(&[overage_usage(ACCOUNT, 1, 50, 1)], t(JAN + 2))
@@ -6223,9 +6292,14 @@ async fn concurrent_credits_of_one_charge_apply_exactly_once() {
 #[tokio::test]
 async fn a_credit_returns_proven_top_up_spend_before_allowance() {
     let store = store_with_balance(full_grant_policy(), 100).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(60)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, JAN + 1).await;
     // 160 available: 60 allowance, 100 top-up, all in one lease.
     let lease = store
@@ -6274,9 +6348,14 @@ async fn a_credit_returns_proven_top_up_spend_before_allowance() {
 #[tokio::test]
 async fn a_credit_after_its_period_closed_expires_the_allowance_share() {
     let store = store_with_balance(full_grant_policy(), 100).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(60)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, JAN + 1).await;
     spend(&store, 1, 160, JAN + 2).await;
     roll(&store, FEB).await;
@@ -6455,9 +6534,14 @@ async fn a_zero_unit_charge_is_credited_once() {
 async fn a_credit_supersedes_the_budget_observed_before_it() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     let principal = publish_budget_reader(&store).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(60)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, JAN + 1).await;
     spend(&store, 1, 40, JAN + 2).await;
     roll(&store, FEB).await;
@@ -6479,9 +6563,14 @@ async fn a_credit_supersedes_the_budget_observed_before_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn credits_racing_settlement_and_rollover_conserve() {
     let store = store_with_balance(full_grant_policy(), 1_000).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(300)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(300)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, JAN + 1).await;
     let mut leases = Vec::new();
     for round in 0..6_u128 {
@@ -7011,9 +7100,14 @@ async fn a_failure_reported_after_a_release_is_credited() {
 #[tokio::test]
 async fn failures_in_one_batch_split_their_lease_in_order() {
     let store = store_with_balance(full_grant_policy(), 100).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(60)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, JAN + 1).await;
     let lease = store
         .acquire(ACCOUNT, CostUnits(160), TTL, t(JAN + 2))
@@ -7076,9 +7170,14 @@ async fn a_direct_ingest_credits_an_unnamed_instance() {
 #[tokio::test]
 async fn a_reported_failure_returns_current_allowance_and_the_lease_remembers_it() {
     let store = store_with_balance(full_grant_policy(), 100).await;
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
-        .await
-        .unwrap();
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(monthly(60)),
+        jiff::Timestamp::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
     roll(&store, JAN + 1).await;
     let lease = store
         .acquire(ACCOUNT, CostUnits(160), TTL, t(JAN + 2))
@@ -7369,9 +7468,14 @@ async fn a_restore_names_only_reclaimed_leases_with_something_left() {
 async fn a_restore_splits_a_lease_like_a_release() {
     for closed in [false, true] {
         let store = store_with_balance(full_grant_policy(), 100).await;
-        AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(60)))
-            .await
-            .unwrap();
+        AdminStore::set_budget_schedule(
+            &*store,
+            ACCOUNT,
+            Some(monthly(60)),
+            jiff::Timestamp::UNIX_EPOCH,
+        )
+        .await
+        .unwrap();
         roll(&store, JAN + 1).await;
         let lease = store
             .acquire(ACCOUNT, CostUnits(160), TTL, t(JAN + 2))
@@ -7515,6 +7619,7 @@ async fn an_accounts_creator_never_changes() {
         &*store,
         provisioned,
         Some(BudgetSchedule::monthly(CostUnits(5))),
+        jiff::Timestamp::UNIX_EPOCH,
     )
     .await
     .unwrap();
@@ -7590,7 +7695,7 @@ fn started(receipt: &AdminReceipt<BillingPeriodOutcome>) -> (BillingPeriod, Cost
 async fn a_billing_period_start_replaces_the_allowance_and_keeps_top_ups() {
     let store = store_with_balance(full_grant_policy(), 70).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     assert_eq!(
@@ -7649,7 +7754,7 @@ async fn a_billing_period_start_replaces_the_allowance_and_keeps_top_ups() {
 async fn a_repeated_billing_period_start_moves_nothing() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     let first = start_period(&store, "in_1", JAN, FEB).await.unwrap();
@@ -7698,7 +7803,7 @@ async fn a_repeated_billing_period_start_moves_nothing() {
 async fn racing_starts_of_one_billing_period_deposit_once() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     let (a, b) = tokio::join!(
@@ -7738,7 +7843,7 @@ async fn a_billing_period_needs_a_billing_cycle_account() {
         "no schedule"
     );
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     assert_eq!(
@@ -7748,7 +7853,7 @@ async fn a_billing_period_needs_a_billing_cycle_account() {
     );
     assert_eq!(store.balance(ACCOUNT), CostUnits(100));
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     assert!(
@@ -7764,7 +7869,7 @@ async fn a_billing_period_needs_a_billing_cycle_account() {
 async fn a_billing_period_end_is_bounded() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     let bound = MAX_BILLING_PERIOD.as_secs();
@@ -7786,7 +7891,7 @@ async fn a_billing_period_end_is_bounded() {
 async fn a_billing_period_above_the_callers_ceiling_is_refused() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     let mut capped = period_start("in_1", FEB);
@@ -7817,7 +7922,7 @@ async fn a_billing_period_above_the_callers_ceiling_is_refused() {
 async fn an_ended_billing_period_expires_and_deposits_nothing() {
     let store = store_with_balance(full_grant_policy(), 70).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     start_period(&store, "in_1", JAN + 5 * DAY, FEB + 5 * DAY)
@@ -7863,7 +7968,7 @@ async fn an_ended_billing_period_expires_and_deposits_nothing() {
 async fn a_lease_from_a_replaced_billing_period_expires_its_unspent_allowance() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     start_period(&store, "in_1", JAN, FEB).await.unwrap();
@@ -7905,7 +8010,7 @@ async fn a_lease_from_a_replaced_billing_period_expires_its_unspent_allowance() 
 async fn a_billing_period_starts_after_the_one_it_replaces() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     start_period(&store, "in_1", JAN + DAY, FEB).await.unwrap();
@@ -7925,12 +8030,12 @@ async fn a_billing_period_starts_after_the_one_it_replaces() {
 async fn entering_a_billing_cycle_keeps_the_calendar_allowance_until_its_period_ends() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(100)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(100)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     roll(&store, JAN + 1).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     assert_eq!(store.balance(ACCOUNT), CostUnits(100), "nothing moves");
@@ -7957,14 +8062,14 @@ async fn entering_a_billing_cycle_keeps_the_calendar_allowance_until_its_period_
 async fn leaving_a_billing_cycle_expires_its_allowance_at_once() {
     let store = store_with_balance(full_grant_policy(), 70).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     start_period(&store, "in_1", JAN + 5 * DAY, FEB + 5 * DAY)
         .await
         .unwrap();
     store
-        .set_budget_schedule(ACCOUNT, Some(monthly(100)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(100)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     assert_eq!(store.balance(ACCOUNT), CostUnits(170));
@@ -7994,11 +8099,14 @@ async fn leaving_a_billing_cycle_expires_its_allowance_at_once() {
     );
 
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     start_period(&store, "in_2", FEB + DAY, MAR).await.unwrap();
-    store.set_budget_schedule(ACCOUNT, None).await.unwrap();
+    store
+        .set_budget_schedule(ACCOUNT, None, jiff::Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
     assert_eq!(
         store.balance(ACCOUNT),
         CostUnits(70),
@@ -8014,7 +8122,7 @@ async fn leaving_a_billing_cycle_expires_its_allowance_at_once() {
 async fn an_earlier_billing_period_never_replaces_a_later_one() {
     let store = store_with_balance(full_grant_policy(), 0).await;
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(500)))
+        .set_budget_schedule(ACCOUNT, Some(billing(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     start_period(&store, "in_dec", JAN, FEB).await.unwrap();
@@ -8039,7 +8147,7 @@ async fn an_earlier_billing_period_never_replaces_a_later_one() {
     );
 
     store
-        .set_budget_schedule(ACCOUNT, Some(billing(900)))
+        .set_budget_schedule(ACCOUNT, Some(billing(900)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     let upgrade = start_period(&store, "in_upgrade", JAN + 2 * DAY, FEB)
@@ -8050,5 +8158,160 @@ async fn an_earlier_billing_period_never_replaces_a_later_one() {
         .await
         .unwrap();
     assert_eq!(store.balance(ACCOUNT), CostUnits(900));
+    assert_conserved(&store);
+}
+
+/// A calendar allowance carried into a billing cycle has an end but is not a
+/// billing period, so it never holds off the first one, whatever its end
+/// (#186).
+#[tokio::test]
+async fn a_carried_calendar_allowance_never_holds_off_the_first_billing_period() {
+    let store = store_with_balance(full_grant_policy(), 0).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(300)), t(JAN))
+        .await
+        .unwrap();
+    assert!(
+        roll(&store, JAN).await.is_some(),
+        "the calendar month is funded"
+    );
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN + 5 * DAY))
+        .await
+        .unwrap();
+    assert_eq!(
+        AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .billing_period_end,
+        Some(t(FEB)),
+        "the carried allowance expires with its month"
+    );
+    let first = start_period(&store, "in_weekly", JAN + 6 * DAY, JAN + 13 * DAY)
+        .await
+        .expect("a period ending before the carried month's end still starts");
+    assert_eq!(
+        started(&first).1,
+        CostUnits(300),
+        "the carried allowance expires"
+    );
+    assert_eq!(store.balance(ACCOUNT), CostUnits(500));
+    assert_eq!(
+        start_period(&store, "in_stale", JAN + 7 * DAY, JAN + 12 * DAY).await,
+        Err(BillingPeriodError::Superseded {
+            open_until: t(JAN + 13 * DAY)
+        }),
+        "a started period does order the next"
+    );
+    assert_conserved(&store);
+}
+
+/// Leaving a billing cycle in a later month opens the calendar period that
+/// contains `now`, deposits its allowance once, and the roller does not cross
+/// it again; the receipt records the movement. Each exit funds the account,
+/// as a billing-period start does (#186).
+#[tokio::test]
+async fn leaving_a_billing_cycle_funds_the_current_calendar_period_once() {
+    let store = store_with_balance(full_grant_policy(), 0).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN + 20 * DAY, FEB + 20 * DAY)
+        .await
+        .unwrap();
+    let leave =
+        AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(FEB + 5 * DAY))
+            .await
+            .unwrap();
+    let ledger = |state: &AdminState| match state {
+        AdminState::BudgetPeriod {
+            period_start,
+            allowance,
+            deposited,
+            expired,
+            ..
+        } => (*period_start, *allowance, *deposited, *expired),
+        other => panic!("expected the period in the receipt, got {other:?}"),
+    };
+    let (_, _, deposited, expired) = ledger(&leave.before);
+    let (period_start, allowance, after_deposited, after_expired) = ledger(&leave.after);
+    assert_eq!(period_start, t(FEB), "the calendar period containing now");
+    assert_eq!(allowance, CostUnits(100));
+    assert_eq!(after_deposited, CostUnits(deposited.get() + 100));
+    assert_eq!(after_expired, CostUnits(expired.get() + 500));
+    assert_eq!(
+        roll(&store, FEB + 6 * DAY).await,
+        None,
+        "no second crossing this month"
+    );
+    assert_eq!(store.balance(ACCOUNT), CostUnits(100));
+
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(FEB + 7 * DAY))
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(FEB + 8 * DAY))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.conservation(ACCOUNT).unwrap().deposited,
+        CostUnits(deposited.get() + 200),
+        "a second exit deposits again"
+    );
+    assert_conserved(&store);
+}
+
+/// A bounded rollover page takes calendar crossings first, oldest start first,
+/// then billing-period closures, earliest end first, on both backends: a
+/// billing account whose period started earlier still waits for the calendar
+/// one (#186).
+#[tokio::test]
+async fn a_rollover_page_crosses_calendar_periods_before_closing_billing_periods() {
+    let store = store_with_balance(full_grant_policy(), 0).await;
+    const CALENDAR: AccountId = AccountId(2);
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: CALENDAR,
+            initial_balance: CostUnits(0),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    AdminStore::set_budget_schedule(&*store, CALENDAR, Some(monthly(100)), t(JAN))
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN - 10 * DAY, JAN + 5 * DAY)
+        .await
+        .unwrap();
+    let page = |now: i64| {
+        let store = &store;
+        async move {
+            AdminStore::roll_due_periods(&**store, t(now), NonZeroUsize::new(1).unwrap())
+                .await
+                .unwrap()
+                .rolled()
+                .iter()
+                .map(|rolled| rolled.account_id)
+                .collect::<Vec<_>>()
+        }
+    };
+    // The calendar account's period now starts at JAN, after the billing
+    // account's, so ordering by start alone would close the billing one first.
+    assert_eq!(page(JAN).await, vec![CALENDAR]);
+    assert_eq!(page(JAN).await, Vec::<AccountId>::new());
+    assert_eq!(
+        page(FEB + DAY).await,
+        vec![CALENDAR],
+        "the calendar crossing comes first"
+    );
+    assert_eq!(
+        page(FEB + DAY).await,
+        vec![ACCOUNT],
+        "then the ended billing period"
+    );
     assert_conserved(&store);
 }
