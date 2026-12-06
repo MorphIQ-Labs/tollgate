@@ -516,8 +516,10 @@ impl SecurityLoader {
 
 /// Resolve one manifest identity's budget ceiling, approved templates,
 /// capacity classes and ownership of unattributed accounts.
-/// Provisioners require both; other roles refuse either instead of silently
-/// ignoring misplaced authority (#39, #43).
+/// A provisioner requires a ceiling and templates (#39, #43); its capacity
+/// classes default to `BestEffort` (#186) and its ownership of unattributed
+/// accounts to none (#187). Every other role refuses all four instead of
+/// silently ignoring misplaced authority.
 fn identity(
     name: String,
     role: Role,

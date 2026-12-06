@@ -931,3 +931,67 @@ async fn at_most_one_provisioner_identity_owns_unattributed_accounts() {
         );
     }
 }
+
+/// `allowed_capacity_classes` reaches a provisioner through every credential
+/// scheme, and no other role (#186). Google subjects are covered beside the
+/// loader's own tests. A list without `BestEffort` is refused only once the
+/// list reaches the provisioner's limits, so a path that dropped the key would
+/// load that entry and fail here.
+#[tokio::test]
+async fn capacity_classes_reach_provisioners_through_bearers_and_certificates() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("security.json");
+    std::fs::write(directory.path().join("token"), common::PROVISIONER).unwrap();
+    std::fs::write(
+        directory.path().join("client.pem"),
+        common::certificates().client,
+    )
+    .unwrap();
+    for (source, credential) in [
+        ("bearers", json!({"token_file": "token"})),
+        ("certificates", json!({"certificate": "client.pem"})),
+    ] {
+        let manifest_with = |entry: serde_json::Value| {
+            let mut manifest =
+                json!({"policy_templates": {"standard": common::provisioner_template()}});
+            manifest[source] = json!([entry]);
+            manifest
+        };
+        let mut entry = credential.clone();
+        entry["identity"] = json!("signup");
+        entry["role"] = json!("provisioner");
+        entry["max_budget_allowance"] = json!(1000);
+        entry["allowed_policy_templates"] = json!(["standard"]);
+        for (classes, loads) in [
+            (json!(["BestEffort", "Assured"]), true),
+            (json!(["Assured"]), false),
+        ] {
+            entry["allowed_capacity_classes"] = classes.clone();
+            let manifest = manifest_with(entry.clone());
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            assert_eq!(
+                SecurityLoader::new(&path)
+                    .load(SystemClock.now())
+                    .await
+                    .is_ok(),
+                loads,
+                "{source} {classes}"
+            );
+        }
+        for role in ["operator", "instance"] {
+            let mut misplaced = credential.clone();
+            misplaced["identity"] = json!("ops");
+            misplaced["role"] = json!(role);
+            misplaced["allowed_capacity_classes"] = json!(["BestEffort"]);
+            let manifest = manifest_with(misplaced);
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            assert!(
+                SecurityLoader::new(&path)
+                    .load(SystemClock.now())
+                    .await
+                    .is_err(),
+                "{source} {role}"
+            );
+        }
+    }
+}
