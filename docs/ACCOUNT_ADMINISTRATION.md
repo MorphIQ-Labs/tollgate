@@ -51,13 +51,15 @@ retry answer, not a failure: the account is there and creation is never
 destructive. An operator's creation assigns `CapacityClass::Assured`; step 2
 changes it if the plan calls for something else. A provisioner must send
 exactly this body — zero balance, `Suspended` — and its account is created
-`BestEffort`, so step 2 is already done.
+`BestEffort`, so step 2 is needed only for a plan with another class.
 
 Create suspended and activate in step 4, so an account cannot lease before its
 budget and credentials exist.
 
-**2. Set the capacity class**, if not `Assured`. A provisioner may only set
-`BestEffort`.
+**2. Set the capacity class**, if the account does not already have the
+plan's class. A provisioner may set any class its identity's
+`allowed_capacity_classes` lists, `BestEffort` alone by default (#186), and
+gets `403 scope-forbidden` for any other.
 `POST /v1/admin/accounts/{account}/capacity-class` with
 `{"capacity_class": "BestEffort"}`. Idempotent; the response reports how many
 live snapshots the change republished.
