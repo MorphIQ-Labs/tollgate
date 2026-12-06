@@ -216,6 +216,10 @@ theorem an_unattributed_account_needs_the_manifest_grant (caller : Nat) :
     reaches caller false ⟨.provisioner, none⟩ = false := by
   rfl
 
+theorem the_manifests_owner_reaches_unattributed_accounts (caller : Nat) :
+    reaches caller true ⟨.provisioner, none⟩ = true := by
+  rfl
+
 /-- With at most one owner of unattributed accounts, no account is reachable by
 two distinct provisioner identities. -/
 theorem no_account_has_two_provisioner_owners (a b : Nat) (ownsA ownsB : Bool)

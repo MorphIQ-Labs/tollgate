@@ -7954,7 +7954,21 @@ accounts, that service loses its reach to the accounts it already created.
 
 The single-owner rule is checked where every policy is installed, so a policy
 an embedder builds in code is held to it as well as a manifest; the loader's
-own check remains as an earlier, clearer diagnostic.
+own check remains as an earlier, clearer diagnostic. The same check makes a
+provisioner name mean one authority: entries sharing the name must carry equal
+limits, and no other role may use it. Before, schemes were compared only when
+one token verified under both, so a bearer and a certificate entry for one
+identity could share its accounts while granting different classes or
+ownership. A manifest with provisioners but no owner of unattributed accounts
+installs with a `warn` rather than failing. A new deployment legitimately has
+no such accounts, and refusing it would force an operator to grant ownership of
+nothing. The warning is emitted only when a manifest is installed, so it does
+not repeat between changes.
+
+`created_by` has no reassignment route. `check_account` relies on the field
+never changing, and a reassignment would need the ownership check moved into
+every provisioner operation's store transaction. That cost is deferred to #188
+until a deployment needs it.
 
 A server from an earlier release keeps serving after a new one applies
 migration 0030, and it checks provenance alone. No schema change can make it

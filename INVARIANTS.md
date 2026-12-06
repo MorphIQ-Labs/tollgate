@@ -3548,7 +3548,8 @@ suites, each at its backend's highest storable total),
     operator changed. An operator holds a provisioned account by suspending it,
     which the activation guard above protects. Tests:
     `provisioner_capacity_classes_default_to_best_effort_and_must_keep_it`,
-    `a_listed_capacity_class_is_granted_only_to_its_identity`, and the
+    `a_listed_capacity_class_is_granted_only_to_its_identity`,
+    `capacity_class_has_no_operator_hold`, and the
     `Assured` refusal in
     `a_provisioner_is_refused_and_audited_before_the_store_moves`.
 
@@ -3562,7 +3563,14 @@ suites, each at its backend's highest storable total),
     the manifest marks `owns_unattributed_accounts`. The manifest refuses the
     flag on other roles, and every policy installation (`ServerSecurity::new`
     and `replace`, so a policy built in code too) refuses two different
-    identities holding it, so no account has two provisioner owners. Every
+    identities holding it, so no account has two provisioner owners. Because
+    the name is the ownership key, the same installation refuses entries that
+    name one provisioner identity with different limits, or that give its name
+    to another role, so one identity has one authority under every credential
+    scheme. An installation with provisioners but no owner of unattributed
+    accounts logs `warn` with `reason = unattributed-accounts-unowned`, since
+    an upgrade with an unchanged manifest would otherwise strand earlier
+    accounts silently. No route reassigns `created_by` (#188). Every
     account-scoped handler, the account read and activation included, checks
     this before the store call; `created_by` is immutable, so the separate read
     cannot race a write. The guarantee holds for a deployment whose servers all
@@ -3574,12 +3582,15 @@ suites, each at its backend's highest storable total),
     `a_provisioner_reaches_what_it_created`,
     `another_provisioners_account_is_out_of_reach`,
     `an_operators_account_is_out_of_every_provisioners_reach`,
-    `an_unattributed_account_needs_the_manifest_grant` and
+    `an_unattributed_account_needs_the_manifest_grant`,
+    `the_manifests_owner_reaches_unattributed_accounts` and
     `no_account_has_two_provisioner_owners`. Tests:
     `a_provisioner_cannot_reach_another_provisioners_account`,
     `an_unattributed_account_belongs_to_the_identity_the_manifest_names`,
     `at_most_one_provisioner_identity_owns_unattributed_accounts`,
     `a_programmatic_policy_cannot_name_two_owners_of_unattributed_accounts`,
+    `one_provisioner_name_grants_one_authority`,
+    `a_policy_without_an_owner_of_unattributed_accounts_warns`,
     `a_provisioned_account_is_born_unfunded_suspended_and_best_effort` (both
     backends) and `accounts_predating_creators_are_unattributed`.
 

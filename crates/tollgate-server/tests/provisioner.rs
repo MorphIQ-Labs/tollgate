@@ -1145,3 +1145,35 @@ async fn operators_can_publish_policies_outside_provisioner_templates() {
         StatusCode::NO_CONTENT
     );
 }
+
+/// Capacity class has no operator hold (#186): a provisioner whose identity
+/// lists `Assured` may restore it on its own account after an operator moved
+/// that account to `BestEffort`. The operator's hold on a provisioned account
+/// is suspension, which the activation guard protects.
+#[tokio::test]
+async fn capacity_class_has_no_operator_hold() {
+    let (store, app) = app();
+    let account = AccountId(188);
+    provisioned_by(&app, common::ASSURED_PROVISIONER, account).await;
+    let class = format!("/v1/admin/accounts/{account}/capacity-class");
+    for (actor, target) in [
+        (common::ASSURED_PROVISIONER, "Assured"),
+        (common::OPERATOR, "BestEffort"),
+        (common::ASSURED_PROVISIONER, "Assured"),
+    ] {
+        let (status, body) = call(
+            &app,
+            actor,
+            "POST",
+            class.clone(),
+            json!({"capacity_class": target}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{target}: {body}");
+    }
+    assert_eq!(
+        view(&store, account).await.unwrap().capacity_class,
+        CapacityClass::Assured,
+        "the provisioner restored the class the operator removed"
+    );
+}
