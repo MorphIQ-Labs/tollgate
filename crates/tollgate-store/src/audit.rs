@@ -240,3 +240,30 @@ impl<T> AdminReceipt<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The creator name a store records is a control-plane identity name:
+    /// 1 to 128 bytes of ASCII alphanumerics and `@ . _ : / -` (#187). The
+    /// PostgreSQL CHECK in migration 0030 states the same rule.
+    #[test]
+    fn a_provisioner_identity_is_a_control_identity_name() {
+        for name in ["signup", "signup-service", "a@b.c:d/e_f", &"x".repeat(128)] {
+            assert_eq!(ProvisionerIdentity::new(name).unwrap().as_str(), name);
+        }
+        for name in [
+            String::new(),
+            "x".repeat(129),
+            "sign up".into(),
+            "signé".into(),
+            "a\nb".into(),
+        ] {
+            assert_eq!(
+                ProvisionerIdentity::new(name),
+                Err(InvalidProvisionerIdentity)
+            );
+        }
+    }
+}

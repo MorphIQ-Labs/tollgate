@@ -532,6 +532,26 @@ mod tests {
         assert_eq!(older.overage_forgiven, CostUnits::ZERO);
     }
 
+    /// #187: the creator travels, a response from a server that predates it
+    /// reads as unattributed, and a name outside the identity alphabet is
+    /// refused rather than trusted.
+    #[test]
+    fn an_account_response_without_a_creator_reads_as_unattributed() {
+        let mut response = account_response();
+        response.created_by = Some(crate::ProvisionerIdentity::new("signup-service").unwrap());
+        let mut wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["created_by"], "signup-service");
+        let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.created_by, response.created_by);
+
+        wire["created_by"] = serde_json::json!("not an identity");
+        assert!(serde_json::from_value::<AccountResponse>(wire.clone()).is_err());
+
+        wire.as_object_mut().unwrap().remove("created_by");
+        let older: AccountResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.created_by, None);
+    }
+
     fn event(seq: u128) -> UsageEvent {
         UsageEvent::new(
             RequestId(seq),

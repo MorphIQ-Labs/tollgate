@@ -7489,6 +7489,54 @@ async fn a_sweep_restores_the_oldest_first_within_its_limit() {
     );
 }
 
+/// The creator is written once and never changed (#187), which is what lets the
+/// server check it with a read separate from the write it guards. Every write
+/// to the account row leaves it as created.
+#[tokio::test]
+async fn an_accounts_creator_never_changes() {
+    let store = store_with_balance(GrantPolicy::default(), 1_000).await;
+    let provisioned = AccountId(187);
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
+        .await
+        .unwrap();
+    let creator = |view: Option<tollgate_store::AccountView>| view.unwrap().created_by;
+    let read = || AdminStore::account_view(&*store, provisioned);
+    assert_eq!(creator(read().await.unwrap()), Some(signup()));
+    AdminStore::activate_provisioned(&*store, provisioned)
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "activation");
+    AdminStore::set_capacity_class(&*store, provisioned, CapacityClass::Assured)
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "class");
+    AdminStore::set_budget_schedule(
+        &*store,
+        provisioned,
+        Some(BudgetSchedule::monthly(CostUnits(5))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "budget");
+    AdminStore::deposit(&*store, provisioned, CostUnits(7))
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "deposit");
+    AdminStore::roll_due_periods(&*store, t(1_800_000_000), NonZeroUsize::new(8).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "rollover");
+    AdminStore::set_account_status(&*store, provisioned, AccountStatus::Closed)
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "closure");
+    assert_eq!(
+        creator(AdminStore::account_view(&*store, ACCOUNT).await.unwrap()),
+        None,
+        "an operator's account never gains one"
+    );
+}
+
 /// The provisioner identity the provenance scenarios create accounts as (#187).
 fn signup() -> tollgate_store::ProvisionerIdentity {
     tollgate_store::ProvisionerIdentity::new("signup-service").unwrap()
