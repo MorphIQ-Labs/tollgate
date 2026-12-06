@@ -891,7 +891,10 @@ async fn create_account<S: Backend>(
                 )
                 .await?;
         }
-        AdminIdentity::Provisioner(..) => {
+        AdminIdentity::Provisioner(identity, _) => {
+            let creator = identity
+                .provisioner_identity()
+                .expect("a provisioner identity has a provisioner name");
             if request.initial_balance != CostUnits::ZERO {
                 return Err(admin.refuse(
                     "create_account",
@@ -915,7 +918,7 @@ async fn create_account<S: Backend>(
                     "create_account",
                     account,
                     clock,
-                    state.store.create_provisioned_account(account),
+                    state.store.create_provisioned_account(account, creator),
                 )
                 .await?;
         }
@@ -1071,7 +1074,9 @@ async fn set_status<S: Backend>(
         }
         // Activation only, and through the store operation that checks the
         // account's provenance and the operator hold inside the same
-        // transaction as the write (#39).
+        // transaction as the write (#39). Which provisioner created it is
+        // immutable, so it is checked here first, as on every other route
+        // (#187).
         AdminIdentity::Provisioner(..) => {
             if request.status != AccountStatus::Active {
                 return Err(admin.refuse(
@@ -1082,6 +1087,9 @@ async fn set_status<S: Backend>(
                     "a provisioner may only activate an account",
                 ));
             }
+            admin
+                .check_account(&*state.store, account, "set_account_status", account, clock)
+                .await?;
             admin
                 .run(
                     "set_account_status",
@@ -1121,16 +1129,8 @@ async fn account<S: Backend>(
         .ok_or_else(|| ApiError::not_found("unknown-account", "no such account"))?;
     // The view itself is the provenance evidence, so a provisioner's scope
     // check needs no second read here.
-    if matches!(admin, AdminIdentity::Provisioner(..))
-        && view.origin != tollgate_store::AdminAuthority::Provisioner
-    {
-        return Err(admin.refuse(
-            "account_view",
-            account,
-            state.clock.as_ref(),
-            "account-not-provisioned",
-            "account was not created by a provisioner",
-        ));
+    if let Err((code, title)) = admin.reaches(&view) {
+        return Err(admin.refuse("account_view", account, state.clock.as_ref(), code, title));
     }
     let funding = view.conservation;
     Ok(Json(AccountResponse {
@@ -1139,6 +1139,7 @@ async fn account<S: Backend>(
         status: view.status,
         capacity_class: view.capacity_class,
         origin: view.origin,
+        created_by: view.created_by.clone(),
         status_set_by: view.status_set_by,
         budget: view.schedule,
         period_start: view.period_start,

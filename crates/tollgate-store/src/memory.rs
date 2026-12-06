@@ -39,8 +39,8 @@
 
 use crate::{
     AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt, AdminState,
-    CreditAmounts, CreditError, CreditNote, CreditOutcome, LeaseCredits, RecordedCharge,
-    UsageCredit,
+    CreditAmounts, CreditError, CreditNote, CreditOutcome, LeaseCredits, ProvisionerIdentity,
+    RecordedCharge, UsageCredit,
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -263,6 +263,9 @@ struct AccountRecord {
     /// Mirrors `tollgate_accounts.origin`: which authority created the
     /// account. Written once, never changed (#39).
     origin: AdminAuthority,
+    /// Mirrors `tollgate_accounts.created_by`: the provisioner identity that
+    /// created the account, if one did. Written once, never changed (#187).
+    created_by: Option<ProvisionerIdentity>,
     /// Mirrors `tollgate_accounts.status_set_by`: which authority wrote
     /// `status` last, the fact an operator hold is read from (#39).
     status_set_by: AdminAuthority,
@@ -947,7 +950,7 @@ impl MemoryStore {
     /// balance, ledger totals, fencing sequence, and leases) is left
     /// untouched and the caller told (review finding GL-7).
     pub fn try_create_account(&self, config: AccountConfig) -> Result<(), CreateAccountError> {
-        self.create_account_audited(config, AdminAuthority::Operator)
+        self.create_account_audited(config, AdminAuthority::Operator, None)
             .map(|receipt| receipt.outcome)
     }
 
@@ -955,6 +958,7 @@ impl MemoryStore {
         &self,
         config: AccountConfig,
         origin: AdminAuthority,
+        created_by: Option<ProvisionerIdentity>,
     ) -> Result<AdminReceipt<()>, CreateAccountError> {
         let mut inner = self.lock();
         if inner.accounts.contains_key(&config.account_id) {
@@ -980,6 +984,7 @@ impl MemoryStore {
                 limits: None,
                 limits_revision: 0,
                 origin,
+                created_by,
                 status_set_by: origin,
                 next_fence: 1,
                 usage_recorded: CostUnits::ZERO,
@@ -2073,12 +2078,13 @@ impl AdminStore for MemoryStore {
         &self,
         config: AccountConfig,
     ) -> Result<crate::AdminReceipt<()>, CreateAccountError> {
-        self.create_account_audited(config, AdminAuthority::Operator)
+        self.create_account_audited(config, AdminAuthority::Operator, None)
     }
 
     async fn create_provisioned_account(
         &self,
         account: AccountId,
+        creator: ProvisionerIdentity,
     ) -> Result<crate::AdminReceipt<()>, CreateAccountError> {
         self.create_account_audited(
             AccountConfig {
@@ -2088,6 +2094,7 @@ impl AdminStore for MemoryStore {
                 capacity_class: CapacityClass::BestEffort,
             },
             AdminAuthority::Provisioner,
+            Some(creator),
         )
     }
 
@@ -2450,6 +2457,7 @@ impl AdminStore for MemoryStore {
             status: record.status,
             capacity_class: record.capacity_class,
             origin: record.origin,
+            created_by: record.created_by.clone(),
             status_set_by: record.status_set_by,
             schedule: record.schedule,
             period_start: record.period_start,

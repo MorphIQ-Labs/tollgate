@@ -260,7 +260,7 @@ impl LedgerWatch {
                 "a ledger total fell: {previous:?} then {view:?}"
             );
         }
-        self.previous = Some(view);
+        self.previous = Some(view.clone());
         view
     }
 }

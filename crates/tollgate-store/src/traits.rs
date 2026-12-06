@@ -1428,7 +1428,7 @@ impl From<StoreError> for PublishSnapshotError {
 /// `settlement_loss` and `expired` are what will never be. A surface that
 /// reported only a balance would let a customer read depletion as spend, which
 /// is exactly what GL-121 asks not to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountView {
     /// The account read.
     pub account_id: AccountId,
@@ -1439,6 +1439,10 @@ pub struct AccountView {
     /// Which authority created the account. Immutable, which is what lets a
     /// caller check it before a separate write without a race (#39).
     pub origin: crate::AdminAuthority,
+    /// The provisioner identity that created the account (#187). `None` for
+    /// an account an operator created, and for one a provisioner created
+    /// before creators were recorded. Immutable, like `origin`.
+    pub created_by: Option<crate::ProvisionerIdentity>,
     /// Which authority set the current `status`.
     pub status_set_by: crate::AdminAuthority,
     /// The periodic allowance, if this account has one. `None` is "no
@@ -1484,7 +1488,8 @@ pub trait AdminStore: Send + Sync {
     /// Create an account on behalf of a provisioner (#39): zero balance,
     /// [`AccountStatus::Suspended`], [`CapacityClass::BestEffort`], and
     /// [`AdminAuthority::Provisioner`](crate::AdminAuthority::Provisioner) as
-    /// both its origin and the author of its status.
+    /// both its origin and the author of its status. `creator` is recorded as
+    /// [`AccountView::created_by`] and never changes (#187).
     ///
     /// Every value is fixed here rather than taken from the caller, so a
     /// provisioner cannot create a funded, active or assured account whatever
@@ -1493,6 +1498,7 @@ pub trait AdminStore: Send + Sync {
     async fn create_provisioned_account(
         &self,
         account: AccountId,
+        creator: crate::ProvisionerIdentity,
     ) -> Result<crate::AdminReceipt<()>, CreateAccountError>;
     /// Add `units` to an existing account as a top-up, which survives period
     /// boundaries, raising its balance and its `deposited` total together.

@@ -179,6 +179,55 @@ theorem activation_only_activates (a t : Account) (activated : activate a = .ok 
   cases origin <;> cases status <;> cases setBy <;>
     simp [activate] at activated <;> subst activated <;> exact ⟨rfl, rfl⟩
 
+/-! Per-identity ownership (#187). A provisioned account records the identity
+that created it, written once like `origin`; one created before the record
+existed has none. Identities are modelled by number. `ownsUnattributed` is the
+manifest's grant, which it gives to at most one identity. -/
+structure Ownership where
+  origin : Authority
+  createdBy : Option Nat
+  deriving DecidableEq, Repr
+
+/-- Whether provisioner identity `caller` may administer the account. -/
+def reaches (caller : Nat) (ownsUnattributed : Bool) (o : Ownership) : Bool :=
+  match o.origin, o.createdBy with
+  | .operator, _ => false
+  | .provisioner, some creator => creator == caller
+  | .provisioner, none => ownsUnattributed
+
+/-- What a provisioner's creation records. -/
+def createdByIdentity (caller : Nat) : Ownership := ⟨.provisioner, some caller⟩
+
+theorem a_provisioner_reaches_what_it_created (caller : Nat) (owns : Bool) :
+    reaches caller owns (createdByIdentity caller) = true := by
+  simp [reaches, createdByIdentity]
+
+theorem another_provisioners_account_is_out_of_reach (caller creator : Nat) (owns : Bool)
+    (distinct : creator ≠ caller) :
+    reaches caller owns (createdByIdentity creator) = false := by
+  simp [reaches, createdByIdentity, distinct]
+
+theorem an_operators_account_is_out_of_every_provisioners_reach
+    (caller : Nat) (owns : Bool) (createdBy : Option Nat) :
+    reaches caller owns ⟨.operator, createdBy⟩ = false := by
+  rfl
+
+theorem an_unattributed_account_needs_the_manifest_grant (caller : Nat) :
+    reaches caller false ⟨.provisioner, none⟩ = false := by
+  rfl
+
+/-- With at most one owner of unattributed accounts, no account is reachable by
+two distinct provisioner identities. -/
+theorem no_account_has_two_provisioner_owners (a b : Nat) (ownsA ownsB : Bool)
+    (o : Ownership) (distinct : a ≠ b) (oneOwner : ¬ (ownsA = true ∧ ownsB = true))
+    (reachedByA : reaches a ownsA o = true) : reaches b ownsB o = false := by
+  obtain ⟨origin, createdBy⟩ := o
+  cases origin <;> cases createdBy <;> simp [reaches] at reachedByA ⊢
+  · cases ownsB
+    · rfl
+    · exact absurd ⟨reachedByA, rfl⟩ oneOwner
+  · subst reachedByA; exact distinct
+
 structure Funding where
   topup : Nat
   deposited : Nat

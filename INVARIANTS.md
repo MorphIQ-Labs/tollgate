@@ -3468,7 +3468,7 @@ suites, each at its backend's highest storable total),
 
 41. **A provisioner can neither fund, close, grant a capacity class its identity
     does not list, exceed its budget ceiling, extend credit, reach an operator's
-    account, nor undo an operator's status, exhaust snapshot generations through
+    or another provisioner identity's account, nor undo an operator's status, exhaust snapshot generations through
     caller-selected jumps, or publish unapproved policy.**
     A `provisioner` identity (#39) reaches every admin route except
     deposit, the usage and credit routes (42) and principal-snapshot
@@ -3485,8 +3485,8 @@ suites, each at its backend's highest storable total),
     changes nothing. This removes arbitrary jumps that could block the
     operator's status or capacity-class republishing.
     Every account-scoped route requires the account's `origin` to be
-    `Provisioner`, and activation refuses an account whose current status an
-    operator set. Every scope refusal is `403` and audited; none moves the store.
+    `Provisioner` and its recorded creator to be the calling identity (#187),
+    and activation refuses an account whose current status an operator set. Every scope refusal is `403` and audited; none moves the store.
 
     Enforcement, top of the ladder first. *Unrepresentable:* a provisioner
     `ControlIdentity` cannot be built without `ProvisionerLimits`, nor any other
@@ -3544,13 +3544,37 @@ suites, each at its backend's highest storable total),
     with; any other role carrying the key fails to load. The handler refuses an
     unlisted class before any store call and audits `403 scope-forbidden`.
     Capacity class has no operator hold: a provisioner whose identity lists a
-    class may set it on any provisioned account, including one whose class an
+    class may set it on any account it reaches, including one whose class an
     operator changed. An operator holds a provisioned account by suspending it,
     which the activation guard above protects. Tests:
     `provisioner_capacity_classes_default_to_best_effort_and_must_keep_it`,
     `a_listed_capacity_class_is_granted_only_to_its_identity`, and the
     `Assured` refusal in
     `a_provisioner_is_refused_and_audited_before_the_store_moves`.
+
+    **Per-identity ownership (#187).** `create_provisioned_account` records
+    the creating identity's name as `created_by`, written once and never
+    changed, like `origin`; the PostgreSQL schema (migration 0030) allows it
+    only on a provisioner's account and only in the identity alphabet.
+    `AdminIdentity::reaches` grants a provisioner an account whose `created_by`
+    names it, refuses another identity's with audited `403 account-not-owned`,
+    and reaches an account with no recorded creator only for the one identity
+    the manifest marks `owns_unattributed_accounts`. The manifest refuses the
+    flag on other roles and refuses two different identities holding it, so no
+    account has two provisioner owners. Every account-scoped handler, the
+    account read and activation included, checks this before the store call;
+    `created_by` is immutable, so the separate read cannot race a write.
+    Exact-model proof in `ControlPlane.lean`:
+    `a_provisioner_reaches_what_it_created`,
+    `another_provisioners_account_is_out_of_reach`,
+    `an_operators_account_is_out_of_every_provisioners_reach`,
+    `an_unattributed_account_needs_the_manifest_grant` and
+    `no_account_has_two_provisioner_owners`. Tests:
+    `a_provisioner_cannot_reach_another_provisioners_account`,
+    `an_unattributed_account_belongs_to_the_identity_the_manifest_names`,
+    `at_most_one_provisioner_identity_owns_unattributed_accounts`,
+    `a_provisioned_account_is_born_unfunded_suspended_and_best_effort` (both
+    backends) and `accounts_predating_creators_are_unattributed`.
 
     **Policy approval (#43).** `ProvisionerLimits` owns a nonempty, validated
     set of operator-approved templates. A manifest's per-identity

@@ -26,7 +26,7 @@ It can run this whole sequence except deposits, and nothing else: it cannot
 fund an account, credit a charge, suspend or close one, grant a capacity class
 its identity does not list (`Assured` by default), set a budget above its
 `max_budget_allowance`, publish an `Elastic` snapshot, or touch an account an
-operator created. An operator's suspension holds against it — a customer cannot
+operator or another provisioner identity created. An operator's suspension holds against it — a customer cannot
 undo an abuse suspension by retrying signup. The
 [provisioner scope](HTTP_API.md#the-provisioner-scope) lists every limit;
 each refusal is `403` and is audited.
@@ -274,7 +274,7 @@ generation and whether it is withdrawn, and never a principal.
 ```json
 { "account_id": "…", "as_of": "…", "status": "Active",
   "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
-  "budget": { … }, "period_start": "…",
+  "created_by": null, "budget": { … }, "period_start": "…",
   "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
   "expired_allowance": 0, "settlement_loss": 0,
   "deposited": 1000, "overage_recorded": 0,
@@ -282,8 +282,10 @@ generation and whether it is withdrawn, and never a principal.
 ```
 
 `origin` names the authority that created the account and `status_set_by` the
-one that set its current status, each `Operator` or `Provisioner`. They are
-what a provisioner's scope and an operator hold are decided from.
+one that set its current status, each `Operator` or `Provisioner`.
+`created_by` names the provisioner identity that created it, or is `null`
+(#187). They are what a provisioner's scope and an operator hold are decided
+from.
 
 Authoritative as of `as_of`, from one consistent backend snapshot, so the
 figures agree with each other. It is **not a live feed**: an admission

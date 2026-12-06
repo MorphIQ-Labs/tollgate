@@ -89,7 +89,11 @@ async fn view(store: &MemoryStore, account: AccountId) -> Option<AccountView> {
 /// Create and activate an account the way a signup service does, returning
 /// the account and one issued key.
 async fn provisioned(app: &axum::Router, account: AccountId) -> KeyId {
-    let p = common::PROVISIONER;
+    provisioned_by(app, common::PROVISIONER, account).await
+}
+
+/// [`provisioned`], as the provisioner identity `p` authenticates.
+async fn provisioned_by(app: &axum::Router, p: &str, account: AccountId) -> KeyId {
     let base = format!("/v1/admin/accounts/{account}");
     let (status, _) = call(
         app,
@@ -483,35 +487,69 @@ async fn a_provisioner_cannot_reach_an_account_an_operator_created() {
     assert_eq!(problem["code"], "unknown-account");
 }
 
+/// Every account-scoped route a provisioner reaches, against `account`.
+fn account_routes(account: AccountId, key: KeyId) -> Vec<(&'static str, String, Value)> {
+    let base = format!("/v1/admin/accounts/{account}");
+    vec![
+        ("GET", base.clone(), Value::Null),
+        ("PUT", format!("{base}/budget"), budget(1)),
+        (
+            "POST",
+            format!("{base}/capacity-class"),
+            json!({"capacity_class": "BestEffort"}),
+        ),
+        (
+            "POST",
+            format!("{base}/status"),
+            json!({"status": "Active"}),
+        ),
+        (
+            "POST",
+            format!("{base}/keys"),
+            json!({"key_id": KeyId(account.0 + 5_000), "max_active_keys": 4}),
+        ),
+        ("GET", format!("{base}/keys"), Value::Null),
+        ("DELETE", format!("{base}/keys/{key}"), Value::Null),
+        (
+            "PUT",
+            format!("{base}/keys/{key}/snapshot"),
+            key_snapshot(account, EnforcementMode::Strict),
+        ),
+        ("DELETE", format!("{base}/keys/{key}/snapshot"), Value::Null),
+    ]
+}
+
 /// `Assured` is a per-identity grant (#186): the identity that lists it can
-/// promote and demote its own accounts, publication then follows the ledger's
-/// class, and the identity still cannot reach an operator's account. The
-/// default identity's refusal is witnessed above.
+/// promote and demote an account it created, publication then follows the
+/// ledger's class, and it cannot reach another identity's or an operator's
+/// account (#187). An identity that does not list it is refused on its own
+/// account.
 #[tokio::test]
 async fn a_listed_capacity_class_is_granted_only_to_its_identity() {
     let capture = common::EventCapture::default();
     let _guard = capture.on_this_thread();
     let (store, app) = app();
-    let account = AccountId(186);
-    let key = provisioned(&app, account).await;
-    let base = format!("/v1/admin/accounts/{account}");
-
+    let theirs = AccountId(185);
+    provisioned(&app, theirs).await;
     let (status, body) = call(
         &app,
         common::PROVISIONER,
         "POST",
-        format!("{base}/capacity-class"),
+        format!("/v1/admin/accounts/{theirs}/capacity-class"),
         json!({"capacity_class": "Assured"}),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "scope-forbidden");
     assert_eq!(
-        view(&store, account).await.unwrap().capacity_class,
+        view(&store, theirs).await.unwrap().capacity_class,
         CapacityClass::BestEffort,
         "a refused grant moves nothing"
     );
 
+    let account = AccountId(186);
+    let key = provisioned_by(&app, common::ASSURED_PROVISIONER, account).await;
+    let base = format!("/v1/admin/accounts/{account}");
     let (status, body) = call(
         &app,
         common::ASSURED_PROVISIONER,
@@ -554,6 +592,24 @@ async fn a_listed_capacity_class_is_granted_only_to_its_identity() {
         CapacityClass::BestEffort
     );
 
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "POST",
+        format!("/v1/admin/accounts/{theirs}/capacity-class"),
+        json!({"capacity_class": "Assured"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["code"], "account-not-owned",
+        "the grant reaches only this identity's accounts (#187)"
+    );
+    assert_eq!(
+        view(&store, theirs).await.unwrap().capacity_class,
+        CapacityClass::BestEffort
+    );
+
     let operators = AccountId(187);
     let (status, _) = call(
         &app,
@@ -573,7 +629,7 @@ async fn a_listed_capacity_class_is_granted_only_to_its_identity() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(
+    let (status, body) = call(
         &app,
         common::ASSURED_PROVISIONER,
         "POST",
@@ -582,6 +638,7 @@ async fn a_listed_capacity_class_is_granted_only_to_its_identity() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "account-not-provisioned");
     assert_eq!(
         view(&store, operators).await.unwrap().capacity_class,
         CapacityClass::BestEffort,
@@ -594,7 +651,126 @@ async fn a_listed_capacity_class_is_granted_only_to_its_identity() {
                 && event.get("outcome").map(String::as_str) == Some("refused")
         })
         .collect();
-    assert_eq!(refusals.len(), 2, "{refusals:?}");
+    assert_eq!(refusals.len(), 3, "{refusals:?}");
+}
+
+/// Ownership is per identity (#187): a provisioner reaches the accounts it
+/// created and no other provisioner's, on every account-scoped route, and each
+/// refusal is audited before the store moves.
+#[tokio::test]
+async fn a_provisioner_cannot_reach_another_provisioners_account() {
+    let (store, app) = app();
+    let account = AccountId(188);
+    let key = provisioned(&app, account).await;
+    let before = view(&store, account).await.unwrap();
+    assert_eq!(
+        before.created_by.as_ref().map(|creator| creator.as_str()),
+        Some("test-provisioner")
+    );
+    let (status, body) = call(
+        &app,
+        common::PROVISIONER,
+        "GET",
+        format!("/v1/admin/accounts/{account}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["created_by"], "test-provisioner");
+
+    for (method, path, body) in account_routes(account, key) {
+        let capture = common::EventCapture::default();
+        let (status, problem) = capture
+            .during(call(&app, common::ASSURED_PROVISIONER, method, &path, body))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {problem}");
+        assert_eq!(problem["code"], "account-not-owned", "{method} {path}");
+        assert_eq!(
+            view(&store, account).await.unwrap(),
+            before,
+            "{method} {path}"
+        );
+        let events = audit(&capture);
+        assert!(
+            events.iter().any(|fields| {
+                fields.get("actor").map(String::as_str) == Some("test-assured-provisioner")
+                    && fields.get("code").map(String::as_str) == Some("account-not-owned")
+            }),
+            "{method} {path}: {events:#?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|fields| fields.get("outcome").map(String::as_str) != Some("confirmed")),
+            "{method} {path}"
+        );
+    }
+}
+
+/// An account provisioned before creators were recorded belongs to the one
+/// identity the manifest names (#187), and to no other provisioner.
+#[tokio::test]
+async fn an_unattributed_account_belongs_to_the_identity_the_manifest_names() {
+    let inner = MemoryStore::new(GrantPolicy::default()).unwrap();
+    let store = delegating::DelegatingStore::wrapping(Arc::clone(&inner)).on_account_view(
+        |inner, account| async move {
+            Ok(AdminStore::account_view(&*inner, account)
+                .await?
+                .map(|view| AccountView {
+                    created_by: None,
+                    ..view
+                }))
+        },
+    );
+    let app = router(ServerState {
+        store: Arc::new(store),
+        clock: Arc::new(SystemClock),
+        security: common::security(),
+        issuer: Some(Arc::new(tollgate_auth::HmacRegistry::new(
+            ISSUER_SECRET.as_bytes(),
+        ))),
+    });
+    let account = AccountId(189);
+    let (status, _) = call(
+        &app,
+        common::PROVISIONER,
+        "POST",
+        "/v1/admin/accounts",
+        json!({"account_id": account, "initial_balance": 0, "status": "Suspended"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/v1/admin/accounts/{account}/status");
+    let (status, problem) = call(
+        &app,
+        common::PROVISIONER,
+        "POST",
+        &path,
+        json!({"status": "Active"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    assert_eq!(
+        problem["code"], "account-not-owned",
+        "an identity that does not own unattributed accounts cannot reach one"
+    );
+    let (status, problem) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "POST",
+        &path,
+        json!({"status": "Active"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{problem}");
+    assert_eq!(
+        AdminStore::account_view(&*inner, account)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AccountStatus::Active
+    );
 }
 
 #[tokio::test]

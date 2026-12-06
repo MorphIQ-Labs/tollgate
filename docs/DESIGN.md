@@ -7919,6 +7919,39 @@ Absent the key, behaviour is unchanged, so upgrading grants nothing. The
 manifest rejects unknown fields, so a server older than this change refuses a
 manifest that uses the key: upgrade every server before adding it.
 
+## Per-identity provisioner ownership (GH-187)
+
+Review of the capacity-class grant found that provenance (#39) recorded only
+the *kind* of creator. Every provisioner identity therefore reached every
+provisioner-created account, so an identity trusted with `Assured` could
+promote or demote accounts another provisioner made, and any provisioner could
+change another's budgets or credentials.
+
+Each provisioned account now records its creating identity in `created_by`,
+written once by `create_provisioned_account` and never changed. One check,
+`AdminIdentity::reaches`, decides every account-scoped provisioner route,
+including the account read and activation, which previously relied on the
+store's provenance check alone. A separate read is sound because the fact
+cannot change, which is the argument `origin` already rests on; the operator
+hold stays inside the store transaction, because status can change.
+
+Accounts provisioned before this change have no recorded creator, and the
+identity name is not in the database, so no migration can attribute them.
+Refusing them to every provisioner would strand existing self-service
+customers, and sharing them with every provisioner would keep the defect for
+them. The manifest instead names at most one identity,
+`owns_unattributed_accounts`, as their owner: an operator's explicit decision,
+off by default, and single so the no-two-owners property holds
+(`no_account_has_two_provisioner_owners`).
+
+The identity's audit name is the ownership key, so renaming it orphans its
+accounts. A separate stable owner key would avoid that, at the cost of a second
+identifier in the manifest; it is not added until a deployment needs renaming.
+`created_by` travels on `AccountResponse` and defaults to absent, so a client of
+an older server reads it as unattributed. Upgrading needs care: until a
+manifest marks the existing account service as the owner of unattributed
+accounts, that service loses its reach to the accounts it already created.
+
 ## Account key listing preserves owner absence (GH-41)
 
 The credential directory previously returned only a vector or `StoreError`.

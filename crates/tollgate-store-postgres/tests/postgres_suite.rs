@@ -10777,7 +10777,7 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
         return;
     };
     let provisioned = AccountId(39);
-    let receipt = AdminStore::create_provisioned_account(&*store, provisioned)
+    let receipt = AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
     assert_eq!(receipt.before, AdminState::Absent);
@@ -10797,17 +10797,22 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
     assert_eq!(view.status, AccountStatus::Suspended);
     assert_eq!(view.capacity_class, CapacityClass::BestEffort);
     assert_eq!(view.origin, AdminAuthority::Provisioner);
+    assert_eq!(
+        view.created_by,
+        Some(signup()),
+        "the creator is recorded (#187)"
+    );
     assert_eq!(view.status_set_by, AdminAuthority::Provisioner);
     assert_eq!(view.conservation.deposited, CostUnits::ZERO);
     assert_eq!(view.conservation.balance, CostUnits::ZERO);
     assert_eq!(
-        AdminStore::create_provisioned_account(&*store, provisioned)
+        AdminStore::create_provisioned_account(&*store, provisioned, signup())
             .await
             .unwrap_err(),
         CreateAccountError::AlreadyExists
     );
     assert_eq!(
-        AdminStore::create_provisioned_account(&*store, ACCOUNT)
+        AdminStore::create_provisioned_account(&*store, ACCOUNT, signup())
             .await
             .unwrap_err(),
         CreateAccountError::AlreadyExists,
@@ -10818,6 +10823,10 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
         .unwrap()
         .unwrap();
     assert_eq!(operator.origin, AdminAuthority::Operator);
+    assert_eq!(
+        operator.created_by, None,
+        "an operator's account has no creator identity"
+    );
     assert_eq!(operator.status_set_by, AdminAuthority::Operator);
 }
 
@@ -10856,7 +10865,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
     );
 
     let provisioned = AccountId(39);
-    AdminStore::create_provisioned_account(&*store, provisioned)
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
     let activated = AdminStore::activate_provisioned(&*store, provisioned)
@@ -11034,7 +11043,7 @@ async fn repeating_operator_suspension_establishes_a_hold() {
         return;
     };
     let provisioned = AccountId(390);
-    AdminStore::create_provisioned_account(&*store, provisioned)
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
     // The status is already Suspended. The operator must still take authorship,
@@ -13899,4 +13908,47 @@ async fn a_sweep_restores_the_oldest_first_within_its_limit() {
         credited_ledger(&store).await.settlement_loss,
         CostUnits::ZERO
     );
+}
+
+/// The provisioner identity the provenance scenarios create accounts as (#187).
+fn signup() -> tollgate_store::ProvisionerIdentity {
+    tollgate_store::ProvisionerIdentity::new("signup-service").unwrap()
+}
+
+/// A provisioner's account from before creators were recorded reads as
+/// unattributed, and the schema keeps a creator off any account an operator
+/// created and outside the identity alphabet (#187).
+#[tokio::test]
+async fn accounts_predating_creators_are_unattributed() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(GrantPolicy::default(), 1_000).await else {
+        return;
+    };
+    let legacy = AccountId(41);
+    sqlx::query(
+        "INSERT INTO tollgate_accounts
+         (account_id, balance, deposited, status, next_fence, usage_recorded, settlement_loss,
+          origin, status_set_by)
+         VALUES ($1, 0, 0, 'Suspended', 1, 0, 0, 'Provisioner', 'Provisioner')",
+    )
+    .bind(legacy.0.to_be_bytes().to_vec())
+    .execute(&corruption_pool().await)
+    .await
+    .unwrap();
+    let view = AdminStore::account_view(&*store, legacy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.origin, AdminAuthority::Provisioner);
+    assert_eq!(view.created_by, None);
+
+    for (account, creator) in [(ACCOUNT, "signup-service"), (legacy, "not an identity")] {
+        let refused =
+            sqlx::query("UPDATE tollgate_accounts SET created_by = $2 WHERE account_id = $1")
+                .bind(account.0.to_be_bytes().to_vec())
+                .bind(creator)
+                .execute(&corruption_pool().await)
+                .await;
+        assert!(refused.is_err(), "{account} {creator}");
+    }
 }

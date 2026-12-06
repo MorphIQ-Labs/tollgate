@@ -64,6 +64,10 @@ struct BearerFile {
     /// Capacity classes a provisioner may set; `["BestEffort"]` when
     /// absent, and refused on every other role (#186).
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
+    /// Whether this provisioner administers accounts whose creator was never
+    /// recorded (#187). At most one identity; refused on every other role.
+    #[serde(default)]
+    owns_unattributed_accounts: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +82,10 @@ struct CertificateFile {
     /// Capacity classes a provisioner may set; `["BestEffort"]` when
     /// absent, and refused on every other role (#186).
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
+    /// Whether this provisioner administers accounts whose creator was never
+    /// recorded (#187). At most one identity; refused on every other role.
+    #[serde(default)]
+    owns_unattributed_accounts: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +106,10 @@ struct GoogleSubject {
     /// Capacity classes a provisioner may set; `["BestEffort"]` when
     /// absent, and refused on every other role (#186).
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
+    /// Whether this provisioner administers accounts whose creator was never
+    /// recorded (#187). At most one identity; refused on every other role.
+    #[serde(default)]
+    owns_unattributed_accounts: bool,
 }
 
 /// Loader state retains Google keys for at most one hour after a successful
@@ -286,6 +298,33 @@ impl SecurityLoader {
         for template in manifest.policy_templates.values() {
             template.validate()?;
         }
+        // One owner, so no account has two provisioner owners (#187). The same
+        // identity may appear under several credential schemes.
+        let owners: std::collections::BTreeSet<&str> = manifest
+            .bearers
+            .iter()
+            .filter(|entry| entry.owns_unattributed_accounts)
+            .map(|entry| entry.identity.as_str())
+            .chain(
+                manifest
+                    .certificates
+                    .iter()
+                    .filter(|entry| entry.owns_unattributed_accounts)
+                    .map(|entry| entry.identity.as_str()),
+            )
+            .chain(manifest.google.iter().flat_map(|google| {
+                google
+                    .subjects
+                    .iter()
+                    .filter(|entry| entry.owns_unattributed_accounts)
+                    .map(|entry| entry.identity.as_str())
+            }))
+            .collect();
+        if owners.len() > 1 {
+            return Err(SecurityError(
+                "at most one provisioner identity may own unattributed accounts",
+            ));
+        }
         let directory = self.path.parent().unwrap_or(Path::new("."));
         let mut digest = Sha256::new();
         record_digest(&mut digest, bytes.as_slice());
@@ -319,6 +358,7 @@ impl SecurityLoader {
                 bearer.max_budget_allowance,
                 bearer.allowed_policy_templates,
                 bearer.allowed_capacity_classes,
+                bearer.owns_unattributed_accounts,
                 &manifest.policy_templates,
             )?);
             tokens.push(token);
@@ -361,6 +401,7 @@ impl SecurityLoader {
                     certificate.max_budget_allowance,
                     certificate.allowed_policy_templates,
                     certificate.allowed_capacity_classes,
+                    certificate.owns_unattributed_accounts,
                     &manifest.policy_templates,
                 )?,
             )?;
@@ -432,6 +473,7 @@ impl SecurityLoader {
                         subject.max_budget_allowance,
                         subject.allowed_policy_templates,
                         subject.allowed_capacity_classes,
+                        subject.owns_unattributed_accounts,
                         &manifest.policy_templates,
                     )?,
                 ));
@@ -472,8 +514,8 @@ impl SecurityLoader {
     }
 }
 
-/// Resolve one manifest identity's budget ceiling, approved templates and
-/// capacity classes.
+/// Resolve one manifest identity's budget ceiling, approved templates,
+/// capacity classes and ownership of unattributed accounts.
 /// Provisioners require both; other roles refuse either instead of silently
 /// ignoring misplaced authority (#39, #43).
 fn identity(
@@ -482,9 +524,12 @@ fn identity(
     max_budget_allowance: Option<CostUnits>,
     allowed_policy_templates: Option<Vec<String>>,
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
+    owns_unattributed_accounts: bool,
     templates: &BTreeMap<String, ProvisionerPolicyTemplate>,
 ) -> Result<ControlIdentity, SecurityError> {
-    if role != Role::Provisioner && allowed_capacity_classes.is_some() {
+    if role != Role::Provisioner
+        && (allowed_capacity_classes.is_some() || owns_unattributed_accounts)
+    {
         return Err(SecurityError(
             "provisioner limits apply only to a provisioner identity",
         ));
@@ -503,6 +548,9 @@ fn identity(
             let mut limits = ProvisionerLimits::new(max, approved)?;
             if let Some(classes) = allowed_capacity_classes {
                 limits = limits.with_capacity_classes(classes)?;
+            }
+            if owns_unattributed_accounts {
+                limits = limits.owning_unattributed_accounts();
             }
             ControlIdentity::provisioner(name, limits)
         }
@@ -844,6 +892,14 @@ mod tests {
                 serde_json::json!({"subject": "1", "identity": "ops", "role": "operator", "allowed_capacity_classes": ["BestEffort"]}),
                 false,
             ),
+            (
+                serde_json::json!({"subject": "1", "identity": "signup", "role": "provisioner", "max_budget_allowance": 1000, "allowed_policy_templates": ["standard"], "owns_unattributed_accounts": true}),
+                true,
+            ),
+            (
+                serde_json::json!({"subject": "1", "identity": "ops", "role": "operator", "owns_unattributed_accounts": true}),
+                false,
+            ),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("security.json");
@@ -870,6 +926,7 @@ mod tests {
             Some(CostUnits(1000)),
             Some(vec!["standard".into()]),
             None,
+            false,
             &BTreeMap::from([("standard".into(), template())]),
         )
         .unwrap();
@@ -883,14 +940,32 @@ mod tests {
             Some(CostUnits(1000)),
             Some(vec!["standard".into()]),
             Some(vec![CapacityClass::BestEffort, CapacityClass::Assured]),
+            true,
             &BTreeMap::from([("standard".into(), template())]),
         )
         .unwrap()
         .provisioner_limits()
         .unwrap();
         assert!(assured.allows_capacity_class(CapacityClass::Assured));
+        assert!(assured.owns_unattributed_accounts());
+        assert!(
+            !provisioner
+                .provisioner_limits()
+                .unwrap()
+                .owns_unattributed_accounts(),
+            "no identity owns unattributed accounts unless the manifest says so"
+        );
         for role in [Role::Instance, Role::Operator] {
-            let other = identity("ops".into(), role, None, None, None, &BTreeMap::new()).unwrap();
+            let other = identity(
+                "ops".into(),
+                role,
+                None,
+                None,
+                None,
+                false,
+                &BTreeMap::new(),
+            )
+            .unwrap();
             assert_eq!(other.provisioner_limits(), None);
         }
     }

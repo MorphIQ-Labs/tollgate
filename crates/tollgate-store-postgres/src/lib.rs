@@ -64,11 +64,11 @@ use tollgate_store::{
     CreateAccountError, CreditAmounts, CreditAuthority, CreditError, CreditNote, CreditOutcome,
     ForfeitScope, GrantPolicy, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError,
     KeyRecord, KeySnapshotError, KeySummary, LeaseAllocator, LeaseCredits, LeaseRestoration,
-    PUSH_CHANNEL_CAPACITY, PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease,
-    RecordedCharge, Reporter, RestoreError, RestoreOutcome, RestoredAmounts, RestoredLease,
-    Revocation, RolledAccount, RolloverBatch, RolloverError, SetLimitsError, SetStatusError,
-    SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth,
-    UsageCredit, UsageSink, pushes_exceed_capacity, validate_key_page_limit,
+    PUSH_CHANNEL_CAPACITY, ProvisionerIdentity, PublishSnapshotError, ReclaimBatch, ReclaimError,
+    ReclaimedLease, RecordedCharge, Reporter, RestoreError, RestoreOutcome, RestoredAmounts,
+    RestoredLease, Revocation, RolledAccount, RolloverBatch, RolloverError, SetLimitsError,
+    SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError,
+    StoreHealth, UsageCredit, UsageSink, pushes_exceed_capacity, validate_key_page_limit,
 };
 
 const STATE_ACTIVE: i16 = 0;
@@ -472,11 +472,13 @@ impl PostgresStore {
     }
 
     /// Account creation for either authority (#39). `origin` is written once
-    /// here, as both the creator and the author of the opening status.
+    /// here, as both the creator and the author of the opening status, and so
+    /// is the creating provisioner identity, if any (#187).
     async fn create_account_as(
         &self,
         config: AccountConfig,
         origin: AdminAuthority,
+        created_by: Option<ProvisionerIdentity>,
     ) -> Result<tollgate_store::AdminReceipt<()>, CreateAccountError> {
         let mut tx = self
             .begin_write()
@@ -485,8 +487,9 @@ impl PostgresStore {
         let inserted = sqlx::query(
             "INSERT INTO tollgate_accounts
              (account_id, balance, deposited, status, capacity_class, next_fence,
-              usage_recorded, settlement_loss, overage_recorded, origin, status_set_by)
-             VALUES ($1, $2, $2, $3, $4, 1, 0, 0, 0, $5, $5)
+              usage_recorded, settlement_loss, overage_recorded, origin, status_set_by,
+              created_by)
+             VALUES ($1, $2, $2, $3, $4, 1, 0, 0, 0, $5, $5, $6)
              ON CONFLICT (account_id) DO NOTHING",
         )
         .bind(id_bytes(config.account_id.0))
@@ -497,6 +500,7 @@ impl PostgresStore {
         .bind(config.status.as_str())
         .bind(config.capacity_class.as_str())
         .bind(origin.as_str())
+        .bind(created_by.as_ref().map(ProvisionerIdentity::as_str))
         .execute(&mut *tx)
         .await
         .map_err(|e| CreateAccountError::Storage(storage(e)))?;
@@ -5334,13 +5338,14 @@ impl AdminStore for PostgresStore {
         &self,
         config: AccountConfig,
     ) -> Result<tollgate_store::AdminReceipt<()>, CreateAccountError> {
-        self.create_account_as(config, AdminAuthority::Operator)
+        self.create_account_as(config, AdminAuthority::Operator, None)
             .await
     }
 
     async fn create_provisioned_account(
         &self,
         account: AccountId,
+        creator: ProvisionerIdentity,
     ) -> Result<tollgate_store::AdminReceipt<()>, CreateAccountError> {
         self.create_account_as(
             AccountConfig {
@@ -5350,6 +5355,7 @@ impl AdminStore for PostgresStore {
                 capacity_class: CapacityClass::BestEffort,
             },
             AdminAuthority::Provisioner,
+            Some(creator),
         )
         .await
     }
@@ -5572,7 +5578,7 @@ impl AdminStore for PostgresStore {
                 "SELECT deposited, balance, usage_recorded, settlement_loss, overage_recorded,
                         expired, status, capacity_class, budget_allowance, budget_period,
                         budget_rollover, period_start_us, origin, status_set_by, restored,
-                        overage_forgiven
+                        overage_forgiven, created_by
                  FROM tollgate_accounts WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
@@ -5600,6 +5606,13 @@ impl AdminStore for PostgresStore {
             status: decode_status(row.get::<String, _>(6))?,
             capacity_class: decode_capacity_class(row.get::<String, _>(7))?,
             origin: decode_authority(row.get::<String, _>(12))?,
+            created_by: row
+                .get::<Option<String>, _>(16)
+                .map(|name| {
+                    ProvisionerIdentity::new(name)
+                        .map_err(|error| StoreError(format!("stored account creator: {error}")))
+                })
+                .transpose()?,
             status_set_by: decode_authority(row.get::<String, _>(13))?,
             schedule: decode_schedule(
                 row.get::<Option<i64>, _>(8),

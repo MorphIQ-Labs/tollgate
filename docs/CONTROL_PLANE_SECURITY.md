@@ -108,10 +108,11 @@ Use separate instance, operator and provisioner identities. Roles are disjoint:
 `operator`.** A provisioner creates only unfunded, suspended, best-effort
 accounts; activates them; sets budgets up to its `max_budget_allowance`; sets
 the capacity classes its entry lists; and manages credentials and strict key
-snapshots — all on accounts a provisioner created. It cannot deposit, credit a
-charge, suspend, close, grant a class its entry does not list (`Assured` by
-default), publish a principal snapshot, reach an account an operator created, or lift a status an
-operator set. Compromising it therefore cannot fund an account or undo an abuse
+snapshots — all on accounts this identity created (#187). It cannot deposit,
+credit a charge, suspend, close, grant a class its entry does not list
+(`Assured` by default), publish a principal snapshot, reach an account an
+operator or another provisioner identity created, or lift a status an operator
+set. Compromising it therefore cannot fund an account or undo an abuse
 suspension. Keep `operator` for people and trusted tooling.
 
 `max_budget_allowance` and a nonempty `allowed_policy_templates` list are
@@ -126,6 +127,16 @@ capacity lists `["BestEffort", "Assured"]`; a list without `BestEffort` rejects
 startup, because every provisioned account is created `BestEffort` and its
 service must be able to return it there. Capacity class has no operator hold:
 to keep a provisioned account from serving, suspend it.
+
+Each provisioned account records the identity that created it, and only that
+identity administers it (#187). The identity name is therefore the ownership
+key: renaming an entry's `identity` leaves its accounts out of the renamed
+identity's reach, so keep it stable. Accounts provisioned before creators were
+recorded have none. `owns_unattributed_accounts: true` on one `provisioner`
+entry makes that identity their owner; it is refused on other roles, and a
+manifest naming two different identities rejects startup. Without it no
+provisioner reaches those accounts, so set it on the existing account service's
+entry when upgrading, or its earlier accounts become operator-only.
 
 A provisioner's key snapshot must match one complete approved template's
 `cost_table`, `limits`, `permissions` and `policy_revision`. Revision defaults
@@ -559,7 +570,8 @@ refused by the router: its action is the method and route template
 (`POST /v1/admin/accounts/{account}/deposit`) and its code `scope-forbidden`. A
 provisioner refused for an argument or an account is refused by the handler:
 its action is the operation name (`create_account`) and its code
-`scope-forbidden` or `account-not-provisioned`, with a `reason`. An operator
+`scope-forbidden`, `account-not-provisioned` or `account-not-owned`, with a
+`reason`. An operator
 hold is found inside the store transaction, so it is a `failed` event with code
 `operator-hold`. Alert on `refused` events from a provisioner: a signup
 service that asks for a deposit is not behaving like one.
