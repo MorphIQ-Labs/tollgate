@@ -851,6 +851,18 @@ where
         }
     }
 
+    async fn start_billing_period(
+        &self,
+        account: AccountId,
+        start: tollgate_store::BillingPeriodStart,
+        now: Timestamp,
+    ) -> Result<
+        AdminReceipt<tollgate_store::BillingPeriodOutcome>,
+        tollgate_store::BillingPeriodError,
+    > {
+        AdminStore::start_billing_period(&*self.inner, account, start, now).await
+    }
+
     async fn roll_due_periods(
         &self,
         now: Timestamp,
@@ -1246,6 +1258,18 @@ impl AdminStore for RejectingStore {
         _schedule: Option<BudgetSchedule>,
     ) -> Result<AdminReceipt<()>, BudgetError> {
         unreachable!("{}: AdminStore::set_budget_schedule", self.reason)
+    }
+
+    async fn start_billing_period(
+        &self,
+        _account: AccountId,
+        _start: tollgate_store::BillingPeriodStart,
+        _now: Timestamp,
+    ) -> Result<
+        AdminReceipt<tollgate_store::BillingPeriodOutcome>,
+        tollgate_store::BillingPeriodError,
+    > {
+        unreachable!("{}: AdminStore::start_billing_period", self.reason)
     }
 
     async fn roll_due_periods(

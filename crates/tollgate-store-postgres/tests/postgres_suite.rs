@@ -24,12 +24,13 @@ use tollgate_core::{
 };
 use tollgate_store::{
     AccountConfig, AdminAuthority, AdminReceipt, AdminState, AdminStore, AllocateError,
+    BillingPeriod, BillingPeriodError, BillingPeriodId, BillingPeriodOutcome, BillingPeriodStart,
     BudgetError, Conservation, CreateAccountError, CreditAmounts, CreditAuthority, CreditError,
     CreditNote, CreditOutcome, DEFAULT_RECLAIM_BATCH_LIMIT, ForfeitScope, GrantPolicy,
     IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError, LeaseAllocator,
-    PublishSnapshotError, RecordedCharge, ReportedFailures, Reporter, RestoreError, RestoreOutcome,
-    RestoredAmounts, Revocation, RolledAccount, SetLimitsError, SetStatusError, SnapshotPush,
-    SnapshotResolution, SnapshotSource, UsageSink,
+    MAX_BILLING_PERIOD, PublishSnapshotError, RecordedCharge, ReportedFailures, Reporter,
+    RestoreError, RestoreOutcome, RestoredAmounts, Revocation, RolledAccount, SetLimitsError,
+    SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, UsageSink,
 };
 use tollgate_store_postgres::test_support::{queue_nothing, wait_patiently};
 use tollgate_store_postgres::{PoolConfig, PostgresStore};
@@ -14003,4 +14004,558 @@ async fn accounts_predating_creators_are_unattributed() {
                 .await;
         assert!(refused.is_err(), "{account} {creator}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Billing-cycle periods (#186), mirroring `store_suite` scenario for scenario.
+// ---------------------------------------------------------------------------
+
+const DAY: i64 = 86_400;
+
+fn billing(allowance: u64) -> BudgetSchedule {
+    BudgetSchedule {
+        allowance: CostUnits(allowance),
+        period: tollgate_core::Period::BillingCycle,
+        rollover: tollgate_core::Rollover::None,
+    }
+}
+
+fn period_start(id: &str, ends_at: i64) -> BillingPeriodStart {
+    BillingPeriodStart {
+        period_id: BillingPeriodId::new(id).unwrap(),
+        ends_at: t(ends_at),
+        allowance_ceiling: None,
+    }
+}
+
+async fn start_period(
+    store: &PostgresStore,
+    id: &str,
+    now: i64,
+    ends_at: i64,
+) -> Result<AdminReceipt<BillingPeriodOutcome>, BillingPeriodError> {
+    AdminStore::start_billing_period(store, ACCOUNT, period_start(id, ends_at), t(now)).await
+}
+
+fn started(receipt: &AdminReceipt<BillingPeriodOutcome>) -> (BillingPeriod, CostUnits) {
+    match &receipt.outcome {
+        BillingPeriodOutcome::Started { period, expired } => (period.clone(), *expired),
+        other => panic!("expected a new period, got {other:?}"),
+    }
+}
+
+/// Mirrors `store_suite::a_billing_period_start_replaces_the_allowance_and_keeps_top_ups`.
+/// A start is a boundary crossing on the caller's date: the unspent allowance
+/// expires, a top-up survives, and the schedule's allowance is deposited in its
+/// place, never beside it.
+#[tokio::test]
+async fn a_billing_period_start_replaces_the_allowance_and_keeps_top_ups() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 70).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.balance(ACCOUNT).await.unwrap(),
+        CostUnits(70),
+        "a schedule deposits nothing"
+    );
+
+    let first = start_period(&store, "in_1", JAN + 5 * DAY, FEB + 5 * DAY)
+        .await
+        .unwrap();
+    let (period, expired) = started(&first);
+    assert_eq!(period.started_at, t(JAN + 5 * DAY));
+    assert_eq!(period.ends_at, t(FEB + 5 * DAY));
+    assert_eq!(period.allowance, CostUnits(500));
+    assert_eq!(expired, CostUnits::ZERO);
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(570));
+    assert_eq!(
+        first.after,
+        AdminState::Period {
+            period_start: t(JAN + 5 * DAY),
+            period_end: Some(t(FEB + 5 * DAY)),
+            allowance: CostUnits(500),
+            deposited: CostUnits(570),
+            expired: CostUnits::ZERO,
+        }
+    );
+
+    let second = start_period(&store, "in_2", JAN + 20 * DAY, FEB + 20 * DAY)
+        .await
+        .unwrap();
+    assert_eq!(
+        started(&second).1,
+        CostUnits(500),
+        "the unspent allowance expires"
+    );
+    assert_eq!(second.before, first.after, "receipts chain");
+    assert_eq!(
+        store.balance(ACCOUNT).await.unwrap(),
+        CostUnits(570),
+        "replaced, not added"
+    );
+    let view = AdminStore::account_view(&*store, ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.period_start, t(JAN + 20 * DAY));
+    assert_eq!(view.billing_period_end, Some(t(FEB + 20 * DAY)));
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::a_repeated_billing_period_start_moves_nothing`.
+/// The id is the idempotency key for the account's lifetime: a retried or
+/// reordered event never funds the account twice, and the same id cannot be
+/// reused for a different period.
+#[tokio::test]
+async fn a_repeated_billing_period_start_moves_nothing() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    let first = start_period(&store, "in_1", JAN, FEB).await.unwrap();
+    let (period, _) = started(&first);
+
+    let repeat = start_period(&store, "in_1", JAN + DAY, FEB).await.unwrap();
+    assert_eq!(
+        repeat.outcome,
+        BillingPeriodOutcome::AlreadyStarted {
+            period: period.clone()
+        }
+    );
+    assert_eq!(repeat.before, repeat.after, "a repeat is a no-op");
+    assert_eq!(repeat.after, first.after);
+
+    assert_eq!(
+        start_period(&store, "in_1", JAN + DAY, FEB + DAY).await,
+        Err(BillingPeriodError::Conflict {
+            existing: period.clone()
+        })
+    );
+
+    start_period(&store, "in_2", JAN + 2 * DAY, FEB + 2 * DAY)
+        .await
+        .unwrap();
+    let stale = start_period(&store, "in_1", JAN + 3 * DAY, FEB)
+        .await
+        .unwrap();
+    assert_eq!(
+        stale.outcome,
+        BillingPeriodOutcome::AlreadyStarted { period },
+        "a superseded period is remembered, not restarted"
+    );
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(500));
+    let conservation = store.conservation(ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(
+        conservation.deposited,
+        CostUnits(1_000),
+        "two starts, two deposits"
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::racing_starts_of_one_billing_period_deposit_once`.
+/// Two replicas delivering the same event at once deposit once.
+#[tokio::test]
+async fn racing_starts_of_one_billing_period_deposit_once() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        start_period(&store, "in_1", JAN, FEB),
+        start_period(&store, "in_1", JAN, FEB)
+    );
+    let outcomes = [a.unwrap().outcome, b.unwrap().outcome];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, BillingPeriodOutcome::Started { .. }))
+            .count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        store
+            .conservation(ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .deposited,
+        CostUnits(500)
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::a_billing_period_needs_a_billing_cycle_account`.
+/// Only a billing-cycle account has caller-started periods. Refusals move
+/// nothing.
+#[tokio::test]
+async fn a_billing_period_needs_a_billing_cycle_account() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    assert_eq!(
+        AdminStore::start_billing_period(
+            &*store,
+            AccountId(999),
+            period_start("in_1", FEB),
+            t(JAN)
+        )
+        .await,
+        Err(BillingPeriodError::UnknownAccount)
+    );
+    assert_eq!(
+        start_period(&store, "in_1", JAN, FEB).await,
+        Err(BillingPeriodError::NotBillingCycle),
+        "no schedule"
+    );
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(500)))
+        .await
+        .unwrap();
+    assert_eq!(
+        start_period(&store, "in_1", JAN, FEB).await,
+        Err(BillingPeriodError::NotBillingCycle),
+        "a calendar schedule"
+    );
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(100));
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    assert!(
+        start_period(&store, "in_1", JAN, FEB).await.is_ok(),
+        "a refused id is not remembered"
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::a_billing_period_end_is_bounded`.
+/// A period ends after it starts and within the bound, so a subscription that
+/// stops renewing stops funding the account within weeks.
+#[tokio::test]
+async fn a_billing_period_end_is_bounded() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    let bound = MAX_BILLING_PERIOD.as_secs();
+    for ends_at in [JAN, JAN - 1, JAN + bound + 1] {
+        assert_eq!(
+            start_period(&store, "in_1", JAN, ends_at).await,
+            Err(BillingPeriodError::EndOutOfRange { started_at: t(JAN) }),
+            "{ends_at}"
+        );
+    }
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits::ZERO);
+    assert!(start_period(&store, "in_1", JAN, JAN + bound).await.is_ok());
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::a_billing_period_above_the_callers_ceiling_is_refused`.
+/// The ceiling is compared with the schedule's allowance under the deposit's
+/// own lock.
+#[tokio::test]
+async fn a_billing_period_above_the_callers_ceiling_is_refused() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    let mut capped = period_start("in_1", FEB);
+    capped.allowance_ceiling = Some(CostUnits(499));
+    assert_eq!(
+        AdminStore::start_billing_period(&*store, ACCOUNT, capped.clone(), t(JAN)).await,
+        Err(BillingPeriodError::AboveCeiling {
+            allowance: CostUnits(500),
+            ceiling: CostUnits(499),
+        })
+    );
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits::ZERO);
+    capped.allowance_ceiling = Some(CostUnits(500));
+    assert!(
+        AdminStore::start_billing_period(&*store, ACCOUNT, capped, t(JAN))
+            .await
+            .is_ok()
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::an_ended_billing_period_expires_and_deposits_nothing`.
+/// A period that ends with no successor expires its allowance and deposits
+/// nothing: a lapsed subscription cannot keep paid units.
+#[tokio::test]
+async fn an_ended_billing_period_expires_and_deposits_nothing() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 70).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN + 5 * DAY, FEB + 5 * DAY)
+        .await
+        .unwrap();
+
+    assert_eq!(roll(&store, FEB + 5 * DAY - 1).await, None, "not yet due");
+    assert_eq!(
+        roll(&store, FEB + 5 * DAY).await,
+        Some(RolledAccount {
+            account_id: ACCOUNT,
+            deposited: CostUnits::ZERO,
+            expired: CostUnits(500),
+        })
+    );
+    assert_eq!(
+        roll(&store, MAR).await,
+        None,
+        "a closed period is not due again"
+    );
+    assert_eq!(
+        store.balance(ACCOUNT).await.unwrap(),
+        CostUnits(70),
+        "the top-up survives"
+    );
+    let view = AdminStore::account_view(&*store, ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.period_start, t(FEB + 5 * DAY), "closed at its own end");
+    assert_eq!(view.billing_period_end, None);
+
+    start_period(&store, "in_2", MAR, MAR + 30 * DAY)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.balance(ACCOUNT).await.unwrap(),
+        CostUnits(570),
+        "a renewal funds it again"
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::a_lease_from_a_replaced_billing_period_expires_its_unspent_allowance`.
+/// Drain then expire, as at a calendar boundary: a lease taken in the replaced
+/// period keeps serving, and its unspent allowance expires when it settles.
+#[tokio::test]
+async fn a_lease_from_a_replaced_billing_period_expires_its_unspent_allowance() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN, FEB).await.unwrap();
+    let lease = store
+        .acquire(ACCOUNT, CostUnits(200), TTL, t(JAN + DAY))
+        .await
+        .unwrap()
+        .grant;
+    start_period(&store, "in_2", JAN + DAY + 1, FEB + DAY)
+        .await
+        .unwrap();
+    store
+        .ingest(&[usage(&lease, 1, 50, JAN + DAY + 5)], t(JAN + DAY + 5))
+        .await
+        .unwrap();
+    store
+        .release(
+            lease.lease_id,
+            lease.fencing_token,
+            CostUnits(150),
+            t(JAN + DAY + 10),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(500));
+    let conservation = store.conservation(ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(
+        conservation.expired,
+        CostUnits(450),
+        "300 unspent at the start plus the lease's 150"
+    );
+    assert!(conservation.holds(), "{conservation:?}");
+}
+
+/// Mirrors `store_suite::a_billing_period_starts_after_the_one_it_replaces`.
+/// A period starts strictly after the one it replaces even when the caller's
+/// clock is behind the ledger, so a lease from the old period always lapses.
+#[tokio::test]
+async fn a_billing_period_starts_after_the_one_it_replaces() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN + DAY, FEB).await.unwrap();
+    let behind = start_period(&store, "in_2", JAN, FEB).await.unwrap();
+    assert_eq!(
+        started(&behind).0.started_at,
+        t(JAN + DAY)
+            .checked_add(SignedDuration::from_micros(1))
+            .unwrap()
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::entering_a_billing_cycle_keeps_the_calendar_allowance_until_its_period_ends`.
+/// Into a billing cycle: the calendar allowance stays until its month ends,
+/// unless a billing period starts first.
+#[tokio::test]
+async fn entering_a_billing_cycle_keeps_the_calendar_allowance_until_its_period_ends() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)))
+        .await
+        .unwrap();
+    roll(&store, JAN + 1).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.balance(ACCOUNT).await.unwrap(),
+        CostUnits(100),
+        "nothing moves"
+    );
+    let view = AdminStore::account_view(&*store, ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.billing_period_end, Some(t(FEB)));
+    assert_eq!(
+        roll(&store, FEB).await,
+        Some(RolledAccount {
+            account_id: ACCOUNT,
+            deposited: CostUnits::ZERO,
+            expired: CostUnits(100),
+        })
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::leaving_a_billing_cycle_expires_its_allowance_at_once`.
+/// Out of a billing cycle: the paid allowance ends at once, and a calendar
+/// schedule opens its period with its allowance instead of leaving the account
+/// empty until the next boundary. No schedule deposits nothing.
+#[tokio::test]
+async fn leaving_a_billing_cycle_expires_its_allowance_at_once() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 70).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN + 5 * DAY, FEB + 5 * DAY)
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)))
+        .await
+        .unwrap();
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(170));
+    let conservation = store.conservation(ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(conservation.expired, CostUnits(500));
+    let view = AdminStore::account_view(&*store, ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.billing_period_end, None);
+    assert!(
+        view.period_start > t(JAN + 5 * DAY),
+        "a lease of the paid period lapses"
+    );
+    assert_eq!(
+        roll(&store, JAN + 6 * DAY).await,
+        None,
+        "the calendar period is open"
+    );
+    assert_eq!(
+        roll(&store, FEB).await,
+        Some(RolledAccount {
+            account_id: ACCOUNT,
+            deposited: CostUnits(100),
+            expired: CostUnits(100),
+        })
+    );
+
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    start_period(&store, "in_2", FEB + DAY, MAR).await.unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.balance(ACCOUNT).await.unwrap(),
+        CostUnits(70),
+        "only the top-up remains"
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::an_earlier_billing_period_never_replaces_a_later_one`.
+/// Periods are ordered by their end: a late event for an earlier cycle is
+/// refused and moves nothing, while a mid-cycle change that keeps the end (an
+/// upgrade on the same renewal date) or extends it starts.
+#[tokio::test]
+async fn an_earlier_billing_period_never_replaces_a_later_one() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)))
+        .await
+        .unwrap();
+    start_period(&store, "in_dec", JAN, FEB).await.unwrap();
+    let before = store.conservation(ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(
+        start_period(&store, "in_nov", JAN + DAY, FEB - DAY).await,
+        Err(BillingPeriodError::Superseded { open_until: t(FEB) })
+    );
+    assert_eq!(
+        store.conservation(ACCOUNT).await.unwrap().unwrap(),
+        before,
+        "nothing moved"
+    );
+    assert_eq!(
+        AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .billing_period_end,
+        Some(t(FEB))
+    );
+
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(900)))
+        .await
+        .unwrap();
+    let upgrade = start_period(&store, "in_upgrade", JAN + 2 * DAY, FEB)
+        .await
+        .unwrap();
+    assert_eq!(started(&upgrade).0.allowance, CostUnits(900));
+    start_period(&store, "in_jan", JAN + 3 * DAY, FEB + DAY)
+        .await
+        .unwrap();
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(900));
+    assert_conserved(&store).await;
 }

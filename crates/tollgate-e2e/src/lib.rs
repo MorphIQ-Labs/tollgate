@@ -1232,6 +1232,7 @@ impl ControlPlane {
     pub async fn end_budget_period(&self, accounts: &[AccountId]) {
         let current = Period::UtcCalendarMonth
             .start_of(Timestamp::now())
+            .expect("a calendar month has a start")
             .as_microsecond();
         let mut database = PgConnection::connect(&self.database.url)
             .await

@@ -106,14 +106,16 @@ Use separate instance, operator and provisioner identities. Roles are disjoint:
 
 **Give an internet-facing account service a `provisioner`, never an
 `operator`.** A provisioner creates only unfunded, suspended, best-effort
-accounts; activates them; sets budgets up to its `max_budget_allowance`; sets
-the capacity classes its entry lists; and manages credentials and strict key
+accounts; activates them; sets budgets up to its `max_budget_allowance`; starts
+billing periods whose allowance is within that ceiling (#186); sets the
+capacity classes its entry lists; and manages credentials and strict key
 snapshots — all on accounts this identity created (#187). It cannot deposit,
 credit a charge, suspend, close, grant a class its entry does not list
 (`Assured` by default), publish a principal snapshot, reach an account an
 operator or another provisioner identity created, or lift a status an operator
-set. Compromising it therefore cannot fund an account or undo an abuse
-suspension. Keep `operator` for people and trusted tooling.
+set. A billing-period start replaces the allowance rather than adding to it,
+so compromising it can at most hold an account at one ceiling of allowance; it
+cannot otherwise fund an account or undo an abuse suspension. Keep `operator` for people and trusted tooling.
 
 `max_budget_allowance` and a nonempty `allowed_policy_templates` list are
 required on every `provisioner` bearer, certificate or Google subject entry.

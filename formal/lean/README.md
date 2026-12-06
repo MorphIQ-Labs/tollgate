@@ -92,7 +92,12 @@ This Lean package contains exact models for critical contracts:
   `deposited + overage + restored = balance + activeGrants + settledUsage + loss + expired`,
   where `balance = allowanceBalance + topupBalance`, and
   proves each transition preserves it: deposit, acquire, release, reclaim, a
-  straggler on a settled lease, overage ingest, and budget rollover. It also
+  straggler on a settled lease, overage ingest, and budget rollover. Billing-cycle
+  periods (#186) are starts guarded by id, end order and ceiling: a start
+  preserves the equation, replaces the allowance without adding to it, stays
+  within the caller's ceiling, never touches top-ups, is idempotent per id,
+  never lets an earlier period replace a later one, and a lapse expires the
+  allowance and deposits nothing. It also
   proves that billing overage without funding it, or discarding an allowance
   without recording its expiry, breaks the equation by exactly the omitted
   units. A credit of restored units preserves the equation, funds exactly what

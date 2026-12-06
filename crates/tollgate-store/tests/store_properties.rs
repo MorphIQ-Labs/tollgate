@@ -260,7 +260,7 @@ proptest! {
                             expired += allowance;
                             allowance = u128::from(units);
                         }
-                        month = Period::UtcCalendarMonth.end_after(month);
+                        month = Period::UtcCalendarMonth.end_after(month).expect("a calendar month ends");
                     }
                 }
 
@@ -425,7 +425,7 @@ proptest! {
                         store.reclaim_expired(later).await.unwrap();
                     }
                     Walk::Rollover => {
-                        month = Period::UtcCalendarMonth.end_after(month);
+                        month = Period::UtcCalendarMonth.end_after(month).expect("a calendar month ends");
                         AdminStore::roll_due_periods(
                             &*store,
                             month,
@@ -713,7 +713,7 @@ proptest! {
                         }
                     }
                     Reporting::Rollover => {
-                        month = Period::UtcCalendarMonth.end_after(month);
+                        month = Period::UtcCalendarMonth.end_after(month).expect("a calendar month ends");
                         for store in [&reported, &credited] {
                             AdminStore::roll_due_periods(
                                 &**store,
@@ -840,7 +840,7 @@ proptest! {
                         store.reclaim_expired(later).await.unwrap();
                     }
                     Forfeiting::Rollover => {
-                        month = Period::UtcCalendarMonth.end_after(month);
+                        month = Period::UtcCalendarMonth.end_after(month).expect("a calendar month ends");
                         AdminStore::roll_due_periods(
                             &*store,
                             month,

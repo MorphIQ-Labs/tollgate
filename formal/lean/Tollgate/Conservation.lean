@@ -626,4 +626,109 @@ theorem a_funded_need_is_granted (available sized needed : Nat)
   simp [consolidationGrant, funded]
   omega
 
+/-! Billing-cycle periods (#186). An external billing system starts each
+period, identified by its own id and carrying its own end. A start is a
+`rollover` on the caller's date behind three guards, each of which moves
+nothing: an id already started, an end before the open period's, and a
+schedule allowance above the caller's ceiling. A period that ends with no
+successor lapses: its allowance expires and nothing is deposited. Instants are
+modelled by number; the store's microsecond start ordering, its locks and the
+45-day end bound are separate obligations, tested on both backends. -/
+structure BillingAccount where
+  ledger : Ledger
+  /-- When the open period's allowance expires, if one is open. -/
+  openUntil : Option Nat
+  /-- Every period started, by id, with its end. -/
+  started : List (Nat × Nat)
+
+/-- Whether a period ending at `ends` would be older than the open one. -/
+def BillingAccount.supersedes (a : BillingAccount) (ends : Nat) : Bool :=
+  match a.openUntil with
+  | some openUntil => decide (ends < openUntil)
+  | none => false
+
+def startPeriod (a : BillingAccount) (id ends allowance ceiling : Nat) : BillingAccount :=
+  match a.started.lookup id with
+  | some _ => a
+  | none =>
+    if a.supersedes ends || decide (ceiling < allowance) then a
+    else { ledger := rollover a.ledger allowance, openUntil := some ends,
+           started := (id, ends) :: a.started }
+
+def lapse (a : BillingAccount) : BillingAccount :=
+  { a with ledger := rollover a.ledger 0, openUntil := none }
+
+theorem a_billing_start_preserves_conservation (a : BillingAccount) (id ends allowance ceiling : Nat)
+    (h : a.ledger.holds) : (startPeriod a id ends allowance ceiling).ledger.holds := by
+  unfold startPeriod
+  split
+  · exact h
+  · split
+    · exact h
+    · exact rollover_preserves_conservation a.ledger allowance h
+
+/-- A start replaces the allowance and never adds to it, so an account holds
+at most one period's allowance however many periods start. -/
+theorem a_billing_start_replaces_the_allowance (a : BillingAccount) (id ends allowance ceiling : Nat)
+    (fresh : a.started.lookup id = none) (current : a.supersedes ends = false)
+    (bounded : allowance ≤ ceiling) :
+    (startPeriod a id ends allowance ceiling).ledger.allowanceBalance = allowance := by
+  have : ¬ ceiling < allowance := by omega
+  simp [startPeriod, fresh, current, this, rollover]
+
+/-- Under one ceiling, the unspent allowance never exceeds it. -/
+theorem a_billing_allowance_stays_within_the_ceiling (a : BillingAccount) (id ends allowance ceiling : Nat)
+    (within : a.ledger.allowanceBalance ≤ ceiling) :
+    (startPeriod a id ends allowance ceiling).ledger.allowanceBalance ≤ ceiling := by
+  unfold startPeriod
+  split
+  · exact within
+  · split
+    · exact within
+    · rename_i refused
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at refused
+      simp [rollover]
+      omega
+
+theorem a_billing_start_never_touches_a_top_up (a : BillingAccount) (id ends allowance ceiling : Nat) :
+    (startPeriod a id ends allowance ceiling).ledger.topupBalance = a.ledger.topupBalance := by
+  unfold startPeriod
+  split
+  · rfl
+  · split <;> rfl
+
+/-- A retried or reordered delivery of a started period moves nothing. -/
+theorem a_started_period_never_starts_again (a : BillingAccount) (id ends ends' allowance ceiling : Nat)
+    (seen : a.started.lookup id = some ends') :
+    startPeriod a id ends allowance ceiling = a := by
+  simp [startPeriod, seen]
+
+theorem a_repeated_billing_start_is_idempotent (a : BillingAccount) (id ends allowance ceiling : Nat) :
+    startPeriod (startPeriod a id ends allowance ceiling) id ends allowance ceiling =
+      startPeriod a id ends allowance ceiling := by
+  cases seen : a.started.lookup id with
+  | some _ => simp [startPeriod, seen]
+  | none =>
+    cases refused : (a.supersedes ends || decide (ceiling < allowance)) with
+    | true => simp [startPeriod, seen, refused]
+    | false => simp [startPeriod, seen, refused]
+
+/-- A late event for an earlier cycle never replaces the open period. -/
+theorem an_earlier_billing_period_never_replaces_a_later_one (a : BillingAccount)
+    (id ends allowance ceiling openUntil : Nat) (open_ : a.openUntil = some openUntil)
+    (earlier : ends < openUntil) : startPeriod a id ends allowance ceiling = a := by
+  have : a.supersedes ends = true := by simp [BillingAccount.supersedes, open_, earlier]
+  unfold startPeriod
+  split
+  · rfl
+  · simp [this]
+
+/-- A lapsed subscription keeps no paid units and is funded nothing. -/
+theorem a_lapsed_billing_period_expires_and_deposits_nothing (a : BillingAccount)
+    (h : a.ledger.holds) :
+    (lapse a).ledger.holds ∧ (lapse a).ledger.allowanceBalance = 0 ∧
+      (lapse a).ledger.deposited = a.ledger.deposited ∧
+      (lapse a).ledger.topupBalance = a.ledger.topupBalance := by
+  refine ⟨rollover_preserves_conservation a.ledger 0 h, ?_, ?_, ?_⟩ <;> simp [lapse, rollover]
+
 end Tollgate.Conservation

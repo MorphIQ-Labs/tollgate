@@ -1427,7 +1427,7 @@ async fn authoritative_exhaustion_round_trips_over_http() {
             )
             .await
             .unwrap();
-            Some(tollgate_core::Period::UtcCalendarMonth.end_after(at(0)))
+            tollgate_core::Period::UtcCalendarMonth.end_after(at(0))
         } else {
             None
         };

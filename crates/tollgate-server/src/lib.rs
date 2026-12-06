@@ -62,7 +62,8 @@ use tollgate_store::wire::{
     IssuedKeyResponse, MAX_INGEST_BODY_BYTES, MAX_SNAPSHOT_BODY_BYTES, PrincipalsResponse,
     PublishSnapshotRequest, ReleaseRequest, RestoreExpiredRequest, RestoreLeaseRequest,
     RestoreResponse, RevokeKeyResponse, SetBudgetRequest, SetBudgetResponse,
-    SetCapacityClassRequest, SetStatusRequest, SetStatusResponse, UsageResponse,
+    SetCapacityClassRequest, SetStatusRequest, SetStatusResponse, StartBillingPeriodRequest,
+    StartBillingPeriodResponse, UsageResponse,
 };
 use tollgate_store::{
     AccountConfig, AdminState, AdminStore, Clock, CreditNote, DEFAULT_KEY_PAGE_LIMIT,
@@ -214,6 +215,10 @@ fn router_with_maintenance<S: Backend>(
         .route("/accounts", post(create_account::<S>))
         .route("/accounts/{account}", get(account::<S>))
         .route("/accounts/{account}/budget", put(set_budget::<S>))
+        .route(
+            "/accounts/{account}/budget/periods",
+            post(start_billing_period::<S>),
+        )
         .route(
             "/accounts/{account}/keys",
             post(issue_key::<S>).get(list_account_keys::<S>),
@@ -1222,6 +1227,53 @@ async fn set_budget<S: Backend>(
         previous,
         current: request.budget,
     }))
+}
+
+/// Start one period of a billing-cycle account's allowance (#186).
+///
+/// The store expires the unspent allowance and deposits the schedule's in its
+/// place, so a start replaces funding and never adds to it. A provisioner's
+/// ceiling is its identity's budget ceiling, which the store compares with
+/// the schedule under the deposit's own lock, so a schedule change racing
+/// this start cannot slip past it.
+async fn start_billing_period<S: Backend>(
+    admin: AdminIdentity,
+    State(state): State<ServerState<S>>,
+    ApiPath(account): ApiPath<AccountId>,
+    ApiJson(request): ApiJson<StartBillingPeriodRequest>,
+) -> Result<Json<StartBillingPeriodResponse>, ApiError> {
+    let clock = state.clock.as_ref();
+    let target = format!("{account}/budget/periods/{}", request.period_id.as_str());
+    admin
+        .check_account(
+            &*state.store,
+            account,
+            "start_billing_period",
+            &target,
+            clock,
+        )
+        .await?;
+    let allowance_ceiling = match &admin {
+        AdminIdentity::Provisioner(_, limits) => Some(limits.max_budget_allowance()),
+        AdminIdentity::Operator(_) => None,
+    };
+    let outcome = admin
+        .run("start_billing_period", &target, clock, async {
+            state
+                .store
+                .start_billing_period(
+                    account,
+                    tollgate_store::BillingPeriodStart {
+                        period_id: request.period_id.clone(),
+                        ends_at: request.ends_at,
+                        allowance_ceiling,
+                    },
+                    clock.now(),
+                )
+                .await
+        })
+        .await?;
+    Ok(Json(outcome))
 }
 
 /// Issue one credential for an account, disclosing its secret exactly once.

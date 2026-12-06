@@ -104,6 +104,7 @@ A provisioner's argument and account limits are listed under
 | POST | /v1/admin/accounts | operator, provisioner |
 | GET | /v1/admin/accounts/{account} | operator, provisioner |
 | PUT | /v1/admin/accounts/{account}/budget | operator, provisioner |
+| POST | /v1/admin/accounts/{account}/budget/periods | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/deposit | operator |
 | GET | /v1/admin/accounts/{account}/usage/{request_id} | operator |
 | POST | /v1/admin/accounts/{account}/usage/{request_id}/credit | operator |
@@ -361,6 +362,7 @@ written to the audit log with the actor, the role and the action.
 | `POST …/status` | `Active` | `Suspended`, `Closed` |
 | `POST …/capacity-class` | a class its identity's `allowed_capacity_classes` lists; `BestEffort` alone by default | any other class |
 | `PUT …/budget` | an allowance up to its `max_budget_allowance`, or `null` | a larger allowance |
+| `POST …/budget/periods` | a period whose schedule's allowance is at most its `max_budget_allowance` | a larger allowance, compared under the deposit's lock |
 | `PUT …/keys/{key}/snapshot` | a `Strict` snapshot with a store-allocated generation | `Elastic`, which extends unfunded credit |
 | `POST …/deposit`, `…/usage/{request_id}`, `…/credit`, `…/restore-forfeited`, `/snapshots/{principal}` | nothing | every call |
 
@@ -454,6 +456,60 @@ Errors: `404 unknown-account`; for a provisioner, `403 scope-forbidden` above
 its ceiling and `403 account-not-provisioned` or `403 account-not-owned`. An absent `budget` field or an
 unknown field is `422 invalid-json`. An allowance outside the backend's unit
 domain is `422 units-out-of-range` and leaves the schedule unchanged.
+
+`"period": "BillingCycle"` (#186) follows an external billing system instead of
+the calendar. Setting it deposits nothing; each period starts with
+[`POST …/budget/periods`](#post-v1adminaccountsaccountbudgetperiods), and the
+rollover never deposits for it. Moving into a billing cycle keeps a calendar
+allowance until that calendar period's end unless a billing period starts
+first. Moving out expires the billing allowance at once; a calendar target then
+deposits its allowance for the current period, and `null` deposits nothing.
+
+### `POST /v1/admin/accounts/{account}/budget/periods`
+
+Start one period of a `BillingCycle` account's allowance (#186), for example
+when the billing system reports a paid invoice. The unspent allowance expires,
+top-ups are kept, and the schedule's `allowance` is deposited in its place: a
+start replaces the allowance and never adds to it. A plan change therefore sets
+the schedule first and then starts the period that pays for it.
+
+Request `StartBillingPeriodRequest`:
+
+```json
+{"period_id": "in_1QXa2b", "ends_at": "2027-01-06T00:00:00Z"}
+```
+
+- `period_id` is 1 to 128 visible ASCII bytes and is the idempotency key for
+  the account's lifetime. Repeating a started id with the same `ends_at`
+  answers `already_started` and moves nothing, whether or not that period is
+  still current.
+- `ends_at` is when the allowance expires if no later period starts. It must be
+  after the period's start and at most 45 days after it, so a subscription that
+  stops renewing stops funding the account within weeks. When it passes, the
+  rollover expires the allowance and deposits nothing.
+- Periods are ordered by their end. A start whose `ends_at` is before the open
+  period's is a late event for an earlier cycle and is refused; an equal or
+  later end starts, so an upgrade that keeps the renewal date works.
+- The period starts at the server's time, or one microsecond after the
+  previous period's start if that is later.
+
+`200` with `StartBillingPeriodResponse`:
+
+```json
+{"outcome": "started", "period": {"period_id": "in_1QXa2b", "started_at": "2026-12-06T10:00:00Z",
+ "ends_at": "2027-01-06T00:00:00Z", "allowance": 500}, "expired": 120}
+```
+
+`expired` is the unspent allowance the previous period lost. A repeat answers
+`{"outcome": "already_started", "period": {…}}` with the period as first
+recorded.
+
+Errors: `404 unknown-account`; `409 not-billing-cycle` when the schedule is not
+`BillingCycle`; `409 billing-period-conflict` for a started id with a different
+`ends_at`; `409 billing-period-superseded` when the open period ends later;
+`422 invalid-period-end`; `422 units-out-of-range`. For a provisioner, `403
+scope-forbidden` when the schedule's allowance is above its ceiling, and `403
+account-not-provisioned` or `403 account-not-owned`. A refusal moves nothing.
 
 ### `POST /v1/admin/accounts/{account}/deposit`
 

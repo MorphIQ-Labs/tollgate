@@ -470,6 +470,33 @@ impl From<tollgate_store::BudgetError> for ApiError {
     }
 }
 
+impl From<tollgate_store::BillingPeriodError> for ApiError {
+    fn from(e: tollgate_store::BillingPeriodError) -> Self {
+        use tollgate_store::BillingPeriodError as E;
+        let (status, code) = match &e {
+            E::UnknownAccount => (StatusCode::NOT_FOUND, "unknown-account"),
+            E::NotBillingCycle => (StatusCode::CONFLICT, "not-billing-cycle"),
+            E::Conflict { .. } => (StatusCode::CONFLICT, "billing-period-conflict"),
+            E::Superseded { .. } => (StatusCode::CONFLICT, "billing-period-superseded"),
+            E::EndOutOfRange { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "invalid-period-end"),
+            // The store compares the ceiling with the schedule under the
+            // deposit's own lock; to the caller it is the same refusal the
+            // budget route gives before the store moves (#39).
+            E::AboveCeiling { .. } => return Self::refused_scope("scope-forbidden", e.to_string()),
+            E::UnitsOutOfRange => return Self::out_of_range("units-out-of-range", e.to_string()),
+            E::Storage(inner) => return inner.clone().into(),
+        };
+        ApiError {
+            status,
+            code,
+            title: e.to_string(),
+            generation: None,
+            balance_exhaustion: None,
+            balance_shortfall: None,
+        }
+    }
+}
+
 impl From<SetStatusError> for ApiError {
     fn from(e: SetStatusError) -> Self {
         match e {

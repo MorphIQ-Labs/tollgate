@@ -24,6 +24,7 @@
 #![deny(missing_docs)]
 
 pub mod audit;
+pub mod billing;
 pub mod clock;
 pub mod credentials;
 pub mod credit;
@@ -37,6 +38,10 @@ pub mod wire;
 pub use audit::{
     AdminAuthority, AdminReceipt, AdminState, CreditAuthority, InvalidProvisionerIdentity,
     ProvisionerIdentity,
+};
+pub use billing::{
+    BillingPeriod, BillingPeriodError, BillingPeriodId, BillingPeriodOutcome, BillingPeriodStart,
+    InvalidBillingPeriodId, MAX_BILLING_PERIOD, MAX_BILLING_PERIOD_ID_LEN,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use credentials::{

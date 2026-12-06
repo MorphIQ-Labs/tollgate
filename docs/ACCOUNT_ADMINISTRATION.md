@@ -23,7 +23,7 @@ refused. TLS is required outside loopback.
 
 A self-service signup service should hold a **provisioner**, not an operator.
 It can run this whole sequence except deposits, and nothing else: it cannot
-fund an account, credit a charge, suspend or close one, grant a capacity class
+fund an account beyond starting billing periods within its ceiling, credit a charge, suspend or close one, grant a capacity class
 its identity does not list (`Assured` by default), set a budget above its
 `max_budget_allowance`, publish an `Elastic` snapshot, or touch an account an
 operator created, one recorded as another provisioner identity's, or one with no
@@ -104,6 +104,36 @@ the account at every period boundary and expires what the previous period did
 not spend. Setting a schedule deposits nothing by itself — the first funding
 arrives at the next boundary — so an account that must be usable immediately
 needs both.
+
+**Paid plans: billing-cycle periods (#186).** A subscription renews on the
+customer's own date, not the 1st. Give such an account
+`"period": "BillingCycle"` and start each period when your billing system
+reports a paid invoice:
+
+```json
+POST /v1/admin/accounts/{account}/budget/periods
+{ "period_id": "in_1QXa2b", "ends_at": "2027-01-06T00:00:00Z" }
+```
+
+The start expires what the previous period left, keeps top-ups, and deposits
+the schedule's allowance in its place, never beside it. Use the invoice id as
+`period_id`: a webhook delivered twice, or by two replicas at once, funds the
+account once. Set `ends_at` to the end of the paid period, at most 45 days
+ahead. If no later period starts by then, the allowance expires and nothing
+replaces it, so a subscription that stops paying stops funding the account. A
+late event for an earlier cycle (an `ends_at` before the open period's) is
+refused with `409 billing-period-superseded`.
+
+- **Upgrade:** set the new schedule, then start the period the upgrade
+  invoice pays for. An equal `ends_at` keeps the renewal date.
+- **Downgrade at renewal:** set the smaller schedule; the next renewal's start
+  deposits it.
+- **Cancel immediately:** set a calendar schedule, such as a free plan's
+  monthly allowance, or `null`. The paid allowance expires at once, and a
+  calendar schedule deposits its allowance for the current month.
+
+A provisioner may start periods only on its own accounts, and only while the
+schedule's allowance is within its `max_budget_allowance`.
 
 **4. Activate.** `POST /v1/admin/accounts/{account}/status` with
 `{"status": "Active"}`. Idempotent. `Closed` is terminal: no transition leaves

@@ -7919,6 +7919,56 @@ Absent the key, behaviour is unchanged, so upgrading grants nothing. The
 manifest rejects unknown fields, so a server older than this change refuses a
 manifest that uses the key: upgrade every server before adding it.
 
+## Billing-cycle periods (GH-186)
+
+Calendar months roll every account at one instant, but a subscription renews
+on the customer's own date, and a mid-cycle upgrade starts a new cycle. A
+schedule change deposited nothing until the next 1st, so an upgrade on the
+20th left the old allowance in force for ten days.
+
+`Period::BillingCycle` has no calendar. The billing system starts each period
+through `start_billing_period` with its own id and end, and the start is the
+existing boundary crossing on the caller's date: expire the unspent allowance,
+deposit the schedule's, keep top-ups, move the period start. Reusing the
+crossing keeps the drain-then-expire lease rule and the conservation equation
+unchanged, and makes a start replace funding rather than add to it. That one
+property bounds a provisioner's new funding power: whatever it does, an
+account never holds more than one ceiling of unspent allowance. A per-window
+cap on starts was considered and dropped, because it would add state and
+witnesses without narrowing what a compromised provisioner could reach by
+creating accounts.
+
+The allowance comes from the account's schedule, not the request, so there is
+one place an allowance is set and bounded. A plan change is two calls: set the
+schedule, then start the period. The provisioner ceiling is compared with the
+schedule inside the start's transaction, because a ceiling checked against the
+request could be bypassed by an operator's larger schedule or a racing
+schedule change.
+
+The id is the idempotency key for the account's lifetime, held in
+`tollgate_billing_periods` under the account row lock, so a webhook delivered
+twice or by two replicas deposits once. Ids are opaque, such as invoice ids,
+so they cannot order periods; the end can. A start ending before the open
+period is a late event for an earlier cycle and is refused, while an equal end
+starts, which is what an upgrade that keeps the renewal date sends. The start
+instant is the server's, moved one microsecond past the previous start when a
+clock is behind, so a lease from the replaced period always compares as older.
+
+Every period carries a required end, at most 45 days out: long enough for a
+month and its payment retries, short enough that a lapsed subscription stops
+funding its account within weeks. The rollover pass closes an ended period
+with no successor, expiring its allowance and depositing nothing, from a partial
+index of open billing periods (migration 0032, built concurrently). Leaving a
+billing cycle expires its allowance at once, which is what an immediate
+cancellation means. A calendar target then deposits its allowance for the
+current period, since otherwise a cancelled customer would hold nothing until
+the 1st.
+
+Rollback: a server older than this release reads `billing_cycle` as an unknown
+period and refuses the row, so once any account has a billing-cycle schedule, do
+not roll back. Existing calendar accounts are untouched by migrations 0031 and
+0032.
+
 ## Per-identity provisioner ownership (GH-187)
 
 Review of the capacity-class grant found that provenance (#39) recorded only

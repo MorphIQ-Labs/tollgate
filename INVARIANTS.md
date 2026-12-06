@@ -2726,6 +2726,44 @@ suites, each at its backend's highest storable total),
     `new_instances_serve_correctly_against_a_0_33_0_server` and
     `new_instances_serve_correctly_against_a_0_32_2_server`.
 
+    **Billing-cycle periods (#186).** `Period::BillingCycle` has no calendar:
+    an external billing system starts each period through
+    `AdminStore::start_billing_period` with an id and an end, and the rollover
+    never deposits for it. A start is a boundary crossing on the caller's date:
+    in one transaction (account row lock, or the mutex) it expires the unspent
+    allowance, deposits the schedule's allowance, keeps top-ups, records the
+    period by id, and moves the period start strictly forward, so a lease from
+    the replaced period lapses as at a calendar boundary. It replaces the
+    allowance and never adds to it. The id is the idempotency key for the
+    account's lifetime: a repeat with the same end moves nothing, and a
+    different end is a conflict. Periods are ordered by their end, so a start
+    ending before the open period is refused. A caller's ceiling is compared
+    with the schedule's allowance under the same lock. An end must follow the
+    start by at most 45 days, and the rollover closes a period whose end has
+    passed with no successor, expiring its allowance and depositing nothing.
+    Leaving a billing cycle expires its allowance at once. Migration 0031 adds
+    the period end and the period table; 0032 indexes the sweep. Exact-model
+    proof in `Conservation.lean`: `a_billing_start_preserves_conservation`,
+    `a_billing_start_replaces_the_allowance`,
+    `a_billing_allowance_stays_within_the_ceiling`,
+    `a_billing_start_never_touches_a_top_up`,
+    `a_started_period_never_starts_again`,
+    `a_repeated_billing_start_is_idempotent`,
+    `an_earlier_billing_period_never_replaces_a_later_one` and
+    `a_lapsed_billing_period_expires_and_deposits_nothing`. Tests, on both
+    backends: `a_billing_period_start_replaces_the_allowance_and_keeps_top_ups`,
+    `a_repeated_billing_period_start_moves_nothing`,
+    `racing_starts_of_one_billing_period_deposit_once`,
+    `a_billing_period_needs_a_billing_cycle_account`,
+    `a_billing_period_end_is_bounded`,
+    `a_billing_period_above_the_callers_ceiling_is_refused`,
+    `an_ended_billing_period_expires_and_deposits_nothing`,
+    `a_lease_from_a_replaced_billing_period_expires_its_unspent_allowance`,
+    `a_billing_period_starts_after_the_one_it_replaces`,
+    `entering_a_billing_cycle_keeps_the_calendar_allowance_until_its_period_ends`,
+    `leaving_a_billing_cycle_expires_its_allowance_at_once` and
+    `an_earlier_billing_period_never_replaces_a_later_one`.
+
 29. **The application's policy identity is carried, never interpreted.** A
     snapshot may name the product policy it was compiled from — a
     [`PolicyRevision`], 256 opaque bits — and every charge admitted under that
@@ -3466,7 +3504,8 @@ suites, each at its backend's highest storable total),
     `an_observed_slot_read_answers_without_claiming_an_affinity`, and
     `a_runtime_report_carries_the_effective_shard_layout`.
 
-41. **A provisioner can neither fund, close, grant a capacity class its identity
+41. **A provisioner can neither fund beyond one ceiling of billing-period
+    allowance, close, grant a capacity class its identity
     does not list, exceed its budget ceiling, extend credit, reach an operator's
     account or one recorded as another provisioner identity's, nor undo an
     operator's status, exhaust snapshot generations through caller-selected
@@ -3604,6 +3643,18 @@ suites, each at its backend's highest storable total),
     `every_identity_name_is_a_recordable_creator` (the two name rules agree,
     so recording a creator cannot fail), `a_provisioner_identity_is_a_control_identity_name`
     and `an_account_response_without_a_creator_reads_as_unattributed`.
+
+    **Billing periods (#186).** A provisioner may start a billing period on an
+    account it reaches with `POST …/budget/periods`. Its ceiling is its
+    identity's `max_budget_allowance`, which the store compares with the
+    schedule's allowance under the deposit's lock, so neither a schedule set by
+    an operator nor one racing the start lets it deposit more; a refusal is
+    `403 scope-forbidden` and moves nothing. Because a start replaces the
+    allowance (invariant 28), the provisioner can never hold an account above
+    one ceiling of unspent allowance, however often it starts periods, and the
+    45-day end bound stops a lapsed subscription's funding. This is the only
+    funding a provisioner can cause; it still cannot deposit. Test:
+    `a_provisioner_starts_bounded_idempotent_billing_periods`.
 
     **Policy approval (#43).** `ProvisionerLimits` owns a nonempty, validated
     set of operator-approved templates. A manifest's per-identity

@@ -996,6 +996,26 @@ pub struct SetBudgetResponse {
     pub current: Option<tollgate_core::BudgetSchedule>,
 }
 
+/// Start one period of a billing-cycle account's allowance (#186).
+///
+/// The allowance is the account's schedule's, so a plan change sets the
+/// schedule first and then starts the period that pays for it. `period_id`
+/// is the idempotency key for the account's lifetime: a repeat with the same
+/// `ends_at` answers `already_started` and moves nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartBillingPeriodRequest {
+    /// The caller's identifier for the period, such as an invoice id.
+    pub period_id: crate::BillingPeriodId,
+    /// When the period's allowance expires if no later period starts.
+    pub ends_at: jiff::Timestamp,
+}
+
+/// What a billing-period start did: `started` with the period and the
+/// allowance the previous period lost, or `already_started` with the period as
+/// first recorded.
+pub type StartBillingPeriodResponse = crate::BillingPeriodOutcome;
+
 /// Issue one credential for an account (GL-121).
 ///
 /// The caller chooses `key_id`, and that choice is the retry contract: a
