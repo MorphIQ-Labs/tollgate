@@ -3466,15 +3466,17 @@ suites, each at its backend's highest storable total),
     `an_observed_slot_read_answers_without_claiming_an_affinity`, and
     `a_runtime_report_carries_the_effective_shard_layout`.
 
-41. **A provisioner can neither fund, close, grant `Assured`, exceed its budget
-    ceiling, extend credit, reach an operator's account, nor undo an operator's
-    status, exhaust snapshot generations through caller-selected jumps, or
-    publish unapproved policy.**
+41. **A provisioner can neither fund, close, grant a capacity class its identity
+    does not list, exceed its budget ceiling, extend credit, reach an operator's
+    account, nor undo an operator's status, exhaust snapshot generations through
+    caller-selected jumps, or publish unapproved policy.**
     A `provisioner` identity (#39) reaches every admin route except
     deposit, the usage and credit routes (42) and principal-snapshot
     publication. On those it reaches, it may
     create only an unfunded, suspended, best-effort account; move status only to
-    `Active`; set only `BestEffort`; set an allowance no larger than its
+    `Active`; set only a capacity class its identity's
+    `allowed_capacity_classes` lists (`BestEffort` alone unless the operator
+    lists more, #186); set an allowance no larger than its
     identity's `max_budget_allowance`; and publish only `Strict` key snapshots
     matching one whole policy template approved for that identity.
     Key-snapshot generations are store-allocated: first publication is 1,
@@ -3533,7 +3535,22 @@ suites, each at its backend's highest storable total),
     `an_operator_suspension_holds_against_provisioner_activation`, and
     `a_refused_role_is_audited_with_its_actor_role_and_action`. Configuration:
     `a_provisioner_entry_requires_its_ceiling_and_no_other_role_takes_one` and
-    `a_google_provisioner_subject_requires_its_ceiling`.
+    `a_google_provisioner_subject_requires_its_ceiling_and_bounds_its_classes`.
+
+    **Capacity classes (#186).** `ProvisionerLimits` owns the set of classes
+    an identity may set, `BestEffort` alone by default, so an upgrade grants
+    nothing new. A manifest entry's `allowed_capacity_classes` replaces it and
+    must include `BestEffort`, the class every provisioned account is born
+    with; any other role carrying the key fails to load. The handler refuses an
+    unlisted class before any store call and audits `403 scope-forbidden`.
+    Capacity class has no operator hold: a provisioner whose identity lists a
+    class may set it on any provisioned account, including one whose class an
+    operator changed. An operator holds a provisioned account by suspending it,
+    which the activation guard above protects. Tests:
+    `provisioner_capacity_classes_default_to_best_effort_and_must_keep_it`,
+    `a_listed_capacity_class_is_granted_only_to_its_identity`, and the
+    `Assured` refusal in
+    `a_provisioner_is_refused_and_audited_before_the_store_moves`.
 
     **Policy approval (#43).** `ProvisionerLimits` owns a nonempty, validated
     set of operator-approved templates. A manifest's per-identity
@@ -3562,7 +3579,7 @@ suites, each at its backend's highest storable total),
     `template_reload_changes_future_publications_and_bad_reload_preserves_approval`,
     `operators_can_publish_policies_outside_provisioner_templates`,
     `manifest_policy_allowlists_fail_closed_for_bearers_and_certificates`, and
-    `a_google_provisioner_subject_requires_its_ceiling`.
+    `a_google_provisioner_subject_requires_its_ceiling_and_bounds_its_classes`.
 
 42. **Instances starting together all migrate or wait; none is aborted for
     waiting.** One session at a time applies migrations to a database. A startup

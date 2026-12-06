@@ -7891,6 +7891,34 @@ new fields and can retain their old permissive generation. Reload affects new
 authentications, not in-flight grants or previously published snapshots;
 operators withdraw or replace those explicitly when removing an entitlement.
 
+## Provisioner capacity classes (GH-186)
+
+A self-service account service that sells assured capacity had to ask an
+operator to promote each paying account, because a provisioner could set only
+`BestEffort`. Giving the service an operator credential instead would widen its
+reach to every account and every operator route.
+
+`ProvisionerLimits` now owns the capacity classes an identity may set, and a
+manifest entry's optional `allowed_capacity_classes` replaces the default of
+`BestEffort` alone. The handler checks the requested class against the
+identity's set before the provenance read and the store call, on the existing
+audited `403 scope-forbidden` path; provenance still confines the grant to
+accounts a provisioner created. No store, schema or wire change is needed: the
+route, its DTO and the store's republishing are unchanged, and a key snapshot
+still has to carry the ledger's class.
+
+A set must include `BestEffort`. Every provisioned account is created with it,
+and an identity able to promote but not demote could not undo its own grant when
+a subscription ends. Class has no operator hold, unlike status: the service
+that sells the plan owns the class that follows from it, and an operator who
+must stop a provisioned account suspends it, which the activation guard already
+protects. The check is a membership test over at most two classes on an
+administrative request, with no request-path cost.
+
+Absent the key, behaviour is unchanged, so upgrading grants nothing. The
+manifest rejects unknown fields, so a server older than this change refuses a
+manifest that uses the key: upgrade every server before adding it.
+
 ## Account key listing preserves owner absence (GH-41)
 
 The credential directory previously returned only a vector or `StoreError`.

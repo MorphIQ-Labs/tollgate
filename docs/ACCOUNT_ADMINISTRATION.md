@@ -23,7 +23,8 @@ refused. TLS is required outside loopback.
 
 A self-service signup service should hold a **provisioner**, not an operator.
 It can run this whole sequence except deposits, and nothing else: it cannot
-fund an account, credit a charge, suspend or close one, grant `Assured`, set a budget above its
+fund an account, credit a charge, suspend or close one, grant a capacity class
+its identity does not list (`Assured` by default), set a budget above its
 `max_budget_allowance`, publish an `Elastic` snapshot, or touch an account an
 operator created. An operator's suspension holds against it — a customer cannot
 undo an abuse suspension by retrying signup. The

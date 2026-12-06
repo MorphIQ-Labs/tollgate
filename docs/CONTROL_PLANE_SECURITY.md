@@ -106,10 +106,11 @@ Use separate instance, operator and provisioner identities. Roles are disjoint:
 
 **Give an internet-facing account service a `provisioner`, never an
 `operator`.** A provisioner creates only unfunded, suspended, best-effort
-accounts; activates them; sets budgets up to its `max_budget_allowance`; and
-manages credentials and strict key snapshots — all on accounts a provisioner
-created. It cannot deposit, credit a charge, suspend, close, grant `Assured`, publish a
-principal snapshot, reach an account an operator created, or lift a status an
+accounts; activates them; sets budgets up to its `max_budget_allowance`; sets
+the capacity classes its entry lists; and manages credentials and strict key
+snapshots — all on accounts a provisioner created. It cannot deposit, credit a
+charge, suspend, close, grant a class its entry does not list (`Assured` by
+default), publish a principal snapshot, reach an account an operator created, or lift a status an
 operator set. Compromising it therefore cannot fund an account or undo an abuse
 suspension. Keep `operator` for people and trusted tooling.
 
@@ -118,6 +119,13 @@ required on every `provisioner` bearer, certificate or Google subject entry.
 Both fields are refused on other roles. Names resolve in the manifest's
 `policy_templates` map; a missing name, missing/empty allowlist or invalid
 template rejects startup. Failed reloads retain the last valid generation.
+
+`allowed_capacity_classes` is optional on a `provisioner` entry and refused on
+other roles. Absent, it is `["BestEffort"]`. A service that sells assured
+capacity lists `["BestEffort", "Assured"]`; a list without `BestEffort` rejects
+startup, because every provisioned account is created `BestEffort` and its
+service must be able to return it there. Capacity class has no operator hold:
+to keep a provisioned account from serving, suspend it.
 
 A provisioner's key snapshot must match one complete approved template's
 `cost_table`, `limits`, `permissions` and `policy_revision`. Revision defaults

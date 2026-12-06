@@ -1545,16 +1545,17 @@ async fn set_capacity_class<S: Backend>(
     ApiJson(request): ApiJson<SetCapacityClassRequest>,
 ) -> Result<Json<SetStatusResponse>, ApiError> {
     let clock = state.clock.as_ref();
-    // `Assured` is unconditional capacity, an operator's grant (#39).
-    if matches!(admin, AdminIdentity::Provisioner(..))
-        && request.capacity_class != CapacityClass::BestEffort
+    // `Assured` is unconditional capacity: an operator's grant unless the
+    // operator lists it for this provisioner identity (#39, #186).
+    if let AdminIdentity::Provisioner(_, limits) = &admin
+        && !limits.allows_capacity_class(request.capacity_class)
     {
         return Err(admin.refuse(
             "set_capacity_class",
             account,
             clock,
             "scope-forbidden",
-            "a provisioner may only set the best-effort class",
+            "capacity class not granted to this provisioner",
         ));
     }
     admin
