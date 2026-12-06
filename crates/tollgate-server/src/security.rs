@@ -497,6 +497,10 @@ fn validate(policy: &SecurityPolicy, tls: Option<&TlsConfig>) -> Result<(), Secu
     // here, where every policy is installed, and not only by the manifest
     // loader, so a policy an embedder builds is held to it too. One identity
     // may appear under several schemes.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the names are collected into a sorted set and only counted, so hash order never reaches an output"
+    )]
     let owners: std::collections::BTreeSet<&str> = policy
         .bearers
         .iter()
