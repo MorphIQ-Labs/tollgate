@@ -492,31 +492,68 @@ fn validate(policy: &SecurityPolicy, tls: Option<&TlsConfig>) -> Result<(), Secu
             "certificate identities require TLS with a client CA",
         ));
     }
-    // One owner of unattributed accounts, across every bearer scheme and
-    // certificate, so no account has two provisioner owners (#187). Checked
-    // here, where every policy is installed, and not only by the manifest
-    // loader, so a policy an embedder builds is held to it too. One identity
-    // may appear under several schemes.
+    // An identity's name is what a provisioned account records as its
+    // creator (#187), so a provisioner name names exactly one authority:
+    // every entry carrying it, under any scheme, must agree on its limits,
+    // and no other role may share it. The request-time check that two
+    // schemes agree covers only a token both of them verify.
     #[allow(
         clippy::disallowed_methods,
-        reason = "the names are collected into a sorted set and only counted, so hash order never reaches an output"
+        reason = "every identity is visited and the result is a sorted map or a fixed refusal, so hash order never reaches an output"
     )]
-    let owners: std::collections::BTreeSet<&str> = policy
-        .bearers
-        .iter()
-        .flat_map(|scheme| scheme.identities.values())
-        .chain(policy.certificates.values())
+    let identities = || {
+        policy
+            .bearers
+            .iter()
+            .flat_map(|scheme| scheme.identities.values())
+            .chain(policy.certificates.values())
+    };
+    let mut provisioners = std::collections::BTreeMap::<&str, &ControlIdentity>::new();
+    for identity in identities().filter(|identity| identity.role() == Role::Provisioner) {
+        if provisioners
+            .insert(identity.name(), identity)
+            .is_some_and(|earlier| earlier != identity)
+        {
+            return Err(SecurityError(
+                "entries naming one provisioner identity must grant it the same limits",
+            ));
+        }
+    }
+    if identities().any(|identity| {
+        identity.role() != Role::Provisioner && provisioners.contains_key(identity.name())
+    }) {
+        return Err(SecurityError(
+            "a provisioner identity's name cannot also name another role",
+        ));
+    }
+    // One owner of unattributed accounts, so no account has two provisioner
+    // owners (#187). Checked here, where every policy is installed, and not
+    // only by the manifest loader, so a policy an embedder builds is held to
+    // it too.
+    let owners = provisioners
+        .values()
         .filter(|identity| {
             identity
                 .provisioner_limits()
                 .is_some_and(|limits| limits.owns_unattributed_accounts())
         })
-        .map(ControlIdentity::name)
-        .collect();
-    if owners.len() > 1 {
+        .count();
+    if owners > 1 {
         return Err(SecurityError(
             "at most one provisioner identity may own unattributed accounts",
         ));
+    }
+    // Accounts provisioned before #187 recorded no creator. Without an owner
+    // no provisioner reaches them, which an upgrade with an unchanged
+    // manifest would otherwise do silently.
+    if owners == 0 && !provisioners.is_empty() {
+        tracing::warn!(
+            reason = "unattributed-accounts-unowned",
+            provisioners = provisioners.len(),
+            "no provisioner identity owns unattributed accounts: provisioner-created \
+             accounts from before per-identity ownership are reachable only by operators; \
+             set owns_unattributed_accounts on the identity that created them"
+        );
     }
     Ok(())
 }

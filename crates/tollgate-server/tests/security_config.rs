@@ -1079,3 +1079,124 @@ fn a_programmatic_policy_cannot_name_two_owners_of_unattributed_accounts() {
         "the installed generation was kept and can still be replaced"
     );
 }
+
+/// A policy whose single HMAC scheme maps one token to each identity given.
+fn one_scheme_policy(identities: Vec<ControlIdentity>) -> SecurityPolicy {
+    let registry = Arc::new(HmacRegistry::new(b"fixture-server-secret-187-names"));
+    let tokens: Vec<Vec<u8>> = (0..identities.len())
+        .map(|index| format!("fixture-name-credential-187-{index}").into_bytes())
+        .collect();
+    registry.install_credentials(tokens.iter().map(Vec::as_slice));
+    let verifier: Arc<dyn CredentialVerifier + Send + Sync> = registry;
+    let mapped: Vec<_> = tokens
+        .iter()
+        .zip(identities)
+        .map(|(token, identity)| (verifier.verify(token).unwrap().principal, identity))
+        .collect();
+    SecurityPolicy::new().with_bearer(verifier, mapped).unwrap()
+}
+
+fn provisioner_limits() -> tollgate_server::security::ProvisionerLimits {
+    tollgate_server::security::ProvisionerLimits::new(
+        tollgate_core::CostUnits(common::PROVISIONER_MAX_BUDGET),
+        vec![common::provisioner_template()],
+    )
+    .unwrap()
+}
+
+/// A provisioner name is what a provisioned account records as its creator
+/// (#187), so every entry carrying it must grant one authority, and no other
+/// role may share it. Checked where every policy is installed.
+#[test]
+fn one_provisioner_name_grants_one_authority() {
+    let provisioner = |limits| ControlIdentity::provisioner("signup", limits).unwrap();
+    let assured = provisioner_limits()
+        .with_capacity_classes([
+            tollgate_core::CapacityClass::BestEffort,
+            tollgate_core::CapacityClass::Assured,
+        ])
+        .unwrap();
+    for (label, other) in [
+        (
+            "ownership",
+            provisioner(provisioner_limits().owning_unattributed_accounts()),
+        ),
+        ("capacity classes", provisioner(assured)),
+        (
+            "another role",
+            ControlIdentity::new("signup", Role::Operator).unwrap(),
+        ),
+    ] {
+        let policy = one_scheme_policy(vec![provisioner(provisioner_limits()), other]);
+        assert!(
+            ServerSecurity::new(policy, None).is_err(),
+            "one name with differing {label} must not install"
+        );
+    }
+    let agreeing = one_scheme_policy(vec![
+        provisioner(provisioner_limits()),
+        provisioner(provisioner_limits()),
+    ]);
+    let security = ServerSecurity::new(agreeing, None).expect("agreeing entries install");
+    let differing = one_scheme_policy(vec![
+        provisioner(provisioner_limits()),
+        provisioner(provisioner_limits().owning_unattributed_accounts()),
+    ]);
+    assert!(
+        security.replace(differing, None).is_err(),
+        "a replacement is held to the same rule"
+    );
+    // Other roles may still share a name with each other, as before #187.
+    let shared = one_scheme_policy(vec![
+        ControlIdentity::new("ops", Role::Operator).unwrap(),
+        ControlIdentity::new("ops", Role::Instance).unwrap(),
+    ]);
+    assert!(ServerSecurity::new(shared, None).is_ok());
+}
+
+/// An upgrade with an unchanged manifest leaves accounts provisioned before
+/// #187 reachable by no provisioner. Installing such a policy says so loudly,
+/// and naming an owner, or having no provisioner, does not.
+#[test]
+fn a_policy_without_an_owner_of_unattributed_accounts_warns() {
+    let unowned = |security: SecurityPolicy| {
+        let capture = common::EventCapture::default();
+        {
+            let _guard = capture.on_this_thread();
+            ServerSecurity::new(security, None).unwrap();
+        }
+        capture
+            .events()
+            .iter()
+            .filter(|event| {
+                event.level == tracing::Level::WARN
+                    && event.fields.get("reason").map(String::as_str)
+                        == Some("unattributed-accounts-unowned")
+            })
+            .count()
+    };
+    let provisioner = |name, limits| ControlIdentity::provisioner(name, limits).unwrap();
+    assert_eq!(
+        unowned(one_scheme_policy(vec![provisioner(
+            "signup",
+            provisioner_limits()
+        )])),
+        1
+    );
+    assert_eq!(
+        unowned(one_scheme_policy(vec![
+            provisioner(
+                "signup",
+                provisioner_limits().owning_unattributed_accounts()
+            ),
+            provisioner("other", provisioner_limits()),
+        ])),
+        0
+    );
+    assert_eq!(
+        unowned(one_scheme_policy(vec![
+            ControlIdentity::new("ops", Role::Operator).unwrap()
+        ])),
+        0
+    );
+}

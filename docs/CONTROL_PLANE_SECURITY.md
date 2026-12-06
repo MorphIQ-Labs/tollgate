@@ -136,7 +136,18 @@ recorded have none. `owns_unattributed_accounts: true` on one `provisioner`
 entry makes that identity their owner; it is refused on other roles, and a
 manifest naming two different identities rejects startup. Without it no
 provisioner reaches those accounts, so set it on the existing account service's
-entry when upgrading, or its earlier accounts become operator-only.
+entry when upgrading, or its earlier accounts become operator-only. A server
+whose manifest has provisioners but no owner logs a `warn` with
+`reason = unattributed-accounts-unowned` each time it installs that manifest. A
+deployment with no accounts from before #187 can silence it by naming its
+account service the owner, which grants nothing there.
+
+Every entry naming one provisioner identity, under any credential scheme, must
+carry the same limits, and no other role may use its name; startup and reload
+refuse a manifest that breaks either rule. No route reassigns an account's
+creator yet (#188). With several provisioner identities at upgrade, every
+identity but the owner loses its earlier accounts to operators, so keep one
+provisioner identity, or plan to administer those accounts as an operator.
 
 **Per-identity isolation holds only once every server runs this release.** A
 server from an earlier release keeps running after a new one applies migration
