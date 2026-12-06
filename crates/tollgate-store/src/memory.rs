@@ -2241,6 +2241,7 @@ impl AdminStore for MemoryStore {
         now: Timestamp,
     ) -> Result<AdminReceipt<BillingPeriodOutcome>, BillingPeriodError> {
         let mut inner = self.lock();
+        let ends_at = crate::billing::whole_micros(start.ends_at)?;
         let record = inner
             .accounts
             .get_mut(&account)
@@ -2249,7 +2250,7 @@ impl AdminStore for MemoryStore {
         // changed since, so a retried event after a cancellation is still a
         // success that moves nothing.
         if let Some(existing) = record.billing_periods.get(&start.period_id) {
-            if existing.ends_at != start.ends_at {
+            if existing.ends_at != ends_at {
                 return Err(BillingPeriodError::Conflict {
                     existing: existing.clone(),
                 });
@@ -2276,16 +2277,16 @@ impl AdminStore for MemoryStore {
             });
         }
         let started_at = crate::billing::next_period_start(now, record.period_start)?;
-        crate::billing::check_period_end(started_at, start.ends_at)?;
+        crate::billing::check_period_end(started_at, ends_at)?;
         let before = record.period_state();
         let expired = record
             .replace_allowance(schedule.allowance, started_at)
             .ok_or(BillingPeriodError::UnitsOutOfRange)?;
-        record.billing_period_end = Some(start.ends_at);
+        record.billing_period_end = Some(ends_at);
         let period = BillingPeriod {
             period_id: start.period_id,
             started_at,
-            ends_at: start.ends_at,
+            ends_at,
             allowance: schedule.allowance,
         };
         record

@@ -216,12 +216,22 @@ impl From<StoreError> for BillingPeriodError {
 /// Refuses a start past the representable range, which only a corrupt ledger
 /// can reach.
 pub fn next_period_start(now: Timestamp, previous: Timestamp) -> Result<Timestamp, StoreError> {
-    let now = crate::clock::timestamp_from_micros(now.as_microsecond())
-        .map_err(|error| StoreError(format!("billing period start: {error}")))?;
+    let now = whole_micros(now)?;
     let successor = previous
         .checked_add(SignedDuration::from_micros(1))
         .map_err(|_| StoreError("billing period start overflow".into()))?;
     Ok(now.max(successor))
+}
+
+/// `at` truncated to whole microseconds, the precision every backend stores
+/// billing instants at, so two backends compare a repeated `ends_at` alike.
+///
+/// # Errors
+/// Refuses an instant whose truncation is not representable, which only the
+/// extremes of the range reach.
+pub fn whole_micros(at: Timestamp) -> Result<Timestamp, StoreError> {
+    crate::clock::timestamp_from_micros(at.as_microsecond())
+        .map_err(|error| StoreError(format!("billing period instant: {error}")))
 }
 
 /// Check a new period's end against its start.
