@@ -498,6 +498,7 @@ mod tests {
             capacity_class: tollgate_core::CapacityClass::BestEffort,
             origin: crate::AdminAuthority::Operator,
             status_set_by: crate::AdminAuthority::Operator,
+            created_by: None,
             budget: None,
             period_start: Timestamp::UNIX_EPOCH,
             balance: CostUnits(1),
@@ -673,7 +674,7 @@ mod tests {
 /// All unit counts are `CostUnits` — whole units, never fractional and never a
 /// currency; converting to money is the application's job, with its own
 /// prices.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountResponse {
     /// The account read.
     pub account_id: tollgate_core::AccountId,
@@ -692,6 +693,11 @@ pub struct AccountResponse {
     /// a hold a provisioner cannot lift (#39). Defaults as `origin` does.
     #[serde(default = "operator_authority")]
     pub status_set_by: crate::AdminAuthority,
+    /// The provisioner identity that created the account (#187), or `None`
+    /// for an operator's account and for a provisioner's account created
+    /// before creators were recorded. Absent from a server predating it.
+    #[serde(default)]
+    pub created_by: Option<crate::ProvisionerIdentity>,
     /// The periodic allowance, or `None` for "no schedule; the balance does
     /// not expire". Not the same as an allowance of zero.
     pub budget: Option<tollgate_core::BudgetSchedule>,

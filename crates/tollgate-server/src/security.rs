@@ -35,8 +35,8 @@ pub enum Role {
     /// A self-service account service (#39): creates unfunded, suspended,
     /// best-effort accounts, activates them, sets budgets within its
     /// ceiling, sets the capacity classes its identity lists, and manages
-    /// their credentials, on accounts a provisioner created only. It can
-    /// never fund, suspend, close, grant an unlisted class (`Assured` by
+    /// their credentials, on accounts this identity created only (#187). It
+    /// can never fund, suspend, close, grant an unlisted class (`Assured` by
     /// default, #186), or publish principal snapshots.
     Provisioner,
 }
@@ -107,6 +107,7 @@ pub struct ProvisionerLimits {
     max_budget_allowance: CostUnits,
     policy_templates: Arc<[ProvisionerPolicyTemplate]>,
     capacity_classes: Vec<CapacityClass>,
+    owns_unattributed: bool,
 }
 
 // Credential schemes naming one identity must agree on its authority. List
@@ -114,6 +115,7 @@ pub struct ProvisionerLimits {
 impl PartialEq for ProvisionerLimits {
     fn eq(&self, other: &Self) -> bool {
         self.max_budget_allowance == other.max_budget_allowance
+            && self.owns_unattributed == other.owns_unattributed
             && self
                 .capacity_classes
                 .iter()
@@ -155,7 +157,24 @@ impl ProvisionerLimits {
             max_budget_allowance,
             policy_templates: policy_templates.into(),
             capacity_classes: vec![CapacityClass::BestEffort],
+            owns_unattributed: false,
         })
+    }
+
+    /// Let this identity administer provisioned accounts whose creator was
+    /// never recorded: those created before #187. The security manifest
+    /// gives this to at most one identity, so no account has two
+    /// provisioner owners.
+    #[must_use]
+    pub fn owning_unattributed_accounts(mut self) -> Self {
+        self.owns_unattributed = true;
+        self
+    }
+
+    /// Whether this identity administers provisioned accounts with no
+    /// recorded creator.
+    pub fn owns_unattributed_accounts(&self) -> bool {
+        self.owns_unattributed
     }
 
     /// Replace the capacity classes this identity may set on its accounts
@@ -189,7 +208,8 @@ impl ProvisionerLimits {
         self.max_budget_allowance
     }
 
-    /// Whether this identity may set `class` on an account it created.
+    /// Whether this identity may set `class` on an account it may administer:
+    /// one it created, or an unattributed one it owns (#187).
     pub fn allows_capacity_class(&self, class: CapacityClass) -> bool {
         self.capacity_classes.contains(&class)
     }
@@ -280,6 +300,17 @@ impl ControlIdentity {
             Grant::Instance => Role::Instance,
             Grant::Operator => Role::Operator,
             Grant::Provisioner(_) => Role::Provisioner,
+        }
+    }
+    /// The name a provisioner's accounts record as their creator (#187);
+    /// `None` for every other role.
+    pub fn provisioner_identity(&self) -> Option<tollgate_store::ProvisionerIdentity> {
+        match &self.grant {
+            Grant::Provisioner(_) => Some(
+                tollgate_store::ProvisionerIdentity::new(self.name.clone())
+                    .expect("an identity name satisfies the provisioner identity rules"),
+            ),
+            Grant::Instance | Grant::Operator => None,
         }
     }
     /// The provisioner's limits; `None` for every other role.
@@ -746,13 +777,45 @@ impl AdminIdentity {
         ApiError::refused_scope(code, title)
     }
 
-    /// A provisioner may act only on an account a provisioner created (#39);
-    /// an operator passes unconditionally.
+    /// Whether this identity may administer `view`'s account, and the refusal
+    /// code and title if not. An operator reaches every account. A provisioner
+    /// reaches an account a provisioner created (#39) and, of those, only one
+    /// this identity created, or one with no recorded creator if the manifest
+    /// makes this identity their owner (#187).
+    pub(crate) fn reaches(
+        &self,
+        view: &tollgate_store::AccountView,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let AdminIdentity::Provisioner(identity, limits) = self else {
+            return Ok(());
+        };
+        if view.origin != tollgate_store::AdminAuthority::Provisioner {
+            return Err((
+                "account-not-provisioned",
+                "account was not created by a provisioner",
+            ));
+        }
+        match &view.created_by {
+            Some(creator) if creator.as_str() == identity.name() => Ok(()),
+            Some(_) => Err((
+                "account-not-owned",
+                "account was created by another provisioner identity",
+            )),
+            None if limits.owns_unattributed_accounts() => Ok(()),
+            None => Err((
+                "account-not-owned",
+                "account has no recorded creator and this identity does not own such accounts",
+            )),
+        }
+    }
+
+    /// A provisioner may act only on an account it may administer
+    /// ([`reaches`](Self::reaches)); an operator passes unconditionally.
     ///
     /// A read separate from the operation it guards is sound here, where it
-    /// would not be for status: `origin` is written once at creation and
-    /// never changes, so no write can slip between this check and the
-    /// operation. The mutable fact, who set the status, is checked inside
+    /// would not be for status: `origin` and `created_by` are written once at
+    /// creation and never change, so no write can slip between this check and
+    /// the operation. The mutable fact, who set the status, is checked inside
     /// the store's own transaction instead.
     pub(crate) async fn check_account<S: tollgate_store::AdminStore + ?Sized>(
         &self,
@@ -765,17 +828,11 @@ impl AdminIdentity {
         if let AdminIdentity::Operator(_) = self {
             return Ok(());
         }
-        match store.account_view(account).await? {
-            None => Err(tollgate_store::SetStatusError::UnknownAccount.into()),
-            Some(view) if view.origin == tollgate_store::AdminAuthority::Provisioner => Ok(()),
-            Some(_) => Err(self.refuse(
-                action,
-                target,
-                clock,
-                "account-not-provisioned",
-                "account was not created by a provisioner",
-            )),
-        }
+        let Some(view) = store.account_view(account).await? else {
+            return Err(tollgate_store::SetStatusError::UnknownAccount.into());
+        };
+        self.reaches(&view)
+            .map_err(|(code, title)| self.refuse(action, target, clock, code, title))
     }
 }
 

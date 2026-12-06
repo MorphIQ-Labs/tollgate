@@ -89,6 +89,7 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `units-out-of-range` | 422 | an opening balance or budget allowance outside the backend's unit domain (`i64::MAX` on PostgreSQL); nothing changes | never |
 | `account-closed` | 409 | the account is `Closed`, which no status or class change leaves | no |
 | `account-not-provisioned` | 403 | a `provisioner` addressed an account an operator created | no — an operator administers it |
+| `account-not-owned` | 403 | a `provisioner` addressed an account another provisioner identity created, or one with no recorded creator when the manifest does not make it their owner (#187) | no — the creating identity, the owner of unattributed accounts, or an operator administers it |
 | `operator-hold` | 403 | a `provisioner` tried to activate an account whose current status an operator set | no — only an operator lifts the hold |
 | `zero-deposit` | 400 | a deposit of zero units | no — deposit a positive amount |
 | `balance-overflow` | 422 | a deposit exceeds the backend's unit domain or would overflow the top-up balance, the lifetime deposited total or the funding total (`deposited + overage_recorded + restored`), or a credit's restored units would overflow that total; nothing changes | never |

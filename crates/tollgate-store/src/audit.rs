@@ -34,6 +34,66 @@ impl AdminAuthority {
     }
 }
 
+/// The provisioner identity that created an account (#187): the control-plane
+/// identity's audit name, which is also the key that confines a provisioner to
+/// the accounts it created.
+///
+/// One to 128 ASCII bytes, each alphanumeric or one of `@ . _ : / -` — the
+/// rule a control-plane identity name already follows. Stable for as long as
+/// its accounts exist: renaming an identity in the security manifest leaves
+/// the accounts it created with the old name, out of the renamed identity's
+/// reach.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize))]
+#[cfg_attr(feature = "wire", serde(transparent))]
+pub struct ProvisionerIdentity(String);
+
+impl ProvisionerIdentity {
+    /// Validate `name`.
+    ///
+    /// # Errors
+    /// Refuses a name that is empty, longer than 128 bytes, or contains a
+    /// byte outside the identity alphabet.
+    pub fn new(name: impl Into<String>) -> Result<Self, InvalidProvisionerIdentity> {
+        let name = name.into();
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"@._:/-".contains(&b))
+        {
+            return Err(InvalidProvisionerIdentity);
+        }
+        Ok(Self(name))
+    }
+
+    /// The identity's name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(feature = "wire")]
+impl<'de> serde::Deserialize<'de> for ProvisionerIdentity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::new(name).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A [`ProvisionerIdentity`] outside the identity alphabet or length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidProvisionerIdentity;
+
+impl std::fmt::Display for InvalidProvisionerIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a provisioner identity is 1 to 128 ASCII identifier characters")
+    }
+}
+
+impl std::error::Error for InvalidProvisionerIdentity {}
+
 /// Who a credit was issued by (INVARIANTS.md 44, 48).
 ///
 /// Separate from [`AdminAuthority`] because an instance has no administrative

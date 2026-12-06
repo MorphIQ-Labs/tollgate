@@ -351,7 +351,8 @@ guide these routes serve.
 
 A `provisioner` credential is what an internet-facing signup service holds, so
 compromising it must not fund, close, grant a capacity class the operator has
-not listed for it, or reach an account an operator made. Its limits are enforced before any write, and every refusal is
+not listed for it, or reach an account an operator or another provisioner
+identity made. Its limits are enforced before any write, and every refusal is
 written to the audit log with the actor, the role and the action.
 
 | Route | A provisioner may | Refused with `403 scope-forbidden` |
@@ -363,13 +364,17 @@ written to the audit log with the actor, the role and the action.
 | `PUT …/keys/{key}/snapshot` | a `Strict` snapshot with a store-allocated generation | `Elastic`, which extends unfunded credit |
 | `POST …/deposit`, `…/usage/{request_id}`, `…/credit`, `…/restore-forfeited`, `/snapshots/{principal}` | nothing | every call |
 
-Every route that names an account also requires that a provisioner created it.
-An account an operator created — every account that predates the role
-included — answers `403 account-not-provisioned`, and one that does not exist
-answers `404 unknown-account`. Activation additionally answers
+Every route that names an account also requires that this provisioner
+identity created it (#187). An account an operator created — every account that
+predates the role included — answers `403 account-not-provisioned`; one another
+provisioner identity created answers `403 account-not-owned`; and one that does
+not exist answers `404 unknown-account`. A provisioner's account created before
+creators were recorded has no `created_by`, and only the identity the security
+manifest marks `owns_unattributed_accounts` reaches it; every other provisioner
+gets `403 account-not-owned`. Activation additionally answers
 `403 operator-hold` when an operator set the account's current status: an
 operator's suspension holds until an operator lifts it. The account's
-`origin` and `status_set_by` report both facts.
+`origin`, `created_by` and `status_set_by` report these facts.
 
 A provisioner's snapshot must match one complete operator-approved template
 from its identity's `allowed_policy_templates` in the security manifest:
@@ -407,7 +412,7 @@ consistent backend snapshot as of `as_of`.
 ```json
 {"account_id": "…", "as_of": "…", "status": "Active",
  "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
- "budget": null, "period_start": "…",
+ "created_by": null, "budget": null, "period_start": "…",
  "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
  "expired_allowance": 0, "settlement_loss": 0, "deposited": 1000,
  "overage_recorded": 0, "restored": 0, "overage_forgiven": 0}
@@ -416,13 +421,16 @@ consistent backend snapshot as of `as_of`.
 `origin` is the authority that created the account, `Operator` or
 `Provisioner`, and never changes. `status_set_by` is the authority that set
 the current status. A client reading a server that predates them sees
-`Operator` for both.
+`Operator` for both. `created_by` is the provisioner identity that created the
+account (#187), or `null` for an operator's account and for a provisioner's
+account created before creators were recorded; a server that predates it omits
+it.
 
 `restored` is the third funding term and `overage_forgiven` is overage no
 longer owed ([reading an account](ACCOUNT_ADMINISTRATION.md#reading-an-account)).
 A client reading a server that predates them sees zero for both.
 
-Errors: `404 unknown-account`; for a provisioner, `403 account-not-provisioned`.
+Errors: `404 unknown-account`; for a provisioner, `403 account-not-provisioned` or `403 account-not-owned`.
 
 ### `PUT /v1/admin/accounts/{account}/budget`
 
@@ -443,7 +451,7 @@ in force; equal values mean the call changed nothing.
 ```
 
 Errors: `404 unknown-account`; for a provisioner, `403 scope-forbidden` above
-its ceiling and `403 account-not-provisioned`. An absent `budget` field or an
+its ceiling and `403 account-not-provisioned` or `403 account-not-owned`. An absent `budget` field or an
 unknown field is `422 invalid-json`. An allowance outside the backend's unit
 domain is `422 units-out-of-range` and leaves the schedule unchanged.
 
@@ -565,7 +573,8 @@ An operator's status is recorded as an operator hold: a provisioner cannot
 change it.
 
 Errors: `404 unknown-account`, `409 account-closed`; for a provisioner,
-`403 scope-forbidden` for anything but `Active`, `403 account-not-provisioned`
+`403 scope-forbidden` for anything but `Active`, `403 account-not-provisioned` or
+`403 account-not-owned`
 and `403 operator-hold`.
 
 ### `POST /v1/admin/accounts/{account}/capacity-class`
@@ -576,7 +585,8 @@ Request `SetCapacityClassRequest`: `{"capacity_class": "BestEffort"}` —
 `Assured` or `BestEffort`. `200` with `SetStatusResponse`, as for status.
 
 Errors: `404 unknown-account`, `409 account-closed`; for a provisioner,
-`403 scope-forbidden` for `Assured` and `403 account-not-provisioned`.
+`403 scope-forbidden` for a class its identity does not list and
+`403 account-not-provisioned` or `403 account-not-owned`.
 
 ## Credential administration
 
@@ -632,7 +642,7 @@ the caller's bound on the account's live credentials; `not_after` is optional.
 Errors: `404 unknown-account`, `409 credential-exists`,
 `409 active-key-limit`, `501 issuance-unsupported` when the server has no
 credential issuer, `503 entropy-unavailable`, `500 issuer-misconfigured`; for
-a provisioner, `404 unknown-account` and `403 account-not-provisioned`, checked
+a provisioner, `404 unknown-account` and `403 account-not-provisioned` or `403 account-not-owned`, checked
 before anything is minted.
 
 ### `GET /v1/admin/accounts/{account}/keys`
@@ -660,7 +670,7 @@ rows whose id cannot be read either. See
 ```
 
 Errors: `400 invalid-query`, `422 invalid-limit`, `404 unknown-account`;
-for a provisioner, `403 account-not-provisioned`.
+for a provisioner, `403 account-not-provisioned` or `403 account-not-owned`.
 
 ### `DELETE /v1/admin/accounts/{account}/keys/{key}`
 
@@ -674,7 +684,7 @@ bound snapshot in place; withdraw that with the `DELETE` below.
 ```
 
 Errors: `404 unknown-credential`, including for another account's key; for a
-provisioner, `404 unknown-account` and `403 account-not-provisioned`.
+provisioner, `404 unknown-account` and `403 account-not-provisioned` or `403 account-not-owned`.
 
 ### `PUT /v1/admin/accounts/{account}/keys/{key}/snapshot`
 
@@ -705,7 +715,7 @@ Errors: `404 unknown-credential`, `409 credential-retired`,
 `409 snapshot-account-limits-mismatch`; for a
 provisioner, `403 scope-forbidden` for a snapshot outside its approved templates
 (including `Elastic` enforcement),
-`404 unknown-account` and `403 account-not-provisioned`.
+`404 unknown-account` and `403 account-not-provisioned` or `403 account-not-owned`.
 
 ### `DELETE /v1/admin/accounts/{account}/keys/{key}/snapshot`
 
@@ -713,7 +723,7 @@ Roles `operator` and `provisioner`. Withdraw the snapshot bound to one
 credential, revoked or not. `204` with no body.
 
 Errors: `404 unknown-credential`; for a provisioner, `404 unknown-account` and
-`403 account-not-provisioned`.
+`403 account-not-provisioned` or `403 account-not-owned`.
 
 ## Principal snapshots
 

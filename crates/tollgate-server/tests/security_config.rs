@@ -883,3 +883,51 @@ async fn the_reloader_rotates_tls_and_keeps_the_previous_material_when_refused()
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// One identity owns accounts with no recorded creator, so no account has two
+/// provisioner owners (#187). The same identity under two schemes is one owner.
+#[tokio::test]
+async fn at_most_one_provisioner_identity_owns_unattributed_accounts() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("security.json");
+    std::fs::write(directory.path().join("token"), common::PROVISIONER).unwrap();
+    std::fs::write(
+        directory.path().join("client.pem"),
+        common::certificates().client,
+    )
+    .unwrap();
+    let entry = |identity: &str, owns: bool| {
+        json!({
+            "identity": identity,
+            "role": "provisioner",
+            "max_budget_allowance": 1000,
+            "allowed_policy_templates": ["standard"],
+            "owns_unattributed_accounts": owns,
+        })
+    };
+    for (bearer, certificate, loads) in [
+        (entry("signup", true), entry("billing", false), true),
+        (entry("signup", true), entry("billing", true), false),
+        (entry("signup", true), entry("signup", true), true),
+        (entry("signup", false), entry("billing", false), true),
+    ] {
+        let mut bearer = bearer;
+        bearer["token_file"] = json!("token");
+        let mut certificate = certificate;
+        certificate["certificate"] = json!("client.pem");
+        let manifest = json!({
+            "policy_templates": {"standard": common::provisioner_template()},
+            "bearers": [bearer],
+            "certificates": [certificate],
+        });
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        assert_eq!(
+            SecurityLoader::new(&path)
+                .load(SystemClock.now())
+                .await
+                .is_ok(),
+            loads,
+            "{manifest}"
+        );
+    }
+}

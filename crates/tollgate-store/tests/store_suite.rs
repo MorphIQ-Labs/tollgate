@@ -5474,7 +5474,7 @@ async fn exhaustion_evidence_names_the_stored_period_and_rollover_restores_fundi
 async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
     let store = store_with_balance(GrantPolicy::default(), 1_000).await;
     let provisioned = AccountId(39);
-    let receipt = AdminStore::create_provisioned_account(&*store, provisioned)
+    let receipt = AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
     assert_eq!(receipt.before, AdminState::Absent);
@@ -5494,17 +5494,22 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
     assert_eq!(view.status, AccountStatus::Suspended);
     assert_eq!(view.capacity_class, CapacityClass::BestEffort);
     assert_eq!(view.origin, AdminAuthority::Provisioner);
+    assert_eq!(
+        view.created_by,
+        Some(signup()),
+        "the creator is recorded (#187)"
+    );
     assert_eq!(view.status_set_by, AdminAuthority::Provisioner);
     assert_eq!(view.conservation.deposited, CostUnits::ZERO);
     assert_eq!(view.conservation.balance, CostUnits::ZERO);
     assert_eq!(
-        AdminStore::create_provisioned_account(&*store, provisioned)
+        AdminStore::create_provisioned_account(&*store, provisioned, signup())
             .await
             .unwrap_err(),
         CreateAccountError::AlreadyExists
     );
     assert_eq!(
-        AdminStore::create_provisioned_account(&*store, ACCOUNT)
+        AdminStore::create_provisioned_account(&*store, ACCOUNT, signup())
             .await
             .unwrap_err(),
         CreateAccountError::AlreadyExists,
@@ -5515,6 +5520,10 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
         .unwrap()
         .unwrap();
     assert_eq!(operator.origin, AdminAuthority::Operator);
+    assert_eq!(
+        operator.created_by, None,
+        "an operator's account has no creator identity"
+    );
     assert_eq!(operator.status_set_by, AdminAuthority::Operator);
 }
 
@@ -5549,7 +5558,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
     );
 
     let provisioned = AccountId(39);
-    AdminStore::create_provisioned_account(&*store, provisioned)
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
     let activated = AdminStore::activate_provisioned(&*store, provisioned)
@@ -5668,7 +5677,7 @@ async fn deposits_accept_the_unit_ceiling_and_refuse_overflow() {
 async fn repeating_operator_suspension_establishes_a_hold() {
     let store = store_with_balance(GrantPolicy::default(), 1_000).await;
     let provisioned = AccountId(390);
-    AdminStore::create_provisioned_account(&*store, provisioned)
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
     // The status is already Suspended. The operator must still take authorship,
@@ -7478,4 +7487,9 @@ async fn a_sweep_restores_the_oldest_first_within_its_limit() {
         credited_ledger(&store).await.settlement_loss,
         CostUnits::ZERO
     );
+}
+
+/// The provisioner identity the provenance scenarios create accounts as (#187).
+fn signup() -> tollgate_store::ProvisionerIdentity {
+    tollgate_store::ProvisionerIdentity::new("signup-service").unwrap()
 }

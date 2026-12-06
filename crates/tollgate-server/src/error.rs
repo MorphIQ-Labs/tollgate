@@ -138,8 +138,8 @@ impl ApiError {
 
     /// A `403` naming why an authenticated identity may not do this (#39):
     /// `scope-forbidden` for an argument its role may not send,
-    /// `account-not-provisioned` or `operator-hold` for an account outside a
-    /// provisioner's reach.
+    /// `account-not-provisioned`, `account-not-owned` or `operator-hold` for
+    /// an account outside a provisioner's reach.
     pub(crate) fn refused_scope(code: &'static str, title: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
