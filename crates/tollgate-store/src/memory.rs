@@ -39,6 +39,7 @@
 
 use crate::{
     AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt, AdminState,
+    BillingPeriod, BillingPeriodError, BillingPeriodId, BillingPeriodOutcome, BillingPeriodStart,
     CreditAmounts, CreditError, CreditNote, CreditOutcome, LeaseCredits, RecordedCharge,
     UsageCredit,
 };
@@ -54,7 +55,7 @@ use tokio::sync::broadcast;
 
 use tollgate_core::{
     AccountId, AccountLimits, AccountStatus, BudgetSchedule, BudgetView, CapacityClass, CostUnits,
-    FencingToken, Generation, KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot,
+    FencingToken, Generation, KeyId, LeaseGrant, LeaseId, Period, Principal, PublishableSnapshot,
     RequestId, UsageEvent, UsageSource,
 };
 
@@ -228,6 +229,9 @@ struct DueAccount {
     allowance: CostUnits,
     /// The funding terms once the allowance is deposited.
     funding: Funding,
+    /// A billing period ending (#186): it closes the period, so nothing is
+    /// due again until a caller starts the next one.
+    closes_billing_period: bool,
 }
 
 #[derive(Debug)]
@@ -244,6 +248,13 @@ struct AccountRecord {
     /// once because the update that crosses it is conditional on this value
     /// still being the old one.
     period_start: Timestamp,
+    /// Mirrors `tollgate_accounts.billing_period_end_us`: when an open billing
+    /// period's allowance expires (#186). `None` under a calendar schedule and
+    /// for a billing cycle with no open period.
+    billing_period_end: Option<Timestamp>,
+    /// Mirrors `tollgate_billing_periods`: every billing period this account
+    /// has started, by id, so a start is never repeated (#186).
+    billing_periods: HashMap<BillingPeriodId, BillingPeriod>,
     /// Units funded but never spendable again, because the period that funded
     /// them closed. Monotonic.
     expired: CostUnits,
@@ -316,10 +327,48 @@ impl AccountRecord {
             // against. An account whose schedule was set but whose first
             // rollover has not run yet is still in its previous period, and
             // says so, until the next sweep tick moves it.
-            period_end: self
-                .schedule
-                .map(|schedule| schedule.period.end_after(self.period_start)),
+            period_end: self.period_end(),
         }
+    }
+
+    /// When the period in force ends: computed for a calendar schedule, and
+    /// stored for a billing cycle (#186).
+    fn period_end(&self) -> Option<Timestamp> {
+        let schedule = self.schedule?;
+        match schedule.period {
+            Period::BillingCycle => self.billing_period_end,
+            period => period.end_after(self.period_start),
+        }
+    }
+
+    /// The fields a billing-period start owns, for its receipt (#186).
+    fn period_state(&self) -> AdminState {
+        AdminState::Period {
+            period_start: self.period_start,
+            period_end: self.billing_period_end,
+            allowance: self.balance.allowance,
+            deposited: self.funding.deposited(),
+            expired: self.expired,
+        }
+    }
+
+    /// Close the period in force now: expire its unspent allowance, deposit
+    /// `allowance` in its place, and begin the next period at `started_at`,
+    /// which the caller has made later than the current start. Planned before
+    /// anything is written, so a refusal moves nothing.
+    fn replace_allowance(
+        &mut self,
+        allowance: CostUnits,
+        started_at: Timestamp,
+    ) -> Option<CostUnits> {
+        let expired_now = self.balance.allowance;
+        let expired = self.expired.checked_add(expired_now)?;
+        let funding = self.funding.deposit(allowance)?;
+        self.expired = expired;
+        self.funding = funding;
+        self.balance.allowance = allowance;
+        self.period_start = started_at;
+        Some(expired_now)
     }
 }
 
@@ -974,6 +1023,8 @@ impl MemoryStore {
                 funding: Funding::opening(config.initial_balance),
                 schedule: None,
                 period_start: Timestamp::UNIX_EPOCH,
+                billing_period_end: None,
+                billing_periods: HashMap::new(),
                 expired: CostUnits::ZERO,
                 status: config.status,
                 capacity_class: config.capacity_class,
@@ -1135,7 +1186,21 @@ impl MemoryStore {
             let Some(schedule) = record.schedule else {
                 continue;
             };
-            let boundary = schedule.period.start_of(now);
+            // A billing cycle has no calendar: it is due when its open period
+            // has ended, and crossing it deposits nothing (#186). The period
+            // closes at its own end, which is after its start.
+            let Some(boundary) = schedule.period.start_of(now) else {
+                if let Some(end) = record.billing_period_end.filter(|end| *end <= now) {
+                    due.push(DueAccount {
+                        order: (record.period_start, *account_id),
+                        boundary: end,
+                        allowance: CostUnits::ZERO,
+                        funding: record.funding,
+                        closes_billing_period: true,
+                    });
+                }
+                continue;
+            };
             if boundary <= record.period_start {
                 continue;
             }
@@ -1149,6 +1214,7 @@ impl MemoryStore {
                     boundary,
                     allowance: schedule.allowance,
                     funding,
+                    closes_billing_period: false,
                 }),
                 None => refused.push(order),
             }
@@ -1175,7 +1241,13 @@ impl MemoryStore {
                 .expired
                 .checked_add(expired)
                 .ok_or_else(|| StoreError(format!("expiry overflow for account {account_id}")))?;
-            planned.push((account_id, account.boundary, account.funding, total_expired));
+            planned.push((
+                account_id,
+                account.boundary,
+                account.funding,
+                total_expired,
+                account.closes_billing_period,
+            ));
             rolled.push(RolledAccount {
                 account_id,
                 deposited: account.allowance,
@@ -1190,7 +1262,7 @@ impl MemoryStore {
             batch = batch.refusing(refused.into_iter().map(|(_, account)| account).collect());
         }
 
-        for (rolled, (account_id, boundary, funding, total_expired)) in
+        for (rolled, (account_id, boundary, funding, total_expired, closes_billing_period)) in
             batch.rolled().iter().zip(planned)
         {
             let record = inner
@@ -1201,6 +1273,9 @@ impl MemoryStore {
             record.expired = total_expired;
             record.balance.allowance = rolled.deposited;
             record.period_start = boundary;
+            if closes_billing_period {
+                record.billing_period_end = None;
+            }
         }
         Ok(batch)
     }
@@ -2114,6 +2189,32 @@ impl AdminStore for MemoryStore {
         let before = AdminState::Budget {
             schedule: record.schedule,
         };
+        let billing = |schedule: Option<BudgetSchedule>| {
+            schedule.is_some_and(|schedule| schedule.period == Period::BillingCycle)
+        };
+        match (billing(record.schedule), billing(schedule)) {
+            // Into a billing cycle: the calendar period's end is when its
+            // allowance expires if no billing period starts first.
+            (false, true) => {
+                record.billing_period_end = record
+                    .schedule
+                    .and_then(|calendar| calendar.period.end_after(record.period_start));
+            }
+            // Out of one: the paid allowance ends now, and a calendar schedule
+            // opens its first period at once (#186).
+            (true, false) => {
+                let started_at = record
+                    .period_start
+                    .checked_add(jiff::SignedDuration::from_micros(1))
+                    .map_err(|_| BudgetError::UnitsOutOfRange)?;
+                let allowance = schedule.map_or(CostUnits::ZERO, |calendar| calendar.allowance);
+                record
+                    .replace_allowance(allowance, started_at)
+                    .ok_or(BudgetError::UnitsOutOfRange)?;
+                record.billing_period_end = None;
+            }
+            (false, false) | (true, true) => {}
+        }
         record.schedule = schedule;
         Ok(crate::AdminReceipt::new(
             (),
@@ -2131,6 +2232,71 @@ impl AdminStore for MemoryStore {
         // that fails has committed nothing.
         self.roll_page(now, limit)
             .map_err(|source| RolloverError::nothing_committed(limit, source))
+    }
+
+    async fn start_billing_period(
+        &self,
+        account: AccountId,
+        start: BillingPeriodStart,
+        now: Timestamp,
+    ) -> Result<AdminReceipt<BillingPeriodOutcome>, BillingPeriodError> {
+        let mut inner = self.lock();
+        let record = inner
+            .accounts
+            .get_mut(&account)
+            .ok_or(BillingPeriodError::UnknownAccount)?;
+        // The id first: a repeat is answered from history whatever has
+        // changed since, so a retried event after a cancellation is still a
+        // success that moves nothing.
+        if let Some(existing) = record.billing_periods.get(&start.period_id) {
+            if existing.ends_at != start.ends_at {
+                return Err(BillingPeriodError::Conflict {
+                    existing: existing.clone(),
+                });
+            }
+            let state = record.period_state();
+            return Ok(AdminReceipt::new(
+                BillingPeriodOutcome::AlreadyStarted {
+                    period: existing.clone(),
+                },
+                state,
+                state,
+            ));
+        }
+        let schedule = record
+            .schedule
+            .filter(|schedule| schedule.period == Period::BillingCycle)
+            .ok_or(BillingPeriodError::NotBillingCycle)?;
+        if let Some(ceiling) = start.allowance_ceiling
+            && schedule.allowance > ceiling
+        {
+            return Err(BillingPeriodError::AboveCeiling {
+                allowance: schedule.allowance,
+                ceiling,
+            });
+        }
+        let started_at = crate::billing::next_period_start(now, record.period_start)?;
+        crate::billing::check_period_end(started_at, start.ends_at)?;
+        let before = record.period_state();
+        let expired = record
+            .replace_allowance(schedule.allowance, started_at)
+            .ok_or(BillingPeriodError::UnitsOutOfRange)?;
+        record.billing_period_end = Some(start.ends_at);
+        let period = BillingPeriod {
+            period_id: start.period_id,
+            started_at,
+            ends_at: start.ends_at,
+            allowance: schedule.allowance,
+        };
+        record
+            .billing_periods
+            .insert(period.period_id.clone(), period.clone());
+        let after = record.period_state();
+        Ok(AdminReceipt::new(
+            BillingPeriodOutcome::Started { period, expired },
+            before,
+            after,
+        ))
     }
 
     async fn set_account_status(
@@ -2446,6 +2612,7 @@ impl AdminStore for MemoryStore {
                 .ok_or_else(|| StoreError(format!("used sum overflow for account {account}")))?;
         }
         Ok(Some(AccountView {
+            billing_period_end: record.billing_period_end,
             account_id: account,
             status: record.status,
             capacity_class: record.capacity_class,

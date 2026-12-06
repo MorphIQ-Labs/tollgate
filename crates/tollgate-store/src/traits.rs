@@ -1448,6 +1448,10 @@ pub struct AccountView {
     /// alongside a `schedule`; it is the marker rollover is idempotent
     /// against.
     pub period_start: Timestamp,
+    /// When the open billing period's allowance expires (#186). `None` for a
+    /// calendar schedule, whose end follows from `period_start`, and for a
+    /// billing cycle with no period open.
+    pub billing_period_end: Option<Timestamp>,
     /// Every term of the funding equation, so a caller can distinguish
     /// remaining funding from outstanding grants from settled usage.
     pub conservation: Conservation,
@@ -1610,6 +1614,26 @@ pub trait AdminStore: Send + Sync {
     /// `None` removes the schedule and leaves the balance alone — including
     /// any unspent allowance, which simply stops expiring. Removing a schedule
     /// is not a way to claw units back.
+    ///
+    /// A billing cycle (#186) changes two transitions, because its allowance
+    /// is paid for one period at a time:
+    ///
+    /// - **Into** [`Period::BillingCycle`](tollgate_core::Period::BillingCycle)
+    ///   from a calendar schedule, the calendar period's end becomes the
+    ///   billing period end: if no billing period starts by then, the roller
+    ///   expires the allowance there. From no schedule, nothing expires until
+    ///   a period starts. Nothing is deposited either way; a
+    ///   [`start_billing_period`](Self::start_billing_period) is what funds it.
+    /// - **Out of** a billing cycle, the billing allowance expires at once and
+    ///   a new period begins one microsecond after the current start, so a
+    ///   lease funded by the billing period lapses too. A calendar target
+    ///   deposits its allowance for that period, which the roller replaces at
+    ///   the next boundary; without one, the account would hold nothing until
+    ///   then. No target deposits nothing. A repeat is not a transition, so it
+    ///   moves nothing.
+    ///
+    /// Changing a billing cycle's allowance applies from the next start.
+    ///
     /// Set or clear an account's periodic allowance.
     ///
     /// Returns a receipt rather than `()` so the change can be audited like
@@ -1667,11 +1691,49 @@ pub trait AdminStore: Send + Sync {
     /// it in [`RolloverBatch::refused`] and the call succeeds, so a caller has
     /// to read that list. Retrying cannot help; lowering or removing its
     /// schedule does.
+    ///
+    /// A billing-cycle account (#186) is due when its open period's end has
+    /// passed. Its crossing expires the allowance, deposits nothing, closes the
+    /// period at its end, and reports a [`RolledAccount`] with nothing
+    /// deposited. Only a [`start_billing_period`](Self::start_billing_period)
+    /// funds it again.
     async fn roll_due_periods(
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
     ) -> Result<RolloverBatch, RolloverError>;
+
+    /// Start a billing period on a [`Period::BillingCycle`](tollgate_core::Period::BillingCycle)
+    /// account (#186).
+    ///
+    /// The ledger effect is a boundary crossing: the unspent allowance
+    /// expires, top-ups persist, the schedule's allowance is deposited, and a
+    /// lease funded by the replaced period lapses. A start replaces the
+    /// allowance rather than adding to it, so an account never holds more
+    /// than one allowance at a time. The period begins at `now`, or one
+    /// microsecond after the current start if that is later
+    /// ([`billing::next_period_start`](crate::billing::next_period_start)), and
+    /// its end must follow within [`MAX_BILLING_PERIOD`](crate::MAX_BILLING_PERIOD).
+    ///
+    /// `period_id` is the idempotency key, and it is remembered for the
+    /// account's lifetime: a period an account has started never starts
+    /// again. A repeat with the same end returns
+    /// [`BillingPeriodOutcome::AlreadyStarted`](crate::BillingPeriodOutcome::AlreadyStarted)
+    /// whether or not that period is still current; one with a different end
+    /// is [`BillingPeriodError::Conflict`](crate::BillingPeriodError::Conflict).
+    /// The id, the schedule, the ceiling and the deposit are checked and
+    /// written under one lock or transaction, so two racing starts of the same
+    /// id deposit once.
+    ///
+    /// Ordering between different ids is the caller's: a start is not refused
+    /// for being older in the caller's own timeline, because only the caller
+    /// knows that timeline.
+    async fn start_billing_period(
+        &self,
+        account: AccountId,
+        start: crate::BillingPeriodStart,
+        now: Timestamp,
+    ) -> Result<crate::AdminReceipt<crate::BillingPeriodOutcome>, crate::BillingPeriodError>;
     /// Publish a principal's compiled snapshot.
     ///
     /// Refused with [`PublishSnapshotError::StatusMismatch`] when the
