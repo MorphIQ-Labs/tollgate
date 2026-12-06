@@ -7952,6 +7952,23 @@ an older server reads it as unattributed. Upgrading needs care: until a
 manifest marks the existing account service as the owner of unattributed
 accounts, that service loses its reach to the accounts it already created.
 
+The single-owner rule is checked where every policy is installed, so a policy
+an embedder builds in code is held to it as well as a manifest; the loader's
+own check remains as an earlier, clearer diagnostic.
+
+A server from an earlier release keeps serving after a new one applies
+migration 0030, and it checks provenance alone. No schema change can make it
+enforce ownership: the database does not know the caller's identity, and making
+earlier servers fail outright would break the rolling upgrade itself. The
+window is therefore closed by rollout order rather than code. With one
+provisioner identity it exposes nothing, since every provisioner-created
+account is that identity's. With several, operators withdraw all but one from
+the running servers' manifests before the first new server starts and restore
+them after the last earlier server stops. The mixed-version end-to-end harness
+replaces one server at a time and runs only locally, so it cannot witness two
+releases serving at once; the order is documented in
+`docs/CONTROL_PLANE_SECURITY.md` instead.
+
 ## Account key listing preserves owner absence (GH-41)
 
 The credential directory previously returned only a vector or `StoreError`.

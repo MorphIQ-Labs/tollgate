@@ -450,7 +450,8 @@ impl ServerSecurity {
     /// # Errors
     ///
     /// Returns a [`SecurityError`] if `policy` maps client certificates but
-    /// `tls` is absent or has no client CA.
+    /// `tls` is absent or has no client CA, or if more than one provisioner
+    /// identity owns unattributed accounts (#187).
     pub fn new(policy: SecurityPolicy, tls: Option<TlsConfig>) -> Result<Arc<Self>, SecurityError> {
         validate(&policy, tls.as_ref())?;
         Ok(Arc::new(Self {
@@ -489,6 +490,28 @@ fn validate(policy: &SecurityPolicy, tls: Option<&TlsConfig>) -> Result<(), Secu
     if !policy.certificates.is_empty() && tls.is_none_or(|tls| !tls.verifies_clients()) {
         return Err(SecurityError(
             "certificate identities require TLS with a client CA",
+        ));
+    }
+    // One owner of unattributed accounts, across every bearer scheme and
+    // certificate, so no account has two provisioner owners (#187). Checked
+    // here, where every policy is installed, and not only by the manifest
+    // loader, so a policy an embedder builds is held to it too. One identity
+    // may appear under several schemes.
+    let owners: std::collections::BTreeSet<&str> = policy
+        .bearers
+        .iter()
+        .flat_map(|scheme| scheme.identities.values())
+        .chain(policy.certificates.values())
+        .filter(|identity| {
+            identity
+                .provisioner_limits()
+                .is_some_and(|limits| limits.owns_unattributed_accounts())
+        })
+        .map(ControlIdentity::name)
+        .collect();
+    if owners.len() > 1 {
+        return Err(SecurityError(
+            "at most one provisioner identity may own unattributed accounts",
         ));
     }
     Ok(())

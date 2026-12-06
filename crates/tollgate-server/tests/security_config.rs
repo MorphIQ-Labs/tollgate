@@ -995,3 +995,87 @@ async fn capacity_classes_reach_provisioners_through_bearers_and_certificates() 
         }
     }
 }
+
+/// The single owner of unattributed accounts is enforced where every policy is
+/// installed, not only by the manifest loader, so an embedder that builds a
+/// policy in code cannot give two identities every unattributed account
+/// (#187). A refused replacement keeps the installed generation.
+#[test]
+fn a_programmatic_policy_cannot_name_two_owners_of_unattributed_accounts() {
+    use tollgate_server::security::ProvisionerLimits;
+
+    let owner = |name: &str| {
+        ControlIdentity::provisioner(
+            name,
+            ProvisionerLimits::new(
+                tollgate_core::CostUnits(common::PROVISIONER_MAX_BUDGET),
+                vec![common::provisioner_template()],
+            )
+            .unwrap()
+            .owning_unattributed_accounts(),
+        )
+        .unwrap()
+    };
+    let tokens: [&[u8]; 2] = [
+        b"fixture-first-owner-credential-187-only",
+        b"fixture-second-owner-credential-187-only",
+    ];
+    let scheme = |secret: &[u8], token: &[u8], identity: ControlIdentity| {
+        let verifier = Arc::new(HmacRegistry::new(secret));
+        verifier.install_credentials([token]);
+        let principal = verifier.verify(token).unwrap().principal;
+        (
+            verifier as Arc<dyn CredentialVerifier + Send + Sync>,
+            [(principal, identity)],
+        )
+    };
+
+    // Two owners in one scheme, and one in each of two schemes.
+    let registry = Arc::new(HmacRegistry::new(b"fixture-server-secret-187"));
+    registry.install_credentials(tokens);
+    let verifier: Arc<dyn CredentialVerifier + Send + Sync> = registry.clone();
+    let one_scheme = SecurityPolicy::new()
+        .with_bearer(
+            verifier.clone(),
+            [
+                (
+                    verifier.verify(tokens[0]).unwrap().principal,
+                    owner("first"),
+                ),
+                (
+                    verifier.verify(tokens[1]).unwrap().principal,
+                    owner("second"),
+                ),
+            ],
+        )
+        .unwrap();
+    let (first, first_ids) = scheme(b"fixture-first-secret-187", tokens[0], owner("first"));
+    let (second, second_ids) = scheme(b"fixture-second-secret-187", tokens[1], owner("second"));
+    let two_schemes = || {
+        SecurityPolicy::new()
+            .with_bearer(first.clone(), first_ids.clone())
+            .unwrap()
+            .with_bearer(second.clone(), second_ids.clone())
+            .unwrap()
+    };
+    assert!(ServerSecurity::new(one_scheme, None).is_err());
+    assert!(ServerSecurity::new(two_schemes(), None).is_err());
+
+    // One identity under two schemes is one owner.
+    let (again, again_ids) = scheme(b"fixture-again-secret-187", tokens[1], owner("first"));
+    let shared = SecurityPolicy::new()
+        .with_bearer(first.clone(), first_ids.clone())
+        .unwrap()
+        .with_bearer(again, again_ids)
+        .unwrap();
+    let security = ServerSecurity::new(shared, None).expect("one owner installs");
+
+    assert!(
+        security.replace(two_schemes(), None).is_err(),
+        "a replacement is held to the same rule"
+    );
+    assert!(
+        security.replace(common::policy(), None).is_ok(),
+        "the installed generation was kept and can still be replaced"
+    );
+}
