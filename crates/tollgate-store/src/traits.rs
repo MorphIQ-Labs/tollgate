@@ -1631,8 +1631,10 @@ pub trait AdminStore: Send + Sync {
     ///   billing period end: if no billing period starts by then, the roller
     ///   expires the allowance there. From no schedule, nothing expires until
     ///   a period starts, unless the account re-enters a cycle that is still
-    ///   open: then the billing period end is that cycle's end, and the
-    ///   allowance expires there. Nothing is deposited either way; a
+    ///   open: then the billing period end is that cycle's end, the end its
+    ///   starts are judged against, and the allowance, including one carried
+    ///   from a calendar schedule, expires there. Nothing is deposited either
+    ///   way; a
     ///   [`start_billing_period`](Self::start_billing_period) is what funds it.
     /// - **Out of** a billing cycle, the billing allowance expires at once and
     ///   a new period begins, strictly after the current start so a lease
@@ -1641,8 +1643,9 @@ pub trait AdminStore: Send + Sync {
     ///   roller does not cross that period again, and the target's allowance
     ///   is deposited for it: the exception, so that a cancelled subscription
     ///   starts its free plan at once rather than holding nothing until the
-    ///   next boundary. It is deposited only if the account had no calendar
-    ///   allowance for that period when it entered the cycle; otherwise
+    ///   next boundary. It is deposited only for a calendar period that begins
+    ///   after the calendar funding the account recorded when it last left a
+    ///   calendar schedule; otherwise
     ///   nothing is deposited and at most that allowance of the unspent
     ///   allowance is kept ([`billing::plan_exit`](crate::billing::plan_exit)),
     ///   so entering and leaving repeatedly funds a calendar period once. No

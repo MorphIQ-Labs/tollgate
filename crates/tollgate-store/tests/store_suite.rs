@@ -8403,10 +8403,15 @@ async fn a_billing_cycle_funds_at_most_its_highest_allowance() {
     assert_eq!(deposited(&store).await, CostUnits(500));
     assert_eq!(
         start_period(&store, "in_far", JAN + 6 * DAY, JAN + 46 * DAY).await,
+        Err(BillingPeriodError::EndOutOfRange { started_at: t(JAN) }),
+        "an amendment past the cycle's bound"
+    );
+    assert_eq!(
+        start_period(&store, "in_next", JAN + 6 * DAY, MAR + 5 * DAY + 5).await,
         Err(BillingPeriodError::CycleOpen {
             open_until: t(FEB + 5 * DAY + 5)
         }),
-        "a renewal waits for the cycle to end"
+        "the next cycle waits for this one to end"
     );
     for (id, allowance, deposit) in [
         ("in_up", 900, 400),
@@ -8717,4 +8722,42 @@ async fn a_billing_accounts_budget_view_reports_its_cycle_end() {
     let budget = fetched.budget.unwrap();
     assert_eq!(budget.period_end, Some(t(FEB + 5 * DAY)));
     assert_eq!(budget.balance, CostUnits(500));
+}
+
+/// A start judged after the rollover closed its cycle, with a clock read
+/// before the lock, is a late event: it moves nothing and never amends the
+/// closed cycle (#186).
+#[tokio::test]
+async fn a_start_racing_the_close_of_its_cycle_is_refused() {
+    let store = store_with_balance(full_grant_policy(), 0).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN, FEB).await.unwrap();
+    assert!(
+        roll(&store, FEB).await.is_some(),
+        "the rollover closes the cycle"
+    );
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(900)), t(FEB - 1))
+        .await
+        .unwrap();
+    let before = store.conservation(ACCOUNT).unwrap();
+    assert_eq!(
+        start_period(&store, "in_upgrade", FEB - 1, FEB).await,
+        Err(BillingPeriodError::Superseded { open_until: t(FEB) })
+    );
+    assert_eq!(
+        store.conservation(ACCOUNT).unwrap(),
+        before,
+        "nothing moved"
+    );
+    assert_eq!(
+        AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .billing_period_end,
+        None
+    );
+    assert_conserved(&store);
 }

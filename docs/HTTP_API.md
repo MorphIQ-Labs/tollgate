@@ -467,7 +467,8 @@ the calendar. Setting it deposits nothing; each period starts with
 [`POST …/budget/periods`](#post-v1adminaccountsaccountbudgetperiods), and the
 rollover never deposits for it. Moving into a billing cycle keeps a calendar
 allowance until that calendar period's end unless a billing period starts
-first. Moving out expires the billing allowance at once. A calendar target then
+first. Re-entering a cycle that is still open uses that cycle's end instead, so
+a carried allowance expires there. Moving out expires the billing allowance at once. A calendar target then
 opens its period containing the request's time and deposits its allowance,
 unless the account already had that calendar period's allowance. In that case
 it deposits nothing and keeps at most the calendar allowance of what was
@@ -507,10 +508,12 @@ Request `StartBillingPeriodRequest`:
   ends, so a renewal processed late still starts. A subscription that stops
   renewing stops funding the account within weeks.
   When it passes, the rollover expires the allowance and deposits nothing.
-- An open cycle's end never moves earlier: an `ends_at` before it (the
-  account's `billing_period_end`) is a late event for an earlier cycle and is
-  refused. An end more than 45 days after the cycle began is a renewal and is
-  refused until the cycle has ended. Retry it then.
+- A cycle's end never moves earlier: an `ends_at` before the open cycle's (the
+  account's `billing_period_end`), or no later than an ended cycle's, is a late
+  event and is refused. An end 28 days or more past the open cycle's is the
+  next cycle arriving early and is refused until the cycle has ended; retry it
+  then. An amendment cannot reach more than 45 days after the cycle began; that
+  is refused for good.
 
 `200` with `StartBillingPeriodResponse`:
 
@@ -527,8 +530,8 @@ highest `allowance`. A repeat answers `{"outcome": "already_started", "period":
 
 Errors: `404 unknown-account`; `409 not-billing-cycle` when the schedule is not
 `BillingCycle`; `409 billing-period-conflict` for a started id with a different
-`ends_at`; `409 billing-period-superseded` when the open cycle ends later; `409
-billing-cycle-open` when a renewal arrives before the open cycle has ended;
+`ends_at`; `409 billing-period-superseded` for a late event; `409
+billing-cycle-open` when the next cycle arrives before the open one has ended;
 `422 invalid-period-end`; `422 units-out-of-range`. For a provisioner, `403
 scope-forbidden` when the schedule's allowance is above its ceiling, and `403
 account-not-provisioned` or `403 account-not-owned`. A refusal moves nothing.

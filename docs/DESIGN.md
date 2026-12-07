@@ -8006,12 +8006,15 @@ refunded customer who resubscribes within the same cycle therefore gains only
 an increase, and an operator can deposit the difference.
 
 Leaving a cycle for a calendar plan is the other funding path, bounded the same
-way: on entering a cycle the account records the later of what it recorded
-before and its period start, an instant independent of the schedule's period
-type, and an exit deposits the calendar allowance only for a calendar period
-that begins after it. Passing through no schedule or another period type cannot
-reset it. Re-entering a cycle that is still open reports that cycle's end as
-`billing_period_end`, the end its starts are judged against. Otherwise it deposits nothing and keeps at most that allowance
+way: whenever the account leaves a calendar schedule, for no schedule or a
+cycle, it records the later of what it recorded before and that schedule's
+period start, an instant independent of the period type. An exit from a cycle
+deposits the calendar allowance only for a calendar period that begins after
+it. Passing through no schedule or another period type cannot reset it, and a
+cancellation to no schedule records nothing. Re-entering a cycle that is still
+open reports that cycle's end as `billing_period_end`, the end its starts are
+judged against; a calendar allowance carried in then expires at that end,
+which keeps a single end for a caller to retry against. Otherwise it deposits nothing and keeps at most that allowance
 of what was unspent, so the free month a customer already received survives a
 cancellation and is not paid again. The rules live in `billing::plan_start` and
 `billing::plan_exit`, which both backends call under the account lock.

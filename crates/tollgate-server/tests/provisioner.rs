@@ -1281,11 +1281,17 @@ async fn a_provisioner_starts_bounded_idempotent_billing_periods() {
             StatusCode::CONFLICT,
             "billing-period-superseded",
         ),
-        // In the open cycle, an end past its bound is a renewal that must
-        // wait for the cycle to end.
+        // In the open cycle, an amendment past its 45-day bound can never
+        // start, and the next cycle must wait for this one to end.
         (
             "in_2",
             ends_in(46),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid-period-end",
+        ),
+        (
+            "in_2",
+            ends_in(59),
             StatusCode::CONFLICT,
             "billing-cycle-open",
         ),

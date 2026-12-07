@@ -203,12 +203,14 @@ pub enum StartPlan {
 /// the account's lock, with the history's current cycle and the ledger's
 /// period start.
 ///
-/// While a cycle is open (`now` before its end), every start belongs to it:
-/// one ending earlier is a late event for an earlier cycle and is refused; one
-/// ending [`MIN_BILLING_PERIOD`] or more past the cycle's end, or more than
-/// [`MAX_BILLING_PERIOD`] after the cycle began, is a renewal that must wait for
-/// the end; and any other funds only the increase over the cycle's allowance and
-/// keeps or extends the end. So a cycle funds at most its highest authorized
+/// While a cycle is open (`now` before its end, and the rollover has not
+/// closed it), every start belongs to it: one ending earlier is a late event for
+/// an earlier cycle and is refused; one ending [`MIN_BILLING_PERIOD`] or more
+/// past the cycle's end is the next cycle arriving early, refused until the end;
+/// one ending more than [`MAX_BILLING_PERIOD`] after the cycle began can never
+/// start and is refused for good; and any other funds only the increase over the
+/// cycle's allowance and keeps or extends the end. Once the cycle has ended, a
+/// start ending no later than it is a late event and is refused. So a cycle funds at most its highest authorized
 /// allowance, however many starts it receives, and moving an end later never
 /// brings the next full allowance sooner. Once the cycle has ended, a start
 /// opens a new one with the full allowance, ending within
@@ -226,17 +228,28 @@ pub fn plan_start(
     now: Timestamp,
     period_start: Timestamp,
 ) -> Result<StartPlan, BillingPeriodError> {
-    if let Some(cycle) = cycle.filter(|cycle| now < cycle.ends_at) {
+    // A cycle is open until its end, and not once the rollover has closed it:
+    // the caller's `now` is read before the account lock, so the ledger's
+    // period start, which a close moves to the cycle's end, decides too.
+    let open = cycle.filter(|cycle| now < cycle.ends_at && period_start < cycle.ends_at);
+    if let Some(cycle) = open {
         if ends_at < cycle.ends_at {
             return Err(BillingPeriodError::Superseded {
                 open_until: cycle.ends_at,
             });
         }
-        let latest = cycle.started_at.checked_add(MAX_BILLING_PERIOD).ok();
+        // The next cycle arriving early: retrying after the end succeeds.
         let next = cycle.ends_at.checked_add(MIN_BILLING_PERIOD).ok();
-        if latest.is_none_or(|latest| ends_at > latest) || next.is_none_or(|next| ends_at >= next) {
+        if next.is_none_or(|next| ends_at >= next) {
             return Err(BillingPeriodError::CycleOpen {
                 open_until: cycle.ends_at,
+            });
+        }
+        // An amendment the cycle cannot reach, which no retry can start.
+        let latest = cycle.started_at.checked_add(MAX_BILLING_PERIOD).ok();
+        if latest.is_none_or(|latest| ends_at > latest) {
+            return Err(BillingPeriodError::EndOutOfRange {
+                started_at: cycle.started_at,
             });
         }
         return Ok(StartPlan::Amend {
@@ -245,6 +258,12 @@ pub fn plan_start(
                 .checked_sub(cycle.allowance)
                 .unwrap_or(CostUnits::ZERO),
             allowance: allowance.max(cycle.allowance),
+        });
+    }
+    // A late event for a cycle that has ended, or for an earlier one.
+    if let Some(cycle) = cycle.filter(|cycle| ends_at <= cycle.ends_at) {
+        return Err(BillingPeriodError::Superseded {
+            open_until: cycle.ends_at,
         });
     }
     let started_at = next_period_start(now, period_start)?;
@@ -266,10 +285,10 @@ pub enum ExitPlan {
     KeepAtMost(CostUnits),
 }
 
-/// Plan leaving a billing cycle for `target` at `now`. `funded` is the start
-/// of the last calendar period the account was funded for when it entered the
-/// cycle, if it had one, so a calendar period is funded at most once however
-/// often the account enters and leaves.
+/// Plan leaving a billing cycle for `target` at `now`. `funded` is how far the
+/// account's calendar funding had reached when it last left a calendar
+/// schedule ([`calendar_funded_after`]), if it ever did, so a calendar period is
+/// funded at most once however often the account enters and leaves.
 pub fn plan_exit(
     target: Option<tollgate_core::BudgetSchedule>,
     funded: Option<Timestamp>,
@@ -330,23 +349,25 @@ pub enum BillingPeriodError {
         /// The period as it was first started.
         existing: BillingPeriod,
     },
-    /// A cycle ending later than this start is open. A cycle's end never
-    /// moves earlier, so a late event for an earlier cycle can never replace
-    /// a newer one.
+    /// The account's latest cycle ends at or after this start's end, and the
+    /// start is not an amendment of it: a late event for that cycle or an
+    /// earlier one. A cycle's end never moves earlier, so a late event can
+    /// never replace a newer cycle.
     Superseded {
-        /// When the open cycle ends.
+        /// When the latest cycle ends.
         open_until: Timestamp,
     },
-    /// The open cycle cannot reach this end: it would run more than
-    /// [`MAX_BILLING_PERIOD`] from the cycle's start. A renewal waits until the
-    /// cycle has ended; retry then.
+    /// The next cycle arrived while this one is open: its end is
+    /// [`MIN_BILLING_PERIOD`] or more past the open cycle's. Retry after the
+    /// open cycle has ended.
     CycleOpen {
         /// When the open cycle ends.
         open_until: Timestamp,
     },
     /// A new cycle's `ends_at` is not after its start, more than
     /// [`MAX_BILLING_PERIOD`] after it, or less than [`MIN_BILLING_PERIOD`]
-    /// after the previous cycle's end.
+    /// after the previous cycle's end; or an amendment's is more than
+    /// [`MAX_BILLING_PERIOD`] after the open cycle began. No retry succeeds.
     EndOutOfRange {
         /// The start the period would have had.
         started_at: Timestamp,
@@ -374,17 +395,17 @@ impl std::fmt::Display for BillingPeriodError {
             BillingPeriodError::Conflict { .. } => f.write_str(
                 "the account already started a billing period with this id and a different end",
             ),
-            BillingPeriodError::Superseded { open_until } => {
-                write!(f, "a billing cycle ending at {open_until} is open")
-            }
+            BillingPeriodError::Superseded { open_until } => write!(
+                f,
+                "the account's billing cycle ending at {open_until} supersedes this start"
+            ),
             BillingPeriodError::CycleOpen { open_until } => write!(
                 f,
-                "the billing cycle open until {open_until} cannot run past {} days; start the next one after it ends",
-                MAX_BILLING_PERIOD.as_hours() / 24
+                "the billing cycle open until {open_until} has not ended; start the next one after it ends"
             ),
             BillingPeriodError::EndOutOfRange { .. } => write!(
                 f,
-                "a new billing cycle must end after its start, within {} days of it, and at least {} days after the previous cycle's end",
+                "a billing cycle must end after its start and within {} days of it, and a new one at least {} days after the previous cycle's end",
                 MAX_BILLING_PERIOD.as_hours() / 24,
                 MIN_BILLING_PERIOD.as_hours() / 24
             ),
@@ -658,9 +679,10 @@ mod tests {
                 now,
                 cycle.started_at
             ),
-            Err(BillingPeriodError::CycleOpen {
-                open_until: cycle.ends_at
-            })
+            Err(BillingPeriodError::EndOutOfRange {
+                started_at: cycle.started_at
+            }),
+            "an amendment past the cycle's bound, which no retry reaches"
         );
         assert_eq!(
             plan_start(
@@ -696,5 +718,58 @@ mod tests {
         assert_eq!(end_on_entry(Some(cycle), carried, cycle.ends_at), carried);
         assert_eq!(end_on_entry(Some(cycle), None, cycle.ends_at), None);
         assert_eq!(end_on_entry(None, carried, cycle.started_at), carried);
+    }
+
+    /// Within an open cycle, only the next cycle arriving early is retryable;
+    /// an amendment past the cycle's bound is refused for good; a cycle the
+    /// rollover has closed is not open, whatever the caller's clock; and a late
+    /// event for an ended cycle is superseded, not an invalid end.
+    #[test]
+    fn starts_are_refused_with_the_error_a_retry_can_act_on() {
+        let cycle = BillingCycle {
+            started_at: at("2026-11-20T00:00:00Z"),
+            ends_at: at("2026-12-20T00:00:00Z"),
+            allowance: CostUnits(500),
+        };
+        let now = at("2026-12-10T00:00:00Z");
+        let plan = |ends: &str, now, period_start| {
+            plan_start(Some(cycle), CostUnits(500), at(ends), now, period_start)
+        };
+        assert_eq!(
+            plan("2027-01-17T00:00:00Z", now, cycle.started_at),
+            Err(BillingPeriodError::CycleOpen {
+                open_until: cycle.ends_at
+            }),
+            "the next cycle, early"
+        );
+        assert_eq!(
+            plan("2027-01-10T00:00:00Z", now, cycle.started_at),
+            Err(BillingPeriodError::EndOutOfRange {
+                started_at: cycle.started_at
+            }),
+            "past the cycle's bound, which no retry reaches"
+        );
+        assert_eq!(
+            plan(
+                "2026-12-20T00:00:00Z",
+                at("2026-12-19T23:59:59Z"),
+                cycle.ends_at
+            ),
+            Err(BillingPeriodError::Superseded {
+                open_until: cycle.ends_at
+            }),
+            "closed by the rollover before the lock"
+        );
+        assert_eq!(
+            plan(
+                "2026-12-20T00:00:00Z",
+                at("2026-12-22T00:00:00Z"),
+                cycle.ends_at
+            ),
+            Err(BillingPeriodError::Superseded {
+                open_until: cycle.ends_at
+            }),
+            "a late event for the ended cycle"
+        );
     }
 }

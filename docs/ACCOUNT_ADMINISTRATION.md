@@ -145,10 +145,12 @@ account.
   simply does not renew.
 - **Resubscribe within the cycle:** the cycle's bound survives a cancellation,
   so a new subscription before the old cycle ends adds only an increase over
-  that cycle's allowance, and its end extends the cycle. An operator can
-  deposit units if a refunded customer resubscribes in the same cycle.
-- **Late webhooks:** an `ends_at` before the open cycle's is a late event for
-  an earlier cycle and answers `409 billing-period-superseded`.
+  that cycle's allowance, and its end extends the cycle up to 45 days from the
+  cycle's start. A new subscription ending later than that is refused with
+  `422 invalid-period-end`, and no retry starts it. An operator can deposit
+  units for a refunded customer who resubscribes in the same cycle.
+- **Late webhooks:** an `ends_at` before the open cycle's, or no later than an
+  ended cycle's, is a late event and answers `409 billing-period-superseded`.
   `GET /v1/admin/accounts/{account}` reports the cycle's `billing_period_end`.
 
 A provisioner may start periods only on its own accounts, and only while the

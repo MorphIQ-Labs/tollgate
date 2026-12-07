@@ -2735,17 +2735,21 @@ suites, each at its backend's highest storable total),
     or the mutex), a start that is not a repeat is decided by
     `billing::plan_start`, shared by both backends:
 
-    - **While a cycle is open** (`now` before its end), the start belongs to it.
-      An end before the cycle's is a late event for an earlier cycle and is
-      refused (`Superseded`); an end 28 days or more past the cycle's end, or
-      more than 45 days after the cycle began, is a renewal that must wait
-      (`CycleOpen`). Otherwise it deposits only the
+    - **While a cycle is open** (`now` before its end, and the rollover has not
+      closed it, which the ledger's period start shows whatever the caller's
+      clock), the start belongs to it. An end before the cycle's is a late
+      event for an earlier cycle and is refused (`Superseded`); an end 28 days
+      or more past the cycle's end is the next cycle arriving early, refused
+      until the end (`CycleOpen`); an end more than 45 days after the cycle
+      began can never start and is refused for good (`EndOutOfRange`).
+      Otherwise it deposits only the
       increase of the schedule's allowance over the cycle's, nothing for an equal
       or lower one, and keeps or extends the end. The period start does not
       move, so the cycle's leases keep serving. A new id or a later end therefore
       never refunds spent units, and a later end never brings the next full
       allowance sooner.
-    - **Once the cycle has ended**, the start opens a new one as a boundary
+    - **Once the cycle has ended**, a start ending no later than it is a late
+      event (`Superseded`); any other opens a new cycle as a boundary
       crossing on the caller's date: it expires the unspent allowance, deposits
       the schedule's allowance, keeps top-ups, and moves the period start
       strictly forward, so a lease from the replaced period lapses as at a
@@ -2819,8 +2823,11 @@ suites, each at its backend's highest storable total),
     `reentering_an_open_cycle_reports_its_end`,
     `a_short_cycle_cannot_refill_the_allowance`,
     `a_renewal_processed_late_still_starts`,
-    `a_cancellation_to_no_plan_is_not_calendar_funding` and
-    `a_billing_accounts_budget_view_reports_its_cycle_end`; on PostgreSQL, a
+    `a_cancellation_to_no_plan_is_not_calendar_funding`,
+    `a_start_racing_the_close_of_its_cycle_is_refused` and
+    `a_billing_accounts_budget_view_reports_its_cycle_end`, with the refusals
+    a retry can act on pinned by
+    `starts_are_refused_with_the_error_a_retry_can_act_on`; on PostgreSQL, a
     held account's queued close is bounded like a crossing and deposits
     nothing: `a_configured_statement_timeout_defers_an_ended_billing_period_too`
     and `a_queued_close_of_an_ended_billing_cycle_deposits_nothing`.

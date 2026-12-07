@@ -254,9 +254,9 @@ struct AccountRecord {
     /// period's allowance expires (#186). `None` under a calendar schedule and
     /// for a billing cycle with no open period.
     billing_period_end: Option<Timestamp>,
-    /// Mirrors `tollgate_accounts.calendar_funded_us`: the start of the last
-    /// calendar period the account was funded for when it entered a billing
-    /// cycle, so leaving it funds that period at most once (#186).
+    /// Mirrors `tollgate_accounts.calendar_funded_us`: how far the account's
+    /// calendar funding had reached when it last left a calendar schedule, so
+    /// leaving a billing cycle funds each calendar period at most once (#186).
     calendar_funded: Option<Timestamp>,
     /// Mirrors `tollgate_billing_periods`: every billing period this account
     /// has started, by id, so a start is never repeated (#186).

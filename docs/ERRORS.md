@@ -93,9 +93,9 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `operator-hold` | 403 | a `provisioner` tried to activate an account whose current status an operator set | no — only an operator lifts the hold |
 | `not-billing-cycle` | 409 | a billing period was started on an account whose schedule is not `BillingCycle` (#186); nothing moves | after setting a `BillingCycle` schedule |
 | `billing-period-conflict` | 409 | the account already started a billing period with this `period_id` and a different `ends_at`; nothing moves | no — an id names one period for the account's lifetime |
-| `billing-period-superseded` | 409 | the open billing cycle ends after the requested `ends_at`, so the request is a late event for an earlier cycle; nothing moves | no |
-| `billing-cycle-open` | 409 | the requested `ends_at` is 28 days or more past the open billing cycle's end, or more than 45 days after it began: a renewal that arrived before the cycle ended; nothing moves | yes, once the account's `billing_period_end` has passed |
-| `invalid-period-end` | 422 | a new billing cycle's `ends_at` is not after its start, more than 45 days after it, or less than 28 days after the previous cycle's end; nothing moves | no — fix `ends_at` |
+| `billing-period-superseded` | 409 | the account's latest billing cycle ends at or after the requested `ends_at` and the request does not amend an open cycle: a late event for that cycle or an earlier one; nothing moves | no |
+| `billing-cycle-open` | 409 | the requested `ends_at` is 28 days or more past the open billing cycle's end: the next cycle arrived before this one ended; nothing moves | yes, once the account's `billing_period_end` has passed |
+| `invalid-period-end` | 422 | a new billing cycle's `ends_at` is not after its start, more than 45 days after it, or less than 28 days after the previous cycle's end; or an amendment's `ends_at` is more than 45 days after the open cycle began; nothing moves | no — no retry starts it; an operator can deposit instead |
 | `zero-deposit` | 400 | a deposit of zero units | no — deposit a positive amount |
 | `balance-overflow` | 422 | a deposit exceeds the backend's unit domain or would overflow the top-up balance, the lifetime deposited total or the funding total (`deposited + overage_recorded + restored`), or a credit's restored units would overflow that total; nothing changes | never |
 | `usage-not-recorded` | 409 | no usage event with this request ID has been ingested; nothing is remembered | yes, with backoff; an event that was lost or rejected never arrives |
