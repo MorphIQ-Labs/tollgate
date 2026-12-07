@@ -932,6 +932,49 @@ async fn at_most_one_provisioner_identity_owns_unattributed_accounts() {
     }
 }
 
+/// A misplaced ownership flag is reported as itself (#187). The single-owner
+/// rule runs after every entry has resolved its role, so an operator entry
+/// carrying the flag beside the real owner is refused for being an operator
+/// with provisioner limits, not for being a second owner it never was.
+#[tokio::test]
+async fn a_misplaced_ownership_flag_is_reported_as_misplaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("security.json");
+    std::fs::write(directory.path().join("token"), common::PROVISIONER).unwrap();
+    std::fs::write(
+        directory.path().join("client.pem"),
+        common::certificates().client,
+    )
+    .unwrap();
+    let manifest = json!({
+        "policy_templates": {"standard": common::provisioner_template()},
+        "bearers": [{
+            "token_file": "token",
+            "identity": "signup",
+            "role": "provisioner",
+            "max_budget_allowance": 1000,
+            "allowed_policy_templates": ["standard"],
+            "owns_unattributed_accounts": true,
+        }],
+        "certificates": [{
+            "certificate": "client.pem",
+            "identity": "ops",
+            "role": "operator",
+            "owns_unattributed_accounts": true,
+        }],
+    });
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    let error = SecurityLoader::new(&path)
+        .load(SystemClock.now())
+        .await
+        .err()
+        .expect("an operator cannot own unattributed accounts");
+    assert_eq!(
+        error.to_string(),
+        "provisioner limits apply only to a provisioner identity"
+    );
+}
+
 /// `allowed_capacity_classes` reaches a provisioner through every credential
 /// scheme, and no other role (#186). Google subjects are covered beside the
 /// loader's own tests. A list without `BestEffort` is refused only once the

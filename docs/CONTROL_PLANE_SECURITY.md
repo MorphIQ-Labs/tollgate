@@ -133,6 +133,17 @@ identity administers it (#187). The identity name is therefore the ownership
 key: renaming an entry's `identity` leaves its accounts out of the renamed
 identity's reach, so keep it stable.
 
+Ownership decides who may *act on* an account, not who may learn that it
+exists. Account identifiers are chosen by the caller and are not secret:
+creating an existing one answers `409 account-exists` whoever owns it. So a
+provisioner that addresses an account it does not reach is told why —
+`account-not-provisioned` for an operator's, `account-not-owned` for another
+identity's or an unattributed one — which is what makes a renamed `identity`
+diagnosable. The two kinds of `account-not-owned` share one response title; the
+audit `reason` tells them apart. Each such answer, and each unknown account a
+provisioner names, leaves an audit event, so probing identifiers is visible
+(see [Administrative audit](#administrative-audit)).
+
 Accounts provisioned before creators were recorded have none, and the database
 cannot tell which identity made them. `owns_unattributed_accounts: true` on one
 `provisioner` entry makes that identity the owner of **every** such account,
@@ -613,10 +624,14 @@ refused by the router: its action is the method and route template
 provisioner refused for an argument or an account is refused by the handler:
 its action is the operation name (`create_account`) and its code
 `scope-forbidden`, `account-not-provisioned` or `account-not-owned`, with a
-`reason`. An operator
+`reason`. A provisioner naming an account that does not exist, or one the store
+cannot read, is not refused for its scope but still leaves one event and no
+`started`: outcome `failed`, with the `code` and `status` it was answered with
+(`unknown-account`, `404`). An operator
 hold is found inside the store transaction, so it is a `failed` event with code
-`operator-hold`. Alert on `refused` events from a provisioner: a signup
-service that asks for a deposit is not behaving like one.
+`operator-hold`. Alert on `refused` events from a provisioner, and on its
+`unknown-account` failures: a signup service that asks for a deposit, or for
+accounts that do not exist, is not behaving like one.
 
 The binary keeps audit events enabled even with `RUST_LOG=error`; library
 embedders must install a subscriber that retains this target. Route these events

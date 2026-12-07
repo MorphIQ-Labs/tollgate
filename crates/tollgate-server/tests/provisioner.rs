@@ -685,6 +685,7 @@ async fn a_provisioner_cannot_reach_another_provisioners_account() {
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {problem}");
         assert_eq!(problem["code"], "account-not-owned", "{method} {path}");
+        assert_eq!(problem["title"], NOT_OWNED, "{method} {path}");
         assert_eq!(
             view(&store, account).await.unwrap(),
             before,
@@ -695,6 +696,8 @@ async fn a_provisioner_cannot_reach_another_provisioners_account() {
             events.iter().any(|fields| {
                 fields.get("actor").map(String::as_str) == Some("test-assured-provisioner")
                     && fields.get("code").map(String::as_str) == Some("account-not-owned")
+                    && fields.get("reason").map(String::as_str)
+                        == Some("account was created by another provisioner identity")
             }),
             "{method} {path}: {events:#?}"
         );
@@ -704,6 +707,70 @@ async fn a_provisioner_cannot_reach_another_provisioners_account() {
                 .all(|fields| fields.get("outcome").map(String::as_str) != Some("confirmed")),
             "{method} {path}"
         );
+    }
+}
+
+/// The one public title for both ways of not owning an account (#187).
+const NOT_OWNED: &str = "account is not administered by this provisioner identity";
+
+/// A provisioner's check that finds no account, or cannot read one, is audited
+/// as one `failed` event with no `started`, on every account-scoped route: a
+/// probe of identifiers is as visible as a refusal for them (#187).
+#[tokio::test]
+async fn a_provisioners_unresolved_account_check_is_audited() {
+    let (store, app) = app();
+    let missing = AccountId(190);
+    for (method, path, body) in account_routes(missing, KeyId(1)) {
+        let capture = common::EventCapture::default();
+        let (status, problem) = capture
+            .during(call(&app, common::PROVISIONER, method, &path, body))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {problem}");
+        assert_eq!(problem["code"], "unknown-account", "{method} {path}");
+        let events = audit(&capture);
+        assert_eq!(events.len(), 1, "{method} {path}: {events:#?}");
+        assert_eq!(events[0]["outcome"], "failed", "{method} {path}");
+        assert_eq!(events[0]["code"], "unknown-account", "{method} {path}");
+        assert_eq!(events[0]["status"], "404", "{method} {path}");
+        assert_eq!(events[0]["actor"], "test-provisioner", "{method} {path}");
+    }
+    assert!(view(&store, missing).await.is_none());
+
+    // An operator's read of an unknown account is a read, and reads are not
+    // audited.
+    let capture = common::EventCapture::default();
+    let (status, _) = capture
+        .during(call(
+            &app,
+            common::OPERATOR,
+            "GET",
+            format!("/v1/admin/accounts/{missing}"),
+            Value::Null,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(audit(&capture).is_empty());
+
+    let inner = MemoryStore::new(GrantPolicy::default()).unwrap();
+    let failing = delegating::DelegatingStore::wrapping(inner).on_account_view(
+        |_, _| async move { Err(tollgate_store::StoreError("injected read failure".into())) },
+    );
+    let app = router(ServerState {
+        store: Arc::new(failing),
+        clock: Arc::new(SystemClock),
+        security: common::security(),
+        issuer: None,
+    });
+    for (method, path, body) in account_routes(missing, KeyId(1)) {
+        let capture = common::EventCapture::default();
+        let (status, problem) = capture
+            .during(call(&app, common::PROVISIONER, method, &path, body))
+            .await;
+        assert!(status.is_server_error(), "{method} {path}: {problem}");
+        let events = audit(&capture);
+        assert_eq!(events.len(), 1, "{method} {path}: {events:#?}");
+        assert_eq!(events[0]["outcome"], "failed", "{method} {path}");
+        assert_eq!(events[0]["code"], problem["code"].as_str().unwrap());
     }
 }
 
@@ -753,6 +820,10 @@ async fn an_unattributed_account_belongs_to_the_identity_the_manifest_names() {
     assert_eq!(
         problem["code"], "account-not-owned",
         "an identity that does not own unattributed accounts cannot reach one"
+    );
+    assert_eq!(
+        problem["title"], NOT_OWNED,
+        "the response does not say whether another identity created it"
     );
     let (status, problem) = call(
         &app,

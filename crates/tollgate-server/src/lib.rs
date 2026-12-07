@@ -891,10 +891,7 @@ async fn create_account<S: Backend>(
                 )
                 .await?;
         }
-        AdminIdentity::Provisioner(identity, _) => {
-            let creator = identity
-                .provisioner_identity()
-                .expect("a provisioner identity has a provisioner name");
+        AdminIdentity::Provisioner(_, creator, _) => {
             if request.initial_balance != CostUnits::ZERO {
                 return Err(admin.refuse(
                     "create_account",
@@ -918,7 +915,7 @@ async fn create_account<S: Backend>(
                     "create_account",
                     account,
                     clock,
-                    state.store.create_provisioned_account(account, creator),
+                    state.store.create_provisioned_account(account, creator.clone()),
                 )
                 .await?;
         }
@@ -1122,15 +1119,17 @@ async fn account<S: Backend>(
     ApiPath(account): ApiPath<AccountId>,
 ) -> Result<Json<AccountResponse>, ApiError> {
     let as_of = state.clock.now();
-    let view = state
-        .store
-        .account_view(account)
-        .await?
-        .ok_or_else(|| ApiError::not_found("unknown-account", "no such account"))?;
+    let clock = state.clock.as_ref();
+    let found = match state.store.account_view(account).await {
+        Ok(Some(view)) => Ok(view),
+        Ok(None) => Err(ApiError::not_found("unknown-account", "no such account")),
+        Err(error) => Err(ApiError::from(error)),
+    };
+    let view = found.map_err(|error| admin.unresolved("account_view", account, clock, error))?;
     // The view itself is the provenance evidence, so a provisioner's scope
     // check needs no second read here.
-    if let Err((code, title)) = admin.reaches(&view) {
-        return Err(admin.refuse("account_view", account, state.clock.as_ref(), code, title));
+    if let Err(refusal) = admin.reaches(&view) {
+        return Err(admin.refuse_because("account_view", account, clock, refusal));
     }
     let funding = view.conservation;
     Ok(Json(AccountResponse {
@@ -1171,7 +1170,7 @@ async fn set_budget<S: Backend>(
     // A periodic allowance funds admission, so a provisioner's is bounded by
     // its identity's ceiling (#39). Clearing a schedule funds nothing and is
     // always allowed.
-    if let AdminIdentity::Provisioner(_, limits) = &admin
+    if let AdminIdentity::Provisioner(_, _, limits) = &admin
         && request
             .budget
             .is_some_and(|budget| budget.allowance > limits.max_budget_allowance())
@@ -1440,7 +1439,7 @@ async fn publish_key_snapshot<S: Backend>(
     let target = format!("{account}/keys/{key}/snapshot");
     // Approval belongs to the authenticated identity's security generation.
     // Refuse before even reading account provenance or reaching publication.
-    if let AdminIdentity::Provisioner(_, limits) = &admin
+    if let AdminIdentity::Provisioner(_, _, limits) = &admin
         && !limits.allows_snapshot(&request.snapshot)
     {
         return Err(admin.refuse(
@@ -1548,7 +1547,7 @@ async fn set_capacity_class<S: Backend>(
     let clock = state.clock.as_ref();
     // `Assured` is unconditional capacity: an operator's grant unless the
     // operator lists it for this provisioner identity (#39, #186).
-    if let AdminIdentity::Provisioner(_, limits) = &admin
+    if let AdminIdentity::Provisioner(_, _, limits) = &admin
         && !limits.allows_capacity_class(request.capacity_class)
     {
         return Err(admin.refuse(
