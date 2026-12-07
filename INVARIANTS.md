@@ -2740,7 +2740,8 @@ suites, each at its backend's highest storable total),
       clock), the start belongs to it. An end before the cycle's is a late
       event for an earlier cycle and is refused (`Superseded`); an end 27 days
       or more past the cycle's end is the next cycle arriving early, refused
-      until the end (`CycleOpen`); an end more than 45 days after the cycle
+      while the cycle is open (`CycleOpen`), whose retry succeeds once it has
+      ended and the end is within 45 days of the retry; an end more than 45 days after the cycle
       began can never start and is refused for good (`EndOutOfRange`).
       Otherwise it deposits only the
       increase of the schedule's allowance over the cycle's, nothing for an equal
@@ -2774,9 +2775,10 @@ suites, each at its backend's highest storable total),
     moves one microsecond past the ledger's period start, so its leases lapse.
     A calendar target is funded by the rollover at the first calendar boundary
     after that start: on its next pass if the start lies in an earlier calendar
-    period, otherwise at the next boundary. The start is the open cycle's
-    start, or, once the rollover has closed the cycle, its end, so leaving
-    after a cycle that ended this month waits for the next boundary. The
+    period, otherwise at the next boundary. The start is the ledger's: for
+    example the open cycle's start, a closed cycle's end, or a calendar
+    boundary the rollover crossed after an earlier exit, so leaving after a
+    cycle that ended this month waits for the next boundary. The
     rollover deposits only when it crosses into a later period, and nothing
     moves the period start backwards, so a calendar period is funded at most
     once however often an account enters and leaves a cycle. A cycle's funding
@@ -2833,9 +2835,11 @@ suites, each at its backend's highest storable total),
     `a_renewal_processed_late_still_starts`,
     `leaving_a_cycle_begun_this_month_funds_the_calendar_plan_next_month`,
     `a_start_racing_the_close_of_its_cycle_is_refused` and
-    `a_billing_accounts_budget_view_reports_its_cycle_end`, with the refusals
-    a retry can act on pinned by
-    `starts_are_refused_with_the_error_a_retry_can_act_on`; on PostgreSQL, a
+    `a_billing_accounts_budget_view_reports_its_cycle_end`; the refusal each
+    case returns is pinned by a unit test of the shared `plan_start`,
+    `starts_are_refused_with_the_error_a_retry_can_act_on`, and end to end on
+    both backends by `a_billing_cycle_funds_at_most_its_highest_allowance` and
+    `a_short_cycle_cannot_refill_the_allowance`; on PostgreSQL, a
     held account's queued close is bounded like a crossing and deposits
     nothing: `a_configured_statement_timeout_defers_an_ended_billing_period_too`
     and `a_queued_close_of_an_ended_billing_cycle_deposits_nothing`.

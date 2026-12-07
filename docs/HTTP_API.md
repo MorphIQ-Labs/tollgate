@@ -470,9 +470,8 @@ allowance until that calendar period's end unless a billing period starts
 first. Re-entering a cycle that is still open uses that cycle's end instead, so
 a carried allowance expires there. Moving out expires the allowance at once and
 deposits nothing. A calendar target is funded by the rollover at the first
-boundary after the account's period start: on its next pass if the open cycle
-began in an earlier month, otherwise at the next boundary. Once the rollover has
-closed a cycle, its end is the period start. A cycle's funding bound survives
+boundary after the account's `period_start`: on its next pass if it lies in an
+earlier month, otherwise at the next boundary. The start is, for example the open cycle's start, a closed cycle's end, or a calendar boundary the rollover crossed after an earlier exit. A cycle's funding bound survives
 the exit.
 
 ### `POST /v1/admin/accounts/{account}/budget/periods`
@@ -512,8 +511,9 @@ Request `StartBillingPeriodRequest`:
 - A cycle's end never moves earlier: an `ends_at` before the open cycle's (the
   account's `billing_period_end`), or no later than an ended cycle's, is a late
   event and is refused. An end 27 days or more past the open cycle's is the
-  next cycle arriving early and is refused until the cycle has ended; retry it
-  then. An amendment cannot reach more than 45 days after the cycle began; that
+  next cycle arriving early and is refused while the cycle is open; a retry
+  succeeds once the cycle has ended and `ends_at` is within 45 days of the
+  retry. An amendment cannot reach more than 45 days after the cycle began; that
   is refused for good.
 
 `200` with `StartBillingPeriodResponse`:

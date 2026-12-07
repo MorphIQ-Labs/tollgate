@@ -8012,9 +8012,9 @@ recorded "funded through" instant, its reset through no schedule, its migration
 for existing accounts, the allowance kept on a repeat exit. Leaving now expires
 the allowance and moves the period start one microsecond past the billing
 period start, and the rollover funds a calendar target as it funds any
-schedule, at the first boundary after that start: on its next pass if the open
-cycle began in an earlier month, otherwise at the next boundary, and after a
-cycle the rollover has already closed, at the boundary after its end. The rollover deposits only when it crosses into a later period and
+schedule, at the first boundary after the ledger's period start: on its next
+pass if that start lies in an earlier month, otherwise at the next boundary.
+The start is, for example the open cycle's start, a closed cycle's end, or a calendar boundary the rollover crossed after an earlier exit. The rollover deposits only when it crosses into a later period and
 nothing moves the period start backwards, so a calendar month is funded at most
 once by construction. The cost is that a customer who cancels a cycle begun
 this month waits for the 1st. Re-entering a cycle that is still open reports

@@ -140,10 +140,10 @@ account.
 - **Cancel immediately:** set a calendar schedule, such as a free plan's
   monthly allowance, or `null`. The paid allowance expires at once and nothing
   is deposited. The rollover funds the calendar schedule at the first month
-  boundary after the account's period start: on its next pass if the open paid
-  cycle began in an earlier month, and otherwise on the 1st. Once the rollover
-  has closed a cycle, its end is the period start, so a cancellation after a
-  cycle ended this month waits for the 1st. Prefer cancelling at the period's
+  boundary after the account's period start (`period_start` on the account
+  read): on its next pass if that start lies in an earlier month, and
+  otherwise on the 1st. The start is, for example the open cycle's start, a closed cycle's end, or a calendar boundary the rollover crossed after an earlier exit; so a
+  cancellation after a cycle ended this month waits for the 1st. Prefer cancelling at the period's
   end: the subscription then simply does not renew.
 - **Resubscribe within the cycle:** the cycle's bound survives a cancellation,
   so a new subscription before the old cycle ends adds only an increase over

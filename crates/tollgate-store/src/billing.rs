@@ -185,7 +185,8 @@ pub enum StartPlan {
 /// While a cycle is open (`now` before its end, and the rollover has not
 /// closed it), every start belongs to it: one ending earlier is a late event for
 /// an earlier cycle and is refused; one ending [`MIN_BILLING_PERIOD`] or more
-/// past the cycle's end is the next cycle arriving early, refused until the end;
+/// past the cycle's end is the next cycle arriving early, refused while the
+/// cycle is open;
 /// one ending more than [`MAX_BILLING_PERIOD`] after the cycle began can never
 /// start and is refused for good; and any other funds only the increase over the
 /// cycle's allowance and keeps or extends the end. Once the cycle has ended, a
@@ -303,9 +304,9 @@ pub enum BillingPeriodError {
         open_until: Timestamp,
     },
     /// The next cycle arrived while this one is open: its end is
-    /// [`MIN_BILLING_PERIOD`] or more past the open cycle's. Retry after the
-    /// open cycle has ended; a new cycle must also end within
-    /// [`MAX_BILLING_PERIOD`] of when it starts.
+    /// [`MIN_BILLING_PERIOD`] or more past the open cycle's. A retry succeeds
+    /// once the open cycle has ended and `ends_at` is within
+    /// [`MAX_BILLING_PERIOD`] of the retry.
     CycleOpen {
         /// When the open cycle ends.
         open_until: Timestamp,
@@ -400,8 +401,9 @@ pub fn next_period_start(now: Timestamp, previous: Timestamp) -> Result<Timestam
 /// lapses. Leaving deposits nothing. A calendar target's allowance arrives
 /// through the rollover at the first calendar boundary after this: on its next
 /// pass if `previous` lies in an earlier calendar period, and otherwise at the
-/// next boundary. `previous` is the open cycle's start or, once the rollover
-/// has closed the cycle, its end. The
+/// next boundary. `previous` is the ledger's period start: for example the
+/// open cycle's start, a closed cycle's end, or a calendar boundary the
+/// rollover crossed after an earlier exit. The
 /// rollover deposits only when it crosses into a later period, and nothing moves
 /// the period start backwards, so a calendar period is funded at most once
 /// however often an account enters and leaves a cycle.
