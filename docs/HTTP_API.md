@@ -501,9 +501,11 @@ Request `StartBillingPeriodRequest`:
   the account's lifetime. Repeating a started id with the same `ends_at`
   answers `already_started` and moves nothing.
 - `ends_at` is when the cycle's allowance expires if no new cycle starts. A new
-  cycle's end is 28 to 45 days after its start: monthly cycles only. The floor
-  stops a caller refilling an account through short cycles; the ceiling means a
-  subscription that stops renewing stops funding the account within weeks.
+  cycle's end is after its start, within 45 days of it and, after a first
+  cycle, at least 28 days after the previous cycle's end, so cycles are
+  monthly and short cycles cannot refill an account. The spacing is between
+  ends, so a renewal processed late still starts. A subscription that stops
+  renewing stops funding the account within weeks.
   When it passes, the rollover expires the allowance and deposits nothing.
 - An open cycle's end never moves earlier: an `ends_at` before it (the
   account's `billing_period_end`) is a late event for an earlier cycle and is

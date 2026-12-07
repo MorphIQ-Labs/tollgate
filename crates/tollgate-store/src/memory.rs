@@ -350,7 +350,6 @@ impl AccountRecord {
         }
     }
 
-    /// The fields a billing-period start owns, for its receipt (#186).
     /// The schedule and period fields a schedule change that moves the period
     /// owns, for its receipt (#186).
     fn budget_period_state(&self) -> AdminState {
@@ -364,6 +363,7 @@ impl AccountRecord {
         }
     }
 
+    /// The fields a billing-period start owns, for its receipt (#186).
     fn period_state(&self) -> AdminState {
         AdminState::Period {
             period_start: self.period_start,
@@ -2217,6 +2217,14 @@ impl AdminStore for MemoryStore {
         let billing = |schedule: Option<BudgetSchedule>| {
             schedule.is_some_and(|schedule| schedule.period == Period::BillingCycle)
         };
+        // Leaving a calendar schedule records the calendar period it was last
+        // funded for, so no path back to one funds that period twice (#186).
+        let calendar_funded = crate::billing::calendar_funded_after(
+            record.schedule,
+            schedule,
+            record.calendar_funded,
+            record.period_start,
+        );
         match (billing(record.schedule), billing(schedule)) {
             // Into a billing cycle: the calendar period's end is when its
             // allowance expires if no billing period starts first.
@@ -2231,10 +2239,7 @@ impl AdminStore for MemoryStore {
                     .schedule
                     .and_then(|calendar| calendar.period.end_after(record.period_start));
                 record.billing_period_end = crate::billing::end_on_entry(cycle, carried, now);
-                record.calendar_funded = Some(crate::billing::funded_on_entry(
-                    record.calendar_funded,
-                    record.period_start,
-                ));
+                record.calendar_funded = calendar_funded;
                 record.schedule = schedule;
                 Ok(crate::AdminReceipt::new(
                     (),
@@ -2278,6 +2283,7 @@ impl AdminStore for MemoryStore {
                 let before = AdminState::Budget {
                     schedule: record.schedule,
                 };
+                record.calendar_funded = calendar_funded;
                 record.schedule = schedule;
                 Ok(crate::AdminReceipt::new(
                     (),

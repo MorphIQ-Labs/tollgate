@@ -1618,9 +1618,10 @@ pub trait AdminStore: Send + Sync {
     /// account units now" the same operation, and an operator correcting a
     /// mistyped allowance would fund the account twice.
     ///
-    /// `None` removes the schedule and leaves the balance alone — including
-    /// any unspent allowance, which simply stops expiring. Removing a schedule
-    /// is not a way to claw units back.
+    /// `None` from a calendar schedule removes it and leaves the balance alone,
+    /// including any unspent allowance, which simply stops expiring. Removing a
+    /// calendar schedule is not a way to claw units back. Leaving a billing
+    /// cycle is different, below: its paid allowance expires.
     ///
     /// A billing cycle (#186) changes two transitions, because its allowance
     /// is paid for one period at a time:
@@ -1629,7 +1630,9 @@ pub trait AdminStore: Send + Sync {
     ///   from a calendar schedule, the calendar period's end becomes the
     ///   billing period end: if no billing period starts by then, the roller
     ///   expires the allowance there. From no schedule, nothing expires until
-    ///   a period starts. Nothing is deposited either way; a
+    ///   a period starts, unless the account re-enters a cycle that is still
+    ///   open: then the billing period end is that cycle's end, and the
+    ///   allowance expires there. Nothing is deposited either way; a
     ///   [`start_billing_period`](Self::start_billing_period) is what funds it.
     /// - **Out of** a billing cycle, the billing allowance expires at once and
     ///   a new period begins, strictly after the current start so a lease
@@ -1731,7 +1734,9 @@ pub trait AdminStore: Send + Sync {
     /// begins at `now`, or one microsecond after the current start if that is
     /// later ([`billing::next_period_start`](crate::billing::next_period_start)),
     /// and its end must follow within
-    /// [`MAX_BILLING_PERIOD`](crate::MAX_BILLING_PERIOD). While a cycle is open,
+    /// [`MAX_BILLING_PERIOD`](crate::MAX_BILLING_PERIOD) and, after a first
+    /// cycle, at least [`MIN_BILLING_PERIOD`](crate::MIN_BILLING_PERIOD) after
+    /// the previous cycle's end. While a cycle is open,
     /// a start amends it: it deposits only the increase of the schedule's
     /// allowance over the cycle's, keeps or extends the end within the cycle's
     /// bound, and never shortens it.

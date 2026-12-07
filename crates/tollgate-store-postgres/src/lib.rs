@@ -5650,6 +5650,19 @@ impl AdminStore for PostgresStore {
             } else {
                 AdminState::Budget { schedule: before }
             };
+            // Leaving a calendar schedule records the calendar period it was
+            // last funded for, so no path back to one funds that period
+            // twice (#186).
+            let recorded = row
+                .get::<Option<i64>, _>(5)
+                .map(|micros| micros_ts(micros, "calendar_funded_us"))
+                .transpose()?;
+            let calendar_funded = tollgate_store::billing::calendar_funded_after(
+                before,
+                schedule,
+                recorded,
+                micros_ts(period_start_us, "period_start_us")?,
+            );
             let statement = match (billing(before), billing(schedule)) {
                 // Into a billing cycle: the calendar period's end is when its
                 // allowance expires if no billing period starts first.
@@ -5658,13 +5671,6 @@ impl AdminStore for PostgresStore {
                     let carried = before.and_then(|calendar| calendar.period.end_after(start));
                     let cycle = current_cycle(&mut tx, account).await?;
                     let end = tollgate_store::billing::end_on_entry(cycle, carried, now);
-                    // Where the account's calendar funding stands, so an exit
-                    // funds each calendar period at most once.
-                    let recorded = row
-                        .get::<Option<i64>, _>(5)
-                        .map(|micros| micros_ts(micros, "calendar_funded_us"))
-                        .transpose()?;
-                    let funded = Some(tollgate_store::billing::funded_on_entry(recorded, start));
                     sqlx::query(
                         "UPDATE tollgate_accounts
                          SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
@@ -5676,17 +5682,14 @@ impl AdminStore for PostgresStore {
                     .bind(schedule.map(|s| s.period.as_str()))
                     .bind(schedule.map(|s| s.rollover.as_str()))
                     .bind(end.map(ts_micros))
-                    .bind(funded.map(ts_micros))
+                    .bind(calendar_funded.map(ts_micros))
                 }
                 // Out of one: the paid allowance ends now, the next period
                 // begins strictly later so its leases lapse, and a calendar
                 // schedule opens its period containing `now` with its
                 // allowance, unless the account already had it.
                 (true, false) => {
-                    let funded = row
-                        .get::<Option<i64>, _>(5)
-                        .map(|micros| micros_ts(micros, "calendar_funded_us"))
-                        .transpose()?;
+                    let funded = recorded;
                     let next_start = ts_micros(tollgate_store::billing::period_after_leaving(
                         schedule,
                         micros_ts(period_start_us, "period_start_us")?,
@@ -5746,13 +5749,15 @@ impl AdminStore for PostgresStore {
                 }
                 (false, false) | (true, true) => sqlx::query(
                     "UPDATE tollgate_accounts
-                     SET budget_allowance = $2, budget_period = $3, budget_rollover = $4
+                     SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
+                         calendar_funded_us = $5
                      WHERE account_id = $1",
                 )
                 .bind(id_bytes(account.0))
                 .bind(allowance_column)
                 .bind(schedule.map(|s| s.period.as_str()))
-                .bind(schedule.map(|s| s.rollover.as_str())),
+                .bind(schedule.map(|s| s.rollover.as_str()))
+                .bind(calendar_funded.map(ts_micros)),
             };
             statement.execute(&mut *tx).await.map_err(storage)?;
             let after_state = if moves_period {

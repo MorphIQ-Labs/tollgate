@@ -121,9 +121,10 @@ top-ups, and deposits the schedule's allowance in its place, never beside it.
 **A cycle funds at most its highest allowance:** until its end, every further
 start amends it, depositing only an increase in the plan's allowance. Use the
 invoice id as `period_id`: a webhook delivered twice, or by two replicas at
-once, funds the account once. Set `ends_at` to the end of the paid period. A
-new cycle must run 28 to 45 days, so plans are monthly; weekly plans and short
-first periods (for example, aligning a subscription to the 1st) are refused. If no new cycle starts by then, the allowance expires and
+once, funds the account once. Set `ends_at` to the end of the paid period, at
+most 45 days ahead. Each new cycle must end at least 28 days after the previous
+one, so plans are monthly; a first period may be shorter, such as one aligning
+a subscription to the 1st, but weekly plans are refused. If no new cycle starts by then, the allowance expires and
 nothing replaces it, so a subscription that stops paying stops funding the
 account.
 

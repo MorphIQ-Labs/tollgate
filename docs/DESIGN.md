@@ -7949,15 +7949,20 @@ starts, which is what an upgrade that keeps the renewal date sends. The start
 instant is the server's, moved one microsecond past the previous start when a
 clock is behind, so a lease from the replaced period always compares as older.
 
-Every cycle carries a required end, 28 to 45 days after it begins. The upper
-bound is long enough for a month and its payment retries, and short enough that
-a lapsed subscription stops funding its account within weeks. The lower bound
-is what makes the per-cycle cap bound funding over time: without it a caller
-could open one-microsecond cycles and refill an account at will. It also
-separates renewals from amendments, because a renewal of a cycle of at least
-28 days ends at least 56 days after the cycle began, beyond the 45 days an
-amendment may reach, so an early renewal is refused rather than absorbed.
-Weekly plans and short stub periods are out of scope. The rollover pass closes an ended period
+Every cycle carries a required end, within 45 days of its start: long enough
+for a month and its payment retries, and short enough that a lapsed
+subscription stops funding its account within weeks. After the first cycle,
+each new cycle must also end at least 28 days after the previous cycle's end.
+That spacing is what makes the per-cycle cap bound funding over time: each
+cycle is funded before its end, so the number of cycles in any window is
+bounded by its length over 28 days, and a caller cannot refill an account
+through one-microsecond cycles. An earlier version measured a 28-day floor from
+when a start was processed. That refused a 28-day February renewal processed
+seconds late, and a renewal paid days late after retries. Measuring between
+ends ignores processing delay, and lets a first period be a short stub.
+Spacing also separates renewals from amendments: while a cycle is open, a start
+ending 28 days or more past its end is the next cycle arriving early and is
+refused, not absorbed. Weekly plans are out of scope. The rollover pass closes an ended period
 with no successor, expiring its allowance and depositing nothing, from a partial
 index of open billing periods (migration 0032, built concurrently). Leaving a
 billing cycle expires its allowance at once, which is what an immediate

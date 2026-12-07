@@ -632,8 +632,8 @@ into cycles. While a cycle is open (`now` before its end), a start amends it:
 an earlier end is refused, an end more than `bound` after the cycle began is
 refused, and otherwise it deposits only the increase of its allowance over the
 cycle's highest and keeps or extends the end. Once the cycle has ended, a start
-opens a new one, at least `least` and at most `bound` long: a `rollover` on
-the caller's date. A repeated id and an
+opens a new one, ending within `bound` of its start and at least `least` after
+the previous cycle's end: a `rollover` on the caller's date. A repeated id and an
 allowance above the caller's ceiling move nothing. A cycle that ends with no
 successor lapses: its allowance expires and nothing is deposited. Instants are
 modelled by number. The store's microsecond start ordering and its locks are
@@ -664,14 +664,20 @@ theorem raise_allowance_preserves_conservation (l : Ledger) (units : Nat) (h : l
   simp only [Ledger.holds, Ledger.funded, Ledger.held, Ledger.balance, raiseAllowance] at *
   omega
 
-def openCycle (a : BillingAccount) (id ends allowance now least bound : Nat) :
+/-- Open a cycle ending at `ends`, which must be after `now`, within `bound`
+of it, and no earlier than `floor`: the previous cycle's end plus `least`, or
+zero for a first cycle. -/
+def openCycle (a : BillingAccount) (id ends allowance now floor bound : Nat) :
     BillingAccount :=
-  if ends < now + least ∨ now + bound < ends then a
+  if ends ≤ now ∨ now + bound < ends ∨ ends < floor then a
   else { ledger := rollover a.ledger allowance, cycle := some ⟨now, ends, allowance⟩,
          started := (id, ends) :: a.started, cycleFunded := allowance }
 
-def amendCycle (a : BillingAccount) (c : Cycle) (id ends allowance bound : Nat) : BillingAccount :=
-  if ends < c.ends ∨ c.start + bound < ends then a
+/-- Amend the open cycle `c`: never moving its end earlier, past `bound` from
+its start, or as far as the next cycle's earliest end. -/
+def amendCycle (a : BillingAccount) (c : Cycle) (id ends allowance least bound : Nat) :
+    BillingAccount :=
+  if ends < c.ends ∨ c.start + bound < ends ∨ c.ends + least ≤ ends then a
   else { ledger := raiseAllowance a.ledger (allowance - c.allowance),
          cycle := some ⟨c.start, ends, max allowance c.allowance⟩,
          started := (id, ends) :: a.started,
@@ -684,9 +690,9 @@ def startPeriod (a : BillingAccount) (id ends allowance ceiling now least bound 
   | none =>
     if ceiling < allowance then a
     else match a.cycle with
-      | some c => if now < c.ends then amendCycle a c id ends allowance bound
-                  else openCycle a id ends allowance now least bound
-      | none => openCycle a id ends allowance now least bound
+      | some c => if now < c.ends then amendCycle a c id ends allowance least bound
+                  else openCycle a id ends allowance now (c.ends + least) bound
+      | none => openCycle a id ends allowance now 0 bound
 
 def lapse (a : BillingAccount) : BillingAccount :=
   { a with ledger := rollover a.ledger 0 }
@@ -858,22 +864,23 @@ one with the full allowance. -/
 theorem a_first_billing_period_starts (a : BillingAccount)
     (id ends allowance ceiling now least bound : Nat) (none_open : a.cycle = none)
     (fresh : a.started.lookup id = none) (bounded : allowance ≤ ceiling)
-    (after : now + least ≤ ends) (within : ends ≤ now + bound) :
+    (after : now < ends) (within : ends ≤ now + bound) :
     (startPeriod a id ends allowance ceiling now least bound).cycle = some ⟨now, ends, allowance⟩ ∧
       (startPeriod a id ends allowance ceiling now least bound).ledger.allowanceBalance = allowance := by
   have : ¬ ceiling < allowance := by omega
-  have : ¬ (ends < now + least ∨ now + bound < ends) := by omega
+  have : ¬ (ends ≤ now ∨ now + bound < ends) := by omega
   simp [startPeriod, openCycle, rollover, *]
 
 /-- In an open cycle, a start deposits only the increase over the cycle. -/
 theorem an_open_cycle_start_adds_only_the_increase (a : BillingAccount)
     (id ends allowance ceiling now least bound : Nat) (c : Cycle) (open_ : a.cycle = some c)
     (current : now < c.ends) (fresh : a.started.lookup id = none)
-    (bounded : allowance ≤ ceiling) (keeps : c.ends ≤ ends) (within : ends ≤ c.start + bound) :
+    (bounded : allowance ≤ ceiling) (keeps : c.ends ≤ ends) (within : ends ≤ c.start + bound)
+    (before_next : ends < c.ends + least) :
     (startPeriod a id ends allowance ceiling now least bound).ledger.deposited =
       a.ledger.deposited + (allowance - c.allowance) := by
   have : ¬ ceiling < allowance := by omega
-  have : ¬ (ends < c.ends ∨ c.start + bound < ends) := by omega
+  have : ¬ (ends < c.ends ∨ c.start + bound < ends ∨ c.ends + least ≤ ends) := by omega
   simp [startPeriod, amendCycle, raiseAllowance, *]
 
 /-- Once the cycle has ended, a start opens a new one with the full allowance,
@@ -881,64 +888,38 @@ replacing what was left. -/
 theorem an_ended_cycle_is_replaced_by_the_next (a : BillingAccount)
     (id ends allowance ceiling now least bound : Nat) (c : Cycle) (closed : a.cycle = some c)
     (ended : c.ends ≤ now) (fresh : a.started.lookup id = none) (bounded : allowance ≤ ceiling)
-    (after : now + least ≤ ends) (within : ends ≤ now + bound) :
+    (after : now < ends) (within : ends ≤ now + bound) (spaced : c.ends + least ≤ ends) :
     (startPeriod a id ends allowance ceiling now least bound).ledger.allowanceBalance = allowance ∧
       (startPeriod a id ends allowance ceiling now least bound).cycleFunded = allowance := by
   have : ¬ ceiling < allowance := by omega
   have : ¬ now < c.ends := by omega
-  have : ¬ (ends < now + least ∨ now + bound < ends) := by omega
+  have : ¬ (ends ≤ now ∨ now + bound < ends ∨ ends < c.ends + least) := by omega
   simp [startPeriod, openCycle, rollover, *]
 
-/-- A cycle runs at least `least`. -/
-def BillingAccount.cyclesRunLeast (a : BillingAccount) (least : Nat) : Prop :=
-  ∀ c, a.cycle = some c → c.start + least ≤ c.ends
-
-theorem every_cycle_runs_at_least_the_minimum (a : BillingAccount)
-    (id ends allowance ceiling now least bound : Nat) (h : a.cyclesRunLeast least) :
-    (startPeriod a id ends allowance ceiling now least bound).cyclesRunLeast least := by
-  intro c' hc
-  unfold startPeriod at hc
-  split at hc
-  · exact h c' hc
-  · split at hc
-    · exact h c' hc
-    · split at hc
-      · rename_i c hc0
-        split at hc
-        · unfold amendCycle at hc; split at hc
-          · exact h c' hc
-          · simp at hc; subst hc; have := h c hc0; simp; omega
-        · unfold openCycle at hc; split at hc
-          · exact h c' hc
-          · simp at hc; subst hc; simp; omega
-      · unfold openCycle at hc; split at hc
-        · exact h c' hc
-        · simp at hc; subst hc; simp; omega
-
-/-- **Funding over time.** A new cycle, and with it a new full allowance,
-begins at least `least` after the one it replaces, so a caller cannot refill
-an account by opening short cycles. -/
-theorem cycles_begin_at_least_the_minimum_apart (a : BillingAccount)
-    (id ends allowance ceiling now least bound : Nat) (h : a.cyclesRunLeast least)
-    (c : Cycle) (current : a.cycle = some c) :
+/-- **Funding over time.** A start leaves the current cycle unchanged, amends
+it without reaching the next cycle's earliest end, or opens a new cycle ending
+at least `least` after it, however late the start is made. Each cycle is
+funded before its end, so a caller cannot refill an account by opening short
+cycles. -/
+theorem cycle_ends_advance_at_least_the_minimum (a : BillingAccount)
+    (id ends allowance ceiling now least bound : Nat) (c : Cycle) (current : a.cycle = some c) :
     ∀ c', (startPeriod a id ends allowance ceiling now least bound).cycle = some c' →
-      c'.start = c.start ∨ c.start + least ≤ c'.start := by
+      c' = c ∨ (c'.start = c.start ∧ c.ends ≤ c'.ends ∧ c'.ends < c.ends + least) ∨
+        c.ends + least ≤ c'.ends := by
   intro c' hc
-  have run := h c current
   unfold startPeriod at hc
   split at hc
-  · rw [current] at hc; simp at hc; subst hc; exact Or.inl rfl
+  · rw [current] at hc; simp at hc; exact Or.inl hc.symm
   · split at hc
-    · rw [current] at hc; simp at hc; subst hc; exact Or.inl rfl
+    · rw [current] at hc; simp at hc; exact Or.inl hc.symm
     · simp only [current] at hc
       split at hc
       · unfold amendCycle at hc; split at hc
-        · rw [current] at hc; simp at hc; subst hc; exact Or.inl rfl
-        · simp at hc; subst hc; exact Or.inl rfl
-      · rename_i ended
-        unfold openCycle at hc; split at hc
-        · rw [current] at hc; simp at hc; subst hc; exact Or.inl rfl
-        · simp at hc; subst hc; right; simp; omega
+        · rw [current] at hc; simp at hc; exact Or.inl hc.symm
+        · simp at hc; subst hc; right; left; simp; omega
+      · unfold openCycle at hc; split at hc
+        · rw [current] at hc; simp at hc; exact Or.inl hc.symm
+        · simp at hc; subst hc; right; right; simp; omega
 
 /-- A lapsed subscription keeps no paid units and is funded nothing. -/
 theorem a_lapsed_billing_period_expires_and_deposits_nothing (a : BillingAccount)

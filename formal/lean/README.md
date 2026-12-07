@@ -96,8 +96,9 @@ This Lean package contains exact models for critical contracts:
   periods (#186) group starts into cycles guarded by id, end order, the cycle's
   bound and the ceiling: a start preserves the equation and never touches
   top-ups, a cycle funds exactly its highest authorized allowance and stays
-  within the ceiling, cycles run at least the minimum and so begin at least
-  that far apart, an open cycle's start adds only the increase and never
+  within the ceiling, a new cycle ends at least the minimum after the last
+  while an amendment never reaches that far, an open cycle's start adds only
+  the increase and never
   moves its end earlier, an ended cycle is replaced by the next, starts are
   idempotent per id, and a lapse expires the allowance and deposits nothing.
   Leaving a cycle for a calendar plan is tested on both backends, not modelled.

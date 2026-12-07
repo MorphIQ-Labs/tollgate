@@ -8577,7 +8577,7 @@ async fn reentering_an_open_cycle_reports_its_end() {
     assert_conserved(&store);
 }
 
-/// A new cycle runs at least 28 days, so a caller cannot refill an account by
+/// Cycle ends advance at least 28 days, so a caller cannot refill an account by
 /// opening short cycles, and a renewal that arrives early is refused rather
 /// than absorbed as an amendment (#186).
 #[tokio::test]
@@ -8586,26 +8586,104 @@ async fn a_short_cycle_cannot_refill_the_allowance() {
     AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
         .await
         .unwrap();
-    for ends in [JAN + 1, JAN + 27 * DAY] {
-        assert_eq!(
-            start_period(&store, "in_short", JAN, ends).await,
-            Err(BillingPeriodError::EndOutOfRange { started_at: t(JAN) }),
-            "{ends}"
-        );
-    }
-    start_period(&store, "in_1", JAN, JAN + 28 * DAY)
+    // A first cycle may be short, such as a stub up to a renewal date.
+    start_period(&store, "in_stub", JAN, JAN + DAY)
+        .await
+        .unwrap();
+    // Its successor must end at least 28 days after it, however soon it starts.
+    assert_eq!(
+        start_period(&store, "in_refill", JAN + DAY, JAN + 28 * DAY).await,
+        Err(BillingPeriodError::EndOutOfRange {
+            started_at: t(JAN + DAY)
+        })
+    );
+    start_period(&store, "in_month", JAN + DAY, JAN + 29 * DAY)
         .await
         .unwrap();
     assert_eq!(
-        start_period(&store, "in_renewal", JAN + 27 * DAY, JAN + 56 * DAY).await,
+        start_period(&store, "in_renewal", JAN + 28 * DAY, JAN + 57 * DAY).await,
         Err(BillingPeriodError::CycleOpen {
-            open_until: t(JAN + 28 * DAY)
+            open_until: t(JAN + 29 * DAY)
         }),
-        "a renewal waits for the cycle to end"
+        "an early renewal is refused, not absorbed"
     );
     assert_eq!(
         store.conservation(ACCOUNT).unwrap().deposited,
-        CostUnits(500)
+        CostUnits(1_000),
+        "two cycles, two allowances"
+    );
+    assert_conserved(&store);
+}
+
+/// A renewal is spaced from the previous cycle's end, not from when it is
+/// processed, so a 28-day February period, or a renewal paid days late after
+/// retries, still starts (#186).
+#[tokio::test]
+async fn a_renewal_processed_late_still_starts() {
+    let store = store_with_balance(full_grant_policy(), 0).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
+    start_period(&store, "in_jan", JAN, FEB).await.unwrap();
+    let february = start_period(&store, "in_feb", FEB + 5, MAR).await.unwrap();
+    assert_eq!(
+        started(&february).0.ends_at,
+        t(MAR),
+        "28 days, processed late"
+    );
+    let late = start_period(&store, "in_mar", MAR + 3 * DAY, MAR + 31 * DAY)
+        .await
+        .unwrap();
+    assert_eq!(
+        started(&late).0.started_at,
+        t(MAR + 3 * DAY),
+        "paid three days late"
+    );
+    assert_eq!(
+        store.conservation(ACCOUNT).unwrap().deposited,
+        CostUnits(1_500)
+    );
+    assert_conserved(&store);
+}
+
+/// Leaving a cycle for no plan funds nothing, so it does not count as calendar
+/// funding: a later exit to a calendar plan in the same month still funds it
+/// (#186).
+#[tokio::test]
+async fn a_cancellation_to_no_plan_is_not_calendar_funding() {
+    let store = store_with_balance(full_grant_policy(), 0).await;
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(JAN))
+        .await
+        .unwrap();
+    assert!(roll(&store, JAN).await.is_some(), "January is funded");
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN + DAY))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", FEB + 2 * DAY, MAR + 2 * DAY)
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, None, t(FEB + 5 * DAY))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.balance(ACCOUNT),
+        CostUnits::ZERO,
+        "a cancellation to no plan keeps nothing"
+    );
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(FEB + 6 * DAY))
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(FEB + 7 * DAY))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.balance(ACCOUNT),
+        CostUnits(100),
+        "February's free allowance"
+    );
+    assert_eq!(
+        store.conservation(ACCOUNT).unwrap().deposited,
+        CostUnits(700)
     );
     assert_conserved(&store);
 }

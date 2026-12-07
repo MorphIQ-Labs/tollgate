@@ -8,10 +8,12 @@
 -- before this migration has no billing period, so every existing row is NULL
 -- and every existing calendar schedule rolls exactly as before.
 --
--- `calendar_funded_us` is the start of the last calendar period an account was
--- funded for when it entered a billing cycle, so leaving the cycle deposits a
--- calendar allowance at most once per calendar period. NULL until an account
--- enters a cycle from a calendar schedule.
+-- `calendar_funded_us` is the instant an account's calendar funding had reached
+-- when it last left a calendar schedule, for no schedule or a billing cycle: the
+-- later of its previous value and that schedule's period start. Leaving a
+-- billing cycle deposits a calendar allowance only for a calendar period that
+-- begins after it, so at most once per calendar period. NULL until an account
+-- first leaves a calendar schedule.
 --
 -- `tollgate_billing_periods` records every accepted start, by the caller's id.
 -- The primary key is what makes a start idempotent: a period an account has

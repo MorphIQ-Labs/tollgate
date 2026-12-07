@@ -66,7 +66,7 @@ Tollgate is built so that its claims are checked, not asserted:
   `deposited + overage_recorded + restored == balance + active grants + settled
   usage + settlement loss + expired`.
 - **Machine-checked proofs:** [26 Lean 4 modules](formal/lean/README.md)
-  with 452 theorems, and no `sorry` or axioms, model a request's charge
+  with 451 theorems, and no `sorry` or axioms, model a request's charge
   lifecycle, lease timing and fencing, idempotent ingest, sharded counters,
   snapshot revocation, conservation and more. CI checks them on every pull
   request.
