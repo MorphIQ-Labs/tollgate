@@ -7968,14 +7968,15 @@ async fn admin_receipts_identify_the_state_each_operation_replaced() {
         class.before,
         AdminState::CapacityClass {
             capacity_class: CapacityClass::Assured,
-            set_by: AdminAuthority::Operator,
-        }
+            held: false,
+        },
+        "creation is not an operator class write"
     );
     assert_eq!(
         class.after,
         AdminState::CapacityClass {
             capacity_class: CapacityClass::BestEffort,
-            set_by: AdminAuthority::Operator,
+            held: true,
         }
     );
     let unknown = AdminStore::remove_snapshot(&*store, Principal(99))
@@ -8075,7 +8076,6 @@ async fn racing_publication_and_revocation_receipts_name_the_actual_predecessor(
         AdminState::Snapshot {
             generation,
             revoked,
-            published_by: tollgate_store::AdminAuthority::Operator,
         } => (generation.0, revoked),
         _ => panic!("wrong publication receipt"),
     });
@@ -8094,12 +8094,10 @@ async fn racing_publication_and_revocation_receipts_name_the_actual_predecessor(
         SnapshotResolution::Present(snapshot) => AdminState::Snapshot {
             generation: snapshot.generation,
             revoked: false,
-            published_by: tollgate_store::AdminAuthority::Operator,
         },
         SnapshotResolution::Revoked { generation } => AdminState::Snapshot {
             generation,
             revoked: true,
-            published_by: tollgate_store::AdminAuthority::Operator,
         },
         SnapshotResolution::Unknown => AdminState::Absent,
         SnapshotResolution::Unreadable { .. } => panic!("a row the store wrote must read"),
@@ -10369,14 +10367,14 @@ async fn queued_budget_updates_report_the_locked_predecessor() {
                 receipt.before,
                 AdminState::Budget {
                     schedule: Some(admin_receipts::schedule(allowance - 100)),
-                    set_by: tollgate_store::AdminAuthority::Operator,
+                    held: true,
                 }
             );
             assert_eq!(
                 receipt.after,
                 AdminState::Budget {
                     schedule: Some(admin_receipts::schedule(allowance)),
-                    set_by: tollgate_store::AdminAuthority::Operator,
+                    held: true,
                 }
             );
         }
@@ -10810,14 +10808,12 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
         "the creator is recorded (#187)"
     );
     assert_eq!(view.status_set_by, AdminAuthority::Provisioner);
-    assert_eq!(
-        view.capacity_class_set_by,
-        AdminAuthority::Provisioner,
+    assert!(
+        !view.capacity_class_held,
         "its creator set its class (#186)"
     );
-    assert_eq!(
-        view.budget_set_by,
-        AdminAuthority::Provisioner,
+    assert!(
+        !view.budget_held,
         "its creator set its (absent) schedule (#186)"
     );
     assert_eq!(view.conservation.deposited, CostUnits::ZERO);
@@ -10845,7 +10841,7 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
         "an operator's account has no creator identity"
     );
     assert_eq!(operator.status_set_by, AdminAuthority::Operator);
-    assert_eq!(operator.capacity_class_set_by, AdminAuthority::Operator);
+    assert!(!operator.capacity_class_held);
 }
 
 /// Mirrors `store_suite::provisioned_activation_honours_provenance_and_operator_holds`.
@@ -11010,14 +11006,14 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
         promoted.before,
         AdminState::CapacityClass {
             capacity_class: CapacityClass::BestEffort,
-            set_by: AdminAuthority::Provisioner,
+            held: false,
         }
     );
     assert_eq!(
         promoted.after,
         AdminState::CapacityClass {
             capacity_class: CapacityClass::Assured,
-            set_by: AdminAuthority::Provisioner,
+            held: false,
         }
     );
     let repeated = AdminStore::set_provisioned_capacity_class(
@@ -11042,7 +11038,7 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
             set.after,
             AdminState::CapacityClass {
                 capacity_class: operator,
-                set_by: AdminAuthority::Operator,
+                held: true,
             }
         );
         assert_eq!(
@@ -11062,7 +11058,7 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
             .unwrap()
             .unwrap();
         assert_eq!(held.capacity_class, operator);
-        assert_eq!(held.capacity_class_set_by, AdminAuthority::Operator);
+        assert!(held.capacity_class_held);
         // A provisioner repeating the operator's class succeeds and changes
         // nothing, not even the author: a plan sync is not refused for
         // agreeing.
@@ -11079,7 +11075,7 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
             agreed.after,
             AdminState::CapacityClass {
                 capacity_class: operator,
-                set_by: AdminAuthority::Operator,
+                held: true,
             }
         );
     }
@@ -11150,14 +11146,14 @@ async fn provisioned_budget_honours_provenance_and_operator_holds() {
         set.before,
         AdminState::Budget {
             schedule: None,
-            set_by: AdminAuthority::Provisioner,
+            held: false,
         }
     );
     assert_eq!(
         set.after,
         AdminState::Budget {
             schedule: Some(monthly(500)),
-            set_by: AdminAuthority::Provisioner,
+            held: false,
         }
     );
 
@@ -11193,7 +11189,7 @@ async fn provisioned_budget_honours_provenance_and_operator_holds() {
         agreed.after,
         AdminState::Budget {
             schedule: Some(monthly(100)),
-            set_by: AdminAuthority::Operator,
+            held: true,
         }
     );
     let view = AdminStore::account_view(&*store, provisioned)
@@ -11201,7 +11197,7 @@ async fn provisioned_budget_honours_provenance_and_operator_holds() {
         .unwrap()
         .unwrap();
     assert_eq!(view.schedule, Some(monthly(100)));
-    assert_eq!(view.budget_set_by, AdminAuthority::Operator);
+    assert!(view.budget_held);
 
     // An operator confirming a provisioner's schedule takes it over too.
     let confirmed = AccountId(1862);
@@ -11223,7 +11219,7 @@ async fn provisioned_budget_honours_provenance_and_operator_holds() {
         receipt.after,
         AdminState::Budget {
             schedule: Some(monthly(300)),
-            set_by: AdminAuthority::Operator,
+            held: true,
         }
     );
     assert_eq!(
@@ -11254,14 +11250,14 @@ async fn repeating_an_operator_class_establishes_a_hold() {
         receipt.before,
         AdminState::CapacityClass {
             capacity_class: CapacityClass::BestEffort,
-            set_by: AdminAuthority::Provisioner,
+            held: false,
         }
     );
     assert_eq!(
         receipt.after,
         AdminState::CapacityClass {
             capacity_class: CapacityClass::BestEffort,
-            set_by: AdminAuthority::Operator,
+            held: true,
         }
     );
     assert_eq!(
@@ -11280,7 +11276,7 @@ async fn repeating_an_operator_class_establishes_a_hold() {
         .unwrap()
         .unwrap();
     assert_eq!(view.capacity_class, CapacityClass::BestEffort);
-    assert_eq!(view.capacity_class_set_by, AdminAuthority::Operator);
+    assert!(view.capacity_class_held);
 }
 
 /// A row written without the #39 columns — every account that predates the
@@ -11307,7 +11303,10 @@ async fn accounts_predating_provenance_belong_to_operators() {
         .unwrap();
     assert_eq!(view.origin, AdminAuthority::Operator);
     assert_eq!(view.status_set_by, AdminAuthority::Operator);
-    assert_eq!(view.capacity_class_set_by, AdminAuthority::Operator);
+    assert!(
+        !view.capacity_class_held,
+        "a row written without the flag holds nothing"
+    );
     assert_eq!(
         AdminStore::activate_provisioned(&*store, legacy, &signup_scope())
             .await
@@ -14339,9 +14338,8 @@ async fn accounts_predating_creators_are_unattributed() {
         .unwrap();
     assert_eq!(view.origin, AdminAuthority::Provisioner);
     assert_eq!(view.created_by, None);
-    assert_eq!(
-        view.capacity_class_set_by,
-        AdminAuthority::Provisioner,
+    assert!(
+        !view.capacity_class_held,
         "a binary that predates the column creates an account whose class its creator set (#186)"
     );
 

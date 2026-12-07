@@ -84,9 +84,10 @@ The response reports both states, so a repeat is visibly a no-op:
 
 Once an operator sets an account's schedule, a provisioner may only repeat it:
 any other schedule, or clearing it, is refused with `403 operator-hold`, and the
-schedule is the operator's to manage from then on (#186). The same holds for a
-credential's policy: once an operator publishes or withdraws it, a provisioner
-can neither replace nor withdraw it and issues a new credential instead.
+schedule is the operator's to manage from then on (#186). Credential policy is
+held for the whole account: once an operator publishes or withdraws any of its
+credentials' policies, a provisioner can write none of them, a new
+credential's included. It can still issue and revoke credentials.
 
 An account's lifetime funding (`deposited + overage_recorded + restored`) is bounded: at
 most `u64::MAX`, and on PostgreSQL each of the three counters is also at most
@@ -287,7 +288,7 @@ generation and whether it is withdrawn, and never a principal.
 ```json
 { "account_id": "…", "as_of": "…", "status": "Active",
   "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
-  "capacity_class_set_by": "Operator", "budget_set_by": "Operator",
+  "capacity_class_held": false, "budget_held": false, "key_policy_held": false,
   "created_by": null, "budget": { … }, "period_start": "…",
   "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
   "expired_allowance": 0, "settlement_loss": 0,
@@ -295,9 +296,11 @@ generation and whether it is withdrawn, and never a principal.
   "restored": 0, "overage_forgiven": 0 }
 ```
 
-`origin` names the authority that created the account, `status_set_by` the
-one that set its current status, `capacity_class_set_by` its current class and
-`budget_set_by` its current budget, each `Operator` or `Provisioner`.
+`origin` names the authority that created the account and `status_set_by` the
+one that set its current status, each `Operator` or `Provisioner`.
+`capacity_class_held`, `budget_held` and `key_policy_held` say whether an
+operator has set the class, the schedule or any credential policy, holding it
+against a provisioner (#186).
 `created_by` names the provisioner identity that created it, or is `null`
 (#187). They are what a provisioner's scope and an operator hold are decided
 from.

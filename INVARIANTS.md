@@ -3541,148 +3541,97 @@ suites, each at its backend's highest storable total),
     `a_provisioner_entry_requires_its_ceiling_and_no_other_role_takes_one` and
     `a_google_provisioner_subject_requires_its_ceiling_and_bounds_its_classes`.
 
-    **Capacity classes (#186).** `ProvisionerLimits` owns the set of classes
-    an identity may set, `BestEffort` alone by default, so an upgrade grants
-    nothing new. A manifest entry's `allowed_capacity_classes` replaces it and
-    must include `BestEffort`, the class every provisioned account is born
-    with; any other role carrying the key fails to load. The handler refuses an
-    unlisted class before any store call and audits `403 scope-forbidden`.
-    A class an operator sets holds, as a status an operator sets does: every
-    `set_capacity_class`, a repeat included, records the operator as the class
-    author, and the store's `set_provisioned_capacity_class` refuses a
-    provisioner any other class with `operator-hold`, reading the author under
-    the same row lock or mutex as the write, so a racing operator change either
-    lands first and holds or lands second and wins. A provisioner repeating the
-    operator's class succeeds and changes nothing, author included, so a plan
-    sync that agrees is not refused, provided its grant lists that class: the
-    handler checks the grant first, so an unlisted class is `scope-forbidden`
-    even as a repeat. A provisioned account's class author
-    starts as its creator. Migration 0031 attributes existing classes: an
-    operator's account and a provisioner's `Assured` one (only an operator
-    could promote it before #186) to the operator, a provisioner's
-    `BestEffort` one to the provisioner. That last reading is wrong for an
-    account an operator demoted before the migration, which the database
-    cannot distinguish; it matters only once an operator lists `Assured` for
-    the owning identity, and re-issuing the class as an operator restores the
-    hold (`docs/CONTROL_PLANE_SECURITY.md` names the audit events that find
-    those accounts). The column has no default; an insert trigger fills an
-    omitted class author with the account's creator, so a server predating
-    the column cannot pin a provisioner's new account to operators during a
-    rolling upgrade, and keeps a stated one, so a data-only restore does not
-    turn operator holds into the provisioner's; such a server neither enforces nor records the hold, so
-    an operator class change made through one is re-issued afterwards.
-    Exact-model proof in `ControlPlane.lean`: `an_operator_class_holds`
-    (every provisioner write to a class an operator set is refused or changes
-    nothing), `a_provisioner_changes_a_class_it_set`,
-    `an_operators_account_class_is_out_of_reach`,
-    `a_closed_accounts_class_is_terminal`, `an_operator_sets_any_open_class`,
-    `repeating_a_class_keeps_its_author` and
-    `an_operator_class_refuses_a_change`, assuming each transition is atomic.
-    Tests: `provisioner_capacity_classes_default_to_best_effort_and_must_keep_it`,
-    `a_listed_capacity_class_is_granted_only_to_its_identity`,
-    `an_operator_capacity_class_holds_against_the_provisioner`, the `Assured`
-    refusal in `a_provisioner_is_refused_and_audited_before_the_store_moves`;
-    mirrored in both backends,
-    `provisioned_capacity_class_honours_provenance_and_operator_holds` and
-    `repeating_an_operator_class_establishes_a_hold`; PostgreSQL,
-    `existing_classes_are_attributed_and_older_writers_record_their_creator`
-    and the class-author assertions in `accounts_predating_provenance_belong_to_operators`
-    and `accounts_predating_creators_are_unattributed`; wire,
-    `an_account_response_without_a_class_author_reads_as_the_operators`.
+    **Capacity classes (#186).** `ProvisionerLimits` owns the classes an
+    identity may set, `BestEffort` alone by default; a manifest entry's
+    `allowed_capacity_classes` replaces that set, must include `BestEffort`,
+    and is refused on any other role. The handler refuses an unlisted class
+    before any store call with audited `403 scope-forbidden`, a repeat of the
+    account's current class included. Tests:
+    `provisioner_capacity_classes_default_to_best_effort_and_must_keep_it`,
+    `a_listed_capacity_class_is_granted_only_to_its_identity`, and the
+    `Assured` refusal in
+    `a_provisioner_is_refused_and_audited_before_the_store_moves`.
 
-    **Budget and key policy (#186).** The class hold's rule covers the other
-    values a provisioner writes. `set_budget_schedule` records the operator as
-    the schedule's author on every call, and `set_provisioned_budget_schedule`
-    refuses a provisioner any other schedule, clearing included, with
-    `operator-hold` under the account row lock or mutex, a repeat being a
-    no-op. Every snapshot record, live or withdrawn, carries the authority that
-    wrote it: an operator publication that writes, or any operator withdrawal
-    of an existing record, makes it the operator's, and
-    `publish_provisioned_key_snapshot` and `remove_provisioned_key_snapshot`
-    refuse a provisioner that record with `operator-hold`, read under the
-    snapshot row's lock or the store mutex inside the write itself, so a
-    racing insert's winner is the record checked. Withdrawing a withdrawn
-    policy is a no-op. Republication of an account's status, class or limits
-    restamps snapshots without writing their author. Two writes are not held,
-    deliberately: revocation, which only removes access and is terminal, and
-    an operator's withdrawal of a policy that never existed, which records
-    nothing. Migration 0032 attributes existing schedules and the snapshots
-    of provisioners' credentials to the provisioner and the rest to the
-    operator, except an `Elastic` snapshot, which is the operator's, since a
-    provisioner publishes only `Strict` policy; an operator's earlier schedule or policy on a provisioned
-    account reads as the provisioner's until re-issued, a policy at a
-    generation above the stored one, since an operator publication at or
-    below it writes nothing, its author included (the Lean model has that
-    no-op too: `a_stale_operator_publication_records_nothing`, and
-    `an_operator_publication_holds` covers only a publication that writes).
-    Rows a server
-    predating 0032 inserts take the same readings, by trigger. Exact-model
-    proof in `ControlPlane.lean`: `an_operator_schedule_holds`,
-    `an_operator_publication_holds`, `an_operator_withdrawal_holds`,
-    `an_operator_publication_above_the_stored_generation_writes`,
+    **Operator holds (#186).** An account carries three flags, each set by
+    every operator write of its value, a repeat included, and never cleared:
+    `capacity_class_held`, `budget_held` and `key_policy_held`.
+    *Component-owned:* the store reads each under the account row lock or
+    mutex that orders the write, so a racing operator write either lands first
+    and holds or lands second and wins. `set_provisioned_capacity_class` and
+    `set_provisioned_budget_schedule` refuse a provisioner any value other
+    than the held one with `operator-hold`; repeating it changes nothing.
+    `key_policy_held` is the account's, not a credential's: any operator
+    publication that writes, or withdrawal of an existing policy, sets it, and
+    then `publish_provisioned_key_snapshot` refuses every publication on the
+    account, a credential issued later included, and
+    `remove_provisioned_key_snapshot` every withdrawal of a live policy.
+    Withdrawing a withdrawn policy is a no-op. Not held: issuance and
+    revocation, which change no policy, and an operator's withdrawal of a
+    policy that never existed, which records nothing. The hold is decided
+    before the ledger comparisons and before generation allocation in both
+    backends, so a snapshot that is also wrong is refused for the hold.
+    Migration 0031 adds the flags with a `FALSE` default, the right reading
+    for every row a server predating it writes, and holds what only an
+    operator can have set: a provisioner's `Assured` class and a provisioner's
+    account with an `Elastic` snapshot. Exact-model proof in
+    `ControlPlane.lean`, assuming each transition is atomic:
+    `an_operator_value_holds`, `an_operator_write_sets_and_holds`,
+    `repeating_a_value_changes_nothing`, `a_held_value_refuses_a_change`,
+    `a_provisioner_changes_an_unheld_value`,
+    `an_operators_account_value_is_out_of_reach` and
+    `a_closed_accounts_value_is_terminal` for class and schedule;
+    `a_held_account_holds_every_credential`,
+    `an_operator_policy_write_holds_the_account`,
     `a_stale_operator_publication_records_nothing`,
-    `a_provisioner_changes_a_schedule_it_set`,
-    `an_operators_account_schedule_is_out_of_reach`,
-    `repeating_a_schedule_keeps_its_author`,
-    `a_provisioner_manages_its_own_policy`,
-    `an_operators_account_policy_is_out_of_reach`,
+    `an_operator_publication_above_the_stored_generation_writes`,
+    `withdrawing_nothing_records_nothing`,
     `withdrawing_nothing_or_again_changes_nothing`,
-    `an_operator_policy_refuses_the_provisioner` and
-    `withdrawing_nothing_records_nothing`. Tests, mirrored in both backends:
-    `provisioned_budget_honours_provenance_and_operator_holds` and
-    `provisioned_key_snapshots_honour_provenance_and_operator_holds`;
-    PostgreSQL,
-    `existing_budgets_and_snapshots_are_attributed_and_older_writers_take_the_same_reading`
-    `elastic_snapshots_are_attributed_to_the_operator` and
-    `a_restored_row_keeps_the_authors_it_states`; mirrored,
-    `a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold` (the hold
-    is decided before the generation is allocated, in both backends);
-    HTTP, `an_operators_budget_and_key_policy_hold_against_the_provisioner`.
+    `a_provisioner_manages_an_unheld_accounts_policies` and
+    `an_operators_account_policy_is_out_of_reach` for key policy. Tests,
+    mirrored in both backends:
+    `provisioned_capacity_class_honours_provenance_and_operator_holds`,
+    `repeating_an_operator_class_establishes_a_hold`,
+    `provisioned_budget_honours_provenance_and_operator_holds`,
+    `provisioned_key_snapshots_honour_provenance_and_operator_holds` (revoking
+    and reissuing does not escape the hold) and
+    `a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold`;
+    PostgreSQL, `existing_holds_are_attributed_and_older_writers_hold_nothing`
+    and `accounts_predating_provenance_belong_to_operators`; HTTP,
+    `an_operator_capacity_class_holds_against_the_provisioner` and
+    `an_operators_budget_and_key_policy_hold_against_the_provisioner`; wire,
+    `an_account_response_without_holds_reads_as_unheld`.
 
     **Per-identity ownership (#187).** `create_provisioned_account` records
-    the creating identity's name as `created_by`, written once and never
-    changed, like `origin`; the PostgreSQL schema (migration 0030) allows it
-    only on a provisioner's account and only in the identity alphabet.
-    `AdminIdentity::reaches` grants a provisioner an account whose `created_by`
-    names it, refuses another identity's with audited `403 account-not-owned`,
-    and reaches an account with no recorded creator only for the one identity
-    the manifest marks `owns_unattributed_accounts`. The manifest refuses the
-    flag on other roles, and every policy installation (`ServerSecurity::new`
-    and `replace`, so a policy built in code too) refuses two different
-    identities holding it, so no account has two provisioner owners. The
-    manifest loader applies the same rules after every entry has resolved its
-    role, so a misplaced flag is reported as misplaced, and over every
-    identity the manifest configures, including Google subjects still waiting
-    for signing keys, which count as owners. Because
-    the name is the ownership key, the same installation refuses entries that
-    name one provisioner identity with different limits, or that give its name
-    to another role, so one identity has one authority under every credential
-    scheme. An installation with provisioners but no owner of unattributed
-    accounts logs `warn` with `reason = unattributed-accounts-unowned`, since
-    an upgrade with an unchanged manifest would otherwise strand earlier
-    accounts silently; it is logged at startup and when a replacement newly
-    drops the owner, not on every reinstallation. The owner reaches every
-    unattributed account, including one another identity created before
-    `created_by` was recorded or that an earlier server created during a
-    mixed-version window: the store cannot tell those apart, so isolation
-    between identities covers recorded creators only. No route reassigns
-    `created_by` (#188). *Component-owned:* every provisioner write in the
-    store — `activate_provisioned`, `set_provisioned_capacity_class`,
-    `set_provisioned_budget_schedule`, `publish_provisioned_key_snapshot`,
-    `remove_provisioned_key_snapshot`, `issue_provisioned_key` and
-    `revoke_provisioned_key` — takes the caller's `ProvisionerScope` and
-    refuses `NotOwned` inside its own serialization point, so no caller can
-    skip the rule. Every account-scoped handler, the account read and
-    activation included, also checks it before the store call, with the same
+    the creating identity's name as `created_by`, written once, like `origin`;
+    the PostgreSQL schema allows it only on a provisioner's account and only in
+    the identity alphabet, and every identity name is validated by that one
+    rule (`ProvisionerIdentity`), so a provisioner's is a recordable creator by
+    construction. A provisioner reaches an account whose `created_by` names it,
+    or one with no recorded creator only if the manifest marks it
+    `owns_unattributed_accounts`; another identity's is `403
+    account-not-owned`. Every policy installation (`ServerSecurity::new` and
+    `replace`) and the manifest loader, over every identity it configures
+    including Google subjects still waiting for signing keys, refuse two
+    owners of unattributed accounts, a provisioner name carrying different
+    limits under two entries, and a provisioner name shared with another role,
+    so one name is one authority with at most one owner; an installation with
+    provisioners but no owner logs `warn` with
+    `reason = unattributed-accounts-unowned`. The owner reaches every
+    unattributed account, so isolation between identities covers recorded
+    creators only. No route reassigns `created_by` (#188). *Component-owned:*
+    every provisioner write in the store — `activate_provisioned`,
+    `set_provisioned_capacity_class`, `set_provisioned_budget_schedule`,
+    `publish_provisioned_key_snapshot`, `remove_provisioned_key_snapshot`,
+    `issue_provisioned_key` and `revoke_provisioned_key` — takes the caller's
+    `ProvisionerScope` and refuses `NotOwned` inside its own serialization
+    point. The handlers also check it first, with the same
     `ProvisionerScope::reaches`, so a refusal is audited as `refused` before
-    the store is asked; `created_by` is immutable, so that separate read cannot
-    race a write. Reads are enforced by the handlers alone, deciding on the
-    view they return. The guarantee holds for a deployment whose servers all
-    run this release: an earlier server still running beside a new one checks
-    provenance alone, and `docs/CONTROL_PLANE_SECURITY.md` gives the rollout
-    order that keeps that window from exposing one identity's accounts to
-    another.
-    Exact-model proof in `ControlPlane.lean`:
+    the store is asked; `created_by` never changes, so that read cannot race a
+    write. Reads are the handlers' alone, decided on the view they return. A
+    provisioner's account check that finds no account, or cannot read one,
+    leaves one `failed` audit event. The guarantee holds once every server
+    runs this release (`docs/CONTROL_PLANE_SECURITY.md` gives the rollout
+    order). Exact-model proof in `ControlPlane.lean`:
     `a_provisioner_reaches_what_it_created`,
     `another_provisioners_account_is_out_of_reach`,
     `an_operators_account_is_out_of_every_provisioners_reach`,
@@ -3691,25 +3640,21 @@ suites, each at its backend's highest storable total),
     `no_account_has_two_provisioner_owners`. Tests:
     `a_provisioner_cannot_reach_another_provisioners_account`,
     `an_unattributed_account_belongs_to_the_identity_the_manifest_names`,
-    `at_most_one_provisioner_identity_owns_unattributed_accounts`,
+    `the_store_refuses_another_identitys_account_whatever_the_handler_read`,
+    `provisioner_operations_refuse_accounts_outside_their_scope` (both
+    backends), `at_most_one_provisioner_identity_owns_unattributed_accounts`,
     `a_programmatic_policy_cannot_name_two_owners_of_unattributed_accounts`,
     `one_provisioner_name_grants_one_authority`,
+    `pending_google_subjects_meet_the_ownership_rules_before_keys_arrive`,
+    `a_misplaced_ownership_flag_is_reported_as_misplaced`,
     `a_policy_without_an_owner_of_unattributed_accounts_warns`,
     `a_provisioned_account_is_born_unfunded_suspended_and_best_effort` and
-    `an_accounts_creator_never_changes` (both backends, the immutability the
-    separate read relies on), `accounts_predating_creators_are_unattributed`,
-    `every_role_names_its_identity_by_the_creator_rule` (every identity name
-    is validated by `ProvisionerIdentity`'s rule, so a provisioner's is a
-    recordable creator by construction), `a_provisioner_identity_is_a_control_identity_name`
-    and `an_account_response_without_a_creator_reads_as_unattributed`,
-    `pending_google_subjects_meet_the_ownership_rules_before_keys_arrive`,
-    `a_misplaced_ownership_flag_is_reported_as_misplaced`, and
-    `a_provisioners_unresolved_account_check_is_audited` (an unknown account
-    or failed read leaves one `failed` event, so probing is visible). Store enforcement: `provisioner_operations_refuse_accounts_outside_their_scope`
-    (both backends) and, over HTTP with a misleading account read,
-    `the_store_refuses_another_identitys_account_whatever_the_handler_read`. The
-    grant holds the creator validated when the identity is built, so recording
-    one cannot fail on a request.
+    `an_accounts_creator_never_changes` (both backends),
+    `accounts_predating_creators_are_unattributed`,
+    `every_role_names_its_identity_by_the_creator_rule`,
+    `a_provisioner_identity_is_a_control_identity_name`,
+    `a_provisioners_unresolved_account_check_is_audited` and
+    `an_account_response_without_a_creator_reads_as_unattributed`.
 
     **Policy approval (#43).** `ProvisionerLimits` owns a nonempty, validated
     set of operator-approved templates. A manifest's per-identity

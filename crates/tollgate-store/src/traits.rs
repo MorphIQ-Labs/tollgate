@@ -1471,12 +1471,18 @@ pub struct AccountView {
     pub created_by: Option<crate::ProvisionerIdentity>,
     /// Which authority set the current `status`.
     pub status_set_by: crate::AdminAuthority,
-    /// Which authority set the current `capacity_class`. An operator's is a
-    /// hold no provisioner can change (#186).
-    pub capacity_class_set_by: crate::AdminAuthority,
-    /// Which authority set the current budget `schedule`. An operator's is a
-    /// hold no provisioner can change (#186).
-    pub budget_set_by: crate::AdminAuthority,
+    /// Whether an operator has set the account's capacity class, which holds
+    /// it against a provisioner (#186). Set by every operator class write and
+    /// never cleared.
+    pub capacity_class_held: bool,
+    /// Whether an operator has set the account's budget schedule, which holds
+    /// it against a provisioner (#186). Set like `capacity_class_held`.
+    pub budget_held: bool,
+    /// Whether an operator has written any of the account's credential
+    /// policies, publishing one or withdrawing one, which holds every one of
+    /// them against a provisioner, including those of credentials issued
+    /// later (#186). Set like `capacity_class_held`.
+    pub key_policy_held: bool,
     /// The periodic allowance, if this account has one. `None` is "no
     /// schedule, the balance does not expire" — not "unknown".
     pub schedule: Option<BudgetSchedule>,
@@ -1631,10 +1637,8 @@ pub trait AdminStore: Send + Sync {
     ///   starts an already-funded request, so quota, leases, and outstanding
     ///   usage are untouched — an account reclassified mid-flight keeps every
     ///   charge it has already committed.
-    /// - Every call, a repeat included, records
-    ///   [`AdminAuthority::Operator`](crate::AdminAuthority::Operator) as the
-    ///   class author, so the class an operator sets on an account a
-    ///   provisioner created holds against
+    /// - Every call, a repeat included, sets the account's
+    ///   `capacity_class_held`, so the class an operator sets holds against
     ///   [`set_provisioned_capacity_class`](Self::set_provisioned_capacity_class)
     ///   (#186).
     ///
@@ -1660,17 +1664,14 @@ pub trait AdminStore: Send + Sync {
     ///   ownership is checked here, in the owning component, and not only by
     ///   a caller that remembers to.
     /// - A closed account is [`SetStatusError::AccountClosed`].
-    /// - The class it already holds is an idempotent no-op that keeps its
-    ///   class author, so a plan sync repeating what an operator set succeeds
-    ///   and changes nothing.
-    /// - Any other class, on an account whose class an operator set, is
-    ///   [`SetStatusError::OperatorHold`]: the check reads the class author in
-    ///   the same transaction as the write, so a concurrent operator change
-    ///   either lands first and holds, or lands second and wins.
+    /// - The class it already holds is an idempotent no-op, so a plan sync
+    ///   repeating what an operator set succeeds and changes nothing.
+    /// - Any other class on an account whose class is held is
+    ///   [`SetStatusError::OperatorHold`]: the flag is read in the same
+    ///   transaction as the write, so a concurrent operator change either
+    ///   lands first and holds, or lands second and wins.
     ///
-    /// A successful change records
-    /// [`AdminAuthority::Provisioner`](crate::AdminAuthority::Provisioner) as
-    /// the class author.
+    /// A provisioner's write never sets or clears the hold.
     async fn set_provisioned_capacity_class(
         &self,
         account: AccountId,
@@ -1698,10 +1699,8 @@ pub trait AdminStore: Send + Sync {
     /// caller asked for (GL-121). A repeat returns equal before/after states,
     /// which is how the convention expresses an idempotent no-op.
     ///
-    /// Every call, a repeat included, records
-    /// [`AdminAuthority::Operator`](crate::AdminAuthority::Operator) as the
-    /// schedule's author, so the schedule an operator sets on an account a
-    /// provisioner created holds against
+    /// Every call, a repeat included, sets the account's `budget_held`, so the
+    /// schedule an operator sets holds against
     /// [`set_provisioned_budget_schedule`](Self::set_provisioned_budget_schedule)
     /// (#186).
     async fn set_budget_schedule(
@@ -1722,14 +1721,12 @@ pub trait AdminStore: Send + Sync {
     /// - A missing account is [`BudgetError::UnknownAccount`].
     /// - An account an operator created is [`BudgetError::NotProvisioned`].
     /// - An account outside `scope` is [`BudgetError::NotOwned`] (#187).
-    /// - The schedule it already holds is an idempotent no-op that keeps its
-    ///   author, so a plan sync repeating what an operator set succeeds.
+    /// - The schedule it already holds is an idempotent no-op, so a plan sync
+    ///   repeating what an operator set succeeds.
     /// - Any other schedule, clearing one included, on an account whose
-    ///   schedule an operator set, is [`BudgetError::OperatorHold`].
+    ///   schedule is held is [`BudgetError::OperatorHold`].
     ///
-    /// A successful change records
-    /// [`AdminAuthority::Provisioner`](crate::AdminAuthority::Provisioner) as
-    /// the author.
+    /// A provisioner's write never sets or clears the hold.
     async fn set_provisioned_budget_schedule(
         &self,
         account: AccountId,
@@ -2339,10 +2336,8 @@ pub enum KeyError {
     Storage(StoreError),
 }
 
-/// What every `NotOwned` refusal says, one answer whichever way the account
-/// is out of reach (#187). The HTTP surface answers its earlier ownership
-/// refusal with the same text, so a caller cannot tell which check refused.
-pub const NOT_OWNED: &str = "account is not administered by this provisioner identity";
+/// What every store `NotOwned` refusal says (#187).
+const NOT_OWNED: &str = "account is not administered by this provisioner identity";
 
 impl std::fmt::Display for KeyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2389,10 +2384,10 @@ pub enum KeySnapshotError {
     /// A provisioner addressed a credential of an account outside its scope
     /// (#187). Only the provisioner's operations return it.
     NotOwned,
-    /// An operator published or withdrew the credential's current snapshot,
-    /// and a provisioner may not replace or withdraw it. Only the
-    /// provisioner's operations return it, so a policy an operator set, or a
-    /// withdrawal an operator made, is not reverted by the next plan sync.
+    /// An operator has written one of the account's credential policies,
+    /// which holds every one of them, and a provisioner may not publish or
+    /// withdraw a live one (#186). Only the provisioner's operations return
+    /// it.
     OperatorHold,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
@@ -2729,8 +2724,9 @@ pub trait KeyDirectory: crate::KeySource {
     /// [`PublishSnapshotError::CredentialMismatch`]. Every other rule is
     /// [`AdminStore::publish_snapshot`]'s, including the generation no-op.
     ///
-    /// A publication that writes records the operator as the snapshot's
-    /// author, which holds it against the provisioner's operations (#186).
+    /// A publication that writes sets the account's `key_policy_held`, which
+    /// holds every one of its credential policies against the provisioner's
+    /// operations (#186). One that does not write sets nothing.
     async fn publish_key_snapshot(
         &self,
         account: AccountId,
@@ -2746,13 +2742,11 @@ pub trait KeyDirectory: crate::KeySource {
     ///
     /// Repeats are new publications, ordered by the store. All credential and
     /// ledger checks from [`Self::publish_key_snapshot`] still apply, and it
-    /// records the operator as the author as that does.
+    /// holds the account's credential policies as that does.
     ///
-    /// **Not a provisioner's operation** (#186). It once was the one a
-    /// provisioner's publication had to use; a caller still publishing a
-    /// provisioner's policy through it now records the operator as the
-    /// author, which holds that credential's policy against every later
-    /// provisioner write, and skips the ownership check. Publish for a
+    /// **Not a provisioner's operation** (#186): a publication through it is
+    /// an operator's, which holds the account's credential policies against
+    /// every provisioner write, and it checks no ownership. Publish for a
     /// provisioner through
     /// [`publish_provisioned_key_snapshot`](Self::publish_provisioned_key_snapshot),
     /// which allocates the same way.
@@ -2768,18 +2762,17 @@ pub trait KeyDirectory: crate::KeySource {
     /// [`publish_key_snapshot_next`](Self::publish_key_snapshot_next) does, so
     /// an untrusted caller cannot exhaust generations with an arbitrary jump.
     /// Which policies the provisioner may publish is its identity's grant,
-    /// checked by the caller; whether it may replace this credential's
-    /// snapshot is decided here, inside the same atomic step as the write.
+    /// checked by the caller; whether it may publish on this account is
+    /// decided here, inside the same atomic step as the write.
     ///
     /// - An account an operator created is [`KeySnapshotError::NotProvisioned`].
     /// - An account outside `scope` is [`KeySnapshotError::NotOwned`] (#187).
-    /// - A credential whose current snapshot, live or withdrawn, an operator
-    ///   wrote is [`KeySnapshotError::OperatorHold`]: the operator manages that
-    ///   credential's policy from then on, and the provisioner's way forward
-    ///   is a new credential.
+    /// - An account whose credential policies are held is
+    ///   [`KeySnapshotError::OperatorHold`], for every credential, one issued
+    ///   after the hold included. Decided before the ledger comparisons and
+    ///   before the generation is allocated.
     ///
-    /// Every other rule is `publish_key_snapshot_next`'s. A publication
-    /// records the provisioner as the author.
+    /// Every other rule is `publish_key_snapshot_next`'s.
     async fn publish_provisioned_key_snapshot(
         &self,
         account: AccountId,
@@ -2793,9 +2786,10 @@ pub trait KeyDirectory: crate::KeySource {
     /// credential: revocation does not withdraw its snapshot, and withdrawal
     /// is the safe direction.
     ///
-    /// Records the operator as the author whenever a snapshot or tombstone
-    /// exists, a repeat included, so a withdrawal an operator makes holds
-    /// against a provisioner republishing (#186).
+    /// Sets the account's `key_policy_held` whenever a snapshot or tombstone
+    /// exists, a repeat included, so a withdrawal an operator makes holds the
+    /// account's credential policies (#186). Withdrawing a credential that
+    /// never had a policy sets nothing.
     async fn remove_key_snapshot(
         &self,
         account: AccountId,
@@ -2806,13 +2800,12 @@ pub trait KeyDirectory: crate::KeySource {
     ///
     /// - An account an operator created is [`KeySnapshotError::NotProvisioned`].
     /// - An account outside `scope` is [`KeySnapshotError::NotOwned`] (#187).
-    /// - A live snapshot an operator published is
-    ///   [`KeySnapshotError::OperatorHold`]: withdrawing it would let the
-    ///   provisioner then publish over the operator's policy.
-    /// - An already withdrawn snapshot is a no-op that keeps its author.
+    /// - A live snapshot of an account whose credential policies are held is
+    ///   [`KeySnapshotError::OperatorHold`].
+    /// - An already withdrawn snapshot, or none, is a no-op.
     ///
-    /// Otherwise as [`remove_key_snapshot`](Self::remove_key_snapshot), and a
-    /// withdrawal records the provisioner as the author.
+    /// Otherwise as [`remove_key_snapshot`](Self::remove_key_snapshot); it
+    /// never sets the hold.
     async fn remove_provisioned_key_snapshot(
         &self,
         account: AccountId,

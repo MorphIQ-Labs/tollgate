@@ -177,15 +177,15 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
         introduced.before,
         AdminState::Budget {
             schedule: None,
-            set_by: tollgate_store::AdminAuthority::Operator,
+            held: false,
         },
-        "there was no schedule before"
+        "there was no schedule before, and no operator had set one"
     );
     assert_eq!(
         introduced.after,
         AdminState::Budget {
             schedule: Some(monthly(500)),
-            set_by: tollgate_store::AdminAuthority::Operator,
+            held: true,
         }
     );
 
@@ -197,7 +197,7 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
         replaced.before,
         AdminState::Budget {
             schedule: Some(monthly(500)),
-            set_by: tollgate_store::AdminAuthority::Operator,
+            held: true,
         },
         "the receipt names the allowance this call displaced"
     );
@@ -219,7 +219,7 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
         cleared.after,
         AdminState::Budget {
             schedule: None,
-            set_by: tollgate_store::AdminAuthority::Operator,
+            held: true,
         },
         "clearing is a state, not an absence of one"
     );

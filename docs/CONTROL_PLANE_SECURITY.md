@@ -127,60 +127,40 @@ capacity lists `["BestEffort", "Assured"]`; a list without `BestEffort` rejects
 startup, because every provisioned account is created `BestEffort` and its
 service must be able to return it there.
 
-**What an operator sets on a provisioned account holds** (#186). Each value a
-provisioner can write records the authority that wrote it, and an operator's
-write, a repeat included, makes it the operator's:
+**What an operator sets on a provisioned account holds** (#186). Every
+operator write of one of these values, a repeat included, holds it against the
+provisioner, and nothing releases the hold; the account read reports each:
 
-| Value | Author on the account read or receipt | A provisioner may |
+| Value | Reported as | Once held, a provisioner may |
 |---|---|---|
-| status | `status_set_by` | activate only an account whose status it set |
-| capacity class | `capacity_class_set_by` | repeat the operator's class, not change it |
-| budget schedule | `budget_set_by` | repeat the operator's schedule, not change or clear it |
-| a credential's policy | `published_by` in the snapshot receipt | neither replace nor withdraw a policy the operator published, nor republish one it withdrew |
+| status | `status_set_by: Operator` | not activate it |
+| capacity class | `capacity_class_held` | repeat the operator's class, not change it |
+| budget schedule | `budget_held` | repeat the operator's schedule, not change or clear it |
+| credential policies | `key_policy_held` | not publish or withdraw any of the account's policies, a new credential's included |
 
 Anything else is refused `403 operator-hold`, found inside the store's own
-transaction and audited as a `failed` event. Repeating the operator's value
-succeeds and changes nothing, so a plan sync that agrees is not an error, with
-one bound: the identity's grant is checked first, so repeating a class it does
-not list is `403 scope-forbidden` even when an operator set that class. A plan
-sync only ever asks for classes its identity lists, so it does not meet this. The
-value is the operator's to manage from then on; for a held credential policy
-the provisioner's way forward is a new credential. Two writes are left
-unheld deliberately. Revoking a credential only removes access, cannot be
-undone, and a customer revoking a leaked credential must not depend on who
-issued it. An operator withdrawing a policy that never existed records
-nothing; to keep a credential from carrying any policy, revoke it.
+transaction and audited as a `failed` event, so a plan sync that agrees with
+the operator is not an error but one that disagrees is visible. A class the
+identity's grant does not list is `403 scope-forbidden` first, even as a
+repeat; a plan sync only asks for classes its identity lists. Credential policy
+is held for the whole account because a provisioner may still revoke and issue
+credentials: a customer retiring a leaked key must not depend on who issued it,
+and a hold on one credential would end with it. An operator withdrawing a
+policy that never existed holds nothing.
 
-Migrations 0031 and 0032 attribute existing values, because the database never
-recorded who set them. Status kept its author from #39. An operator's
-account's values, and snapshots of principals that are not a provisioner's
-account's credential, are the operator's. A provisioner's `Assured` account is
-the operator's, since a provisioner could not promote before this release, and
-so is an `Elastic` policy, since a provisioner can publish only `Strict` ones.
-A provisioner's `BestEffort` class, its schedule and its credentials' other
-policies are the provisioner's, because that is who sets them in the
-self-service flow.
-The database cannot tell those from a demotion, schedule or policy an operator
-set on such an account before the upgrade. Re-issue each as an operator to
-record the hold — before listing `Assured` for the owning identity, in the
-class's case. The audit log's `confirmed` events with role `operator` and action
+Upgrading holds what the database can tell an operator set: a provisioner's
+account at `Assured` (a provisioner could not promote before this release) and
+one with an `Elastic` policy (a provisioner publishes only `Strict`). Anything
+else an operator set on a provisioned account before the upgrade, or through a
+server from an earlier release during it, reads as unheld. Find it from the
+audit log's `confirmed` events with role `operator` and action
 `set_capacity_class`, `set_budget_schedule`, `publish_key_snapshot` or
-`remove_key_snapshot` name them.
-
-How to re-issue differs by value. Sending the same class or schedule again
-records the operator as its author, because every operator write does, and so
-does withdrawing a policy again. A **policy** is different: an operator's
-publication carries its own generation, and one at or below the stored
-generation changes nothing, author included. Republication of the account's
-status, class or limits has usually raised the stored generation since, so
-re-sending the audited request is a no-op. Read the credential's current
-generation and publish the policy at a higher one. Confirm each re-issue from
-its `confirmed` audit event: the receipt's `after` names the author
-(`set_by`, or `published_by` for a policy), and it must read `Operator`.
-
-A server from an earlier release neither enforces nor records the holds, so
-re-issue any operator change made through one during the rollout too, the
-same way.
+`remove_key_snapshot`, and re-issue it as an operator — before listing
+`Assured` for the owning identity, in the class's case. Sending the same class
+or schedule again sets its hold, and withdrawing a policy again sets the
+account's. Re-publishing a policy sets it only at a generation above the
+credential's stored one: an operator publication at or below it writes nothing.
+Confirm each re-issue on the account read.
 
 Each provisioned account records the identity that created it, and only that
 identity administers it (#187). The identity name is therefore the ownership
@@ -193,8 +173,7 @@ creating an existing one answers `409 account-exists` whoever owns it. So a
 provisioner that addresses an account it does not reach is told why —
 `account-not-provisioned` for an operator's, `account-not-owned` for another
 identity's or an unattributed one — which is what makes a renamed `identity`
-diagnosable. The two kinds of `account-not-owned` share one response title; the
-audit `reason` tells them apart. Each such answer, and each unknown account a
+diagnosable. Each such answer, and each unknown account a
 provisioner names, leaves an audit event, so probing identifiers is visible
 (see [Administrative audit](#administrative-audit)).
 
@@ -664,11 +643,13 @@ PostgreSQL transaction that serialized the mutation. It never substitutes a
 separate read that could describe somebody else's concurrent write.
 
 Receipts identify changed fields: creation balance/status/class/origin,
-deposited and top-up totals, status, capacity class and budget schedule each
-with the authority that set it, an account's restored and forgiven counters around a
+deposited and top-up totals, status and the authority that set it, capacity
+class and budget schedule each with whether an operator holds it, an account's
+restored and forgiven counters around a
 [credit](USAGE_CREDITS.md), or snapshot generation plus revocation state. The resource identifies the account or principal, and a credit's names the request too. Snapshot receipts name
-the immutable publication generation and the authority that wrote it; they do
-not copy its full policy graph.
+the immutable publication generation; they do not copy its full policy graph.
+An operator's key-snapshot write also holds the account's credential policies,
+which the account read reports.
 No-op operations report equal states. `failed` carries a stable code/status;
 `cancelled_unknown` marks an interrupted operation. Neither invents a before/after
 pair or asserts that a storage error ruled out a commit. Unmatched `started`

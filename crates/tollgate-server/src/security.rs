@@ -896,24 +896,12 @@ impl AdminIdentity {
         code: &'static str,
         title: &'static str,
     ) -> ApiError {
-        self.refuse_because(action, target, clock, Refusal::new(code, title))
-    }
-
-    /// [`refuse`](Self::refuse), with an audit `reason` that may say more
-    /// than the response's title.
-    pub(crate) fn refuse_because(
-        &self,
-        action: &'static str,
-        target: impl std::fmt::Display,
-        clock: &dyn Clock,
-        refusal: Refusal,
-    ) -> ApiError {
         let identity = self.identity();
         tracing::warn!(target: "tollgate::audit", actor = identity.name(),
             role = identity.role().as_str(), action, resource = %target, at = %clock.now(),
-            outcome = "refused", code = refusal.code, reason = refusal.reason,
+            outcome = "refused", code, reason = title,
             "administrative operation refused for its scope");
-        ApiError::refused_scope(refusal.code, refusal.title)
+        ApiError::refused_scope(code, title)
     }
 
     /// A provisioner's account check that ended without reaching the scope
@@ -940,21 +928,19 @@ impl AdminIdentity {
     }
 
     /// Whether this identity may administer `view`'s account, and the refusal
-    /// if not. An operator reaches every account. A provisioner reaches an
-    /// account a provisioner created (#39) and, of those, only one this
-    /// identity created, or one with no recorded creator if the manifest makes
-    /// this identity their owner (#187).
-    ///
-    /// Both ways of not owning an account answer with one title, so the
-    /// response does not tell a provisioner whether another identity created
-    /// it or nobody recorded one; the audit `reason` does.
-    pub(crate) fn reaches(&self, view: &tollgate_store::AccountView) -> Result<(), Refusal> {
-        const NOT_OWNED: &str = tollgate_store::NOT_OWNED;
+    /// code and title if not. An operator reaches every account. A provisioner
+    /// reaches an account a provisioner created (#39) and, of those, only one
+    /// this identity created, or one with no recorded creator if the manifest
+    /// makes this identity their owner (#187).
+    pub(crate) fn reaches(
+        &self,
+        view: &tollgate_store::AccountView,
+    ) -> Result<(), (&'static str, &'static str)> {
         let Some(scope) = self.scope() else {
             return Ok(());
         };
         if view.origin != tollgate_store::AdminAuthority::Provisioner {
-            return Err(Refusal::new(
+            return Err((
                 "account-not-provisioned",
                 "account was not created by a provisioner",
             ));
@@ -964,13 +950,14 @@ impl AdminIdentity {
         if scope.reaches(view.created_by.as_ref()) {
             return Ok(());
         }
-        Err(
-            Refusal::new("account-not-owned", NOT_OWNED).because(if view.created_by.is_some() {
+        Err((
+            "account-not-owned",
+            if view.created_by.is_some() {
                 "account was created by another provisioner identity"
             } else {
                 "account has no recorded creator and this identity does not own such accounts"
-            }),
-        )
+            },
+        ))
     }
 
     /// What a provisioner may administer, as every provisioner store
@@ -1020,31 +1007,7 @@ impl AdminIdentity {
             Err(error) => return Err(self.unresolved(action, target, clock, error.into())),
         };
         self.reaches(&view)
-            .map_err(|refusal| self.refuse_because(action, target, clock, refusal))
-    }
-}
-
-/// Why a provisioner is refused for its scope: the stable `code`, the public
-/// `title` the response carries, and the audit `reason`, which may name more
-/// than the title discloses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Refusal {
-    code: &'static str,
-    title: &'static str,
-    reason: &'static str,
-}
-
-impl Refusal {
-    const fn new(code: &'static str, title: &'static str) -> Self {
-        Self {
-            code,
-            title,
-            reason: title,
-        }
-    }
-
-    const fn because(self, reason: &'static str) -> Self {
-        Self { reason, ..self }
+            .map_err(|(code, title)| self.refuse(action, target, clock, code, title))
     }
 }
 

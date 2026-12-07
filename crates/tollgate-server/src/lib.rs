@@ -1130,8 +1130,8 @@ async fn account<S: Backend>(
     let view = found.map_err(|error| admin.unresolved("account_view", account, clock, error))?;
     // The view itself is the provenance evidence, so a provisioner's scope
     // check needs no second read here.
-    if let Err(refusal) = admin.reaches(&view) {
-        return Err(admin.refuse_because("account_view", account, clock, refusal));
+    if let Err((code, title)) = admin.reaches(&view) {
+        return Err(admin.refuse("account_view", account, clock, code, title));
     }
     let funding = view.conservation;
     Ok(Json(AccountResponse {
@@ -1142,8 +1142,9 @@ async fn account<S: Backend>(
         origin: view.origin,
         created_by: view.created_by.clone(),
         status_set_by: view.status_set_by,
-        capacity_class_set_by: view.capacity_class_set_by,
-        budget_set_by: view.budget_set_by,
+        capacity_class_held: view.capacity_class_held,
+        budget_held: view.budget_held,
+        key_policy_held: view.key_policy_held,
         budget: view.schedule,
         period_start: view.period_start,
         balance: funding.balance,

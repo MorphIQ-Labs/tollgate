@@ -555,18 +555,57 @@ impl PostgresStore {
         key: KeyId,
         scope: Option<&ProvisionerScope>,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        let author = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
         let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
+            // Credential, then account, then snapshot row: the order
+            // publication takes them in.
             let (principal, _revoked) =
                 lock_account_key(&mut tx, account, key, self.waits.row).await?;
-            if let Some(scope) = scope {
-                require_provisioned(&mut tx, account, scope).await?;
+            match scope {
+                // A held account's live policy is the operator's to withdraw;
+                // withdrawing a withdrawn one again is a no-op whoever asks.
+                Some(scope) => {
+                    require_provisioned(&mut tx, account, scope).await?;
+                    let held = lock_row(
+                        &mut tx,
+                        sqlx::query(
+                            "SELECT key_policy_held FROM tollgate_accounts
+                             WHERE account_id = $1 FOR SHARE",
+                        )
+                        .bind(id_bytes(account.0)),
+                        self.waits.row,
+                    )
+                    .await
+                    .map_err(storage)?
+                    .is_some_and(|row| row.get::<bool, _>(0));
+                    if held
+                        && let AdminState::Snapshot { revoked: false, .. } =
+                            snapshot_audit_row(&mut tx, principal, self.waits.row).await?
+                    {
+                        return Err(KeySnapshotError::OperatorHold);
+                    }
+                }
+                // An operator's withdrawal of a policy that exists, again
+                // included, holds the account's credential policies; one of a
+                // policy that never existed records nothing (#186). Snapshot
+                // rows are never deleted, so their existence needs no lock.
+                None => {
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM tollgate_snapshots WHERE principal = $1)",
+                    )
+                    .bind(id_bytes(principal.0))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                    if exists {
+                        hold_key_policy(&mut tx, account, self.waits.row).await?;
+                    }
+                }
             }
-            match remove_in_tx(&mut tx, principal, author, self.waits.row).await? {
-                Authored::Written(receipt) => Ok((principal, receipt)),
-                Authored::Held => Err(KeySnapshotError::OperatorHold),
-            }
+            Ok::<_, KeySnapshotError>((
+                principal,
+                remove_in_tx(&mut tx, principal, self.waits.row).await?,
+            ))
         }
         .await;
         let (principal, receipt) = finish_transaction(tx, result).await?;
@@ -591,8 +630,8 @@ impl PostgresStore {
             "INSERT INTO tollgate_accounts
              (account_id, balance, deposited, status, capacity_class, next_fence,
               usage_recorded, settlement_loss, overage_recorded, origin, status_set_by,
-              capacity_class_set_by, budget_set_by, created_by)
-             VALUES ($1, $2, $2, $3, $4, 1, 0, 0, 0, $5, $5, $5, $5, $6)
+              created_by)
+             VALUES ($1, $2, $2, $3, $4, 1, 0, 0, 0, $5, $5, $6)
              ON CONFLICT (account_id) DO NOTHING",
         )
         .bind(id_bytes(config.account_id.0))
@@ -687,7 +726,7 @@ impl PostgresStore {
             let row = lock_row(
                 &mut tx,
                 sqlx::query(
-                    "SELECT budget_allowance, budget_period, budget_rollover, origin, budget_set_by,
+                    "SELECT budget_allowance, budget_period, budget_rollover, origin, budget_held,
                         created_by
                  FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
                 )
@@ -699,7 +738,7 @@ impl PostgresStore {
             .ok_or(BudgetError::UnknownAccount)?;
             let before = decode_schedule(row.get(0), row.get(1), row.get(2))?;
             let origin = decode_authority(row.get::<String, _>(3))?;
-            let before_set_by = decode_authority(row.get::<String, _>(4))?;
+            let before_held: bool = row.get(4);
             if authority == AdminAuthority::Provisioner && origin != AdminAuthority::Provisioner {
                 return Err(BudgetError::NotProvisioned);
             }
@@ -710,30 +749,21 @@ impl PostgresStore {
             }
             // Read under the same row lock as the write, so a racing operator
             // change is ordered, never lost (#186).
-            if authority == AdminAuthority::Provisioner
-                && before != schedule
-                && before_set_by == AdminAuthority::Operator
-            {
+            if authority == AdminAuthority::Provisioner && before_held && before != schedule {
                 return Err(BudgetError::OperatorHold);
             }
-            // A provisioner repeating the schedule changes nothing, not even
-            // the author: a schedule an operator set stays the operator's.
-            let set_by = if authority == AdminAuthority::Provisioner && before == schedule {
-                before_set_by
-            } else {
-                authority
-            };
+            let held = before_held || authority == AdminAuthority::Operator;
             sqlx::query(
                 "UPDATE tollgate_accounts
                  SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
-                     budget_set_by = $5
+                     budget_held = $5
                  WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
             .bind(allowance)
             .bind(schedule.map(|s| s.period.as_str()))
             .bind(schedule.map(|s| s.rollover.as_str()))
-            .bind(set_by.as_str())
+            .bind(held)
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
@@ -741,9 +771,9 @@ impl PostgresStore {
                 (),
                 AdminState::Budget {
                     schedule: before,
-                    set_by: before_set_by,
+                    held: before_held,
                 },
-                AdminState::Budget { schedule, set_by },
+                AdminState::Budget { schedule, held },
             ))
         }
         .await;
@@ -773,7 +803,7 @@ impl PostgresStore {
             let row = lock_row(
                 &mut tx,
                 sqlx::query(
-                    "SELECT status, capacity_class, origin, capacity_class_set_by, created_by
+                    "SELECT status, capacity_class, origin, capacity_class_held, created_by
                  FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
                 )
                 .bind(id_bytes(account.0)),
@@ -785,7 +815,7 @@ impl PostgresStore {
 
             let before = decode_capacity_class(row.get::<String, _>(1))?;
             let origin = decode_authority(row.get::<String, _>(2))?;
-            let before_set_by = decode_authority(row.get::<String, _>(3))?;
+            let before_held: bool = row.get(3);
             if authority == AdminAuthority::Provisioner && origin != AdminAuthority::Provisioner {
                 return Err(SetStatusError::NotProvisioned);
             }
@@ -801,27 +831,20 @@ impl PostgresStore {
             if decode_status(row.get::<String, _>(0))? == AccountStatus::Closed {
                 return Err(SetStatusError::AccountClosed);
             }
-            if authority == AdminAuthority::Provisioner
-                && before != class
-                && before_set_by == AdminAuthority::Operator
-            {
+            // A provisioner may repeat a held class, which changes nothing,
+            // but not change it. Read under the same row lock as the write.
+            if authority == AdminAuthority::Provisioner && before_held && before != class {
                 return Err(SetStatusError::OperatorHold);
             }
-            // A provisioner repeating the class changes nothing, not even the
-            // author: a class an operator set stays the operator's.
-            let set_by = if authority == AdminAuthority::Provisioner && before == class {
-                before_set_by
-            } else {
-                authority
-            };
+            let held = before_held || authority == AdminAuthority::Operator;
 
             sqlx::query(
-                "UPDATE tollgate_accounts SET capacity_class = $2, capacity_class_set_by = $3
+                "UPDATE tollgate_accounts SET capacity_class = $2, capacity_class_held = $3
                  WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
             .bind(class.as_str())
-            .bind(set_by.as_str())
+            .bind(held)
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
@@ -829,12 +852,12 @@ impl PostgresStore {
             let restamped =
                 republish_patched_snapshots(&mut tx, account, "{capacity_class}", class.as_str())
                     .await?;
-            Ok(((before, before_set_by, set_by), restamped))
+            Ok(((before, before_held, held), restamped))
         }
         .await;
 
         let (
-            (before, before_set_by, set_by),
+            (before, before_held, held),
             Restamped {
                 pushes,
                 republished,
@@ -862,11 +885,11 @@ impl PostgresStore {
             },
             AdminState::CapacityClass {
                 capacity_class: before,
-                set_by: before_set_by,
+                held: before_held,
             },
             AdminState::CapacityClass {
                 capacity_class: class,
-                set_by,
+                held,
             },
         ))
     }
@@ -2348,16 +2371,10 @@ impl PostgresStore {
         );
     }
 
-    /// Push a tombstone only when a committed removal withdrew a live snapshot. An
-    /// operator repeating a withdrawal takes authorship and changes nothing an
-    /// instance can see.
+    /// Push a tombstone only when a committed removal changed something.
     fn announce_removal(&self, principal: Principal, receipt: &AdminReceipt<()>) {
-        if let AdminState::Snapshot { revoked: false, .. } = receipt.before
-            && let AdminState::Snapshot {
-                generation,
-                revoked: true,
-                ..
-            } = receipt.after
+        if receipt.before != receipt.after
+            && let AdminState::Snapshot { generation, .. } = receipt.after
         {
             self.push_to_subscribers(SnapshotPush {
                 principal,
@@ -5877,7 +5894,8 @@ impl AdminStore for PostgresStore {
                 "SELECT deposited, balance, usage_recorded, settlement_loss, overage_recorded,
                         expired, status, capacity_class, budget_allowance, budget_period,
                         budget_rollover, period_start_us, origin, status_set_by, restored,
-                        overage_forgiven, created_by, capacity_class_set_by, budget_set_by
+                        overage_forgiven, created_by, capacity_class_held, budget_held,
+                        key_policy_held
                  FROM tollgate_accounts WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
@@ -5907,8 +5925,9 @@ impl AdminStore for PostgresStore {
             origin: decode_authority(row.get::<String, _>(12))?,
             created_by: decode_creator(row.get(16))?,
             status_set_by: decode_authority(row.get::<String, _>(13))?,
-            capacity_class_set_by: decode_authority(row.get::<String, _>(17))?,
-            budget_set_by: decode_authority(row.get::<String, _>(18))?,
+            capacity_class_held: row.get(17),
+            budget_held: row.get(18),
+            key_policy_held: row.get(19),
             schedule: decode_schedule(
                 row.get::<Option<i64>, _>(8),
                 row.get::<Option<String>, _>(9),
@@ -6101,9 +6120,27 @@ impl AdminStore for PostgresStore {
 
     async fn remove_snapshot(&self, principal: Principal) -> Result<AdminReceipt<()>, StoreError> {
         let mut tx = self.begin_write().await.map_err(storage)?;
-        let result = remove_in_tx(&mut tx, principal, AdminAuthority::Operator, self.waits.row)
+        let result = async {
+            // Withdrawing a live policy holds its account's credential
+            // policies, as the key route does (#186). The account is read
+            // first, unlocked, so the account row is locked before the
+            // snapshot row, the order every writer takes them in; a tombstone
+            // no longer names one, and withdrawing it changes nothing.
+            let account: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT account_id FROM tollgate_snapshots WHERE principal = $1 AND NOT deleted",
+            )
+            .bind(id_bytes(principal.0))
+            .fetch_optional(&mut *tx)
             .await
-            .and_then(Authored::operators);
+            .map_err(storage)?
+            .flatten();
+            if let Some(account) = account {
+                let account = AccountId(stored_id(&account, "snapshot account")?);
+                hold_key_policy(&mut tx, account, self.waits.row).await?;
+            }
+            remove_in_tx(&mut tx, principal, self.waits.row).await
+        }
+        .await;
         let receipt = finish_transaction(tx, result).await?;
         self.announce_removal(principal, &receipt);
         Ok(receipt)
@@ -6201,14 +6238,20 @@ async fn publish_in_tx(
     // Setting the account's first limits writes its row, so a publication
     // that may do so takes the row exclusively from the start. Limits are
     // never unset, so a row seen holding them still does under the shared lock.
-    let unset: Option<bool> = sqlx::query_scalar(
-        "SELECT account_limits IS NULL FROM tollgate_accounts WHERE account_id = $1",
+    // An operator's publication that writes holds the account's credential
+    // policies (#186), which also writes the row; the flag is never cleared,
+    // so a row seen holding them still does under the shared lock.
+    let unlocked: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT account_limits IS NULL, key_policy_held FROM tollgate_accounts
+         WHERE account_id = $1",
     )
     .bind(id_bytes(snapshot.account_id.0))
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage)?;
-    let selection = if unset == Some(true) {
+    let writes_row = unlocked
+        .is_some_and(|(unset, held)| unset || (author == AdminAuthority::Operator && !held));
+    let selection = if writes_row {
         publication_ledger_sql!("FOR UPDATE")
     } else {
         publication_ledger_sql!("FOR SHARE")
@@ -6227,17 +6270,11 @@ async fn publish_in_tx(
         account_id: snapshot.account_id,
     })?;
     // The hold before the ledger comparisons, where `MemoryStore` reads it, so
-    // a provisioner replacing an operator's record is refused for that
-    // whatever else is wrong with its snapshot (#186). The snapshot row is
-    // locked after the account row, the order the write below takes them in.
-    // An absent row locks nothing; the write re-checks the row a racing
-    // creator inserted.
-    if author == AdminAuthority::Provisioner
-        && let AdminState::Snapshot {
-            published_by: AdminAuthority::Operator,
-            ..
-        } = snapshot_audit_row(tx, principal, wait).await?
-    {
+    // a provisioner writing a held account's credential policy is refused for
+    // that whatever else is wrong with its snapshot (#186). It is read under
+    // the account row's lock, which an operator setting it takes exclusively.
+    let policy_held: bool = row.get(14);
+    if author == AdminAuthority::Provisioner && policy_held {
         return Ok(Authored::Held);
     }
     let ledger = decode_status(row.get::<String, _>(0))?;
@@ -6283,11 +6320,11 @@ async fn publish_in_tx(
     let value = serde_json::to_value(StoredSnapshotRef::from(published.as_snapshot()))
         .map_err(|e| StoreError(format!("snapshot encode: {e}")))?;
 
-    let Authored::Written((written, before, after)) =
-        write_snapshot_audited(tx, principal, generation, value, author, wait).await?
-    else {
-        return Ok(Authored::Held);
-    };
+    let (written, before, after) =
+        write_snapshot_audited(tx, principal, generation, value, wait).await?;
+    if written && author == AdminAuthority::Operator && !policy_held {
+        hold_key_policy(tx, account, wait).await?;
+    }
     // The first publication written for an account sets its limits.
     if written && held.is_none() {
         store_account_limits(tx, account, submitted, revision).await?;
@@ -6303,10 +6340,10 @@ async fn publish_in_tx(
     Ok(Authored::Written((written, published, before, after)))
 }
 
-/// A snapshot write's outcome for its author (#186): written, or refused
-/// because a provisioner asked to replace or withdraw a record an operator
-/// wrote. Found under the snapshot row's lock, so the caller maps `Held` to
-/// its own refusal rather than a separate read racing an operator's write.
+/// A publication's outcome for its author (#186): written, or refused
+/// because a provisioner asked to write a held account's credential policy.
+/// Found under the account row's lock, so the caller maps `Held` to its own
+/// refusal rather than a separate read racing an operator's write.
 enum Authored<T> {
     Written(T),
     Held,
@@ -6323,6 +6360,31 @@ impl<T> Authored<T> {
             )),
         }
     }
+}
+
+/// Hold `account`'s credential policies (#186): an operator wrote one. Never
+/// cleared, so setting it again is harmless. The row is taken with the
+/// bounded wait every write uses before it is updated, so a held row refuses
+/// the write rather than parking it.
+async fn hold_key_policy(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    wait: Duration,
+) -> Result<(), StoreError> {
+    lock_row(
+        tx,
+        sqlx::query("SELECT 1 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE")
+            .bind(id_bytes(account.0)),
+        wait,
+    )
+    .await
+    .map_err(storage)?;
+    sqlx::query("UPDATE tollgate_accounts SET key_policy_held = TRUE WHERE account_id = $1")
+        .bind(id_bytes(account.0))
+        .execute(&mut **tx)
+        .await
+        .map_err(storage)?;
+    Ok(())
 }
 
 /// A provisioner may write only a credential of an account a provisioner
@@ -6390,7 +6452,7 @@ macro_rules! publication_ledger_sql {
         concat!(
             "SELECT status, deposited, overage_recorded, usage_recorded, settlement_loss,
                     expired, budget_allowance, budget_period, budget_rollover, period_start_us,
-                    capacity_class, restored, account_limits, limits_revision
+                    capacity_class, restored, account_limits, limits_revision, key_policy_held
              FROM tollgate_accounts WHERE account_id = $1 ",
             $lock
         )
@@ -6399,64 +6461,31 @@ macro_rules! publication_ledger_sql {
 use publication_ledger_sql;
 
 /// Tombstone a live snapshot inside the caller's transaction, keeping its
-/// generation as the watermark. `author` becomes the record's author when a
-/// live snapshot is withdrawn, and an operator takes authorship of an existing
-/// tombstone too, so repeating a withdrawal holds it (#186). A provisioner
-/// withdrawing a live snapshot an operator published is `Held`; withdrawing a
-/// tombstone again is a no-op whoever wrote it.
+/// generation as the watermark.
 async fn remove_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     principal: Principal,
-    author: AdminAuthority,
     wait: Duration,
-) -> Result<Authored<AdminReceipt<()>>, StoreError> {
+) -> Result<AdminReceipt<()>, StoreError> {
     let before = snapshot_audit_row(tx, principal, wait).await?;
     let after = match before {
         AdminState::Snapshot {
-            revoked: false,
-            published_by: AdminAuthority::Operator,
-            ..
-        } if author == AdminAuthority::Provisioner => return Ok(Authored::Held),
-        AdminState::Snapshot {
             generation,
             revoked: false,
-            ..
         } => {
-            sqlx::query(
-                "UPDATE tollgate_snapshots SET deleted = TRUE, published_by = $2
-                 WHERE principal = $1",
-            )
-            .bind(id_bytes(principal.0))
-            .bind(author.as_str())
-            .execute(&mut **tx)
-            .await
-            .map_err(storage)?;
-            AdminState::Snapshot {
-                generation,
-                revoked: true,
-                published_by: author,
-            }
-        }
-        AdminState::Snapshot {
-            generation,
-            revoked: true,
-            ..
-        } if author == AdminAuthority::Operator => {
-            sqlx::query("UPDATE tollgate_snapshots SET published_by = $2 WHERE principal = $1")
+            sqlx::query("UPDATE tollgate_snapshots SET deleted = TRUE WHERE principal = $1")
                 .bind(id_bytes(principal.0))
-                .bind(author.as_str())
                 .execute(&mut **tx)
                 .await
                 .map_err(storage)?;
             AdminState::Snapshot {
                 generation,
                 revoked: true,
-                published_by: author,
             }
         }
         state => state,
     };
-    Ok(Authored::Written(AdminReceipt::new((), before, after)))
+    Ok(AdminReceipt::new((), before, after))
 }
 
 /// Holding the snapshot row while both observing and replacing it makes the
@@ -6469,8 +6498,7 @@ async fn snapshot_audit_row(
     let row = lock_row(
         tx,
         sqlx::query(
-            "SELECT generation, deleted, published_by
-             FROM tollgate_snapshots WHERE principal = $1 FOR UPDATE",
+            "SELECT generation, deleted FROM tollgate_snapshots WHERE principal = $1 FOR UPDATE",
         )
         .bind(id_bytes(principal.0)),
         wait,
@@ -6481,45 +6509,37 @@ async fn snapshot_audit_row(
         Ok(AdminState::Snapshot {
             generation: generation_from(row.get(0))?,
             revoked: row.get(1),
-            published_by: decode_authority(row.get::<String, _>(2))?,
         })
     })
     .unwrap_or(Ok(AdminState::Absent))
 }
 
-/// Write a snapshot as `author`, generation-ordered, inside the caller's
-/// transaction. A provisioner replacing a record an operator wrote, live or
-/// withdrawn, is `Held` (#186): the check reads the locked predecessor, the
-/// one the write would replace, including one a racing creator inserted.
 async fn write_snapshot_audited(
     tx: &mut Transaction<'_, Postgres>,
     principal: Principal,
     generation: Option<i64>,
     value: serde_json::Value,
-    author: AdminAuthority,
     wait: Duration,
-) -> Result<Authored<(bool, AdminState, AdminState)>, StoreError> {
+) -> Result<(bool, AdminState, AdminState), StoreError> {
     let mut before = snapshot_audit_row(tx, principal, wait).await?;
     if before == AdminState::Absent {
         let initial = generation.unwrap_or(1);
         let after = AdminState::Snapshot {
             generation: generation_from(initial)?,
             revoked: false,
-            published_by: author,
         };
         let inserted = sqlx::query(
-            "INSERT INTO tollgate_snapshots (principal, generation, snapshot, deleted, published_by)
-            VALUES ($1, $2, $3, FALSE, $4) ON CONFLICT (principal) DO NOTHING",
+            "INSERT INTO tollgate_snapshots (principal, generation, snapshot, deleted)
+            VALUES ($1, $2, $3, FALSE) ON CONFLICT (principal) DO NOTHING",
         )
         .bind(id_bytes(principal.0))
         .bind(initial)
         .bind(&value)
-        .bind(author.as_str())
         .execute(&mut **tx)
         .await
         .map_err(storage)?;
         if inserted.rows_affected() == 1 {
-            return Ok(Authored::Written((true, before, after)));
+            return Ok((true, before, after));
         }
         // Another creator won the unique constraint. READ COMMITTED sees its
         // row here; lock and observe that actual predecessor before replacing.
@@ -6527,15 +6547,11 @@ async fn write_snapshot_audited(
     }
     let AdminState::Snapshot {
         generation: previous,
-        published_by,
         ..
     } = before
     else {
         return Err(StoreError("snapshot disappeared during publication".into()));
     };
-    if author == AdminAuthority::Provisioner && published_by == AdminAuthority::Operator {
-        return Ok(Authored::Held);
-    }
     // Recompute after an insert conflict as well: the locked predecessor,
     // including a tombstone, is the only authority for the next generation.
     let generation = match generation {
@@ -6548,24 +6564,14 @@ async fn write_snapshot_audited(
     let after = AdminState::Snapshot {
         generation: generation_from(generation)?,
         revoked: false,
-        published_by: author,
     };
     if previous >= generation_from(generation)? {
-        return Ok(Authored::Written((false, before, before)));
+        return Ok((false, before, before));
     }
-    sqlx::query(
-        "UPDATE tollgate_snapshots SET generation = $2, snapshot = $3, deleted = FALSE,
-                published_by = $4
-         WHERE principal = $1",
-    )
-    .bind(id_bytes(principal.0))
-    .bind(generation)
-    .bind(value)
-    .bind(author.as_str())
-    .execute(&mut **tx)
-    .await
-    .map_err(storage)?;
-    Ok(Authored::Written((true, before, after)))
+    sqlx::query("UPDATE tollgate_snapshots SET generation = $2, snapshot = $3, deleted = FALSE WHERE principal = $1")
+        .bind(id_bytes(principal.0)).bind(generation).bind(value)
+        .execute(&mut **tx).await.map_err(storage)?;
+    Ok((true, before, after))
 }
 
 #[cfg(test)]

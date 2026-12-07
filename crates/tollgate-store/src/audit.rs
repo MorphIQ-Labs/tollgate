@@ -229,8 +229,9 @@ pub enum AdminState {
     CapacityClass {
         /// The class the ledger holds.
         capacity_class: CapacityClass,
-        /// Which authority set that class (#186).
-        set_by: AdminAuthority,
+        /// Whether an operator has set the class, which holds it against a
+        /// provisioner (#186).
+        held: bool,
     },
     /// An account's limits and their revision around a change of them.
     AccountLimits {
@@ -246,9 +247,6 @@ pub enum AdminState {
         generation: Generation,
         /// Whether the record is a revocation tombstone rather than a live snapshot.
         revoked: bool,
-        /// Which authority wrote the record, publication or withdrawal. Store
-        /// republication of an account's facts keeps it (#186).
-        published_by: AdminAuthority,
     },
     /// Durable credential identity and retirement state, without digest material.
     /// Expiry is independent of revocation; `revoked: false` does not imply live.
@@ -268,8 +266,9 @@ pub enum AdminState {
     Budget {
         /// The schedule in force, or `None` when the account has none.
         schedule: Option<tollgate_core::BudgetSchedule>,
-        /// Which authority set that schedule (#186).
-        set_by: AdminAuthority,
+        /// Whether an operator has set the schedule, which holds it against a
+        /// provisioner (#186).
+        held: bool,
     },
 }
 

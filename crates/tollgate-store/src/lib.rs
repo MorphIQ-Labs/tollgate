@@ -59,11 +59,11 @@ pub use traits::{
     BudgetError, Conservation, CreateAccountError, CredentialActivity, CredentialActivityState,
     DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT, GrantPolicy, GrantPolicyError,
     IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError,
-    KeySummary, LeaseAllocator, MAX_INGEST_BATCH, NOT_OWNED, PUSH_CHANNEL_CAPACITY,
-    PublishSnapshotError, ReclaimBatch, ReclaimError, ReclaimedLease, ReportedFailures, Revocation,
-    RolledAccount, RolloverBatch, RolloverError, SetLimitsError, SetStatusError, SnapshotPush,
-    SnapshotResolution, SnapshotSource, StatusChange, StoreError, StoreHealth, UsageSink,
-    drain_reclaim_expired, pushes_exceed_capacity,
+    KeySummary, LeaseAllocator, MAX_INGEST_BATCH, PUSH_CHANNEL_CAPACITY, PublishSnapshotError,
+    ReclaimBatch, ReclaimError, ReclaimedLease, ReportedFailures, Revocation, RolledAccount,
+    RolloverBatch, RolloverError, SetLimitsError, SetStatusError, SnapshotPush, SnapshotResolution,
+    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageSink, drain_reclaim_expired,
+    pushes_exceed_capacity,
 };
 
 // Compiles and runs the README's examples as doctests without adding them to

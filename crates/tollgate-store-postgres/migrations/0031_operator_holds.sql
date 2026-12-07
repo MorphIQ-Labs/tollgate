@@ -1,0 +1,76 @@
+-- Operator holds (#186): whether an operator has set a provisioned account's
+-- capacity class, its budget schedule, or any of its credential policies.
+--
+-- A provisioner may set a class its identity lists, a budget within its
+-- ceiling, and an approved policy for a credential of an account it created,
+-- but never over what an operator set: an operator who moves an account to
+-- `BestEffort`, lowers its allowance, or publishes or withdraws one of its
+-- credential policies must not see the next plan sync undo it. Each flag is set
+-- by every operator write of its value, never cleared, and read under the
+-- account row's lock, which orders it against that write:
+--
+-- * `capacity_class_held`, `budget_held`: a provisioner may repeat the held
+--   value, which changes nothing, but not change it.
+-- * `key_policy_held`: covers every credential of the account, those issued
+--   later included, so revoking and reissuing a key does not escape it. A
+--   provisioner may still issue and revoke credentials; their policies are the
+--   operator's. Withdrawing an already withdrawn policy stays a no-op.
+--
+-- Booleans with a constant default rather than an author column: the default
+-- is the right reading for every row a server predating this migration
+-- inserts (it records no hold, so nothing is held), and a data-only restore
+-- keeps whatever it replays. No trigger is needed for either.
+--
+-- Existing rows. Nothing is held, except what the database can tell an
+-- operator set:
+-- * a provisioner's account at `Assured`: before #186 a provisioner could set
+--   only `BestEffort`, so an operator promoted it;
+-- * a provisioner's account with an `Elastic` snapshot: a provisioner may
+--   publish only `Strict` policy (#39, #43). `enforcement_mode` is serde's
+--   externally tagged enum in the stored document, `"Strict"` or
+--   `{"Elastic": {"overage_cap": n}}`, so the key test below is exact.
+-- An operator's earlier demotion, schedule or `Strict` policy on a
+-- provisioned account cannot be told apart and reads as unheld. Re-issuing
+-- it as an operator sets the flag; a policy is re-issued at a generation
+-- above the stored one, or withdrawn, because an operator publication at or
+-- below the stored generation writes nothing. CONTROL_PLANE_SECURITY.md gives
+-- the procedure and the audit events that find these.
+--
+-- Locks: `ADD COLUMN ... DEFAULT` does not rewrite the table, but the
+-- migration's transaction holds ACCESS EXCLUSIVE on `tollgate_accounts` from
+-- the ALTER until commit, through the two UPDATEs, which read every
+-- provisioned account and the snapshots of the `Assured` and `Elastic` ones;
+-- account reads and writes wait.
+--
+-- Compatibility: additive and forward-only. A server predating it neither
+-- reads nor writes the flags, so it neither enforces the holds nor records an
+-- operator's change through it; re-issue such changes once every server runs
+-- this version.
+--
+-- Recovery: reversible.
+--
+--   ALTER TABLE tollgate_accounts
+--       DROP COLUMN IF EXISTS capacity_class_held,
+--       DROP COLUMN IF EXISTS budget_held,
+--       DROP COLUMN IF EXISTS key_policy_held;
+--   DELETE FROM _sqlx_migrations WHERE version = 31;
+--
+-- Dropping them forgets which values an operator set; classes, schedules,
+-- policies, balances and usage are untouched.
+
+ALTER TABLE tollgate_accounts
+    ADD COLUMN capacity_class_held BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN budget_held BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN key_policy_held BOOLEAN NOT NULL DEFAULT FALSE;
+
+UPDATE tollgate_accounts
+    SET capacity_class_held = TRUE
+    WHERE origin = 'Provisioner' AND capacity_class = 'Assured';
+
+UPDATE tollgate_accounts AS a
+    SET key_policy_held = TRUE
+    WHERE a.origin = 'Provisioner'
+      AND EXISTS (
+          SELECT 1 FROM tollgate_snapshots AS s
+          WHERE s.account_id = a.account_id
+            AND s.snapshot -> 'enforcement_mode' -> 'Elastic' IS NOT NULL);

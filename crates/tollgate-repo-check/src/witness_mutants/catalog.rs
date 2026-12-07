@@ -1312,10 +1312,12 @@ pub const CATALOG: &[Mutant] = &[
         id: "memory-push-publish",
         disables: "pushing a publication",
         file: STORE_MEMORY,
-        find: "            (published, before, snapshot_audit(&inner, principal))
+        find: "                snapshot_audit(inner.snapshots.get(&principal)),
+            )
         };
         if let Some(snapshot) = published {",
-        replace: "            (published, before, snapshot_audit(&inner, principal))
+        replace: "                snapshot_audit(inner.snapshots.get(&principal)),
+            )
         };
         if let Some(snapshot) = published.filter(|_| false) {",
         witnesses: &[
@@ -1341,16 +1343,11 @@ pub const CATALOG: &[Mutant] = &[
         id: "memory-push-removal",
         disables: "pushing a removal",
         file: STORE_MEMORY,
-        find: "        if let AdminState::Snapshot { revoked: false, .. } = receipt.before
-            && let AdminState::Snapshot {
-                generation,
-                revoked: true,
+        find: "        if receipt.before != receipt.after
+            && let AdminState::Snapshot { generation, .. } = receipt.after
 ",
         replace: "        if false
-            && let AdminState::Snapshot { revoked: false, .. } = receipt.before
-            && let AdminState::Snapshot {
-                generation,
-                revoked: true,
+            && let AdminState::Snapshot { generation, .. } = receipt.after
 ",
         witnesses: &[
             store(Target::Test("store_suite"), "snapshot_publish_fetch_and_push"),
@@ -1427,16 +1424,11 @@ pub const CATALOG: &[Mutant] = &[
         id: "postgres-push-removal",
         disables: "pushing a removal",
         file: STORE_POSTGRES_LIB,
-        find: "        if let AdminState::Snapshot { revoked: false, .. } = receipt.before
-            && let AdminState::Snapshot {
-                generation,
-                revoked: true,
+        find: "        if receipt.before != receipt.after
+            && let AdminState::Snapshot { generation, .. } = receipt.after
 ",
         replace: "        if false
-            && let AdminState::Snapshot { revoked: false, .. } = receipt.before
-            && let AdminState::Snapshot {
-                generation,
-                revoked: true,
+            && let AdminState::Snapshot { generation, .. } = receipt.after
 ",
         witnesses: &[
             store_postgres(Target::Test("postgres_suite"), "publish_pushes_to_subscribers_only_when_the_row_changes"),

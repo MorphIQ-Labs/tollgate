@@ -685,7 +685,10 @@ async fn a_provisioner_cannot_reach_another_provisioners_account() {
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {problem}");
         assert_eq!(problem["code"], "account-not-owned", "{method} {path}");
-        assert_eq!(problem["title"], NOT_OWNED, "{method} {path}");
+        assert_eq!(
+            problem["title"], "account was created by another provisioner identity",
+            "{method} {path}"
+        );
         assert_eq!(
             view(&store, account).await.unwrap(),
             before,
@@ -709,9 +712,6 @@ async fn a_provisioner_cannot_reach_another_provisioners_account() {
         );
     }
 }
-
-/// The one public title for both ways of not owning an account (#187).
-const NOT_OWNED: &str = "account is not administered by this provisioner identity";
 
 /// A provisioner's check that finds no account, or cannot read one, is audited
 /// as one `failed` event with no `started`, on every account-scoped route: a
@@ -807,8 +807,8 @@ async fn an_unattributed_account_belongs_to_the_identity_the_manifest_names() {
         "an identity that does not own unattributed accounts cannot reach one"
     );
     assert_eq!(
-        problem["title"], NOT_OWNED,
-        "the response does not say whether another identity created it"
+        problem["title"],
+        "account has no recorded creator and this identity does not own such accounts"
     );
     let (status, problem) = call(
         &app,
@@ -1267,10 +1267,12 @@ async fn operators_can_publish_policies_outside_provisioner_templates() {
 
 /// A schedule and a key policy an operator sets hold against the provisioner
 /// too (#186): its plan sync can neither change nor clear the operator's
-/// allowance, nor replace or withdraw a policy the operator published, nor
-/// republish one the operator withdrew. Agreeing with the operator's schedule,
-/// and withdrawing an already withdrawn policy, succeed and change nothing.
-/// Each refusal is found in the store, so it is a `failed` audit event.
+/// allowance, nor write any of the account's credential policies once an
+/// operator has written one, a credential it issues afterwards included, so
+/// revoking and reissuing does not escape the hold. Agreeing with the
+/// operator's schedule, and withdrawing an already withdrawn policy, succeed
+/// and change nothing. Each refusal is found in the store, so it is a
+/// `failed` audit event.
 #[tokio::test]
 async fn an_operators_budget_and_key_policy_hold_against_the_provisioner() {
     let (store, app) = app();
@@ -1303,7 +1305,7 @@ async fn an_operators_budget_and_key_policy_hold_against_the_provisioner() {
     let (status, body) = call(&app, common::OPERATOR, "PUT", &budget_path, budget(50)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let held = view(&store, account).await.unwrap();
-    assert_eq!(held.budget_set_by, AdminAuthority::Operator);
+    assert!(held.budget_held);
     refused("PUT", budget_path.clone(), budget(100)).await;
     refused("PUT", budget_path.clone(), json!({"budget": null})).await;
     let (status, body) = call(&app, common::PROVISIONER, "PUT", &budget_path, budget(50)).await;
@@ -1327,6 +1329,7 @@ async fn an_operators_budget_and_key_policy_hold_against_the_provisioner() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     refused("PUT", snapshot_path.clone(), template.clone()).await;
     refused("DELETE", snapshot_path.clone(), Value::Null).await;
+    assert!(view(&store, account).await.unwrap().key_policy_held);
 
     let (status, body) = call(
         &app,
@@ -1352,6 +1355,34 @@ async fn an_operators_budget_and_key_policy_hold_against_the_provisioner() {
         "withdrawing a withdrawn policy changes nothing: {body}"
     );
 
+    // Revoke the held credential and issue another: revocation and issuance
+    // are never held, but the new credential's policy is the operator's.
+    let (status, body) = call(
+        &app,
+        common::PROVISIONER,
+        "DELETE",
+        format!("/v1/admin/accounts/{account}/keys/{key}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reissued = KeyId(account.0 + 7_000);
+    let (status, body) = call(
+        &app,
+        common::PROVISIONER,
+        "POST",
+        format!("/v1/admin/accounts/{account}/keys"),
+        json!({"key_id": reissued, "max_active_keys": 4}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    refused(
+        "PUT",
+        format!("/v1/admin/accounts/{account}/keys/{reissued}/snapshot"),
+        key_snapshot(account, EnforcementMode::Strict),
+    )
+    .await;
+
     let (status, body) = call(
         &app,
         common::PROVISIONER,
@@ -1361,7 +1392,8 @@ async fn an_operators_budget_and_key_policy_hold_against_the_provisioner() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["budget_set_by"], "Operator");
+    assert_eq!(body["budget_held"], true);
+    assert_eq!(body["key_policy_held"], true);
 }
 
 /// A class an operator sets holds against the provisioner (#186): a
@@ -1392,13 +1424,13 @@ async fn an_operator_capacity_class_holds_against_the_provisioner() {
     let (status, body) = set(common::ASSURED_PROVISIONER, "Assured").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let promoted = view(&store, account).await.unwrap();
-    assert_eq!(promoted.capacity_class_set_by, AdminAuthority::Provisioner);
+    assert!(!promoted.capacity_class_held);
 
     for (operator, refused) in [("BestEffort", "Assured"), ("Assured", "BestEffort")] {
         let (status, body) = set(common::OPERATOR, operator).await;
         assert_eq!(status, StatusCode::OK, "{operator}: {body}");
         let held = view(&store, account).await.unwrap();
-        assert_eq!(held.capacity_class_set_by, AdminAuthority::Operator);
+        assert!(held.capacity_class_held);
 
         let capture = common::EventCapture::default();
         let (status, problem) = capture
@@ -1430,5 +1462,5 @@ async fn an_operator_capacity_class_holds_against_the_provisioner() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["capacity_class_set_by"], "Operator");
+    assert_eq!(body["capacity_class_held"], true);
 }

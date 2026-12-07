@@ -51,9 +51,10 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
     while let Some(result) = tasks.join_next().await {
         receipts.push(result.unwrap());
     }
+    // No operator had set the schedule before the first of these writes.
     let mut previous = AdminState::Budget {
         schedule: None,
-        set_by: tollgate_store::AdminAuthority::Operator,
+        held: false,
     };
     while !receipts.is_empty() {
         let next = receipts
@@ -67,7 +68,7 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
         previous,
         AdminState::Budget {
             schedule: view.schedule,
-            set_by: tollgate_store::AdminAuthority::Operator,
+            held: true,
         }
     );
     assert_eq!(view.conservation.balance, CostUnits(1000));
@@ -77,7 +78,7 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
         cleared.after,
         AdminState::Budget {
             schedule: None,
-            set_by: tollgate_store::AdminAuthority::Operator,
+            held: true,
         }
     );
     let repeated = store.set_budget_schedule(ACCOUNT, None).await.unwrap();

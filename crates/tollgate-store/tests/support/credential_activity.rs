@@ -358,7 +358,6 @@ fn snapshot_state(generation: u64, revoked: bool) -> tollgate_store::AdminState 
     tollgate_store::AdminState::Snapshot {
         generation: Generation(generation),
         revoked,
-        published_by: tollgate_store::AdminAuthority::Operator,
     }
 }
 
@@ -800,23 +799,41 @@ pub async fn store_allocated_publication_preserves_binding_retirement_and_ledger
     );
 }
 
-/// A provisioner's key-snapshot writes read provenance and the snapshot's
-/// author in the same atomic step as the write (#186): once an operator
-/// publishes or withdraws a credential's policy, no provisioner replaces or
-/// withdraws it, while a credential whose policy only the provisioner wrote
-/// stays its own, through republication of the account's facts included.
+/// A provisioner's key-snapshot writes read provenance and the account's
+/// key-policy hold in the same atomic step as the write (#186). Unheld, a
+/// provisioner writes its credentials' policies freely. Once an operator
+/// publishes or withdraws any of the account's credential policies, every
+/// provisioner publication or live withdrawal on the account is refused,
+/// whatever else is wrong with the snapshot, and including on a credential the
+/// provisioner issues afterwards: revoking and reissuing does not escape it.
+/// Withdrawing a withdrawn policy stays a no-op, and an operator's withdrawal
+/// of a policy that never existed holds nothing.
 pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(store: &impl Backend) {
-    use tollgate_store::{AdminAuthority, AdminState, KeySnapshotError, ProvisionerIdentity};
-    let provisioned_snapshot = |key: u128, generation: u64| {
-        snapshot(Some(KeyId(key)), AccountId(7), generation)
-            .reclassified(CapacityClass::BestEffort, Generation(generation))
+    use tollgate_store::{KeySnapshotError, ProvisionerIdentity};
+    let policy = |account: u128, key: u128| {
+        snapshot(Some(KeyId(key)), AccountId(account), 0)
+            .reclassified(CapacityClass::BestEffort, Generation(0))
     };
-    let state =
-        |generation: u64, revoked: bool, published_by: AdminAuthority| AdminState::Snapshot {
-            generation: Generation(generation),
-            revoked,
-            published_by,
-        };
+    let key = |key: u128, account: u128| {
+        let principal = Principal(key + 100);
+        let mut digest = [0x77; 32];
+        digest[..16].copy_from_slice(&principal.0.to_be_bytes());
+        KeyRecord {
+            key_id: KeyId(key),
+            account_id: AccountId(account),
+            principal,
+            digest,
+            not_after: None,
+        }
+    };
+    let held = |account: u128| async move {
+        AdminStore::account_view(store, AccountId(account))
+            .await
+            .unwrap()
+            .unwrap()
+            .key_policy_held
+    };
+    let limit = NonZeroUsize::new(8).unwrap();
 
     assert_eq!(
         store
@@ -839,216 +856,157 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
         KeySnapshotError::NotProvisioned
     );
 
-    AdminStore::create_provisioned_account(
-        store,
-        AccountId(7),
-        ProvisionerIdentity::new("signup-service").unwrap(),
-    )
-    .await
-    .unwrap();
-    AdminStore::activate_provisioned(store, AccountId(7), &signup_scope())
+    for account in [7, 14, 15] {
+        AdminStore::create_provisioned_account(
+            store,
+            AccountId(account),
+            ProvisionerIdentity::new("signup-service").unwrap(),
+        )
         .await
         .unwrap();
-    for (id, key) in [(107, 7), (108, 8)] {
-        let principal = Principal(id);
-        let mut digest = [0x77; 32];
-        digest[..16].copy_from_slice(&principal.0.to_be_bytes());
+        AdminStore::activate_provisioned(store, AccountId(account), &signup_scope())
+            .await
+            .unwrap();
+    }
+    for (id, account) in [(7, 7), (8, 7), (14, 14), (15, 15)] {
         store
-            .insert_key(KeyRecord {
-                key_id: KeyId(key),
-                account_id: AccountId(7),
-                principal,
-                digest,
-                not_after: None,
-            })
+            .issue_provisioned_key(key(id, account), limit, t(1), &signup_scope())
             .await
             .unwrap();
     }
 
-    // The provisioner writes its own credential's policy freely.
-    let first = store
-        .publish_provisioned_key_snapshot(
-            AccountId(7),
-            KeyId(7),
-            provisioned_snapshot(7, 99),
-            &signup_scope(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(first.before, AdminState::Absent);
-    assert_eq!(first.after, state(1, false, AdminAuthority::Provisioner));
-    let second = store
-        .publish_provisioned_key_snapshot(
-            AccountId(7),
-            KeyId(7),
-            provisioned_snapshot(7, 0),
-            &signup_scope(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(second.after, state(2, false, AdminAuthority::Provisioner));
-
-    // An operator's publication holds against replacement and withdrawal.
-    let operators = store
-        .publish_key_snapshot(AccountId(7), KeyId(7), provisioned_snapshot(7, 3))
-        .await
-        .unwrap();
-    assert_eq!(operators.after, state(3, false, AdminAuthority::Operator));
-    // The hold is decided before the ledger comparisons in both backends, so a
-    // snapshot that also contradicts the account's class is refused for the
-    // hold, not for the mismatch.
-    assert_eq!(
-        store
+    // Unheld, the provisioner publishes and withdraws its policies freely.
+    for id in [7, 8] {
+        let first = store
             .publish_provisioned_key_snapshot(
                 AccountId(7),
-                KeyId(7),
-                snapshot(Some(KeyId(7)), AccountId(7), 0),
+                KeyId(id),
+                policy(7, id),
                 &signup_scope(),
             )
             .await
-            .unwrap_err(),
-        KeySnapshotError::OperatorHold,
-        "the hold, whatever else is wrong with the snapshot"
-    );
+            .unwrap();
+        assert_eq!(first.after, snapshot_state(1, false));
+    }
+    store
+        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8), &signup_scope())
+        .await
+        .unwrap();
+    store
+        .publish_provisioned_key_snapshot(AccountId(7), KeyId(8), policy(7, 8), &signup_scope())
+        .await
+        .unwrap();
+    assert!(!held(7).await);
+
+    // One operator publication holds every credential policy of the account.
+    store
+        .publish_key_snapshot(
+            AccountId(7),
+            KeyId(7),
+            snapshot(Some(KeyId(7)), AccountId(7), 5)
+                .reclassified(CapacityClass::BestEffort, Generation(5)),
+        )
+        .await
+        .unwrap();
+    assert!(held(7).await);
+    for (id, refused) in [
+        (7, policy(7, 7)),
+        // Decided before the ledger comparisons in both backends: a snapshot
+        // that also contradicts the account's class is refused for the hold.
+        (7, snapshot(Some(KeyId(7)), AccountId(7), 0)),
+        // The provisioner's own earlier policy on another credential.
+        (8, policy(7, 8)),
+    ] {
+        assert_eq!(
+            store
+                .publish_provisioned_key_snapshot(AccountId(7), KeyId(id), refused, &signup_scope())
+                .await
+                .unwrap_err(),
+            KeySnapshotError::OperatorHold,
+            "key {id}"
+        );
+    }
     assert_eq!(
         store
-            .publish_provisioned_key_snapshot(
-                AccountId(7),
-                KeyId(7),
-                provisioned_snapshot(7, 0),
-                &signup_scope()
-            )
+            .remove_provisioned_key_snapshot(AccountId(7), KeyId(8), &signup_scope())
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold,
+        "a live policy of a held account is the operator's to withdraw"
+    );
+    assert_eq!(
+        generation_of(store.snapshot(Principal(107)).await.unwrap()),
+        Some((5, false))
+    );
+
+    // Revoking the held credential and issuing another does not escape the
+    // hold: the new credential's policy is the operator's too.
+    store
+        .revoke_provisioned_key(AccountId(7), KeyId(7), t(2), &signup_scope())
+        .await
+        .expect("revocation is never held");
+    store
+        .issue_provisioned_key(key(9, 7), limit, t(2), &signup_scope())
+        .await
+        .expect("issuance is never held");
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(AccountId(7), KeyId(9), policy(7, 9), &signup_scope())
             .await
             .unwrap_err(),
         KeySnapshotError::OperatorHold
     );
-    assert_eq!(
-        store
-            .remove_provisioned_key_snapshot(AccountId(7), KeyId(7), &signup_scope())
-            .await
-            .unwrap_err(),
-        KeySnapshotError::OperatorHold,
-        "withdrawing it would let the provisioner publish over it next"
-    );
-    assert_eq!(
-        generation_of(store.snapshot(Principal(107)).await.unwrap()),
-        Some((3, false))
-    );
 
-    // The provisioner's other credential, and republication of the account's
-    // facts, which restamps both snapshots without changing their authors.
-    store
-        .publish_provisioned_key_snapshot(
-            AccountId(7),
-            KeyId(8),
-            provisioned_snapshot(8, 0),
-            &signup_scope(),
-        )
-        .await
-        .unwrap();
+    // Republication of the account's facts leaves the hold in place.
     AdminStore::set_capacity_class(store, AccountId(7), CapacityClass::Assured)
         .await
         .unwrap();
-    assert_eq!(
-        generation_of(store.snapshot(Principal(107)).await.unwrap()),
-        Some((4, false)),
-        "republished"
-    );
-    assert_eq!(
-        store
-            .publish_provisioned_key_snapshot(
-                AccountId(7),
-                KeyId(7),
-                snapshot(Some(KeyId(7)), AccountId(7), 0),
-                &signup_scope()
-            )
-            .await
-            .unwrap_err(),
-        KeySnapshotError::OperatorHold,
-        "republication keeps the operator as the author"
-    );
-    let own = store
-        .publish_provisioned_key_snapshot(
-            AccountId(7),
-            KeyId(8),
-            snapshot(Some(KeyId(8)), AccountId(7), 0),
-            &signup_scope(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        own.before,
-        state(2, false, AdminAuthority::Provisioner),
-        "republication keeps the provisioner as the author"
-    );
+    assert!(held(7).await);
 
-    // An operator's withdrawal holds against republishing, and repeating a
-    // withdrawal is a no-op for the provisioner.
-    let withdrawn = store
-        .remove_key_snapshot(AccountId(7), KeyId(7))
-        .await
-        .unwrap();
-    assert_eq!(withdrawn.after, state(4, true, AdminAuthority::Operator));
-    assert_eq!(
-        store
-            .publish_provisioned_key_snapshot(
-                AccountId(7),
-                KeyId(7),
-                snapshot(Some(KeyId(7)), AccountId(7), 0),
-                &signup_scope()
-            )
-            .await
-            .unwrap_err(),
-        KeySnapshotError::OperatorHold
-    );
-    let repeated = store
-        .remove_provisioned_key_snapshot(AccountId(7), KeyId(7), &signup_scope())
-        .await
-        .unwrap();
-    assert_eq!(repeated.before, repeated.after);
-    assert_eq!(repeated.after, state(4, true, AdminAuthority::Operator));
-
-    // The provisioner's own withdrawal is its own to undo, until an operator
-    // repeats it, which takes it over.
-    let own_withdrawal = store
-        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8), &signup_scope())
-        .await
-        .unwrap();
-    assert_eq!(
-        own_withdrawal.after,
-        state(3, true, AdminAuthority::Provisioner)
-    );
+    // Withdrawing a withdrawn policy is a no-op whoever asks.
     store
-        .publish_provisioned_key_snapshot(
-            AccountId(7),
-            KeyId(8),
-            snapshot(Some(KeyId(8)), AccountId(7), 0),
-            &signup_scope(),
-        )
-        .await
-        .unwrap();
-    store
-        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8), &signup_scope())
-        .await
-        .unwrap();
-    let taken = store
         .remove_key_snapshot(AccountId(7), KeyId(8))
         .await
         .unwrap();
-    assert_eq!(taken.before, state(4, true, AdminAuthority::Provisioner));
-    assert_eq!(taken.after, state(4, true, AdminAuthority::Operator));
+    let repeated = store
+        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8), &signup_scope())
+        .await
+        .unwrap();
+    assert_eq!(repeated.before, repeated.after);
+
+    // An operator's withdrawal of a live policy holds the account too.
+    store
+        .publish_provisioned_key_snapshot(AccountId(14), KeyId(14), policy(14, 14), &signup_scope())
+        .await
+        .unwrap();
+    store
+        .remove_key_snapshot(AccountId(14), KeyId(14))
+        .await
+        .unwrap();
+    assert!(held(14).await);
     assert_eq!(
         store
             .publish_provisioned_key_snapshot(
-                AccountId(7),
-                KeyId(8),
-                snapshot(Some(KeyId(8)), AccountId(7), 0),
+                AccountId(14),
+                KeyId(14),
+                policy(14, 14),
                 &signup_scope()
             )
             .await
             .unwrap_err(),
         KeySnapshotError::OperatorHold
     );
+
+    // One of a policy that never existed records nothing.
+    store
+        .remove_key_snapshot(AccountId(15), KeyId(15))
+        .await
+        .unwrap();
+    assert!(!held(15).await);
+    store
+        .publish_provisioned_key_snapshot(AccountId(15), KeyId(15), policy(15, 15), &signup_scope())
+        .await
+        .expect("nothing was held");
 }
 
 /// The scope the provisioned scenarios act with: `signup-service`'s own

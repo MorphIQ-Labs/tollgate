@@ -7895,251 +7895,121 @@ operators withdraw or replace those explicitly when removing an entitlement.
 
 A self-service account service that sells assured capacity had to ask an
 operator to promote each paying account, because a provisioner could set only
-`BestEffort`. Giving the service an operator credential instead would widen its
-reach to every account and every operator route.
+`BestEffort`, and an operator credential would widen its reach to every account
+and route. `ProvisionerLimits` now owns the classes an identity may set; a
+manifest entry's `allowed_capacity_classes` replaces the default of `BestEffort`
+alone, and must include it, so an identity can always undo its own grant when a
+subscription ends. The handler checks the grant first, on the audited
+`403 scope-forbidden` path, a repeat of the account's current class included:
+comparing an unlisted repeat with the class the handler read would race the
+provisioner's own concurrent change, which the store would then apply as a
+real one, and a plan sync never asks for a class its identity does not list.
 
-`ProvisionerLimits` now owns the capacity classes an identity may set, and a
-manifest entry's optional `allowed_capacity_classes` replaces the default of
-`BestEffort` alone. The handler checks the requested class against the
-identity's set before the ownership read and the store call, on the existing
-audited `403 scope-forbidden` path; ownership (GH-187) confines the grant to
-accounts this identity created. The route and its request DTO are unchanged,
-and a key snapshot still has to carry the ledger's class.
+**What an operator sets holds.** The grant first shipped without a hold, on the
+argument that the service selling a plan owns the class that follows from it.
+Review showed the cost: an operator who moved an account to `BestEffort`, in a
+capacity incident or a dispute, saw the next plan sync put it back. Suspension
+is too blunt a substitute, since it stops the account serving when the decision
+was only about capacity. The same pattern, a provisioner-writable value with no
+record of an operator's decision, appeared for the budget an operator lowers
+and for credential policy an operator publishes or withdraws, so the three are
+held alike: a flag per value on the account, set by every operator write of it
+and never cleared, read under the account row lock or mutex that orders the
+write. A provisioner may repeat a held class or schedule, which changes
+nothing, so a plan sync that agrees is not an error. There is no release, as
+for status since #39; the operator can still set the value at any time.
 
-A set must include `BestEffort`. Every provisioned account is created with it,
-and an identity able to promote but not demote could not undo its own grant when
-a subscription ends. The membership test covers at most two classes on an
-administrative request, with no request-path cost.
+Credential policy is held per account, not per credential. A per-credential
+hold was tried first and could be walked around: revocation and issuance are a
+provisioner's, rightly, since a customer retiring a leaked key must not depend
+on who issued it, so a provisioner could revoke the held credential, issue
+another and publish its template there. With the hold on the account, any
+operator write of any of its credential policies makes all of them, those of
+credentials issued later included, the operator's; issuance and revocation stay
+unheld. An operator's withdrawal is a write, because a withdrawal followed by a
+template publication would otherwise walk around the publication hold; one of
+a policy that never existed records nothing. Store republication of an
+account's facts writes no flag.
 
-**A class an operator sets holds.** The grant first shipped without a hold, on
-the argument that the service selling a plan owns the class that follows from
-it and that an operator who must stop a provisioned account suspends it. Review
-showed the cost of that argument: an operator who moved an account to
-`BestEffort`, during a capacity incident or a contract dispute, saw the next
-plan sync silently put it back, and a provisioner granted only `BestEffort`
-could demote an account an operator had promoted. Suspension is too blunt a
-substitute, because it stops the account serving when the decision was only
-about its capacity. So the class now carries an author, as status does since
-#39: `capacity_class_set_by`, written by every class change. An operator's
-write, a repeat included, makes the operator the author; the store's
-`set_provisioned_capacity_class` refuses a provisioner any other class with
-`operator-hold`, reading the author under the row lock or mutex that orders the
-write. A provisioner repeating the operator's class succeeds and changes
-nothing, so a plan sync that agrees is not an error, provided its grant lists
-that class. The grant is checked first, in the handler, so an unlisted class is
-`scope-forbidden` even as a repeat. Letting an unlisted repeat through by
-comparing it with the class the handler read would race the provisioner's own
-concurrent change: the store would see a different class and apply the
-unlisted one as a real change. Accepting it soundly would need the grant inside
-the store, and a plan sync never asks for a class its identity does not list. There is no release: an
-account whose class an operator set has an operator-managed class from then on,
-which is the same rule status follows, and the operator can still set either
-class at any time. `ControlPlane.lean` models it (`an_operator_class_holds`).
-
-The author needed a schema change, migration 0031, and the account response
-carries it as `capacity_class_set_by`, defaulting to `Operator` when absent so a
-client of an older server reads the reading that grants nothing. Existing rows
-cannot all be attributed. A provisioner's `Assured` account was necessarily
-promoted by an operator, since a provisioner could not set `Assured` before
-this change, and a provisioner's `BestEffort` account is most likely untouched
-since creation, so the migration attributes them that way. An account an
-operator demoted before the migration reads as the provisioner's; it matters
-only once an operator lists `Assured` for the owning identity, and re-issuing
-the class as an operator restores the hold. Rows an earlier server inserts
-during a rolling upgrade omit the column, and a plain default would have made
-the operator the author of every account such a server provisioned, pinning
-its class to operators for good. The column therefore has no default, and an
-insert trigger fills an omitted author with the row's `origin`, the authority
-that chose its class at creation. It fills only an omitted one: the first
-version overwrote every inserted author, so a data-only restore would have
-replayed each operator hold on a provisioned account as the provisioner's. An earlier server neither checks nor records the hold, so an
-operator class change made through one is re-issued once the rollout ends.
-
-**The hold covers every value a provisioner writes.** Class was the case review
-named, but the defect was the pattern: a provisioner-writable account value with
-no author. The search for siblings among the provisioner's routes found two
-more. A budget allowance an operator lowered was reset by the next plan sync,
-within the provisioner's ceiling. A credential's policy, which an operator may
-publish outside the provisioner's templates, was replaced by the provisioner's
-template, and a policy an operator withdrew was republished. Both now carry an
-author in the same shape: `budget_set_by` on the account, read under its row
-lock, and `published_by` on every snapshot record, live or withdrawn, read under
-the snapshot row's lock inside the write. That placement is what makes the
-check sound against a racing operator whose insert wins the row. Withdrawal is
-held too, because withdrawing an operator's policy and then publishing a
-template would otherwise walk around the publication hold. Republication of an
-account's facts restamps snapshots without writing their author: it records no
-one's choice of policy.
-
-Two writes stay unheld. Revocation only removes access, is terminal, and is
-how a customer retires a leaked credential, which must not depend on who
-issued it. An operator's withdrawal of a policy that never existed records
-nothing, because there is no record to carry an author, and inventing one would
-make a credential that never had a policy refuse its provisioner forever; an
-operator who wants a credential to carry no policy revokes it.
-`ControlPlane.lean` proves both holds and states that boundary
-(`withdrawing_nothing_records_nothing`).
-
-Migration 0032 attributes existing schedules, and snapshots of provisioners'
-credentials, to the provisioner, and everything else to the operator, for the
-reason 0031 attributes `BestEffort`: that is who sets them in the self-service
-flow. A snapshot inserted by an earlier server cannot say who published it,
-since both authorities publish, so a trigger fills an omitted author with the
-same reading. Defaulting it to the operator would pin every policy a
-provisioner publishes through an earlier server for good. One kind of policy
-can be told apart, and the first version missed it: a provisioner publishes only
-`Strict` policy, so an `Elastic` snapshot is always an operator's. Migration
-0032 gives those to the operator, and the insert trigger reads them the same
-way, the argument 0031 makes for an `Assured` class. Migrations 0030 to 0032
-were revised in place while this change was unreleased, rather than corrected
-by later migrations, since no deployment had applied them. Re-issuing a
-misattributed value as an operator records the hold, but a policy needs a
-generation above the stored one: an operator publication at or below it is the
-generation no-op, which writes no author either. Republication has usually
-raised the stored generation since the policy was first published, so the
-first version of this guidance, re-send the audited request, did nothing; it
-was caught in review.
-
-Both stores decide the snapshot hold at the same point: after the credential
-binding and the account lookup, before the snapshot is compared with the
-account's status, class and limits. The first version read the hold before
-any of those in memory but only at the write in PostgreSQL, so a provisioner
-publishing a mismatched snapshot over an operator's policy got `operator-hold`
-from one backend and a mismatch from the other. PostgreSQL now reads it under
-the snapshot row's lock right after the account row's, the order the write
-takes them in, and still re-checks at the write for a row a racing creator
-inserted. The memory store likewise allocates a provisioner's generation only
-after every refusal, where PostgreSQL allocates, so at the generation ceiling an
-operator-held credential refuses for the hold in both rather than for overflow
-in one.
+The flags are booleans with a `FALSE` default rather than author columns. A
+default is then correct for every row a server predating the migration
+inserts, which records no hold, and a data-only restore keeps what it replays;
+author columns needed insert triggers to give older servers' rows the right
+author, and the first version of those triggers overwrote stated authors,
+which a restore would have turned into lost holds. Existing rows hold only what
+the database can tell an operator set: a provisioner's `Assured` class, since a
+provisioner could not set it before this change, and a provisioner's account
+with an `Elastic` policy, since a provisioner publishes only `Strict`. An
+operator's earlier demotion, schedule or `Strict` policy reads as unheld until
+re-issued; a policy is re-issued at a generation above the stored one, because
+an operator publication at or below it is the generation no-op and writes
+nothing, flag included. Both backends decide the key-policy hold before the
+ledger comparisons and before generation allocation, so a provisioner's
+snapshot that is also wrong is refused for the hold in each. `ControlPlane.lean`
+proves the holds, with the generation no-op modelled, and that a held account
+refuses every credential's publication.
 
 Absent the manifest key, a provisioner's classes are `BestEffort` alone, so
-upgrading grants nothing new. The manifest rejects unknown fields, so a server
-older than this change refuses one that uses the key: fatally at startup, while
-a reload keeps its live configuration. Give each new server the key as it
-replaces an earlier one; with one shared manifest, add it when the first new
-server starts and restart no earlier server until all are replaced, the order
+upgrading grants nothing new. An earlier server refuses a manifest that uses the
+key fatally at startup but keeps its live configuration on a reload, so give
+each new server the key as it replaces an earlier one, the order
 `docs/CONTROL_PLANE_SECURITY.md` gives for GH-187's keys too.
 
 ## Per-identity provisioner ownership (GH-187)
 
 Review of the capacity-class grant found that provenance (#39) recorded only
-the *kind* of creator. Every provisioner identity therefore reached every
-provisioner-created account, so an identity trusted with `Assured` could
-promote or demote accounts another provisioner made, and any provisioner could
-change another's budgets or credentials.
+the *kind* of creator, so every provisioner identity reached every
+provisioner-created account: an identity trusted with `Assured` could reclassify
+another provisioner's accounts. Each provisioned account now records its
+creating identity in `created_by`, written once and never changed.
 
-Each provisioned account now records its creating identity in `created_by`,
-written once by `create_provisioned_account` and never changed. One check,
-`AdminIdentity::reaches`, decides every account-scoped provisioner route,
-including the account read and activation, which previously relied on the
-store's provenance check alone. A separate read is sound because the fact
-cannot change, which is the argument `origin` already rests on; the operator
-hold stays inside the store transaction, because status can change.
+Ownership is enforced in the store. Every provisioner write takes a
+`ProvisionerScope`, the caller's name and whether the manifest makes it the
+owner of unattributed accounts, and refuses `NotOwned` inside its own
+serialization point; key issuance and revocation, which operators and
+provisioners had shared, gained provisioner operations for it. The first
+version decided ownership only in a check each of nine handlers had to call,
+the lowest rung of the enforcement ladder. The handlers keep that check, built
+from the same `ProvisionerScope::reaches`, because it refuses before the store
+is asked, so a refused issuance mints no secret, and is audited as `refused`.
+Reads are the handlers' alone: they change nothing, and the account read decides
+on the very view it returns. A provisioner check that finds no account leaves a
+`failed` audit event, restoring the trace activation of an unknown account left
+before the check existed.
 
 Accounts provisioned before this change have no recorded creator, and the
-identity name is not in the database, so no migration can attribute them.
-Refusing them to every provisioner would strand existing self-service
-customers, and sharing them with every provisioner would keep the defect for
-them. The manifest instead names at most one identity,
-`owns_unattributed_accounts`, as their owner: an operator's explicit decision,
-off by default, and single so the no-two-owners property holds
-(`no_account_has_two_provisioner_owners`).
+database cannot attribute them. Refusing them to every provisioner would strand
+existing customers and sharing them would keep the defect, so the manifest names
+at most one identity, `owns_unattributed_accounts`, as their owner: an
+operator's decision, off by default, single so no account has two provisioner
+owners (`no_account_has_two_provisioner_owners`). The owner inherits every
+unattributed account, including those an earlier server creates during the
+rollout, so isolation between identities covers recorded creators. The rules
+that make a name one authority (equal limits under every entry, no other role
+sharing it, one owner) are checked where every policy is installed, and by the
+loader after every entry has resolved its role and over every identity it
+configures, Google subjects waiting for signing keys included, so a conflict is
+refused on the reload that introduces it. A manifest with provisioners but no
+owner installs with a `warn`, since a new deployment has nothing to own.
 
-The identity's audit name is the ownership key, so renaming it orphans its
-accounts. A separate stable owner key would avoid that, at the cost of a second
-identifier in the manifest; it is not added until a deployment needs renaming.
-`created_by` travels on `AccountResponse` and defaults to absent, so a client of
-an older server reads it as unattributed. Upgrading needs care: until a
-manifest marks the existing account service as the owner of unattributed
-accounts, that service loses its reach to the accounts it already created.
+The identity's name is the ownership key, so renaming it orphans its accounts; a
+separate owner key is not added until a deployment needs renaming. Every
+identity name is validated by `ProvisionerIdentity`'s rule, so a provisioner's
+is a recordable creator by construction. Ownership governs who may act on an
+account, not who may learn that it exists: account identifiers are the caller's
+choice and creating an existing one answers `409 account-exists`, so a provisioner
+addressing another identity's account is told `account-not-owned` rather than
+`404`, which keeps a renamed identity diagnosable.
 
-The single-owner rule is checked where every policy is installed, so a policy
-an embedder builds in code is held to it as well as a manifest, and the loader
-runs the same check on the policy it stages. It first ran its own count over
-the raw manifest entries, before roles were resolved, so an operator entry
-carrying the owner flag beside the real owner was reported as a second owner
-rather than as a misplaced flag; the shared check now runs after every entry
-has resolved. It also used to see only identities that could authenticate:
-Google subjects waiting for signing keys are left out of authentication until
-keys arrive, so a conflicting subject was accepted and then refused on every
-reload once keys arrived, and an owner among them was reported missing. Such
-subjects now stay in the policy as pending identities, held to every rule and
-counted as owners, while still verifying nothing. The same check makes a
-provisioner name mean one authority: entries sharing the name must carry equal
-limits, and no other role may use it. Before, schemes were compared only when
-one token verified under both, so a bearer and a certificate entry for one
-identity could share its accounts while granting different classes or
-ownership. A manifest with provisioners but no owner of unattributed accounts
-installs with a `warn` rather than failing. A new deployment legitimately has
-no such accounts, and refusing it would force an operator to grant ownership of
-nothing. The warning is logged at startup and when a replacement newly drops the
-owner, not on every installation: each Google key refresh changes the
-manifest digest and reinstalls an otherwise unchanged policy.
-
-The owner inherits every unattributed account, including those other
-identities created before #187 and those an earlier server creates during the
-rollout. The store has no way to distinguish them. Isolation between identities
-therefore covers recorded creators, and the security guide tells a deployment
-with several identities to choose the owner deliberately. An earlier server
-refuses the new manifest keys, but only fatally at startup: a reload keeps the
-live configuration. A server can therefore take the owner key with its new
-binary, so the common single-identity upgrade does not cut the account service
-off from its earlier accounts.
-
-Ownership governs who may act on an account, not who may learn that it exists.
-A provisioner addressing an account it does not reach is told why,
-`account-not-provisioned` or `account-not-owned`, rather than answered as if
-the account were unknown. Answering `404` would hide nothing: account
-identifiers are chosen by the caller, and creating an existing one answers
-`409 account-exists` whoever owns it, so hiding existence would need
-per-identity identifier spaces, a different design. It would cost
-diagnosability, since a renamed identity's refusals would read as vanished
-accounts. The two kinds of `account-not-owned`, another identity's and an
-unattributed one, share one response title, and the audit reason tells them
-apart. Probing stays visible: a refusal is a `refused` audit event, and a
-provisioner check that finds no account, or cannot read one, is now a `failed`
-event too. Before, it returned without one, so a series of unknown
-identifiers left no trace.
-
-The grant carries the creator name validated when the identity is built. The
-first version re-validated the name on every account creation behind an
-`expect`, safe only while the identity-name rule and the creator rule agreed.
-A test held them together, the lowest rung of the enforcement ladder.
-
-**Ownership is enforced by the store as well as the handlers.** The first
-version decided it only in `AdminIdentity::reaches`, called by each of nine
-account-scoped handlers; the store's provisioner operations checked provenance
-alone. That is the lowest rung of the enforcement ladder, a convention every
-caller had to remember, and `set_status` had already needed it added once. A
-`ProvisionerScope`, the caller's creator name and whether the manifest makes it
-the owner of unattributed accounts, is now an argument of every provisioner
-write in the store: activation, class, budget, key-snapshot publication and
-withdrawal, and two new operations for key issuance and revocation, which
-operators and provisioners had shared. Each checks it inside its own
-serialization point and refuses `NotOwned`. The handlers keep their check,
-built from the same `ProvisionerScope::reaches`, because it refuses before the
-store is asked, which keeps a refused issuance from minting entropy, and is
-audited as `refused`. Reads remain the handlers' alone: they change nothing,
-and the account read decides on the very view it returns.
-
-`created_by` has no reassignment route. `check_account` relies on the field
-never changing, and a reassignment would need the ownership check moved into
-every provisioner operation's store transaction. That cost is deferred to #188
-until a deployment needs it.
+`created_by` has no reassignment route. The store's ownership check would make
+one safe to add, but no deployment has needed it, so it is deferred to #188.
 
 A server from an earlier release keeps serving after a new one applies
-migration 0030, and it checks provenance alone. No schema change can make it
-enforce ownership: the database does not know the caller's identity, and making
-earlier servers fail outright would break the rolling upgrade itself. The
-window is therefore closed by rollout order rather than code. With one
-provisioner identity it exposes nothing, since every provisioner-created
-account is that identity's. With several, operators withdraw all but one from
-the running servers' manifests before the first new server starts and restore
-them after the last earlier server stops. The mixed-version end-to-end harness
-replaces one server at a time and runs only locally, so it cannot witness two
-releases serving at once; the order is documented in
-`docs/CONTROL_PLANE_SECURITY.md` instead.
+migration 0030 and checks provenance alone; no schema change can make it enforce
+ownership, since the database does not know the caller. The window is closed by
+rollout order: with one provisioner identity it exposes nothing, and with
+several, operators keep only one in the running servers' manifests until the
+last earlier server stops (`docs/CONTROL_PLANE_SECURITY.md`).
 
 ## Account key listing preserves owner absence (GH-41)
 

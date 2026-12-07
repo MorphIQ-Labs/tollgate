@@ -373,17 +373,17 @@ creators were recorded has no `created_by`, and only the identity the security
 manifest marks `owns_unattributed_accounts` reaches it; every other provisioner
 gets `403 account-not-owned`. Activation additionally answers
 `403 operator-hold` when an operator set the account's current status: an
-operator's suspension holds until an operator lifts it. The same hold covers
-every other value an operator can set on a provisioned account (#186): a
-capacity-class or budget change answers `403 operator-hold` when an operator set
-the current class or schedule and the provisioner asks for a different one, and
-a key-snapshot publication or withdrawal answers it when an operator published
-or withdrew that credential's current policy. Repeating the operator's class,
-when the identity's grant lists it, or the operator's schedule, or withdrawing
-an already withdrawn policy, succeeds and changes nothing. The grant is checked
-first: repeating an unlisted class an operator set is `403 scope-forbidden`. Revoking a credential is never held: it only removes access. The
-account's `origin`, `created_by`, `status_set_by`, `capacity_class_set_by` and
-`budget_set_by` report these facts.
+operator's suspension holds until an operator lifts it. The same kind of hold
+covers what else an operator can set on a provisioned account (#186): once an
+operator has set the class or the schedule, a provisioner asking for a
+different one gets `403 operator-hold`, and once an operator has published or
+withdrawn any of the account's credential policies, every provisioner
+publication, and every withdrawal of a live policy, on any of its credentials
+gets it. Repeating the operator's class (when the identity's grant lists it) or
+schedule, or withdrawing an already withdrawn policy, succeeds and changes
+nothing. Issuing and revoking credentials are never held. The account's
+`origin`, `created_by`, `status_set_by`, `capacity_class_held`, `budget_held`
+and `key_policy_held` report these facts.
 
 A provisioner's snapshot must match one complete operator-approved template
 from its identity's `allowed_policy_templates` in the security manifest:
@@ -421,7 +421,7 @@ consistent backend snapshot as of `as_of`.
 ```json
 {"account_id": "…", "as_of": "…", "status": "Active",
  "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
- "capacity_class_set_by": "Operator", "budget_set_by": "Operator",
+ "capacity_class_held": false, "budget_held": false, "key_policy_held": false,
  "created_by": null, "budget": null, "period_start": "…",
  "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
  "expired_allowance": 0, "settlement_loss": 0, "deposited": 1000,
@@ -430,9 +430,11 @@ consistent backend snapshot as of `as_of`.
 
 `origin` is the authority that created the account, `Operator` or
 `Provisioner`, and never changes. `status_set_by` is the authority that set
-the current status, `capacity_class_set_by` the one that set the current
-class and `budget_set_by` the one that set the current budget (#186). A client
-reading a server that predates them sees `Operator` for each. `created_by` is the provisioner identity that created the
+the current status; a client reading a server that predates it sees
+`Operator`. `capacity_class_held`, `budget_held` and `key_policy_held` say
+whether an operator has set the class, the schedule or any credential policy,
+which holds it against a provisioner (#186); a server that predates them omits
+them, which reads as `false`. `created_by` is the provisioner identity that created the
 account (#187), or `null` for an operator's account and for a provisioner's
 account created before creators were recorded; a server that predates it omits
 it.
@@ -730,10 +732,10 @@ cannot exhaust the counter and obstruct operator suspension, closure or
 capacity-class changes. Exhaustion of the stored counter returns `503 storage`
 without a publication; the generation never wraps or resets.
 
-An operator's publication that writes is recorded as an operator hold on the
-credential's policy (#186): a provisioner can no longer replace or withdraw
-it, and its way forward is a new credential. Republication of the account's
-status, class or limits restamps the snapshot without changing its author.
+An operator's publication that writes holds every credential policy of the
+account against the provisioner (#186), those of credentials issued later
+included. One at or below the stored generation writes nothing, the hold
+included.
 
 Errors: `404 unknown-credential`, `409 credential-retired`,
 `422 invalid-credential-binding`, `422 invalid-snapshot-limits`, for an operator
@@ -744,22 +746,22 @@ Errors: `404 unknown-credential`, `409 credential-retired`,
 provisioner, `403 scope-forbidden` for a snapshot outside its approved templates
 (including `Elastic` enforcement),
 `404 unknown-account`, `403 account-not-provisioned` or `403 account-not-owned`,
-and `403 operator-hold` when an operator published or withdrew the
-credential's current policy.
+and `403 operator-hold` once an operator has written any of the account's
+credential policies.
 
 ### `DELETE /v1/admin/accounts/{account}/keys/{key}/snapshot`
 
 Roles `operator` and `provisioner`. Withdraw the snapshot bound to one
 credential, revoked or not. `204` with no body.
 
-An operator's withdrawal, a repeat included, is recorded as an operator hold: a
-provisioner cannot republish the credential's policy (#186). Withdrawing a
-credential that never had a policy records nothing.
+An operator's withdrawal, a repeat included, holds every credential policy of
+the account, as its publication does (#186). Withdrawing a credential that
+never had a policy records nothing.
 
 Errors: `404 unknown-credential`; for a provisioner, `404 unknown-account`,
 `403 account-not-provisioned` or `403 account-not-owned`, and
-`403 operator-hold` for a live policy an operator published; withdrawing an
-already withdrawn policy answers `204` and changes nothing.
+`403 operator-hold` for a live policy of a held account; withdrawing an already
+withdrawn policy answers `204` and changes nothing.
 
 ## Principal snapshots
 
