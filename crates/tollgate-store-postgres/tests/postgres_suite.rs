@@ -5946,7 +5946,7 @@ async fn a_configured_statement_timeout_defers_an_ended_billing_period_too() {
     AdminStore::set_budget_schedule(&*fixture, ACCOUNT, Some(billing(500)), t(JAN))
         .await
         .unwrap();
-    start_period(&fixture, "in_1", JAN, JAN + 5 * DAY)
+    start_period(&fixture, "in_1", JAN, JAN + 28 * DAY)
         .await
         .unwrap();
     let pool = corruption_pool().await;
@@ -14690,19 +14690,22 @@ async fn a_lease_from_a_replaced_billing_period_expires_its_unspent_allowance() 
     )
     .await
     .unwrap();
-    start_period(&store, "in_1", JAN, JAN + DAY + 1)
+    start_period(&store, "in_1", JAN, JAN + 28 * DAY)
         .await
         .unwrap();
     let lease = store
-        .acquire(ACCOUNT, CostUnits(200), TTL, t(JAN + DAY))
+        .acquire(ACCOUNT, CostUnits(200), TTL, t(JAN + 28 * DAY - 30))
         .await
         .unwrap()
         .grant;
-    start_period(&store, "in_2", JAN + DAY + 1, FEB + DAY)
+    start_period(&store, "in_2", JAN + 28 * DAY, FEB + 28 * DAY)
         .await
         .unwrap();
     store
-        .ingest(&[usage(&lease, 1, 50, JAN + DAY + 5)], t(JAN + DAY + 5))
+        .ingest(
+            &[usage(&lease, 1, 50, JAN + 28 * DAY + 5)],
+            t(JAN + 28 * DAY + 5),
+        )
         .await
         .unwrap();
     store
@@ -14710,7 +14713,7 @@ async fn a_lease_from_a_replaced_billing_period_expires_its_unspent_allowance() 
             lease.lease_id,
             lease.fencing_token,
             CostUnits(150),
-            t(JAN + DAY + 10),
+            t(JAN + 28 * DAY + 10),
         )
         .await
         .unwrap();
@@ -14747,7 +14750,7 @@ async fn a_billing_period_starts_after_the_one_it_replaces() {
     // ledger's period start; a renewal at that same instant still starts after
     // it.
     roll(&store, FEB).await;
-    let behind = start_period(&store, "in_2", FEB, MAR).await.unwrap();
+    let behind = start_period(&store, "in_2", FEB, MAR + DAY).await.unwrap();
     assert_eq!(
         started(&behind).0.started_at,
         t(FEB).checked_add(SignedDuration::from_micros(1)).unwrap()
@@ -14823,14 +14826,9 @@ async fn leaving_a_billing_cycle_expires_its_allowance_at_once() {
     start_period(&store, "in_1", JAN + 5 * DAY, FEB + 5 * DAY)
         .await
         .unwrap();
-    AdminStore::set_budget_schedule(
-        &*store,
-        ACCOUNT,
-        Some(monthly(100)),
-        jiff::Timestamp::UNIX_EPOCH,
-    )
-    .await
-    .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(JAN + 6 * DAY))
+        .await
+        .unwrap();
     assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(170));
     let conservation = store.conservation(ACCOUNT).await.unwrap().unwrap();
     assert_eq!(conservation.expired, CostUnits(500));
@@ -14865,7 +14863,7 @@ async fn leaving_a_billing_cycle_expires_its_allowance_at_once() {
     )
     .await
     .unwrap();
-    start_period(&store, "in_2", FEB + 5 * DAY, MAR)
+    start_period(&store, "in_2", FEB + 5 * DAY, MAR + 5 * DAY)
         .await
         .unwrap();
     AdminStore::set_budget_schedule(&*store, ACCOUNT, None, jiff::Timestamp::UNIX_EPOCH)
@@ -14966,9 +14964,14 @@ async fn a_carried_calendar_allowance_never_holds_off_the_first_billing_period()
         roll(&store, JAN).await.is_some(),
         "the calendar month is funded"
     );
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN + 5 * DAY))
+    let enter = AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN + DAY))
         .await
         .unwrap();
+    assert!(
+        matches!(enter.after, AdminState::BudgetPeriod { period_end: Some(end), .. } if end == t(FEB)),
+        "entering records the carried allowance's end: {:?}",
+        enter.after
+    );
     assert_eq!(
         AdminStore::account_view(&*store, ACCOUNT)
             .await
@@ -14978,7 +14981,7 @@ async fn a_carried_calendar_allowance_never_holds_off_the_first_billing_period()
         Some(t(FEB)),
         "the carried allowance expires with its month"
     );
-    let first = start_period(&store, "in_weekly", JAN + 6 * DAY, JAN + 13 * DAY)
+    let first = start_period(&store, "in_month", JAN + DAY, JAN + 29 * DAY)
         .await
         .expect("a period ending before the carried month's end still starts");
     assert_eq!(
@@ -14988,9 +14991,9 @@ async fn a_carried_calendar_allowance_never_holds_off_the_first_billing_period()
     );
     assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(500));
     assert_eq!(
-        start_period(&store, "in_stale", JAN + 7 * DAY, JAN + 12 * DAY).await,
+        start_period(&store, "in_stale", JAN + 2 * DAY, JAN + 28 * DAY).await,
         Err(BillingPeriodError::Superseded {
-            open_until: t(JAN + 13 * DAY)
+            open_until: t(JAN + 29 * DAY)
         }),
         "a started period does order the next"
     );
@@ -15031,6 +15034,16 @@ async fn leaving_a_billing_cycle_funds_the_current_calendar_period_once() {
     let (_, _, deposited, expired) = ledger(&leave.before);
     let (period_start, allowance, after_deposited, after_expired) = ledger(&leave.after);
     assert_eq!(period_start, t(FEB), "the calendar period containing now");
+    let period_end = |state: &AdminState| match state {
+        AdminState::BudgetPeriod { period_end, .. } => *period_end,
+        other => panic!("expected the period in the receipt, got {other:?}"),
+    };
+    assert_eq!(
+        period_end(&leave.before),
+        Some(t(FEB + 20 * DAY)),
+        "the open cycle's end"
+    );
+    assert_eq!(period_end(&leave.after), None, "no billing period is open");
     assert_eq!(allowance, CostUnits(100));
     assert_eq!(after_deposited, CostUnits(deposited.get() + 100));
     assert_eq!(after_expired, CostUnits(expired.get() + 500));
@@ -15090,7 +15103,7 @@ async fn a_rollover_page_crosses_calendar_periods_before_closing_billing_periods
     AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
         .await
         .unwrap();
-    start_period(&store, "in_1", JAN - 10 * DAY, JAN + 5 * DAY)
+    start_period(&store, "in_1", JAN - 25 * DAY, JAN + 5 * DAY)
         .await
         .unwrap();
     let page = |now: i64| {
@@ -15277,5 +15290,202 @@ async fn resubscribing_within_a_cycle_funds_only_the_increase() {
     assert_eq!(amended(&upgrade).1, CostUnits(400));
     assert_eq!(deposited(&store).await, CostUnits(1_000));
     assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(500));
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::a_calendar_month_is_funded_once_through_any_schedule_path`.
+/// A calendar month is funded once, however an account moves between no
+/// schedule, a billing cycle and the calendar plan (#186).
+#[tokio::test]
+async fn a_calendar_month_is_funded_once_through_any_schedule_path() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(JAN))
+        .await
+        .unwrap();
+    assert!(roll(&store, JAN).await.is_some(), "January is funded");
+    for round in 0..3 {
+        let at = JAN + (1 + 3 * round) * DAY;
+        AdminStore::set_budget_schedule(&*store, ACCOUNT, None, t(at))
+            .await
+            .unwrap();
+        AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(at + DAY))
+            .await
+            .unwrap();
+        AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(at + 2 * DAY))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .conservation(ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .deposited,
+        CostUnits(100),
+        "January once"
+    );
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(100));
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::reentering_an_open_cycle_reports_its_end`.
+/// Re-entering a cycle that is still open reports that cycle's end, the one
+/// its starts are judged against (#186).
+#[tokio::test]
+async fn reentering_an_open_cycle_reports_its_end() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN + 5 * DAY, FEB + 5 * DAY)
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, None, t(JAN + 10 * DAY))
+        .await
+        .unwrap();
+    let enter =
+        AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN + 11 * DAY))
+            .await
+            .unwrap();
+    assert!(
+        matches!(enter.after, AdminState::BudgetPeriod { period_end: Some(end), .. } if end == t(FEB + 5 * DAY)),
+        "{:?}",
+        enter.after
+    );
+    assert_eq!(
+        AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .billing_period_end,
+        Some(t(FEB + 5 * DAY))
+    );
+    assert_eq!(
+        start_period(&store, "in_2", JAN + 12 * DAY, FEB + 4 * DAY).await,
+        Err(BillingPeriodError::Superseded {
+            open_until: t(FEB + 5 * DAY)
+        })
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::a_short_cycle_cannot_refill_the_allowance`.
+/// A new cycle runs at least 28 days, so a caller cannot refill an account by
+/// opening short cycles, and a renewal that arrives early is refused rather
+/// than absorbed as an amendment (#186).
+#[tokio::test]
+async fn a_short_cycle_cannot_refill_the_allowance() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
+    for ends in [JAN + 1, JAN + 27 * DAY] {
+        assert_eq!(
+            start_period(&store, "in_short", JAN, ends).await,
+            Err(BillingPeriodError::EndOutOfRange { started_at: t(JAN) }),
+            "{ends}"
+        );
+    }
+    start_period(&store, "in_1", JAN, JAN + 28 * DAY)
+        .await
+        .unwrap();
+    assert_eq!(
+        start_period(&store, "in_renewal", JAN + 27 * DAY, JAN + 56 * DAY).await,
+        Err(BillingPeriodError::CycleOpen {
+            open_until: t(JAN + 28 * DAY)
+        }),
+        "a renewal waits for the cycle to end"
+    );
+    assert_eq!(
+        store
+            .conservation(ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .deposited,
+        CostUnits(500)
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::a_billing_accounts_budget_view_reports_its_cycle_end`.
+/// A billing account's budget view, which instances admit against, reports
+/// its cycle's end (#186).
+#[tokio::test]
+async fn a_billing_accounts_budget_view_reports_its_cycle_end() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN, FEB + 5 * DAY)
+        .await
+        .unwrap();
+    let principal = Principal(0x186);
+    AdminStore::publish_snapshot(
+        &*store,
+        principal,
+        publishable(Arc::new(account_snapshot(
+            ACCOUNT,
+            1,
+            AccountStatus::Active,
+        ))),
+    )
+    .await
+    .unwrap();
+    let SnapshotResolution::Present(fetched) = store.snapshot(principal).await.unwrap() else {
+        panic!("the snapshot must be present");
+    };
+    let budget = fetched.budget.unwrap();
+    assert_eq!(budget.period_end, Some(t(FEB + 5 * DAY)));
+    assert_eq!(budget.balance, CostUnits(500));
+}
+
+/// A held billing account's queued close, once its row is free, closes the
+/// ended cycle: it expires the allowance and deposits nothing, never the
+/// calendar crossing's allowance (#186).
+#[tokio::test]
+async fn a_queued_close_of_an_ended_billing_cycle_deposits_nothing() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(mut store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    wait_patiently(&mut store);
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN, JAN + 28 * DAY)
+        .await
+        .unwrap();
+    let pool = corruption_pool().await;
+    let (blocker, blocker_pid) = hold(&pool, &[1]).await;
+    let pass = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { bounded_pass(&store, 64).await })
+    };
+    wait_for_blocked_operations(&pool, blocker_pid, 1).await;
+    blocker.commit().await.unwrap();
+    let batch = pass.await.unwrap();
+    assert_eq!(
+        batch.rolled(),
+        &[RolledAccount {
+            account_id: ACCOUNT,
+            deposited: CostUnits::ZERO,
+            expired: CostUnits(500),
+        }]
+    );
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits::ZERO);
     assert_conserved(&store).await;
 }

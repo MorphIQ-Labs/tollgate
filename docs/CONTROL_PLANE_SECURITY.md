@@ -115,7 +115,8 @@ credit a charge, suspend, close, grant a class its entry does not list
 operator or another provisioner identity created, or lift a status an operator
 set. It funds an account in two ways, both bounded in time as well as amount:
 a billing cycle funds at most the highest allowance started in it, never above
-the ceiling, and a new cycle begins only once the previous one has ended; and
+the ceiling, and a new cycle begins only once the previous one has ended and
+runs at least 28 days; and
 leaving a cycle for a calendar plan funds that calendar period at most once.
 Compromising the provisioner therefore funds an account at most one ceiling
 per cycle and one calendar allowance per month, whatever ids, end dates or

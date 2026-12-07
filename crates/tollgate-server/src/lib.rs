@@ -1233,8 +1233,10 @@ async fn set_budget<S: Backend>(
 
 /// Start one period of a billing-cycle account's allowance (#186).
 ///
-/// The store expires the unspent allowance and deposits the schedule's in its
-/// place, so a start replaces funding and never adds to it. A provisioner's
+/// A billing cycle funds at most its highest authorized allowance: a start
+/// with no cycle open opens one, expiring the unspent allowance and depositing
+/// the schedule's in its place, and a start while one is open deposits only an
+/// increase over the cycle's allowance (`billing::plan_start`). A provisioner's
 /// ceiling is its identity's budget ceiling, which the store compares with
 /// the schedule under the deposit's own lock, so a schedule change racing
 /// this start cannot slip past it.

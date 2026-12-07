@@ -2222,12 +2222,19 @@ impl AdminStore for MemoryStore {
             // allowance expires if no billing period starts first.
             (false, true) => {
                 let before = record.budget_period_state();
-                record.billing_period_end = record
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "the fold keeps maxima only, so iteration order cannot change the cycle"
+                )]
+                let cycle = crate::BillingCycle::of(record.billing_periods.values());
+                let carried = record
                     .schedule
                     .and_then(|calendar| calendar.period.end_after(record.period_start));
-                record.calendar_funded = record
-                    .schedule
-                    .and_then(|calendar| calendar.period.start_of(record.period_start));
+                record.billing_period_end = crate::billing::end_on_entry(cycle, carried, now);
+                record.calendar_funded = Some(crate::billing::funded_on_entry(
+                    record.calendar_funded,
+                    record.period_start,
+                ));
                 record.schedule = schedule;
                 Ok(crate::AdminReceipt::new(
                     (),

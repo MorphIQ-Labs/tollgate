@@ -2738,7 +2738,9 @@ suites, each at its backend's highest storable total),
     - **While a cycle is open** (`now` before its end), the start belongs to it.
       An end before the cycle's is a late event for an earlier cycle and is
       refused (`Superseded`); an end more than 45 days after the cycle began is
-      a renewal that must wait (`CycleOpen`). Otherwise it deposits only the
+      a renewal that must wait (`CycleOpen`). A new cycle runs 28 to 45 days,
+      so cycles begin at least 28 days apart and a renewal of an open cycle
+      always exceeds that bound. Otherwise it deposits only the
       increase of the schedule's allowance over the cycle's, nothing for an equal
       or lower one, and keeps or extends the end. The period start does not
       move, so the cycle's leases keep serving. A new id or a later end therefore
@@ -2760,12 +2762,15 @@ suites, each at its backend's highest storable total),
 
     Leaving a billing cycle expires its allowance at once, and a calendar target
     opens its period containing the request's time, so the roller does not
-    cross it again. It deposits that calendar allowance only if the account had
-    none for that calendar period when it entered the cycle, which the account
-    records on entry. Otherwise it deposits nothing and keeps at most the
+    cross it again. It deposits that calendar allowance only for a calendar
+    period that begins after the instant the account recorded on entering the
+    cycle: the later of what it recorded before and its period start then, so
+    no path through other schedules resets it. Otherwise it deposits nothing and keeps at most the
     calendar allowance of what was unspent. Entering and leaving repeatedly
     therefore funds a calendar period once. A cycle's funding bound persists
-    across an exit, so resubscribing in the same cycle funds only the increase.
+    across an exit, so resubscribing in the same cycle funds only the increase,
+    and re-entering a cycle that is still open reports its end as the account's
+    billing period end.
     Such a schedule change's receipt is `AdminState::BudgetPeriod`, recording
     the period, allowance, deposit and expiry it moved. A bounded rollover page
     takes calendar crossings first, oldest start first, then billing closures,
@@ -2775,6 +2780,8 @@ suites, each at its backend's highest storable total),
     Exact-model proof in `Conservation.lean`:
     `a_cycle_funds_exactly_its_highest_allowance`,
     `a_cycle_stays_within_the_ceiling`,
+    `every_cycle_runs_at_least_the_minimum`,
+    `cycles_begin_at_least_the_minimum_apart`,
     `an_open_cycle_start_adds_only_the_increase`,
     `an_open_cycle_end_never_moves_earlier`,
     `an_ended_cycle_is_replaced_by_the_next`,
@@ -2803,9 +2810,14 @@ suites, each at its backend's highest storable total),
     `an_earlier_billing_period_never_replaces_a_later_one`,
     `a_carried_calendar_allowance_never_holds_off_the_first_billing_period`,
     `leaving_a_billing_cycle_funds_the_current_calendar_period_once` and
-    `a_rollover_page_crosses_calendar_periods_before_closing_billing_periods`;
-    on PostgreSQL, a held account's queued close is bounded like a crossing:
-    `a_configured_statement_timeout_defers_an_ended_billing_period_too`.
+    `a_rollover_page_crosses_calendar_periods_before_closing_billing_periods`,
+    `a_calendar_month_is_funded_once_through_any_schedule_path`,
+    `reentering_an_open_cycle_reports_its_end`,
+    `a_short_cycle_cannot_refill_the_allowance` and
+    `a_billing_accounts_budget_view_reports_its_cycle_end`; on PostgreSQL, a
+    held account's queued close is bounded like a crossing and deposits
+    nothing: `a_configured_statement_timeout_defers_an_ended_billing_period_too`
+    and `a_queued_close_of_an_ended_billing_cycle_deposits_nothing`.
 
 29. **The application's policy identity is carried, never interpreted.** A
     snapshot may name the product policy it was compiled from — a
@@ -3696,14 +3708,17 @@ suites, each at its backend's highest storable total),
     two ways, both bounded by time as well as amount. A billing cycle funds at
     most its highest authorized allowance, at most the ceiling, whatever ids,
     ends, upgrades, downgrades or exits it receives, and a new cycle starts
-    only once the previous one has ended (invariant 28). Leaving a cycle for a
+    only once the previous one has ended and runs at least 28 days
+    (invariant 28). Leaving a cycle for a
     calendar plan funds that calendar period at most once. A compromised
     provisioner can therefore fund an account at most one ceiling per cycle
     and one calendar allowance per calendar period. It cannot deposit, and
     every funding receipt records the deposit and expiry it caused. Tests:
     `a_provisioner_starts_bounded_idempotent_billing_periods`,
     `a_billing_cycle_funds_at_most_its_highest_allowance`,
-    `resubscribing_within_a_cycle_funds_only_the_increase` and
+    `resubscribing_within_a_cycle_funds_only_the_increase`,
+    `a_short_cycle_cannot_refill_the_allowance`,
+    `a_calendar_month_is_funded_once_through_any_schedule_path` and
     `leaving_a_billing_cycle_funds_the_current_calendar_period_once`.
 
     **Policy approval (#43).** `ProvisionerLimits` owns a nonempty, validated

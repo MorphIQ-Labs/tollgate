@@ -1621,6 +1621,36 @@ impl Sweep {
     }
 }
 
+/// The billing cycle an account's start history leaves current (#186): the
+/// latest cycle start, its latest end and its highest allowance. Read inside
+/// the caller's transaction, under the account row lock that serializes every
+/// start and schedule change on the account.
+async fn current_cycle(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: AccountId,
+) -> Result<Option<tollgate_store::BillingCycle>, StoreError> {
+    sqlx::query(
+        "SELECT started_at_us, max(ends_at_us), max(allowance)
+         FROM tollgate_billing_periods
+         WHERE account_id = $1
+           AND started_at_us = (SELECT max(started_at_us) FROM tollgate_billing_periods
+                                WHERE account_id = $1)
+         GROUP BY started_at_us",
+    )
+    .bind(id_bytes(account.0))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(storage)?
+    .map(|cycle| {
+        Ok(tollgate_store::BillingCycle {
+            started_at: micros_ts(cycle.get(0), "started_at_us")?,
+            ends_at: micros_ts(cycle.get(1), "ends_at_us")?,
+            allowance: to_units(cycle.get(2), "billing period allowance")?,
+        })
+    })
+    .transpose()
+}
+
 /// The longest the store waits for a row another session holds: each wait a
 /// write makes, one row-locking selection's waits together, one queued rollover
 /// crossing, and one queued reclaim's account lock (INVARIANTS.md GL-18).
@@ -5588,22 +5618,20 @@ impl AdminStore for PostgresStore {
             // The receipt of a change that moves the period records the
             // period with the schedule (#186); columns are period start,
             // billing end, allowance, deposited, expired.
-            let budget_period = |schedule: Option<BudgetSchedule>,
-                                 row: &PgRow,
-                                 at: usize|
-             -> Result<AdminState, StoreError> {
-                Ok(AdminState::BudgetPeriod {
-                    schedule,
-                    period_start: micros_ts(row.get(at), "period_start_us")?,
-                    period_end: row
-                        .get::<Option<i64>, _>(at + 1)
-                        .map(|micros| micros_ts(micros, "billing_period_end_us"))
-                        .transpose()?,
-                    allowance: to_units(row.get(at + 2), "allowance_balance")?,
-                    deposited: to_units(row.get(at + 3), "deposited")?,
-                    expired: to_units(row.get(at + 4), "expired")?,
-                })
-            };
+            let budget_period =
+                |schedule: Option<BudgetSchedule>, row: &PgRow| -> Result<AdminState, StoreError> {
+                    Ok(AdminState::BudgetPeriod {
+                        schedule,
+                        period_start: micros_ts(row.get(0), "period_start_us")?,
+                        period_end: row
+                            .get::<Option<i64>, _>(1)
+                            .map(|micros| micros_ts(micros, "billing_period_end_us"))
+                            .transpose()?,
+                        allowance: to_units(row.get(2), "allowance_balance")?,
+                        deposited: to_units(row.get(3), "deposited")?,
+                        expired: to_units(row.get(4), "expired")?,
+                    })
+                };
             let locked_period = sqlx::query(
                 "SELECT period_start_us, billing_period_end_us, allowance_balance, deposited,
                         expired
@@ -5618,7 +5646,7 @@ impl AdminStore for PostgresStore {
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(storage)?;
-                budget_period(before, &current, 0)?
+                budget_period(before, &current)?
             } else {
                 AdminState::Budget { schedule: before }
             };
@@ -5627,10 +5655,16 @@ impl AdminStore for PostgresStore {
                 // allowance expires if no billing period starts first.
                 (false, true) => {
                     let start = micros_ts(period_start_us, "period_start_us")?;
-                    let end = before.and_then(|calendar| calendar.period.end_after(start));
-                    // The calendar period funded on entry, so an exit funds
-                    // each calendar period at most once.
-                    let funded = before.and_then(|calendar| calendar.period.start_of(start));
+                    let carried = before.and_then(|calendar| calendar.period.end_after(start));
+                    let cycle = current_cycle(&mut tx, account).await?;
+                    let end = tollgate_store::billing::end_on_entry(cycle, carried, now);
+                    // Where the account's calendar funding stands, so an exit
+                    // funds each calendar period at most once.
+                    let recorded = row
+                        .get::<Option<i64>, _>(5)
+                        .map(|micros| micros_ts(micros, "calendar_funded_us"))
+                        .transpose()?;
+                    let funded = Some(tollgate_store::billing::funded_on_entry(recorded, start));
                     sqlx::query(
                         "UPDATE tollgate_accounts
                          SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
@@ -5731,7 +5765,7 @@ impl AdminStore for PostgresStore {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(storage)?;
-                budget_period(schedule, &current, 0)?
+                budget_period(schedule, &current)?
             } else {
                 AdminState::Budget { schedule }
             };
@@ -5828,26 +5862,7 @@ impl AdminStore for PostgresStore {
             // cycle or amends the open one (#186): the latest cycle start, its
             // latest end and its highest allowance, read under the row lock
             // that serializes every start on the account.
-            let cycle = sqlx::query(
-                "SELECT started_at_us, max(ends_at_us), max(allowance)
-                 FROM tollgate_billing_periods
-                 WHERE account_id = $1
-                   AND started_at_us = (SELECT max(started_at_us) FROM tollgate_billing_periods
-                                        WHERE account_id = $1)
-                 GROUP BY started_at_us",
-            )
-            .bind(id_bytes(account.0))
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage)?
-            .map(|cycle| -> Result<_, StoreError> {
-                Ok(tollgate_store::BillingCycle {
-                    started_at: micros_ts(cycle.get(0), "started_at_us")?,
-                    ends_at: micros_ts(cycle.get(1), "ends_at_us")?,
-                    allowance: to_units(cycle.get(2), "billing period allowance")?,
-                })
-            })
-            .transpose()?;
+            let cycle = current_cycle(&mut tx, account).await?;
             let plan = tollgate_store::billing::plan_start(
                 cycle,
                 schedule.allowance,

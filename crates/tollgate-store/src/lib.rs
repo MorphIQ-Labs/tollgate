@@ -42,7 +42,7 @@ pub use audit::{
 pub use billing::{
     BillingCycle, BillingPeriod, BillingPeriodError, BillingPeriodId, BillingPeriodOutcome,
     BillingPeriodStart, ExitPlan, InvalidBillingPeriodId, MAX_BILLING_PERIOD,
-    MAX_BILLING_PERIOD_ID_LEN, StartPlan,
+    MAX_BILLING_PERIOD_ID_LEN, MIN_BILLING_PERIOD, StartPlan,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use credentials::{

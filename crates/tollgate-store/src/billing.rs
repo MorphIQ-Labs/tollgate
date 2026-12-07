@@ -5,10 +5,12 @@
 //! subscription renews on the customer's own date, and an upgrade starts a new
 //! cycle mid-month, so a [`Period::BillingCycle`](tollgate_core::Period::BillingCycle)
 //! account's periods are started by [`AdminStore::start_billing_period`]
-//! instead. A start has the ledger effect of a boundary crossing: the unspent
-//! allowance expires, top-ups persist, and the schedule's allowance is
-//! deposited. A start therefore replaces the allowance rather than adding to
-//! it, which is what bounds what one account can hold.
+//! instead. Starts group into cycles of 28 to 45 days, and a cycle funds at
+//! most its highest authorized allowance ([`plan_start`]). The start that opens
+//! a cycle has the ledger effect of a boundary crossing: the unspent allowance
+//! expires, top-ups persist, and the schedule's allowance is deposited. A start
+//! while the cycle is open deposits only an increase over the cycle's
+//! allowance.
 //!
 //! [`AdminStore::start_billing_period`]: crate::AdminStore::start_billing_period
 
@@ -24,6 +26,17 @@ use crate::StoreError;
 /// within weeks: the roller expires a period's allowance at its end whether or
 /// not a successor starts.
 pub const MAX_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(45 * 24);
+
+/// The shortest a new billing cycle may run, from its start to its `ends_at`:
+/// a calendar month at its shortest.
+///
+/// It is what bounds funding over time: a cycle funds at most one allowance,
+/// so without a floor a caller could open one-microsecond cycles and refill
+/// an account at will. It also tells a renewal from an amendment: a renewal of
+/// a cycle at least this long ends at least twice this after the cycle began,
+/// past [`MAX_BILLING_PERIOD`], so it is refused while the cycle is open rather
+/// than taken as an amendment.
+pub const MIN_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(28 * 24);
 
 /// The longest [`BillingPeriodId`], in bytes.
 pub const MAX_BILLING_PERIOD_ID_LEN: usize = 128;
@@ -323,8 +336,8 @@ pub enum BillingPeriodError {
         /// When the open cycle ends.
         open_until: Timestamp,
     },
-    /// `ends_at` is not after the period's start, or is more than
-    /// [`MAX_BILLING_PERIOD`] after it.
+    /// A new cycle's `ends_at` is less than [`MIN_BILLING_PERIOD`] or more
+    /// than [`MAX_BILLING_PERIOD`] after its start.
     EndOutOfRange {
         /// The start the period would have had.
         started_at: Timestamp,
@@ -362,7 +375,8 @@ impl std::fmt::Display for BillingPeriodError {
             ),
             BillingPeriodError::EndOutOfRange { .. } => write!(
                 f,
-                "a billing period must end after its start and within {} days of it",
+                "a new billing cycle must end {} to {} days after its start",
+                MIN_BILLING_PERIOD.as_hours() / 24,
                 MAX_BILLING_PERIOD.as_hours() / 24
             ),
             BillingPeriodError::AboveCeiling { .. } => {
@@ -432,20 +446,48 @@ pub fn whole_micros(at: Timestamp) -> Result<Timestamp, StoreError> {
         .map_err(|error| StoreError(format!("billing period instant: {error}")))
 }
 
-/// Check a new period's end against its start.
+/// Check a new cycle's end against its start.
 ///
 /// # Errors
-/// [`BillingPeriodError::EndOutOfRange`] unless `started_at < ends_at <=
-/// started_at + MAX_BILLING_PERIOD`.
+/// [`BillingPeriodError::EndOutOfRange`] unless `started_at +
+/// MIN_BILLING_PERIOD <= ends_at <= started_at + MAX_BILLING_PERIOD`.
 pub fn check_period_end(
     started_at: Timestamp,
     ends_at: Timestamp,
 ) -> Result<(), BillingPeriodError> {
+    let earliest = started_at.checked_add(MIN_BILLING_PERIOD).ok();
     let latest = started_at.checked_add(MAX_BILLING_PERIOD).ok();
-    if ends_at <= started_at || latest.is_none_or(|latest| ends_at > latest) {
+    if earliest.is_none_or(|earliest| ends_at < earliest)
+        || latest.is_none_or(|latest| ends_at > latest)
+    {
         return Err(BillingPeriodError::EndOutOfRange { started_at });
     }
     Ok(())
+}
+
+/// When the allowance of an account entering a billing cycle expires if no
+/// start comes first (#186): the open cycle's end, if the account re-enters a
+/// cycle it left, so the end it reports is the one its starts are judged
+/// against; otherwise the end of the calendar period it carries in, if any.
+pub fn end_on_entry(
+    cycle: Option<BillingCycle>,
+    carried_end: Option<Timestamp>,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    cycle
+        .filter(|cycle| now < cycle.ends_at)
+        .map(|cycle| cycle.ends_at)
+        .or(carried_end)
+}
+
+/// The instant an account entering a billing cycle records as its calendar
+/// funding (#186): the later of what it recorded before and its period start
+/// now, which is where its last calendar allowance, or its last exit, left it.
+/// An exit funds a calendar period only if that period begins after this, so
+/// passing through no schedule or another period type cannot fund a period
+/// twice.
+pub fn funded_on_entry(recorded: Option<Timestamp>, period_start: Timestamp) -> Timestamp {
+    recorded.map_or(period_start, |recorded| recorded.max(period_start))
 }
 
 #[cfg(test)]
@@ -488,13 +530,15 @@ mod tests {
     }
 
     #[test]
-    fn a_period_ends_after_it_starts_and_within_the_bound() {
+    fn a_new_cycle_runs_28_to_45_days() {
         let start = at("2026-12-06T00:00:00Z");
-        assert!(check_period_end(start, at("2026-12-06T00:00:00.000001Z")).is_ok());
+        assert!(check_period_end(start, at("2027-01-03T00:00:00Z")).is_ok());
         assert!(check_period_end(start, at("2027-01-20T00:00:00Z")).is_ok());
         for bad in [
             "2026-12-06T00:00:00Z",
             "2026-12-05T00:00:00Z",
+            "2026-12-06T00:00:00.000001Z",
+            "2027-01-02T23:59:59.999999Z",
             "2027-01-20T00:00:00.000001Z",
         ] {
             assert_eq!(
@@ -555,6 +599,53 @@ mod tests {
         assert_eq!(
             plan_exit(None, None, now),
             ExitPlan::KeepAtMost(CostUnits::ZERO)
+        );
+    }
+
+    /// An open cycle reaches exactly 45 days from its start and no further.
+    #[test]
+    fn an_open_cycle_extends_to_its_bound_and_no_further() {
+        let cycle = BillingCycle {
+            started_at: at("2026-12-06T00:00:00Z"),
+            ends_at: at("2027-01-06T00:00:00Z"),
+            allowance: CostUnits(500),
+        };
+        let now = at("2026-12-20T00:00:00Z");
+        let bound = at("2027-01-20T00:00:00Z");
+        assert_eq!(
+            plan_start(Some(cycle), CostUnits(700), bound, now, cycle.started_at),
+            Ok(StartPlan::Amend {
+                started_at: cycle.started_at,
+                deposit: CostUnits(200),
+                allowance: CostUnits(700),
+            })
+        );
+        assert_eq!(
+            plan_start(
+                Some(cycle),
+                CostUnits(700),
+                bound.checked_add(SignedDuration::from_micros(1)).unwrap(),
+                now,
+                cycle.started_at
+            ),
+            Err(BillingPeriodError::CycleOpen {
+                open_until: cycle.ends_at
+            })
+        );
+        assert_eq!(
+            plan_start(
+                Some(cycle),
+                CostUnits(300),
+                cycle.ends_at,
+                now,
+                cycle.started_at
+            ),
+            Ok(StartPlan::Amend {
+                started_at: cycle.started_at,
+                deposit: CostUnits::ZERO,
+                allowance: CostUnits(500),
+            }),
+            "a lower allowance deposits nothing and keeps the cycle's"
         );
     }
 }
