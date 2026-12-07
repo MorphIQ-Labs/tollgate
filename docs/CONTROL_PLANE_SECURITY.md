@@ -160,9 +160,22 @@ set on such an account before the upgrade. Re-issue each as an operator to
 record the hold — before listing `Assured` for the owning identity, in the
 class's case. The audit log's `confirmed` events with role `operator` and action
 `set_capacity_class`, `set_budget_schedule`, `publish_key_snapshot` or
-`remove_key_snapshot` name them. A server from an earlier release neither
-enforces nor records the holds, so re-issue any operator change made through
-one during the rollout too.
+`remove_key_snapshot` name them.
+
+How to re-issue differs by value. Sending the same class or schedule again
+records the operator as its author, because every operator write does, and so
+does withdrawing a policy again. A **policy** is different: an operator's
+publication carries its own generation, and one at or below the stored
+generation changes nothing, author included. Republication of the account's
+status, class or limits has usually raised the stored generation since, so
+re-sending the audited request is a no-op. Read the credential's current
+generation and publish the policy at a higher one. Confirm each re-issue from
+its `confirmed` audit event: the receipt's `after` names the author
+(`set_by`, or `published_by` for a policy), and it must read `Operator`.
+
+A server from an earlier release neither enforces nor records the holds, so
+re-issue any operator change made through one during the rollout too, the
+same way.
 
 Each provisioned account records the identity that created it, and only that
 identity administers it (#187). The identity name is therefore the ownership
@@ -664,7 +677,10 @@ refused by the router: its action is the method and route template
 provisioner refused for an argument or an account is refused by the handler:
 its action is the operation name (`create_account`) and its code
 `scope-forbidden`, `account-not-provisioned` or `account-not-owned`, with a
-`reason`. A provisioner naming an account that does not exist, or one the store
+`reason`. The store makes the same ownership check inside every provisioner
+write, so a write that reached it for an account outside the caller's scope
+would be refused there instead, as a `failed` event with code
+`account-not-owned`; in a correctly wired server the handler refuses first. A provisioner naming an account that does not exist, or one the store
 cannot read, is not refused for its scope but still leaves one event and no
 `started`: outcome `failed`, with the `code` and `status` it was answered with
 (`unknown-account`, `404`). An operator

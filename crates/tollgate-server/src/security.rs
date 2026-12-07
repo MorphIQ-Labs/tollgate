@@ -949,7 +949,7 @@ impl AdminIdentity {
     /// it or nobody recorded one; the audit `reason` does.
     pub(crate) fn reaches(&self, view: &tollgate_store::AccountView) -> Result<(), Refusal> {
         const NOT_OWNED: &str = "account is not administered by this provisioner identity";
-        let AdminIdentity::Provisioner(_, creator, limits) = self else {
+        let Some(scope) = self.scope() else {
             return Ok(());
         };
         if view.origin != tollgate_store::AdminAuthority::Provisioner {
@@ -958,14 +958,31 @@ impl AdminIdentity {
                 "account was not created by a provisioner",
             ));
         }
-        match &view.created_by {
-            Some(recorded) if recorded == creator => Ok(()),
-            Some(_) => Err(Refusal::new("account-not-owned", NOT_OWNED)
-                .because("account was created by another provisioner identity")),
-            None if limits.owns_unattributed_accounts() => Ok(()),
-            None => Err(Refusal::new("account-not-owned", NOT_OWNED).because(
-                "account has no recorded creator and this identity does not own such accounts",
-            )),
+        // The rule the store applies inside each provisioner operation, so the
+        // earlier, audited refusal here and the store's cannot disagree.
+        if scope.reaches(view.created_by.as_ref()) {
+            return Ok(());
+        }
+        Err(
+            Refusal::new("account-not-owned", NOT_OWNED).because(if view.created_by.is_some() {
+                "account was created by another provisioner identity"
+            } else {
+                "account has no recorded creator and this identity does not own such accounts"
+            }),
+        )
+    }
+
+    /// What a provisioner may administer, as every provisioner store
+    /// operation checks it (#187); `None` for an operator.
+    pub(crate) fn scope(&self) -> Option<tollgate_store::ProvisionerScope> {
+        match self {
+            AdminIdentity::Operator(_) => None,
+            AdminIdentity::Provisioner(_, creator, limits) => {
+                Some(tollgate_store::ProvisionerScope::new(
+                    creator.clone(),
+                    limits.owns_unattributed_accounts(),
+                ))
+            }
         }
     }
 

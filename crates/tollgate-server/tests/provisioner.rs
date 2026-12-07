@@ -778,25 +778,7 @@ async fn a_provisioners_unresolved_account_check_is_audited() {
 /// identity the manifest names (#187), and to no other provisioner.
 #[tokio::test]
 async fn an_unattributed_account_belongs_to_the_identity_the_manifest_names() {
-    let inner = MemoryStore::new(GrantPolicy::default()).unwrap();
-    let store = delegating::DelegatingStore::wrapping(Arc::clone(&inner)).on_account_view(
-        |inner, account| async move {
-            Ok(AdminStore::account_view(&*inner, account)
-                .await?
-                .map(|view| AccountView {
-                    created_by: None,
-                    ..view
-                }))
-        },
-    );
-    let app = router(ServerState {
-        store: Arc::new(store),
-        clock: Arc::new(SystemClock),
-        security: common::security(),
-        issuer: Some(Arc::new(tollgate_auth::HmacRegistry::new(
-            ISSUER_SECRET.as_bytes(),
-        ))),
-    });
+    let (inner, app) = app();
     let account = AccountId(189);
     let (status, _) = call(
         &app,
@@ -807,6 +789,9 @@ async fn an_unattributed_account_belongs_to_the_identity_the_manifest_names() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+    // As the store holds one a provisioner created before creators were
+    // recorded: the handler and the store both read it as unattributed.
+    inner.forget_account_creator(account);
     let path = format!("/v1/admin/accounts/{account}/status");
     let (status, problem) = call(
         &app,
@@ -842,6 +827,69 @@ async fn an_unattributed_account_belongs_to_the_identity_the_manifest_names() {
             .status,
         AccountStatus::Active
     );
+}
+
+/// Ownership is enforced by the store itself, not only by the handlers'
+/// earlier check (#187). A store whose account read wrongly names the caller as
+/// the creator gets every provisioner write past the handler, and each is
+/// still refused `account-not-owned` by the store operation that would make
+/// it, audited as `failed`, with nothing moved. Reads are the handlers' alone:
+/// they change nothing, and their check is made on the very view returned.
+#[tokio::test]
+async fn the_store_refuses_another_identitys_account_whatever_the_handler_read() {
+    let (inner, honest) = app();
+    let account = AccountId(191);
+    let key = provisioned(&honest, account).await;
+    let store = delegating::DelegatingStore::wrapping(Arc::clone(&inner)).on_account_view(
+        |inner, account| async move {
+            Ok(AdminStore::account_view(&*inner, account)
+                .await?
+                .map(|view| AccountView {
+                    created_by: Some(
+                        tollgate_store::ProvisionerIdentity::new("test-assured-provisioner")
+                            .unwrap(),
+                    ),
+                    ..view
+                }))
+        },
+    );
+    let misled = router(ServerState {
+        store: Arc::new(store),
+        clock: Arc::new(SystemClock),
+        security: common::security(),
+        issuer: Some(Arc::new(tollgate_auth::HmacRegistry::new(
+            ISSUER_SECRET.as_bytes(),
+        ))),
+    });
+    let before = view(&inner, account).await.unwrap();
+    for (method, path, body) in account_routes(account, key)
+        .into_iter()
+        .filter(|(method, _, _)| *method != "GET")
+    {
+        let capture = common::EventCapture::default();
+        let (status, problem) = capture
+            .during(call(
+                &misled,
+                common::ASSURED_PROVISIONER,
+                method,
+                &path,
+                body,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {problem}");
+        assert_eq!(problem["code"], "account-not-owned", "{method} {path}");
+        assert_eq!(
+            view(&inner, account).await.unwrap(),
+            before,
+            "{method} {path}"
+        );
+        assert!(
+            audit(&capture).iter().any(
+                |fields| fields["outcome"] == "failed" && fields["code"] == "account-not-owned"
+            ),
+            "{method} {path}: refused by the store, not the handler"
+        );
+    }
 }
 
 #[tokio::test]

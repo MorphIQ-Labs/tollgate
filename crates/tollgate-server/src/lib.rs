@@ -1060,8 +1060,8 @@ async fn set_status<S: Backend>(
     // 200 with the blast radius, not 204: the ledger half is one row, but the
     // snapshot half is however many credentials the account has, and an
     // operator has no other way to learn which (GL-51).
-    let change = match &admin {
-        AdminIdentity::Operator(_) => {
+    let change = match admin.scope() {
+        None => {
             admin
                 .run(
                     "set_account_status",
@@ -1072,11 +1072,11 @@ async fn set_status<S: Backend>(
                 .await?
         }
         // Activation only, and through the store operation that checks the
-        // account's provenance and the operator hold inside the same
-        // transaction as the write (#39). Which provisioner created it is
-        // immutable, so it is checked here first, as on every other route
-        // (#187).
-        AdminIdentity::Provisioner(..) => {
+        // account's provenance, its creator and the operator hold inside the
+        // same transaction as the write (#39, #187). The creator is also
+        // checked here first, as on every other route, so a refusal is
+        // audited before the store is asked.
+        Some(scope) => {
             if request.status != AccountStatus::Active {
                 return Err(admin.refuse(
                     "set_account_status",
@@ -1094,7 +1094,7 @@ async fn set_status<S: Backend>(
                     "set_account_status",
                     account,
                     clock,
-                    state.store.activate_provisioned(account),
+                    state.store.activate_provisioned(account, &scope),
                 )
                 .await?
         }
@@ -1172,8 +1172,9 @@ async fn set_budget<S: Backend>(
 ) -> Result<Json<SetBudgetResponse>, ApiError> {
     let clock = state.clock.as_ref();
     // A periodic allowance funds admission, so a provisioner's is bounded by
-    // its identity's ceiling (#39). Clearing a schedule funds nothing and is
-    // always allowed.
+    // its identity's ceiling (#39). Clearing a schedule funds nothing, so it
+    // skips the ceiling, but not the operator hold: the store refuses a
+    // provisioner clearing a schedule an operator set (#186).
     if let AdminIdentity::Provisioner(_, _, limits) = &admin
         && request
             .budget
@@ -1210,10 +1211,10 @@ async fn set_budget<S: Backend>(
                 // A provisioner's write reads the schedule's author inside
                 // the store's transaction, so one an operator set holds
                 // against its plan sync (#186).
-                let written = if matches!(admin, AdminIdentity::Provisioner(..)) {
+                let written = if let Some(scope) = admin.scope() {
                     state
                         .store
-                        .set_provisioned_budget_schedule(account, request.budget)
+                        .set_provisioned_budget_schedule(account, request.budget, &scope)
                         .await
                 } else {
                     state
@@ -1314,10 +1315,23 @@ async fn issue_key<S: Backend>(
             format!("{account}/keys/{}", minted.key_id),
             state.clock.as_ref(),
             async {
-                state
-                    .store
-                    .insert_key_within_audited(record, request.max_active_keys, state.clock.now())
-                    .await
+                // A provisioner's issuance checks its scope under the same
+                // account lock as the bound and the write (#187).
+                let now = state.clock.now();
+                match admin.scope() {
+                    Some(scope) => {
+                        state
+                            .store
+                            .issue_provisioned_key(record, request.max_active_keys, now, &scope)
+                            .await
+                    }
+                    None => {
+                        state
+                            .store
+                            .insert_key_within_audited(record, request.max_active_keys, now)
+                            .await
+                    }
+                }
             },
         )
         .await?;
@@ -1427,7 +1441,19 @@ async fn revoke_account_key<S: Backend>(
             "revoke_key",
             format!("{account}/keys/{key}"),
             state.clock.as_ref(),
-            state.store.revoke_key_audited(key, now),
+            async {
+                // A provisioner's revocation checks the key's account and its
+                // scope in the store's own transaction (#187).
+                match admin.scope() {
+                    Some(scope) => {
+                        state
+                            .store
+                            .revoke_provisioned_key(account, key, now, &scope)
+                            .await
+                    }
+                    None => state.store.revoke_key_audited(key, now).await,
+                }
+            },
         )
         .await?;
     Ok(Json(RevokeKeyResponse {
@@ -1488,10 +1514,10 @@ async fn publish_key_snapshot<S: Backend>(
                 // cannot exhaust them with a jump, and reads the snapshot's
                 // author in the same step, so a policy or withdrawal an
                 // operator made holds against it (#186).
-                if matches!(admin, AdminIdentity::Provisioner(..)) {
+                if let Some(scope) = admin.scope() {
                     state
                         .store
-                        .publish_provisioned_key_snapshot(account, key, snapshot)
+                        .publish_provisioned_key_snapshot(account, key, snapshot, &scope)
                         .await
                 } else {
                     state
@@ -1528,10 +1554,10 @@ async fn remove_key_snapshot<S: Backend>(
         .run("remove_key_snapshot", target, state.clock.as_ref(), async {
             // A provisioner cannot withdraw a policy an operator published,
             // which would let it publish its own over it next (#186).
-            if matches!(admin, AdminIdentity::Provisioner(..)) {
+            if let Some(scope) = admin.scope() {
                 state
                     .store
-                    .remove_provisioned_key_snapshot(account, key)
+                    .remove_provisioned_key_snapshot(account, key, &scope)
                     .await
             } else {
                 state.store.remove_key_snapshot(account, key).await
@@ -1588,8 +1614,8 @@ async fn set_capacity_class<S: Backend>(
     // 200 with the blast radius, for the reason `set_status` returns one: the
     // ledger half is one row and the snapshot half is however many credentials
     // the account has (GL-99).
-    let change = match &admin {
-        AdminIdentity::Operator(_) => {
+    let change = match admin.scope() {
+        None => {
             admin
                 .run(
                     "set_capacity_class",
@@ -1601,18 +1627,21 @@ async fn set_capacity_class<S: Backend>(
                 )
                 .await?
         }
-        // Through the store operation that reads the class author inside the
-        // same transaction as the write, so a class an operator set holds
-        // against this identity's plan sync (#186).
-        AdminIdentity::Provisioner(..) => {
+        // Through the store operation that reads the account's creator and
+        // the class author inside the same transaction as the write, so a
+        // class an operator set holds against this identity's plan sync
+        // (#186, #187).
+        Some(scope) => {
             admin
                 .run(
                     "set_capacity_class",
                     account,
                     clock,
-                    state
-                        .store
-                        .set_provisioned_capacity_class(account, request.capacity_class),
+                    state.store.set_provisioned_capacity_class(
+                        account,
+                        request.capacity_class,
+                        &scope,
+                    ),
                 )
                 .await?
         }

@@ -416,6 +416,13 @@ impl From<tollgate_store::KeyError> for ApiError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "issuer-misconfigured")
             }
             KeyError::Storage(inner) => return inner.clone().into(),
+            // 403 like every provisioner scope refusal (#39, #187).
+            KeyError::NotProvisioned => {
+                return ApiError::refused_scope("account-not-provisioned", e.to_string());
+            }
+            KeyError::NotOwned => {
+                return ApiError::refused_scope("account-not-owned", e.to_string());
+            }
         };
         ApiError {
             status,
@@ -443,6 +450,9 @@ impl From<tollgate_store::KeySnapshotError> for ApiError {
             // provisioner's scope, and retrying cannot help (#39, #186).
             KeySnapshotError::NotProvisioned => {
                 return ApiError::refused_scope("account-not-provisioned", e.to_string());
+            }
+            KeySnapshotError::NotOwned => {
+                return ApiError::refused_scope("account-not-owned", e.to_string());
             }
             KeySnapshotError::OperatorHold => {
                 return ApiError::refused_scope("operator-hold", e.to_string());
@@ -475,6 +485,9 @@ impl From<tollgate_store::BudgetError> for ApiError {
             }
             tollgate_store::BudgetError::NotProvisioned => {
                 ApiError::refused_scope("account-not-provisioned", e.to_string())
+            }
+            tollgate_store::BudgetError::NotOwned => {
+                ApiError::refused_scope("account-not-owned", e.to_string())
             }
             tollgate_store::BudgetError::OperatorHold => {
                 ApiError::refused_scope("operator-hold", e.to_string())
@@ -511,6 +524,7 @@ impl From<SetStatusError> for ApiError {
             SetStatusError::NotProvisioned => {
                 ApiError::refused_scope("account-not-provisioned", e.to_string())
             }
+            SetStatusError::NotOwned => ApiError::refused_scope("account-not-owned", e.to_string()),
             SetStatusError::OperatorHold => ApiError::refused_scope("operator-hold", e.to_string()),
             SetStatusError::Storage(inner) => ApiError::from(inner),
         }

@@ -66,3 +66,19 @@ Fixed in GL-65 by ordering the sweep on `(expires_at_floor_us,
 expires_at_submicro_ns)` — the index's own columns — with
 `the_expiry_sweep_stops_at_its_batch_instead_of_sorting_the_backlog` pinning the
 plan. See `docs/DESIGN.md`, "The sweep's ORDER BY defeated its own index (GL-65)".
+
+### 0032 — "re-issuing it as an operator records the hold"
+
+`0032_budget_and_snapshot_authority.sql` says of a schedule or policy an
+operator set on a provisioner's account before the migration:
+
+> re-issuing it as an operator records the hold
+
+For a schedule it does: every operator write records the operator as its
+author, a repeat included. For a key policy it does not. An operator's
+publication carries its own generation, and one at or below the stored
+generation is a no-op that writes nothing, author included; republication of
+the account's facts has usually raised the stored generation since, so
+re-sending the audited request changes nothing. Publish the policy at a
+generation above the stored one, and confirm the receipt's `published_by` is
+`Operator`. `docs/CONTROL_PLANE_SECURITY.md` gives the procedure.

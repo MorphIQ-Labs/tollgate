@@ -64,11 +64,12 @@ use tollgate_store::{
     CreateAccountError, CreditAmounts, CreditAuthority, CreditError, CreditNote, CreditOutcome,
     ForfeitScope, GrantPolicy, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError,
     KeyRecord, KeySnapshotError, KeySummary, LeaseAllocator, LeaseCredits, LeaseRestoration,
-    PUSH_CHANNEL_CAPACITY, ProvisionerIdentity, PublishSnapshotError, ReclaimBatch, ReclaimError,
-    ReclaimedLease, RecordedCharge, Reporter, RestoreError, RestoreOutcome, RestoredAmounts,
-    RestoredLease, Revocation, RolledAccount, RolloverBatch, RolloverError, SetLimitsError,
-    SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, StatusChange, StoreError,
-    StoreHealth, UsageCredit, UsageSink, pushes_exceed_capacity, validate_key_page_limit,
+    PUSH_CHANNEL_CAPACITY, ProvisionerIdentity, ProvisionerScope, PublishSnapshotError,
+    ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Reporter, RestoreError,
+    RestoreOutcome, RestoredAmounts, RestoredLease, Revocation, RolledAccount, RolloverBatch,
+    RolloverError, SetLimitsError, SetStatusError, SnapshotPush, SnapshotResolution,
+    SnapshotSource, StatusChange, StoreError, StoreHealth, UsageCredit, UsageSink,
+    pushes_exceed_capacity, validate_key_page_limit,
 };
 
 const STATE_ACTIVE: i16 = 0;
@@ -195,7 +196,7 @@ impl KeyDirectory for PostgresStore {
     }
 
     async fn insert_key(&self, record: KeyRecord) -> Result<(), KeyError> {
-        self.insert_credential(record, None)
+        self.insert_credential_as(record, None, None)
             .await
             .map(|receipt| receipt.outcome)
     }
@@ -211,56 +212,7 @@ impl KeyDirectory for PostgresStore {
         key_id: KeyId,
         now: Timestamp,
     ) -> Result<AdminReceipt<Revocation>, KeyError> {
-        let mut tx = self.begin_write().await.map_err(storage)?;
-        let result = async {
-            // The row lock captures the actual predecessor, including a prior
-            // retirement committed while this call waited. No account lock is
-            // acquired after the credential lock.
-            let row = lock_row(
-                &mut tx,
-                sqlx::query(
-                    "SELECT account_id, revoked_at_us IS NOT NULL
-                 FROM tollgate_credential_keys WHERE key_id = $1 FOR UPDATE",
-                )
-                .bind(id_bytes(key_id.0)),
-                self.waits.row,
-            )
-            .await
-            .map_err(storage)?
-            .ok_or(KeyError::UnknownKey)?;
-            let account_bytes: Vec<u8> = column(&row, 0)?;
-            let account_id = AccountId(stored_id(&account_bytes, "credential account identifier")?);
-            let revoked: bool = row.get(1);
-            let before = AdminState::Credential {
-                account_id,
-                key_id,
-                revoked,
-            };
-            let outcome = if revoked {
-                Revocation::AlreadyRetired
-            } else {
-                sqlx::query(
-                    "UPDATE tollgate_credential_keys SET revoked_at_us = $2 WHERE key_id = $1",
-                )
-                .bind(id_bytes(key_id.0))
-                .bind(ts_micros(now))
-                .execute(&mut *tx)
-                .await
-                .map_err(storage)?;
-                Revocation::Retired
-            };
-            Ok(AdminReceipt::new(
-                outcome,
-                before,
-                AdminState::Credential {
-                    account_id,
-                    key_id,
-                    revoked: true,
-                },
-            ))
-        }
-        .await;
-        finish_transaction(tx, result).await
+        self.revoke_key_as(key_id, now, None).await
     }
 
     async fn publish_key_snapshot(
@@ -269,14 +221,8 @@ impl KeyDirectory for PostgresStore {
         key: KeyId,
         snapshot: PublishableSnapshot,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        self.publish_key_snapshot_with_generation(
-            account,
-            key,
-            snapshot,
-            false,
-            AdminAuthority::Operator,
-        )
-        .await
+        self.publish_key_snapshot_with_generation(account, key, snapshot, false, None)
+            .await
     }
 
     async fn publish_key_snapshot_next(
@@ -285,14 +231,8 @@ impl KeyDirectory for PostgresStore {
         key: KeyId,
         snapshot: PublishableSnapshot,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        self.publish_key_snapshot_with_generation(
-            account,
-            key,
-            snapshot,
-            true,
-            AdminAuthority::Operator,
-        )
-        .await
+        self.publish_key_snapshot_with_generation(account, key, snapshot, true, None)
+            .await
     }
 
     async fn remove_key_snapshot(
@@ -300,8 +240,7 @@ impl KeyDirectory for PostgresStore {
         account: AccountId,
         key: KeyId,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        self.remove_key_snapshot_as(account, key, AdminAuthority::Operator)
-            .await
+        self.remove_key_snapshot_as(account, key, None).await
     }
 
     async fn publish_provisioned_key_snapshot(
@@ -309,24 +248,40 @@ impl KeyDirectory for PostgresStore {
         account: AccountId,
         key: KeyId,
         snapshot: PublishableSnapshot,
+        scope: &ProvisionerScope,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        self.publish_key_snapshot_with_generation(
-            account,
-            key,
-            snapshot,
-            true,
-            AdminAuthority::Provisioner,
-        )
-        .await
+        self.publish_key_snapshot_with_generation(account, key, snapshot, true, Some(scope))
+            .await
     }
 
     async fn remove_provisioned_key_snapshot(
         &self,
         account: AccountId,
         key: KeyId,
+        scope: &ProvisionerScope,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        self.remove_key_snapshot_as(account, key, AdminAuthority::Provisioner)
+        self.remove_key_snapshot_as(account, key, Some(scope)).await
+    }
+
+    async fn issue_provisioned_key(
+        &self,
+        record: KeyRecord,
+        max_active: NonZeroUsize,
+        now: Timestamp,
+        scope: &ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, KeyError> {
+        self.insert_credential_as(record, Some((max_active, now)), Some(scope))
             .await
+    }
+
+    async fn revoke_provisioned_key(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        now: Timestamp,
+        scope: &ProvisionerScope,
+    ) -> Result<AdminReceipt<Revocation>, KeyError> {
+        self.revoke_key_as(key, now, Some((account, scope))).await
     }
 
     async fn active_keys(&self, now: Timestamp) -> Result<ActiveKeys, StoreError> {
@@ -453,20 +408,97 @@ impl KeyDirectory for PostgresStore {
         max_active: NonZeroUsize,
         now: Timestamp,
     ) -> Result<AdminReceipt<()>, KeyError> {
-        self.insert_credential(record, Some((max_active, now)))
+        self.insert_credential_as(record, Some((max_active, now)), None)
             .await
     }
 }
 
 impl PostgresStore {
+    /// Revocation for either caller: unbound for an operator, or bound to an
+    /// account and checked against a provisioner's scope inside the same
+    /// transaction as the write (#39, #187).
+    async fn revoke_key_as(
+        &self,
+        key_id: KeyId,
+        now: Timestamp,
+        provisioner: Option<(AccountId, &ProvisionerScope)>,
+    ) -> Result<AdminReceipt<Revocation>, KeyError> {
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = async {
+            // The row lock captures the actual predecessor, including a prior
+            // retirement committed while this call waited. No account lock is
+            // acquired after the credential lock.
+            let row = lock_row(
+                &mut tx,
+                sqlx::query(
+                    "SELECT account_id, revoked_at_us IS NOT NULL
+                 FROM tollgate_credential_keys WHERE key_id = $1 FOR UPDATE",
+                )
+                .bind(id_bytes(key_id.0)),
+                self.waits.row,
+            )
+            .await
+            .map_err(storage)?
+            .ok_or(KeyError::UnknownKey)?;
+            let account_bytes: Vec<u8> = column(&row, 0)?;
+            let account_id = AccountId(stored_id(&account_bytes, "credential account identifier")?);
+            if let Some((account, scope)) = provisioner {
+                // Another account's key discloses nothing, as revocation by
+                // path answers for it.
+                if account != account_id {
+                    return Err(KeyError::UnknownKey);
+                }
+                // `origin` and `created_by` never change, so reading them
+                // without a lock keeps the credential-first order.
+                match provisioner_reach(&mut tx, account, scope).await? {
+                    Reach::Reached => {}
+                    Reach::UnknownAccount => return Err(KeyError::UnknownAccount),
+                    Reach::NotProvisioned => return Err(KeyError::NotProvisioned),
+                    Reach::NotOwned => return Err(KeyError::NotOwned),
+                }
+            }
+            let revoked: bool = row.get(1);
+            let before = AdminState::Credential {
+                account_id,
+                key_id,
+                revoked,
+            };
+            let outcome = if revoked {
+                Revocation::AlreadyRetired
+            } else {
+                sqlx::query(
+                    "UPDATE tollgate_credential_keys SET revoked_at_us = $2 WHERE key_id = $1",
+                )
+                .bind(id_bytes(key_id.0))
+                .bind(ts_micros(now))
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+                Revocation::Retired
+            };
+            Ok(AdminReceipt::new(
+                outcome,
+                before,
+                AdminState::Credential {
+                    account_id,
+                    key_id,
+                    revoked: true,
+                },
+            ))
+        }
+        .await;
+        finish_transaction(tx, result).await
+    }
+
     async fn publish_key_snapshot_with_generation(
         &self,
         account: AccountId,
         key: KeyId,
         snapshot: PublishableSnapshot,
         allocate_generation: bool,
-        author: AdminAuthority,
+        scope: Option<&ProvisionerScope>,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        let author = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
         let generation = if allocate_generation {
             None
         } else {
@@ -482,12 +514,13 @@ impl PostgresStore {
             if snapshot.key_id != Some(key) {
                 return Err(PublishSnapshotError::CredentialMismatch { key_id: key }.into());
             }
-            if author == AdminAuthority::Provisioner {
-                require_provisioned(&mut tx, account).await?;
+            if let Some(scope) = scope {
+                require_provisioned(&mut tx, account, scope).await?;
             }
-            // The hold is read under the snapshot row's lock, inside the
-            // write, so a racing operator publication or withdrawal is
-            // ordered, never overwritten (#186).
+            // The hold is read under the snapshot row's lock, after the
+            // account row's and before the ledger comparisons, so a racing
+            // operator publication or withdrawal is ordered, never
+            // overwritten, and is reported before any other refusal (#186).
             match publish_in_tx(
                 &mut tx,
                 principal,
@@ -520,14 +553,15 @@ impl PostgresStore {
         &self,
         account: AccountId,
         key: KeyId,
-        author: AdminAuthority,
+        scope: Option<&ProvisionerScope>,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        let author = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
         let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             let (principal, _revoked) =
                 lock_account_key(&mut tx, account, key, self.waits.row).await?;
-            if author == AdminAuthority::Provisioner {
-                require_provisioned(&mut tx, account).await?;
+            if let Some(scope) = scope {
+                require_provisioned(&mut tx, account, scope).await?;
             }
             match remove_in_tx(&mut tx, principal, author, self.waits.row).await? {
                 Authored::Written(receipt) => Ok((principal, receipt)),
@@ -629,8 +663,9 @@ impl PostgresStore {
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
-        authority: AdminAuthority,
+        scope: Option<&ProvisionerScope>,
     ) -> Result<AdminReceipt<()>, BudgetError> {
+        let authority = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
         // No deposit here. Were setting a schedule also a funding operation,
         // an operator correcting a mistyped allowance would fund the account
         // twice, and there would be no way to describe next month's budget
@@ -652,7 +687,8 @@ impl PostgresStore {
             let row = lock_row(
                 &mut tx,
                 sqlx::query(
-                    "SELECT budget_allowance, budget_period, budget_rollover, origin, budget_set_by
+                    "SELECT budget_allowance, budget_period, budget_rollover, origin, budget_set_by,
+                        created_by
                  FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
                 )
                 .bind(id_bytes(account.0)),
@@ -666,6 +702,11 @@ impl PostgresStore {
             let before_set_by = decode_authority(row.get::<String, _>(4))?;
             if authority == AdminAuthority::Provisioner && origin != AdminAuthority::Provisioner {
                 return Err(BudgetError::NotProvisioned);
+            }
+            if let Some(scope) = scope
+                && !scope.reaches(decode_creator(row.get(5))?.as_ref())
+            {
+                return Err(BudgetError::NotOwned);
             }
             // Read under the same row lock as the write, so a racing operator
             // change is ordered, never lost (#186).
@@ -717,8 +758,9 @@ impl PostgresStore {
         &self,
         account: AccountId,
         class: CapacityClass,
-        authority: AdminAuthority,
+        scope: Option<&ProvisionerScope>,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
+        let authority = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
         let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             // `FOR UPDATE` for the reason `set_status_as` takes it: the
@@ -731,7 +773,7 @@ impl PostgresStore {
             let row = lock_row(
                 &mut tx,
                 sqlx::query(
-                    "SELECT status, capacity_class, origin, capacity_class_set_by
+                    "SELECT status, capacity_class, origin, capacity_class_set_by, created_by
                  FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
                 )
                 .bind(id_bytes(account.0)),
@@ -746,6 +788,11 @@ impl PostgresStore {
             let before_set_by = decode_authority(row.get::<String, _>(3))?;
             if authority == AdminAuthority::Provisioner && origin != AdminAuthority::Provisioner {
                 return Err(SetStatusError::NotProvisioned);
+            }
+            if let Some(scope) = scope
+                && !scope.reaches(decode_creator(row.get(4))?.as_ref())
+            {
+                return Err(SetStatusError::NotOwned);
             }
             // Closed is terminal, so reclassifying is meaningless. Unlike a
             // status change there is no "already at the target" escape: every
@@ -831,8 +878,9 @@ impl PostgresStore {
         &self,
         account: AccountId,
         status: AccountStatus,
-        authority: AdminAuthority,
+        scope: Option<&ProvisionerScope>,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
+        let authority = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
         let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             // The account row first, and its lock is the serialization point:
@@ -840,7 +888,7 @@ impl PostgresStore {
             // updates, so "ledger says Active, snapshots say Suspended" is
             // unrepresentable rather than merely unlikely.
             let row = lock_row(&mut tx, sqlx::query(
-                "SELECT status, origin, status_set_by
+                "SELECT status, origin, status_set_by, created_by
                  FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
             )
             .bind(id_bytes(account.0)), self.waits.row).await
@@ -852,6 +900,11 @@ impl PostgresStore {
             let before_set_by = decode_authority(row.get::<String, _>(2))?;
             if authority == AdminAuthority::Provisioner && origin != AdminAuthority::Provisioner {
                 return Err(SetStatusError::NotProvisioned);
+            }
+            if let Some(scope) = scope
+                && !scope.reaches(decode_creator(row.get(3))?.as_ref())
+            {
+                return Err(SetStatusError::NotOwned);
             }
             if before == AccountStatus::Closed && status != AccountStatus::Closed {
                 // Terminal, and the refusal changes nothing: no ledger write,
@@ -928,10 +981,11 @@ impl PostgresStore {
     /// covers the optional bound check, unique-index insertion, foreign-key
     /// check and revision trigger through commit. Acquiring it after inserting
     /// would invert the bounded issuer's order and permit a deadlock.
-    async fn insert_credential(
+    async fn insert_credential_as(
         &self,
         record: KeyRecord,
         bound: Option<(NonZeroUsize, Timestamp)>,
+        scope: Option<&ProvisionerScope>,
     ) -> Result<AdminReceipt<()>, KeyError> {
         tollgate_store::CredentialRecord::from(record.clone())
             .validate()
@@ -956,6 +1010,16 @@ impl PostgresStore {
         .map_err(|e| KeyError::Storage(storage(e)))?;
         if account.is_none() {
             return Err(KeyError::UnknownAccount);
+        }
+        // A provisioner's scope, checked under the same account lock as the
+        // bound and the write (#39, #187).
+        if let Some(scope) = scope {
+            match provisioner_reach(&mut tx, record.account_id, scope).await? {
+                Reach::Reached => {}
+                Reach::UnknownAccount => return Err(KeyError::UnknownAccount),
+                Reach::NotProvisioned => return Err(KeyError::NotProvisioned),
+                Reach::NotOwned => return Err(KeyError::NotOwned),
+            }
         }
 
         if let Some((max_active, now)) = bound {
@@ -2284,8 +2348,7 @@ impl PostgresStore {
         );
     }
 
-    /// Push a tombstone only when a committed removal changed something.
-    /// Push a tombstone only when the removal withdrew a live snapshot. An
+    /// Push a tombstone only when a committed removal withdrew a live snapshot. An
     /// operator repeating a withdrawal takes authorship and changes nothing an
     /// instance can see.
     fn announce_removal(&self, principal: Principal, receipt: &AdminReceipt<()>) {
@@ -5696,17 +5759,16 @@ impl AdminStore for PostgresStore {
         account: AccountId,
         schedule: Option<BudgetSchedule>,
     ) -> Result<AdminReceipt<()>, BudgetError> {
-        self.set_budget_as(account, schedule, AdminAuthority::Operator)
-            .await
+        self.set_budget_as(account, schedule, None).await
     }
 
     async fn set_provisioned_budget_schedule(
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        scope: &ProvisionerScope,
     ) -> Result<AdminReceipt<()>, BudgetError> {
-        self.set_budget_as(account, schedule, AdminAuthority::Provisioner)
-            .await
+        self.set_budget_as(account, schedule, Some(scope)).await
     }
 
     async fn credit_usage(
@@ -5911,15 +5973,15 @@ impl AdminStore for PostgresStore {
         account: AccountId,
         status: AccountStatus,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
-        self.set_status_as(account, status, AdminAuthority::Operator)
-            .await
+        self.set_status_as(account, status, None).await
     }
 
     async fn activate_provisioned(
         &self,
         account: AccountId,
+        scope: &ProvisionerScope,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
-        self.set_status_as(account, AccountStatus::Active, AdminAuthority::Provisioner)
+        self.set_status_as(account, AccountStatus::Active, Some(scope))
             .await
     }
 
@@ -5999,17 +6061,16 @@ impl AdminStore for PostgresStore {
         account: AccountId,
         class: CapacityClass,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
-        self.set_class_as(account, class, AdminAuthority::Operator)
-            .await
+        self.set_class_as(account, class, None).await
     }
 
     async fn set_provisioned_capacity_class(
         &self,
         account: AccountId,
         class: CapacityClass,
+        scope: &ProvisionerScope,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
-        self.set_class_as(account, class, AdminAuthority::Provisioner)
-            .await
+        self.set_class_as(account, class, Some(scope)).await
     }
 
     async fn publish_snapshot(
@@ -6171,6 +6232,20 @@ async fn publish_in_tx(
     let row = ledger.ok_or(PublishSnapshotError::UnknownAccount {
         account_id: snapshot.account_id,
     })?;
+    // The hold before the ledger comparisons, where `MemoryStore` reads it, so
+    // a provisioner replacing an operator's record is refused for that
+    // whatever else is wrong with its snapshot (#186). The snapshot row is
+    // locked after the account row, the order the write below takes them in.
+    // An absent row locks nothing; the write re-checks the row a racing
+    // creator inserted.
+    if author == AdminAuthority::Provisioner
+        && let AdminState::Snapshot {
+            published_by: AdminAuthority::Operator,
+            ..
+        } = snapshot_audit_row(tx, principal, wait).await?
+    {
+        return Ok(Authored::Held);
+    }
     let ledger = decode_status(row.get::<String, _>(0))?;
     if ledger != snapshot.status {
         return Err(PublishSnapshotError::StatusMismatch {
@@ -6257,22 +6332,62 @@ impl<T> Authored<T> {
 }
 
 /// A provisioner may write only a credential of an account a provisioner
-/// created. `origin` never changes, so no lock is needed to read it (#39).
+/// created (#39) and its scope reaches (#187).
 async fn require_provisioned(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,
+    scope: &ProvisionerScope,
 ) -> Result<(), KeySnapshotError> {
-    let origin: Option<String> =
-        sqlx::query_scalar("SELECT origin FROM tollgate_accounts WHERE account_id = $1")
+    match provisioner_reach(tx, account, scope).await? {
+        Reach::Reached => Ok(()),
+        Reach::UnknownAccount => Err(KeySnapshotError::UnknownCredential),
+        Reach::NotProvisioned => Err(KeySnapshotError::NotProvisioned),
+        Reach::NotOwned => Err(KeySnapshotError::NotOwned),
+    }
+}
+
+/// Whether `scope` may administer `account`, read without a lock: `origin`
+/// and `created_by` are written once at creation and never change, so no
+/// write can make the answer stale (#39, #187).
+enum Reach {
+    Reached,
+    UnknownAccount,
+    NotProvisioned,
+    NotOwned,
+}
+
+async fn provisioner_reach(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    scope: &ProvisionerScope,
+) -> Result<Reach, StoreError> {
+    let Some(row) =
+        sqlx::query("SELECT origin, created_by FROM tollgate_accounts WHERE account_id = $1")
             .bind(id_bytes(account.0))
             .fetch_optional(&mut **tx)
             .await
-            .map_err(storage)?;
-    match origin.map(decode_authority).transpose()? {
-        Some(AdminAuthority::Provisioner) => Ok(()),
-        Some(AdminAuthority::Operator) => Err(KeySnapshotError::NotProvisioned),
-        None => Err(KeySnapshotError::UnknownCredential),
+            .map_err(storage)?
+    else {
+        return Ok(Reach::UnknownAccount);
+    };
+    if decode_authority(row.get::<String, _>(0))? != AdminAuthority::Provisioner {
+        return Ok(Reach::NotProvisioned);
     }
+    if !scope.reaches(decode_creator(row.get(1))?.as_ref()) {
+        return Ok(Reach::NotOwned);
+    }
+    Ok(Reach::Reached)
+}
+
+/// A stored creator, refused rather than trusted when outside the identity
+/// alphabet (#187).
+fn decode_creator(stored: Option<String>) -> Result<Option<ProvisionerIdentity>, StoreError> {
+    stored
+        .map(|name| {
+            ProvisionerIdentity::new(name)
+                .map_err(|error| StoreError(format!("stored account creator: {error}")))
+        })
+        .transpose()
 }
 
 /// The account row a publication is judged against, under the given row lock.

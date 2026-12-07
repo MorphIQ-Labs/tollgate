@@ -100,15 +100,25 @@ async fn existing_classes_are_attributed_and_older_writers_record_their_creator(
         assert_eq!(view.capacity_class_set_by, expected, "{account}");
     }
     assert_eq!(
-        AdminStore::set_provisioned_capacity_class(&*store, promoted, CapacityClass::BestEffort)
-            .await
-            .unwrap_err(),
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            promoted,
+            CapacityClass::BestEffort,
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
         SetStatusError::OperatorHold,
         "a promotion only an operator could have made holds"
     );
-    AdminStore::set_provisioned_capacity_class(&*store, older_writer, CapacityClass::Assured)
-        .await
-        .expect("an account an older binary created stays its provisioner's to classify");
+    AdminStore::set_provisioned_capacity_class(
+        &*store,
+        older_writer,
+        CapacityClass::Assured,
+        &signup_scope(),
+    )
+    .await
+    .expect("an account an older binary created stays its provisioner's to classify");
 
     drop(store);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -275,4 +285,14 @@ async fn existing_budgets_and_snapshots_are_attributed_and_older_writers_take_th
     .await
     .unwrap();
     connection.close().await.unwrap();
+}
+
+/// The scope these scenarios act with. The rows they insert are written as
+/// a binary predating creators writes them, with no recorded creator, so the
+/// scope owns unattributed accounts (#187).
+fn signup_scope() -> tollgate_store::ProvisionerScope {
+    tollgate_store::ProvisionerScope::new(
+        tollgate_store::ProvisionerIdentity::new("signup-service").unwrap(),
+        true,
+    )
 }

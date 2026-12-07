@@ -1326,10 +1326,10 @@ pub const CATALOG: &[Mutant] = &[
         id: "memory-push-publish-inherent",
         disables: "pushing a publication made through the inherent helper",
         file: STORE_MEMORY,
-        find: "            publish_locked(&mut inner, principal, snapshot, AdminAuthority::Operator)?
+        find: "                .operators()?
         };
         if let Some(snapshot) = published {",
-        replace: "            publish_locked(&mut inner, principal, snapshot, AdminAuthority::Operator)?
+        replace: "                .operators()?
         };
         if let Some(snapshot) = published.filter(|_| false) {",
         witnesses: &[

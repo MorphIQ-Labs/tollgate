@@ -3606,7 +3606,9 @@ suites, each at its backend's highest storable total),
     nothing. Migration 0032 attributes existing schedules and the snapshots
     of provisioners' credentials to the provisioner and the rest to the
     operator; an operator's earlier schedule or policy on a provisioned
-    account reads as the provisioner's until re-issued. Rows a server
+    account reads as the provisioner's until re-issued, a policy at a
+    generation above the stored one, since an operator publication at or
+    below it writes nothing, its author included. Rows a server
     predating 0032 inserts take the same readings, by trigger. Exact-model
     proof in `ControlPlane.lean`: `an_operator_schedule_holds`,
     `an_operator_publication_holds`, `an_operator_withdrawal_holds`,
@@ -3651,10 +3653,18 @@ suites, each at its backend's highest storable total),
     `created_by` was recorded or that an earlier server created during a
     mixed-version window: the store cannot tell those apart, so isolation
     between identities covers recorded creators only. No route reassigns
-    `created_by` (#188). Every
-    account-scoped handler, the account read and activation included, checks
-    this before the store call; `created_by` is immutable, so the separate read
-    cannot race a write. The guarantee holds for a deployment whose servers all
+    `created_by` (#188). *Component-owned:* every provisioner write in the
+    store — `activate_provisioned`, `set_provisioned_capacity_class`,
+    `set_provisioned_budget_schedule`, `publish_provisioned_key_snapshot`,
+    `remove_provisioned_key_snapshot`, `issue_provisioned_key` and
+    `revoke_provisioned_key` — takes the caller's `ProvisionerScope` and
+    refuses `NotOwned` inside its own serialization point, so no caller can
+    skip the rule. Every account-scoped handler, the account read and
+    activation included, also checks it before the store call, with the same
+    `ProvisionerScope::reaches`, so a refusal is audited as `refused` before
+    the store is asked; `created_by` is immutable, so that separate read cannot
+    race a write. Reads are enforced by the handlers alone, deciding on the
+    view they return. The guarantee holds for a deployment whose servers all
     run this release: an earlier server still running beside a new one checks
     provenance alone, and `docs/CONTROL_PLANE_SECURITY.md` gives the rollout
     order that keeps that window from exposing one identity's accounts to
@@ -3681,7 +3691,9 @@ suites, each at its backend's highest storable total),
     `pending_google_subjects_meet_the_ownership_rules_before_keys_arrive`,
     `a_misplaced_ownership_flag_is_reported_as_misplaced`, and
     `a_provisioners_unresolved_account_check_is_audited` (an unknown account
-    or failed read leaves one `failed` event, so probing is visible). The
+    or failed read leaves one `failed` event, so probing is visible). Store enforcement: `provisioner_operations_refuse_accounts_outside_their_scope`
+    (both backends) and, over HTTP with a misleading account read,
+    `the_store_refuses_another_identitys_account_whatever_the_handler_read`. The
     grant holds the creator validated when the identity is built, so recording
     one cannot fail on a request.
 

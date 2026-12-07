@@ -82,6 +82,56 @@ impl<'de> serde::Deserialize<'de> for ProvisionerIdentity {
     }
 }
 
+/// What one provisioner identity may administer (#187): its own name, which
+/// the accounts it creates record, and whether the security manifest makes it
+/// the owner of accounts with no recorded creator.
+///
+/// Every provisioner store operation takes one and checks it inside its own
+/// serialization point, so an account another identity created is out of
+/// reach whichever caller asks, not only through handlers that remember to
+/// check first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionerScope {
+    identity: ProvisionerIdentity,
+    owns_unattributed: bool,
+}
+
+impl ProvisionerScope {
+    /// The scope of `identity`, owning unattributed accounts if
+    /// `owns_unattributed` says so.
+    #[must_use]
+    pub fn new(identity: ProvisionerIdentity, owns_unattributed: bool) -> Self {
+        Self {
+            identity,
+            owns_unattributed,
+        }
+    }
+
+    /// The identity's name, as its accounts record it.
+    #[must_use]
+    pub fn identity(&self) -> &ProvisionerIdentity {
+        &self.identity
+    }
+
+    /// Whether it owns accounts with no recorded creator.
+    #[must_use]
+    pub fn owns_unattributed(&self) -> bool {
+        self.owns_unattributed
+    }
+
+    /// Whether it may administer a provisioner's account recorded as created
+    /// by `created_by`: one it created, or, with no recorded creator, one the
+    /// manifest makes it the owner of. Provenance, that a provisioner created
+    /// the account at all, is checked separately.
+    #[must_use]
+    pub fn reaches(&self, created_by: Option<&ProvisionerIdentity>) -> bool {
+        match created_by {
+            Some(creator) => *creator == self.identity,
+            None => self.owns_unattributed,
+        }
+    }
+}
+
 /// A [`ProvisionerIdentity`] outside the identity alphabet or length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidProvisionerIdentity;

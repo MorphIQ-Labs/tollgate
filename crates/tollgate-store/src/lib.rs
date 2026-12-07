@@ -36,7 +36,7 @@ pub mod wire;
 
 pub use audit::{
     AdminAuthority, AdminReceipt, AdminState, CreditAuthority, InvalidProvisionerIdentity,
-    ProvisionerIdentity,
+    ProvisionerIdentity, ProvisionerScope,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use credentials::{

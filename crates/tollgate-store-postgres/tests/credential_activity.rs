@@ -574,3 +574,11 @@ async fn provisioned_key_snapshots_honour_provenance_and_operator_holds() {
     scenarios::setup(&*store).await;
     scenarios::provisioned_key_snapshots_honour_provenance_and_operator_holds(&*store).await;
 }
+
+#[tokio::test]
+async fn provisioner_operations_refuse_accounts_outside_their_scope() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::provisioner_operations_refuse_accounts_outside_their_scope(&*store).await;
+}

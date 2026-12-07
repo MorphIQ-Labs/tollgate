@@ -1194,6 +1194,9 @@ pub enum BudgetError {
     /// A provisioner addressed an account an operator created. Only
     /// [`AdminStore::set_provisioned_budget_schedule`] returns it.
     NotProvisioned,
+    /// A provisioner addressed an account outside its scope (#187). Only
+    /// [`AdminStore::set_provisioned_budget_schedule`] returns it.
+    NotOwned,
     /// An operator set the account's current schedule, and a provisioner may
     /// not change it. Only [`AdminStore::set_provisioned_budget_schedule`]
     /// returns it, so an allowance an operator set is not reverted by the next
@@ -1211,6 +1214,7 @@ impl std::fmt::Display for BudgetError {
                 f.write_str("budget allowance is outside the backend's unit domain")
             }
             BudgetError::NotProvisioned => f.write_str("account was not created by a provisioner"),
+            BudgetError::NotOwned => f.write_str(NOT_OWNED),
             BudgetError::OperatorHold => {
                 f.write_str("an operator set this value, and only an operator may change it")
             }
@@ -1243,9 +1247,13 @@ pub enum SetStatusError {
     /// status and leaves it never. The refusal changes nothing — not the
     /// ledger, not one snapshot, not one generation.
     AccountClosed,
-    /// A provisioner addressed an account an operator created. Only
-    /// [`AdminStore::activate_provisioned`] returns it (#39).
+    /// A provisioner addressed an account an operator created. Only the
+    /// provisioner's operations return it (#39).
     NotProvisioned,
+    /// A provisioner addressed another provisioner identity's account, or one
+    /// with no recorded creator that its scope does not own (#187). Only the
+    /// provisioner's operations return it.
+    NotOwned,
     /// An operator set the value a provisioner asked to change, and a
     /// provisioner may not undo it. Only the provisioner's status and class
     /// operations, [`AdminStore::activate_provisioned`] and
@@ -1265,6 +1273,7 @@ impl std::fmt::Display for SetStatusError {
             SetStatusError::NotProvisioned => {
                 f.write_str("account was not created by a provisioner")
             }
+            SetStatusError::NotOwned => f.write_str(NOT_OWNED),
             SetStatusError::OperatorHold => {
                 f.write_str("an operator set this value, and only an operator may change it")
             }
@@ -1577,6 +1586,9 @@ pub trait AdminStore: Send + Sync {
     /// Rules, checked in this order inside that serialization point:
     /// - A missing account is [`SetStatusError::UnknownAccount`].
     /// - An account an operator created is [`SetStatusError::NotProvisioned`].
+    /// - An account outside `scope` is [`SetStatusError::NotOwned`] (#187):
+    ///   ownership is checked here, in the owning component, and not only by
+    ///   a caller that remembers to.
     /// - A closed account is [`SetStatusError::AccountClosed`].
     /// - An account an operator suspended is [`SetStatusError::OperatorHold`]:
     ///   the check reads the status author in the same transaction as the
@@ -1591,6 +1603,7 @@ pub trait AdminStore: Send + Sync {
     async fn activate_provisioned(
         &self,
         account: AccountId,
+        scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError>;
 
     /// Set an existing account's execution-capacity class, in one
@@ -1643,6 +1656,9 @@ pub trait AdminStore: Send + Sync {
     /// Rules, checked in this order inside that serialization point:
     /// - A missing account is [`SetStatusError::UnknownAccount`].
     /// - An account an operator created is [`SetStatusError::NotProvisioned`].
+    /// - An account outside `scope` is [`SetStatusError::NotOwned`] (#187):
+    ///   ownership is checked here, in the owning component, and not only by
+    ///   a caller that remembers to.
     /// - A closed account is [`SetStatusError::AccountClosed`].
     /// - The class it already holds is an idempotent no-op that keeps its
     ///   class author, so a plan sync repeating what an operator set succeeds
@@ -1659,6 +1675,7 @@ pub trait AdminStore: Send + Sync {
         &self,
         account: AccountId,
         class: CapacityClass,
+        scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError>;
 
     /// Give an account a periodic allowance, or take it away.
@@ -1704,6 +1721,7 @@ pub trait AdminStore: Send + Sync {
     /// this order inside that serialization point:
     /// - A missing account is [`BudgetError::UnknownAccount`].
     /// - An account an operator created is [`BudgetError::NotProvisioned`].
+    /// - An account outside `scope` is [`BudgetError::NotOwned`] (#187).
     /// - The schedule it already holds is an idempotent no-op that keeps its
     ///   author, so a plan sync repeating what an operator set succeeds.
     /// - Any other schedule, clearing one included, on an account whose
@@ -1716,6 +1734,7 @@ pub trait AdminStore: Send + Sync {
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<()>, BudgetError>;
 
     /// Cross the period boundary for up to `limit` accounts that are past it:
@@ -2308,9 +2327,21 @@ pub enum KeyError {
     /// reader could verify it: a defect in whatever minted it. Nothing is
     /// stored.
     PrincipalMismatch,
+    /// A provisioner addressed a credential of an account an operator
+    /// created (#39). Only the provisioner's operations,
+    /// [`KeyDirectory::issue_provisioned_key`] and
+    /// [`KeyDirectory::revoke_provisioned_key`], return it.
+    NotProvisioned,
+    /// A provisioner addressed a credential of an account outside its scope
+    /// (#187). Only the provisioner's operations return it.
+    NotOwned,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
+
+/// What every `NotOwned` refusal says, one answer whichever way the account
+/// is out of reach, as the HTTP surface gives (#187).
+const NOT_OWNED: &str = "account is not administered by this provisioner identity";
 
 impl std::fmt::Display for KeyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2324,6 +2355,8 @@ impl std::fmt::Display for KeyError {
             KeyError::ActiveKeyLimit { limit } => {
                 write!(f, "account already holds {limit} live credentials")
             }
+            KeyError::NotProvisioned => f.write_str("account was not created by a provisioner"),
+            KeyError::NotOwned => f.write_str(NOT_OWNED),
             KeyError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -2352,6 +2385,9 @@ pub enum KeySnapshotError {
     /// [`KeyDirectory::publish_provisioned_key_snapshot`] and
     /// [`KeyDirectory::remove_provisioned_key_snapshot`], return it.
     NotProvisioned,
+    /// A provisioner addressed a credential of an account outside its scope
+    /// (#187). Only the provisioner's operations return it.
+    NotOwned,
     /// An operator published or withdrew the credential's current snapshot,
     /// and a provisioner may not replace or withdraw it. Only the
     /// provisioner's operations return it, so a policy an operator set, or a
@@ -2372,6 +2408,7 @@ impl std::fmt::Display for KeySnapshotError {
             KeySnapshotError::NotProvisioned => {
                 f.write_str("account was not created by a provisioner")
             }
+            KeySnapshotError::NotOwned => f.write_str(NOT_OWNED),
             KeySnapshotError::OperatorHold => {
                 f.write_str("an operator set this value, and only an operator may change it")
             }
@@ -2651,6 +2688,33 @@ pub trait KeyDirectory: crate::KeySource {
         now: Timestamp,
     ) -> Result<crate::AdminReceipt<Revocation>, KeyError>;
 
+    /// [`insert_key_within_audited`](Self::insert_key_within_audited) on
+    /// behalf of a provisioner (#39, #187): the same bound and the same
+    /// serialization point, with the account's provenance and creator checked
+    /// inside it. An operator's account is [`KeyError::NotProvisioned`]; one
+    /// outside `scope` is [`KeyError::NotOwned`].
+    async fn issue_provisioned_key(
+        &self,
+        record: KeyRecord,
+        max_active: NonZeroUsize,
+        now: Timestamp,
+        scope: &crate::ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<()>, KeyError>;
+
+    /// Revoke `account`'s credential `key` on behalf of a provisioner (#39,
+    /// #187), as [`revoke_key_audited`](Self::revoke_key_audited) does. A key
+    /// of another account is [`KeyError::UnknownKey`], disclosing nothing. An
+    /// operator's account is [`KeyError::NotProvisioned`]; one outside
+    /// `scope` is [`KeyError::NotOwned`]. Revocation is never held: it only
+    /// removes access (#186).
+    async fn revoke_provisioned_key(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        now: Timestamp,
+        scope: &crate::ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<Revocation>, KeyError>;
+
     /// Publish `snapshot` for the principal of `account`'s credential `key`,
     /// resolved inside the store (GL-143).
     ///
@@ -2701,6 +2765,7 @@ pub trait KeyDirectory: crate::KeySource {
     /// snapshot is decided here, inside the same atomic step as the write.
     ///
     /// - An account an operator created is [`KeySnapshotError::NotProvisioned`].
+    /// - An account outside `scope` is [`KeySnapshotError::NotOwned`] (#187).
     /// - A credential whose current snapshot, live or withdrawn, an operator
     ///   wrote is [`KeySnapshotError::OperatorHold`]: the operator manages that
     ///   credential's policy from then on, and the provisioner's way forward
@@ -2713,6 +2778,7 @@ pub trait KeyDirectory: crate::KeySource {
         account: AccountId,
         key: KeyId,
         snapshot: PublishableSnapshot,
+        scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<()>, KeySnapshotError>;
 
     /// Withdraw the snapshot of `account`'s credential `key`, tombstoning it
@@ -2732,6 +2798,7 @@ pub trait KeyDirectory: crate::KeySource {
     /// Withdraw a credential's snapshot on behalf of a provisioner (#186).
     ///
     /// - An account an operator created is [`KeySnapshotError::NotProvisioned`].
+    /// - An account outside `scope` is [`KeySnapshotError::NotOwned`] (#187).
     /// - A live snapshot an operator published is
     ///   [`KeySnapshotError::OperatorHold`]: withdrawing it would let the
     ///   provisioner then publish over the operator's policy.
@@ -2743,6 +2810,7 @@ pub trait KeyDirectory: crate::KeySource {
         &self,
         account: AccountId,
         key: KeyId,
+        scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<()>, KeySnapshotError>;
 }
 

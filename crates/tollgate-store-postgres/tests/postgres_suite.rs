@@ -10858,7 +10858,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
         return;
     };
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, AccountId(999))
+        AdminStore::activate_provisioned(&*store, AccountId(999), &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::UnknownAccount
@@ -10867,7 +10867,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
         .await
         .unwrap();
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, ACCOUNT)
+        AdminStore::activate_provisioned(&*store, ACCOUNT, &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::NotProvisioned,
@@ -10886,7 +10886,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
     AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
-    let activated = AdminStore::activate_provisioned(&*store, provisioned)
+    let activated = AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
         .await
         .unwrap();
     assert_eq!(
@@ -10903,7 +10903,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
             set_by: AdminAuthority::Provisioner,
         }
     );
-    let repeated = AdminStore::activate_provisioned(&*store, provisioned)
+    let repeated = AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
         .await
         .unwrap();
     assert_eq!(repeated.before, repeated.after);
@@ -10920,7 +10920,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
         }
     );
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, provisioned)
+        AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::OperatorHold
@@ -10937,7 +10937,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
     AdminStore::set_account_status(&*store, provisioned, AccountStatus::Active)
         .await
         .unwrap();
-    let noop = AdminStore::activate_provisioned(&*store, provisioned)
+    let noop = AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
         .await
         .unwrap();
     assert_eq!(noop.before, noop.after);
@@ -10954,7 +10954,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
         .await
         .unwrap();
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, provisioned)
+        AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::AccountClosed
@@ -10971,15 +10971,25 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
         return;
     };
     assert_eq!(
-        AdminStore::set_provisioned_capacity_class(&*store, AccountId(999), CapacityClass::Assured)
-            .await
-            .unwrap_err(),
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            AccountId(999),
+            CapacityClass::Assured,
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
         SetStatusError::UnknownAccount
     );
     assert_eq!(
-        AdminStore::set_provisioned_capacity_class(&*store, ACCOUNT, CapacityClass::BestEffort)
-            .await
-            .unwrap_err(),
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            ACCOUNT,
+            CapacityClass::BestEffort,
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
         SetStatusError::NotProvisioned,
         "an operator's account is out of a provisioner's reach"
     );
@@ -10988,10 +10998,14 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
     AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
-    let promoted =
-        AdminStore::set_provisioned_capacity_class(&*store, provisioned, CapacityClass::Assured)
-            .await
-            .unwrap();
+    let promoted = AdminStore::set_provisioned_capacity_class(
+        &*store,
+        provisioned,
+        CapacityClass::Assured,
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         promoted.before,
         AdminState::CapacityClass {
@@ -11006,10 +11020,14 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
             set_by: AdminAuthority::Provisioner,
         }
     );
-    let repeated =
-        AdminStore::set_provisioned_capacity_class(&*store, provisioned, CapacityClass::Assured)
-            .await
-            .unwrap();
+    let repeated = AdminStore::set_provisioned_capacity_class(
+        &*store,
+        provisioned,
+        CapacityClass::Assured,
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
     assert_eq!(repeated.before, repeated.after);
 
     // An operator's class holds, in both directions.
@@ -11028,9 +11046,14 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
             }
         );
         assert_eq!(
-            AdminStore::set_provisioned_capacity_class(&*store, provisioned, provisioner)
-                .await
-                .unwrap_err(),
+            AdminStore::set_provisioned_capacity_class(
+                &*store,
+                provisioned,
+                provisioner,
+                &signup_scope()
+            )
+            .await
+            .unwrap_err(),
             SetStatusError::OperatorHold,
             "{operator:?} holds against {provisioner:?}"
         );
@@ -11043,9 +11066,14 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
         // A provisioner repeating the operator's class succeeds and changes
         // nothing, not even the author: a plan sync is not refused for
         // agreeing.
-        let agreed = AdminStore::set_provisioned_capacity_class(&*store, provisioned, operator)
-            .await
-            .unwrap();
+        let agreed = AdminStore::set_provisioned_capacity_class(
+            &*store,
+            provisioned,
+            operator,
+            &signup_scope(),
+        )
+        .await
+        .unwrap();
         assert_eq!(agreed.before, agreed.after);
         assert_eq!(
             agreed.after,
@@ -11061,9 +11089,14 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
         .await
         .unwrap();
     assert_eq!(
-        AdminStore::set_provisioned_capacity_class(&*store, provisioned, CapacityClass::Assured)
-            .await
-            .unwrap_err(),
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            provisioned,
+            CapacityClass::Assured,
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
         SetStatusError::AccountClosed
     );
 }
@@ -11078,15 +11111,25 @@ async fn provisioned_budget_honours_provenance_and_operator_holds() {
         return;
     };
     assert_eq!(
-        AdminStore::set_provisioned_budget_schedule(&*store, AccountId(999), Some(monthly(5)))
-            .await
-            .unwrap_err(),
+        AdminStore::set_provisioned_budget_schedule(
+            &*store,
+            AccountId(999),
+            Some(monthly(5)),
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
         BudgetError::UnknownAccount
     );
     assert_eq!(
-        AdminStore::set_provisioned_budget_schedule(&*store, ACCOUNT, Some(monthly(5)))
-            .await
-            .unwrap_err(),
+        AdminStore::set_provisioned_budget_schedule(
+            &*store,
+            ACCOUNT,
+            Some(monthly(5)),
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
         BudgetError::NotProvisioned,
         "an operator's account is out of a provisioner's reach"
     );
@@ -11095,9 +11138,14 @@ async fn provisioned_budget_honours_provenance_and_operator_holds() {
     AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
-    let set = AdminStore::set_provisioned_budget_schedule(&*store, provisioned, Some(monthly(500)))
-        .await
-        .unwrap();
+    let set = AdminStore::set_provisioned_budget_schedule(
+        &*store,
+        provisioned,
+        Some(monthly(500)),
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         set.before,
         AdminState::Budget {
@@ -11120,17 +11168,26 @@ async fn provisioned_budget_honours_provenance_and_operator_holds() {
         .unwrap();
     for refused in [Some(monthly(500)), None] {
         assert_eq!(
-            AdminStore::set_provisioned_budget_schedule(&*store, provisioned, refused)
-                .await
-                .unwrap_err(),
+            AdminStore::set_provisioned_budget_schedule(
+                &*store,
+                provisioned,
+                refused,
+                &signup_scope()
+            )
+            .await
+            .unwrap_err(),
             BudgetError::OperatorHold,
             "{refused:?}"
         );
     }
-    let agreed =
-        AdminStore::set_provisioned_budget_schedule(&*store, provisioned, Some(monthly(100)))
-            .await
-            .unwrap();
+    let agreed = AdminStore::set_provisioned_budget_schedule(
+        &*store,
+        provisioned,
+        Some(monthly(100)),
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
     assert_eq!(agreed.before, agreed.after);
     assert_eq!(
         agreed.after,
@@ -11151,9 +11208,14 @@ async fn provisioned_budget_honours_provenance_and_operator_holds() {
     AdminStore::create_provisioned_account(&*store, confirmed, signup())
         .await
         .unwrap();
-    AdminStore::set_provisioned_budget_schedule(&*store, confirmed, Some(monthly(300)))
-        .await
-        .unwrap();
+    AdminStore::set_provisioned_budget_schedule(
+        &*store,
+        confirmed,
+        Some(monthly(300)),
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
     let receipt = AdminStore::set_budget_schedule(&*store, confirmed, Some(monthly(300)))
         .await
         .unwrap();
@@ -11165,7 +11227,7 @@ async fn provisioned_budget_honours_provenance_and_operator_holds() {
         }
     );
     assert_eq!(
-        AdminStore::set_provisioned_budget_schedule(&*store, confirmed, None)
+        AdminStore::set_provisioned_budget_schedule(&*store, confirmed, None, &signup_scope())
             .await
             .unwrap_err(),
         BudgetError::OperatorHold
@@ -11203,9 +11265,14 @@ async fn repeating_an_operator_class_establishes_a_hold() {
         }
     );
     assert_eq!(
-        AdminStore::set_provisioned_capacity_class(&*store, provisioned, CapacityClass::Assured)
-            .await
-            .unwrap_err(),
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            provisioned,
+            CapacityClass::Assured,
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
         SetStatusError::OperatorHold
     );
     let view = AdminStore::account_view(&*store, provisioned)
@@ -11242,7 +11309,7 @@ async fn accounts_predating_provenance_belong_to_operators() {
     assert_eq!(view.status_set_by, AdminAuthority::Operator);
     assert_eq!(view.capacity_class_set_by, AdminAuthority::Operator);
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, legacy)
+        AdminStore::activate_provisioned(&*store, legacy, &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::NotProvisioned
@@ -11340,7 +11407,7 @@ async fn repeating_operator_suspension_establishes_a_hold() {
         }
     );
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, provisioned)
+        AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::OperatorHold
@@ -14201,7 +14268,7 @@ async fn an_accounts_creator_never_changes() {
     let creator = |view: Option<tollgate_store::AccountView>| view.unwrap().created_by;
     let read = || AdminStore::account_view(&*store, provisioned);
     assert_eq!(creator(read().await.unwrap()), Some(signup()));
-    AdminStore::activate_provisioned(&*store, provisioned)
+    AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
         .await
         .unwrap();
     assert_eq!(creator(read().await.unwrap()), Some(signup()), "activation");
@@ -14239,6 +14306,11 @@ async fn an_accounts_creator_never_changes() {
 /// The provisioner identity the provenance scenarios create accounts as (#187).
 fn signup() -> tollgate_store::ProvisionerIdentity {
     tollgate_store::ProvisionerIdentity::new("signup-service").unwrap()
+}
+
+/// The scope `signup()` acts with: its own accounts, no unattributed ones.
+fn signup_scope() -> tollgate_store::ProvisionerScope {
+    tollgate_store::ProvisionerScope::new(signup(), false)
 }
 
 /// A provisioner's account from before creators were recorded reads as

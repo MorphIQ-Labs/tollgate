@@ -823,7 +823,8 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
             .publish_provisioned_key_snapshot(
                 AccountId(1),
                 KeyId(1),
-                snapshot(Some(KeyId(1)), AccountId(1), 1)
+                snapshot(Some(KeyId(1)), AccountId(1), 1),
+                &signup_scope()
             )
             .await
             .unwrap_err(),
@@ -832,7 +833,7 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
     );
     assert_eq!(
         store
-            .remove_provisioned_key_snapshot(AccountId(1), KeyId(1))
+            .remove_provisioned_key_snapshot(AccountId(1), KeyId(1), &signup_scope())
             .await
             .unwrap_err(),
         KeySnapshotError::NotProvisioned
@@ -845,7 +846,7 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
     )
     .await
     .unwrap();
-    AdminStore::activate_provisioned(store, AccountId(7))
+    AdminStore::activate_provisioned(store, AccountId(7), &signup_scope())
         .await
         .unwrap();
     for (id, key) in [(107, 7), (108, 8)] {
@@ -866,13 +867,23 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
 
     // The provisioner writes its own credential's policy freely.
     let first = store
-        .publish_provisioned_key_snapshot(AccountId(7), KeyId(7), provisioned_snapshot(7, 99))
+        .publish_provisioned_key_snapshot(
+            AccountId(7),
+            KeyId(7),
+            provisioned_snapshot(7, 99),
+            &signup_scope(),
+        )
         .await
         .unwrap();
     assert_eq!(first.before, AdminState::Absent);
     assert_eq!(first.after, state(1, false, AdminAuthority::Provisioner));
     let second = store
-        .publish_provisioned_key_snapshot(AccountId(7), KeyId(7), provisioned_snapshot(7, 0))
+        .publish_provisioned_key_snapshot(
+            AccountId(7),
+            KeyId(7),
+            provisioned_snapshot(7, 0),
+            &signup_scope(),
+        )
         .await
         .unwrap();
     assert_eq!(second.after, state(2, false, AdminAuthority::Provisioner));
@@ -883,16 +894,37 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
         .await
         .unwrap();
     assert_eq!(operators.after, state(3, false, AdminAuthority::Operator));
+    // The hold is decided before the ledger comparisons in both backends, so a
+    // snapshot that also contradicts the account's class is refused for the
+    // hold, not for the mismatch.
     assert_eq!(
         store
-            .publish_provisioned_key_snapshot(AccountId(7), KeyId(7), provisioned_snapshot(7, 0))
+            .publish_provisioned_key_snapshot(
+                AccountId(7),
+                KeyId(7),
+                snapshot(Some(KeyId(7)), AccountId(7), 0),
+                &signup_scope(),
+            )
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold,
+        "the hold, whatever else is wrong with the snapshot"
+    );
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(
+                AccountId(7),
+                KeyId(7),
+                provisioned_snapshot(7, 0),
+                &signup_scope()
+            )
             .await
             .unwrap_err(),
         KeySnapshotError::OperatorHold
     );
     assert_eq!(
         store
-            .remove_provisioned_key_snapshot(AccountId(7), KeyId(7))
+            .remove_provisioned_key_snapshot(AccountId(7), KeyId(7), &signup_scope())
             .await
             .unwrap_err(),
         KeySnapshotError::OperatorHold,
@@ -906,7 +938,12 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
     // The provisioner's other credential, and republication of the account's
     // facts, which restamps both snapshots without changing their authors.
     store
-        .publish_provisioned_key_snapshot(AccountId(7), KeyId(8), provisioned_snapshot(8, 0))
+        .publish_provisioned_key_snapshot(
+            AccountId(7),
+            KeyId(8),
+            provisioned_snapshot(8, 0),
+            &signup_scope(),
+        )
         .await
         .unwrap();
     AdminStore::set_capacity_class(store, AccountId(7), CapacityClass::Assured)
@@ -922,7 +959,8 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
             .publish_provisioned_key_snapshot(
                 AccountId(7),
                 KeyId(7),
-                snapshot(Some(KeyId(7)), AccountId(7), 0)
+                snapshot(Some(KeyId(7)), AccountId(7), 0),
+                &signup_scope()
             )
             .await
             .unwrap_err(),
@@ -934,6 +972,7 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
             AccountId(7),
             KeyId(8),
             snapshot(Some(KeyId(8)), AccountId(7), 0),
+            &signup_scope(),
         )
         .await
         .unwrap();
@@ -955,14 +994,15 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
             .publish_provisioned_key_snapshot(
                 AccountId(7),
                 KeyId(7),
-                snapshot(Some(KeyId(7)), AccountId(7), 0)
+                snapshot(Some(KeyId(7)), AccountId(7), 0),
+                &signup_scope()
             )
             .await
             .unwrap_err(),
         KeySnapshotError::OperatorHold
     );
     let repeated = store
-        .remove_provisioned_key_snapshot(AccountId(7), KeyId(7))
+        .remove_provisioned_key_snapshot(AccountId(7), KeyId(7), &signup_scope())
         .await
         .unwrap();
     assert_eq!(repeated.before, repeated.after);
@@ -971,7 +1011,7 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
     // The provisioner's own withdrawal is its own to undo, until an operator
     // repeats it, which takes it over.
     let own_withdrawal = store
-        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8))
+        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8), &signup_scope())
         .await
         .unwrap();
     assert_eq!(
@@ -983,11 +1023,12 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
             AccountId(7),
             KeyId(8),
             snapshot(Some(KeyId(8)), AccountId(7), 0),
+            &signup_scope(),
         )
         .await
         .unwrap();
     store
-        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8))
+        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8), &signup_scope())
         .await
         .unwrap();
     let taken = store
@@ -1001,10 +1042,169 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
             .publish_provisioned_key_snapshot(
                 AccountId(7),
                 KeyId(8),
-                snapshot(Some(KeyId(8)), AccountId(7), 0)
+                snapshot(Some(KeyId(8)), AccountId(7), 0),
+                &signup_scope()
             )
             .await
             .unwrap_err(),
         KeySnapshotError::OperatorHold
     );
+}
+
+/// The scope the provisioned scenarios act with: `signup-service`'s own
+/// accounts, no unattributed ones.
+fn signup_scope() -> tollgate_store::ProvisionerScope {
+    tollgate_store::ProvisionerScope::new(
+        tollgate_store::ProvisionerIdentity::new("signup-service").unwrap(),
+        false,
+    )
+}
+
+/// Every provisioner store operation checks the caller's scope inside its own
+/// serialization point (#187): another identity's account is refused
+/// `NotOwned`, even for an identity that owns unattributed accounts, and an
+/// operator's account `NotProvisioned`; nothing moves. The creating identity's
+/// issuance and revocation succeed, and a key of another account is unknown.
+pub async fn provisioner_operations_refuse_accounts_outside_their_scope(store: &impl Backend) {
+    use tollgate_store::{
+        AdminAuthority, BudgetError, KeyError, KeySnapshotError, ProvisionerIdentity,
+        ProvisionerScope, SetStatusError,
+    };
+    let schedule = tollgate_core::BudgetSchedule::monthly(CostUnits(10));
+    AdminStore::create_provisioned_account(
+        store,
+        AccountId(9),
+        ProvisionerIdentity::new("signup-service").unwrap(),
+    )
+    .await
+    .unwrap();
+    let record = |key: u128, account: u128| {
+        let principal = Principal(key + 100);
+        let mut digest = [0x99; 32];
+        digest[..16].copy_from_slice(&principal.0.to_be_bytes());
+        KeyRecord {
+            key_id: KeyId(key),
+            account_id: AccountId(account),
+            principal,
+            digest,
+            not_after: None,
+        }
+    };
+    let limit = NonZeroUsize::new(8).unwrap();
+    store
+        .issue_provisioned_key(record(9, 9), limit, t(1), &signup_scope())
+        .await
+        .expect("the creating identity issues on its own account");
+    let before = AdminStore::account_view(store, AccountId(9))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let other = ProvisionerIdentity::new("other-service").unwrap();
+    for scope in [
+        ProvisionerScope::new(other.clone(), false),
+        ProvisionerScope::new(other, true),
+    ] {
+        assert_eq!(
+            AdminStore::activate_provisioned(store, AccountId(9), &scope)
+                .await
+                .unwrap_err(),
+            SetStatusError::NotOwned
+        );
+        assert_eq!(
+            AdminStore::set_provisioned_capacity_class(
+                store,
+                AccountId(9),
+                CapacityClass::BestEffort,
+                &scope
+            )
+            .await
+            .unwrap_err(),
+            SetStatusError::NotOwned
+        );
+        assert_eq!(
+            AdminStore::set_provisioned_budget_schedule(
+                store,
+                AccountId(9),
+                Some(schedule),
+                &scope
+            )
+            .await
+            .unwrap_err(),
+            BudgetError::NotOwned
+        );
+        assert_eq!(
+            store
+                .publish_provisioned_key_snapshot(
+                    AccountId(9),
+                    KeyId(9),
+                    snapshot(Some(KeyId(9)), AccountId(9), 1)
+                        .restamped(AccountStatus::Suspended, Generation(1))
+                        .reclassified(CapacityClass::BestEffort, Generation(1)),
+                    &scope,
+                )
+                .await
+                .unwrap_err(),
+            KeySnapshotError::NotOwned
+        );
+        assert_eq!(
+            store
+                .remove_provisioned_key_snapshot(AccountId(9), KeyId(9), &scope)
+                .await
+                .unwrap_err(),
+            KeySnapshotError::NotOwned
+        );
+        assert_eq!(
+            store
+                .issue_provisioned_key(record(10, 9), limit, t(1), &scope)
+                .await
+                .unwrap_err(),
+            KeyError::NotOwned
+        );
+        assert_eq!(
+            store
+                .revoke_provisioned_key(AccountId(9), KeyId(9), t(1), &scope)
+                .await
+                .unwrap_err(),
+            KeyError::NotOwned
+        );
+    }
+    assert_eq!(
+        AdminStore::account_view(store, AccountId(9))
+            .await
+            .unwrap()
+            .unwrap(),
+        before,
+        "no refusal moved the account"
+    );
+    assert_eq!(before.status_set_by, AdminAuthority::Provisioner);
+
+    // An operator's account, and a key of another account.
+    assert_eq!(
+        store
+            .issue_provisioned_key(record(11, 1), limit, t(1), &signup_scope())
+            .await
+            .unwrap_err(),
+        KeyError::NotProvisioned
+    );
+    assert_eq!(
+        store
+            .revoke_provisioned_key(AccountId(1), KeyId(1), t(1), &signup_scope())
+            .await
+            .unwrap_err(),
+        KeyError::NotProvisioned
+    );
+    assert_eq!(
+        store
+            .revoke_provisioned_key(AccountId(9), KeyId(1), t(1), &signup_scope())
+            .await
+            .unwrap_err(),
+        KeyError::UnknownKey,
+        "another account's key discloses nothing"
+    );
+    let revoked = store
+        .revoke_provisioned_key(AccountId(9), KeyId(9), t(1), &signup_scope())
+        .await
+        .unwrap();
+    assert_eq!(revoked.outcome, tollgate_store::Revocation::Retired);
 }

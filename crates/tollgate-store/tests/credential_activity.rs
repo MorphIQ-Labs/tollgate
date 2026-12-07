@@ -265,3 +265,13 @@ async fn provisioned_key_snapshots_honour_provenance_and_operator_holds() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn provisioner_operations_refuse_accounts_outside_their_scope() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::provisioner_operations_refuse_accounts_outside_their_scope(
+        &*store,
+    )
+    .await;
+}

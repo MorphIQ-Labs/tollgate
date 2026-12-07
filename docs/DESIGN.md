@@ -7978,7 +7978,23 @@ reason 0031 attributes `BestEffort`: that is who sets them in the self-service
 flow. A snapshot inserted by an earlier server cannot say who published it,
 since both authorities publish, so a trigger fills an omitted author with the
 same reading. Defaulting it to the operator would pin every policy a
-provisioner publishes through an earlier server for good.
+provisioner publishes through an earlier server for good. Re-issuing a
+misattributed value as an operator records the hold, but a policy needs a
+generation above the stored one: an operator publication at or below it is the
+generation no-op, which writes no author either. Republication has usually
+raised the stored generation since the policy was first published, so the
+first version of this guidance, re-send the audited request, did nothing; it
+was caught in review.
+
+Both stores decide the snapshot hold at the same point: after the credential
+binding and the account lookup, before the snapshot is compared with the
+account's status, class and limits. The first version read the hold before
+any of those in memory but only at the write in PostgreSQL, so a provisioner
+publishing a mismatched snapshot over an operator's policy got `operator-hold`
+from one backend and a mismatch from the other. PostgreSQL now reads it under
+the snapshot row's lock right after the account row's, the order the write
+takes them in, and still re-checks at the write for a row a racing creator
+inserted.
 
 Absent the manifest key, a provisioner's classes are `BestEffort` alone, so
 upgrading grants nothing new. The manifest rejects unknown fields, so a server
@@ -8073,6 +8089,22 @@ The grant carries the creator name validated when the identity is built. The
 first version re-validated the name on every account creation behind an
 `expect`, safe only while the identity-name rule and the creator rule agreed.
 A test held them together, the lowest rung of the enforcement ladder.
+
+**Ownership is enforced by the store as well as the handlers.** The first
+version decided it only in `AdminIdentity::reaches`, called by each of nine
+account-scoped handlers; the store's provisioner operations checked provenance
+alone. That is the lowest rung of the enforcement ladder, a convention every
+caller had to remember, and `set_status` had already needed it added once. A
+`ProvisionerScope`, the caller's creator name and whether the manifest makes it
+the owner of unattributed accounts, is now an argument of every provisioner
+write in the store: activation, class, budget, key-snapshot publication and
+withdrawal, and two new operations for key issuance and revocation, which
+operators and provisioners had shared. Each checks it inside its own
+serialization point and refuses `NotOwned`. The handlers keep their check,
+built from the same `ProvisionerScope::reaches`, because it refuses before the
+store is asked, which keeps a refused issuance from minting entropy, and is
+audited as `refused`. Reads remain the handlers' alone: they change nothing,
+and the account read decides on the very view it returns.
 
 `created_by` has no reassignment route. `check_account` relies on the field
 never changing, and a reassignment would need the ownership check moved into
