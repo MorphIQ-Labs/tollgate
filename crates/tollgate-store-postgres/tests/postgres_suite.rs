@@ -15634,3 +15634,65 @@ async fn a_start_racing_the_close_of_its_cycle_is_refused() {
     );
     assert_conserved(&store).await;
 }
+
+/// Mirrors `store_suite::a_rollover_page_reports_its_accounts_oldest_period_start_first`.
+/// A rollover page reports its accounts oldest period start first, whatever
+/// kinds of crossing it holds and in whatever order it selected them, on both
+/// backends (#186).
+#[tokio::test]
+async fn a_rollover_page_reports_its_accounts_oldest_period_start_first() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    const LATER: AccountId = AccountId(2);
+    const CALENDAR: AccountId = AccountId(3);
+    for account in [LATER, CALENDAR] {
+        AdminStore::create_account(
+            &*store,
+            AccountConfig {
+                account_id: account,
+                initial_balance: CostUnits(0),
+                status: AccountStatus::Active,
+                capacity_class: CapacityClass::Assured,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for account in [ACCOUNT, LATER] {
+        AdminStore::set_budget_schedule(&*store, account, Some(billing(500)), t(JAN))
+            .await
+            .unwrap();
+    }
+    AdminStore::set_budget_schedule(&*store, CALENDAR, Some(monthly(100)), t(JAN))
+        .await
+        .unwrap();
+    // ACCOUNT began first and ends last; LATER began later and ends first.
+    AdminStore::start_billing_period(
+        &*store,
+        ACCOUNT,
+        period_start("in_a", JAN + 9 * DAY),
+        t(JAN - 30 * DAY),
+    )
+    .await
+    .unwrap();
+    AdminStore::start_billing_period(
+        &*store,
+        LATER,
+        period_start("in_b", JAN + 2 * DAY),
+        t(JAN - 26 * DAY),
+    )
+    .await
+    .unwrap();
+    let rolled: Vec<AccountId> =
+        AdminStore::roll_due_periods(&*store, t(JAN + 10 * DAY), NonZeroUsize::new(3).unwrap())
+            .await
+            .unwrap()
+            .rolled()
+            .iter()
+            .map(|rolled| rolled.account_id)
+            .collect();
+    assert_eq!(rolled, vec![CALENDAR, ACCOUNT, LATER]);
+    assert_conserved(&store).await;
+}

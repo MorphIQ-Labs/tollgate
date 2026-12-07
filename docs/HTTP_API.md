@@ -469,9 +469,11 @@ rollover never deposits for it. Moving into a billing cycle keeps a calendar
 allowance until that calendar period's end unless a billing period starts
 first. Re-entering a cycle that is still open uses that cycle's end instead, so
 a carried allowance expires there. Moving out expires the allowance at once and
-deposits nothing. A calendar target is funded by the rollover: on its next pass
-if the cycle began in an earlier month, otherwise at the next boundary. A
-cycle's funding bound survives the exit.
+deposits nothing. A calendar target is funded by the rollover at the first
+boundary after the account's period start: on its next pass if the open cycle
+began in an earlier month, otherwise at the next boundary. Once the rollover has
+closed a cycle, its end is the period start. A cycle's funding bound survives
+the exit.
 
 ### `POST /v1/admin/accounts/{account}/budget/periods`
 

@@ -139,16 +139,22 @@ account.
   and the next renewal deposits the smaller allowance.
 - **Cancel immediately:** set a calendar schedule, such as a free plan's
   monthly allowance, or `null`. The paid allowance expires at once and nothing
-  is deposited. The rollover funds the calendar schedule on its next pass if
-  the paid cycle began in an earlier month, and otherwise on the 1st. Prefer
-  cancelling at the period's end: the subscription then simply does not
-  renew.
+  is deposited. The rollover funds the calendar schedule at the first month
+  boundary after the account's period start: on its next pass if the open paid
+  cycle began in an earlier month, and otherwise on the 1st. Once the rollover
+  has closed a cycle, its end is the period start, so a cancellation after a
+  cycle ended this month waits for the 1st. Prefer cancelling at the period's
+  end: the subscription then simply does not renew.
 - **Resubscribe within the cycle:** the cycle's bound survives a cancellation,
   so a new subscription before the old cycle ends adds only an increase over
   that cycle's allowance, and its end extends the cycle up to 45 days from the
   cycle's start. A new subscription ending later than that is refused with
-  `422 invalid-period-end`, and no retry starts it. An operator can deposit
-  units for a refunded customer who resubscribes in the same cycle.
+  `422 invalid-period-end`, and no retry starts it. One ending before the old
+  cycle does, such as a first period aligned to the 1st, is refused as
+  `409 billing-period-superseded`, and its renewal can be refused too while it
+  ends less than 27 days after the old cycle. In both cases an operator can
+  deposit units for the refunded customer; cancelling at the period's end
+  avoids them.
 - **Late webhooks:** an `ends_at` before the open cycle's, or no later than an
   ended cycle's, is a late event and answers `409 billing-period-superseded`.
   `GET /v1/admin/accounts/{account}` reports the cycle's `billing_period_end`.

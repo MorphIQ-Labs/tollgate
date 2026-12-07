@@ -419,10 +419,12 @@ pub fn next_period_start(now: Timestamp, previous: Timestamp) -> Result<Timestam
 }
 
 /// Where the period opened by leaving a billing cycle starts (#186): one
-/// microsecond after the billing period's start, so a lease that period funded
+/// microsecond after the ledger's period start, so a lease that period funded
 /// lapses. Leaving deposits nothing. A calendar target's allowance arrives
-/// through the rollover, which crosses this period on its next pass if it began
-/// in an earlier calendar period, and otherwise at the next boundary. The
+/// through the rollover at the first calendar boundary after this: on its next
+/// pass if `previous` lies in an earlier calendar period, and otherwise at the
+/// next boundary. `previous` is the open cycle's start or, once the rollover
+/// has closed the cycle, its end. The
 /// rollover deposits only when it crosses into a later period, and nothing moves
 /// the period start backwards, so a calendar period is funded at most once
 /// however often an account enters and leaves a cycle.

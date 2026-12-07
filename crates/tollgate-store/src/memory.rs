@@ -1246,8 +1246,7 @@ impl MemoryStore {
         // `reclaim_expired_batch` are, so a call that fails moves no account.
         // `PostgresStore` crosses its page in one statement, so it too moves
         // the whole page or none of it.
-        let mut rolled = Vec::with_capacity(due.len());
-        let mut planned = Vec::with_capacity(due.len());
+        let mut page = Vec::with_capacity(due.len());
         for account in due {
             let (_, _, account_id) = account.order;
             let record = inner
@@ -1261,19 +1260,30 @@ impl MemoryStore {
                 .expired
                 .checked_add(expired)
                 .ok_or_else(|| StoreError(format!("expiry overflow for account {account_id}")))?;
-            planned.push((
-                account_id,
-                account.boundary,
-                account.funding,
-                total_expired,
-                account.closes_billing_period,
+            page.push((
+                (record.period_start, account_id),
+                RolledAccount {
+                    account_id,
+                    deposited: account.allowance,
+                    expired,
+                },
+                (
+                    account_id,
+                    account.boundary,
+                    account.funding,
+                    total_expired,
+                    account.closes_billing_period,
+                ),
             ));
-            rolled.push(RolledAccount {
-                account_id,
-                deposited: account.allowance,
-                expired,
-            });
         }
+        // Selected in sweep order, reported oldest period start first, the
+        // account id breaking ties: the order `PostgresStore` reports its page
+        // in, whatever kinds of crossing it holds (#186).
+        page.sort_unstable_by_key(|(key, _, _)| *key);
+        let (rolled, planned): (Vec<_>, Vec<_>) = page
+            .into_iter()
+            .map(|(_, rolled, plan)| (rolled, plan))
+            .unzip();
         let mut batch = RolloverBatch::try_new(rolled, limit)?;
         // The batch that ends a drain names the refused, so a drain sees each
         // once.

@@ -1641,9 +1641,10 @@ pub trait AdminStore: Send + Sync {
     ///   begins one microsecond after the current start, so a lease funded by
     ///   the billing period lapses
     ///   ([`billing::period_after_leaving`](crate::billing::period_after_leaving)).
-    ///   A calendar target is funded by the rollover: on its next pass if the
-    ///   cycle began in an earlier calendar period, otherwise at the next
-    ///   boundary. A repeat is not a transition, so it moves nothing.
+    ///   A calendar target is funded by the rollover at the first calendar
+    ///   boundary after the period start: on its next pass if the start (the
+    ///   open cycle's start, or a closed cycle's end) lies in an earlier
+    ///   calendar period, otherwise at the next boundary. A repeat is not a transition, so it moves nothing.
     ///
     /// `now` decides only whether a cycle re-entered is still open.
     ///

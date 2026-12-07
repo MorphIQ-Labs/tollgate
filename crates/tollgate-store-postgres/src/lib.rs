@@ -1431,8 +1431,9 @@ impl Crossings {
 
     /// The report of a call limited to `limit`.
     fn into_batch(mut self, limit: NonZeroUsize) -> RolloverBatch {
-        // Oldest boundary first, account id breaking ties, which is the order
-        // `MemoryStore` reports and therefore the one this backend owes. The
+        // Oldest period start crossed from first, account id breaking ties,
+        // for calendar crossings and billing closes alike (#186), which is the
+        // order `MemoryStore` reports and therefore the one this backend owes. The
         // rows arrive unordered from `RETURNING` and, across more than one
         // period kind, in per-period groups; sorting the assembled page is
         // what makes the report a function of the stored state rather than of
@@ -5581,7 +5582,7 @@ impl AdminStore for PostgresStore {
         schedule: Option<BudgetSchedule>,
         now: Timestamp,
     ) -> Result<AdminReceipt<()>, BudgetError> {
-        // No deposit here, except where a billing cycle ends (#186). Were
+        // No deposit here, leaving a billing cycle included (#186). Were
         // setting a schedule also a funding operation, an operator correcting
         // a mistyped allowance would fund the account twice, and there would
         // be no way to describe next month's budget without paying it today.

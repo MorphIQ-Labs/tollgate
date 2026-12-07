@@ -231,9 +231,9 @@ pub enum AdminState {
         expired: CostUnits,
     },
     /// A schedule change that also moves the account's period (#186):
-    /// entering a billing cycle sets when the calendar allowance expires, and
-    /// leaving one expires the billing allowance, starts a new period and may
-    /// deposit. The fields are [`Budget`](Self::Budget)'s and
+    /// entering a billing cycle sets when the allowance expires, and leaving
+    /// one expires the allowance and starts a new period; neither deposits.
+    /// The fields are [`Budget`](Self::Budget)'s and
     /// [`Period`](Self::Period)'s, so the receipt records the funding the
     /// change caused. A change that moves no period field reports `Budget`.
     BudgetPeriod {

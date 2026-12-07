@@ -2769,9 +2769,12 @@ suites, each at its backend's highest storable total),
 
     Leaving a billing cycle expires its allowance at once, a calendar
     allowance carried into it included, and deposits nothing; the period start
-    moves one microsecond past the billing period's, so its leases lapse. A
-    calendar target is funded by the rollover: on its next pass if the cycle
-    began in an earlier calendar period, otherwise at the next boundary. The
+    moves one microsecond past the ledger's period start, so its leases lapse.
+    A calendar target is funded by the rollover at the first calendar boundary
+    after that start: on its next pass if the start lies in an earlier calendar
+    period, otherwise at the next boundary. The start is the open cycle's
+    start, or, once the rollover has closed the cycle, its end, so leaving
+    after a cycle that ended this month waits for the next boundary. The
     rollover deposits only when it crosses into a later period, and nothing
     moves the period start backwards, so a calendar period is funded at most
     once however often an account enters and leaves a cycle. A cycle's funding
@@ -2783,7 +2786,7 @@ suites, each at its backend's highest storable total),
     the period, allowance, deposit and expiry it moved. A bounded rollover page
     takes calendar crossings first, oldest start first, then billing closures,
     earliest end first, on both backends. Migration 0031 adds the period end,
-    the calendar marker and the start table; 0032 indexes the sweep.
+    and the start table; 0032 indexes the sweep.
 
     Exact-model proof in `Conservation.lean`:
     `a_cycle_funds_exactly_its_highest_allowance`,

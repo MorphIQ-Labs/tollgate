@@ -7944,10 +7944,11 @@ The id is the idempotency key for the account's lifetime, held in
 `tollgate_billing_periods` under the account row lock, so a webhook delivered
 twice or by two replicas deposits once. Ids are opaque, such as invoice ids,
 so they cannot order periods; the end can. A start ending before the open
-period is a late event for an earlier cycle and is refused, while an equal end
-starts, which is what an upgrade that keeps the renewal date sends. The start
-instant is the server's, moved one microsecond past the previous start when a
-clock is behind, so a lease from the replaced period always compares as older.
+cycle is a late event for an earlier cycle and is refused, while an equal end
+amends the cycle, which is what an upgrade that keeps the renewal date sends. A
+new cycle's start instant is the server's, moved one microsecond past the
+previous start when a clock is behind, so a lease from the replaced period
+always compares as older.
 
 Every cycle carries a required end, within 45 days of its start: long enough
 for a month and its payment retries, and short enough that a lapsed
@@ -7971,17 +7972,12 @@ index of open billing periods (migration 0032, built concurrently). Leaving a
 billing cycle expires its allowance at once, which is what an immediate
 cancellation means, and deposits nothing.
 
-Review found four consequences of these transitions. Leaving a cycle started
-the calendar period one microsecond after the billing period, which could lie
-in an earlier month, so the roller crossed again and deposited twice; the
-store now takes the request's time and opens the calendar period containing
-it. The calendar allowance carried into a cycle carries an end, and comparing
-a first start against it refused short billing periods; only a started period
-now orders the next. A schedule change that moves the ledger recorded only the
-schedule in its receipt; `AdminState::BudgetPeriod` records the deposit and
-expiry too. And the memory backend ordered a bounded rollover page by start
-across both kinds, unlike PostgreSQL's calendar-then-billing sweep; both now
-use PostgreSQL's order.
+Review also found that the carried calendar allowance's end must not order
+the first start, so only a started cycle does; that a schedule change moving
+the ledger must record its deposit and expiry, so it reports
+`AdminState::BudgetPeriod`; and that both backends must select and report a
+bounded rollover page in one order: calendar crossings first, then billing
+closures by end, reported oldest period start first.
 
 **Each cycle funds at most its highest allowance.** The first design bounded
 only the unspent allowance: every start with a new id replaced it, so a
@@ -8013,9 +8009,10 @@ stop the same month being funded twice, and every rule had edge cases: a
 recorded "funded through" instant, its reset through no schedule, its migration
 for existing accounts, the allowance kept on a repeat exit. Leaving now expires
 the allowance and moves the period start one microsecond past the billing
-period's, and the rollover funds a calendar target as it funds any schedule: on
-its next pass if the cycle began in an earlier month, otherwise at the next
-boundary. The rollover deposits only when it crosses into a later period and
+period start, and the rollover funds a calendar target as it funds any
+schedule, at the first boundary after that start: on its next pass if the open
+cycle began in an earlier month, otherwise at the next boundary, and after a
+cycle the rollover has already closed, at the boundary after its end. The rollover deposits only when it crosses into a later period and
 nothing moves the period start backwards, so a calendar month is funded at most
 once by construction. The cost is that a customer who cancels a cycle begun
 this month waits for the 1st. Re-entering a cycle that is still open reports
