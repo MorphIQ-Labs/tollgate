@@ -296,3 +296,77 @@ fn signup_scope() -> tollgate_store::ProvisionerScope {
         true,
     )
 }
+
+/// An `Elastic` key policy is an operator's (#186): a provisioner can publish
+/// only `Strict` policy, so 0033 re-attributes every stored `Elastic` snapshot
+/// 0032 gave a provisioner, and a server predating the author column that
+/// inserts one records the operator. `Strict` snapshots keep 0032's reading.
+#[tokio::test]
+async fn elastic_snapshots_are_attributed_to_the_operator() {
+    let _guard = DB_LOCK.lock().await;
+    let Ok(url) = std::env::var("TOLLGATE_PG_URL") else {
+        assert!(
+            std::env::var_os("TOLLGATE_REQUIRE_PG").is_none(),
+            "PostgreSQL is required"
+        );
+        eprintln!("SKIPPED: TOLLGATE_PG_URL not set");
+        return;
+    };
+    // The document's mode as the store writes it, not as this test spells it.
+    let elastic = serde_json::json!({
+        "enforcement_mode": serde_json::to_value(tollgate_core::EnforcementMode::Elastic {
+            overage_cap: tollgate_core::CostUnits(5),
+        })
+        .unwrap()
+    });
+    let strict = serde_json::json!({
+        "enforcement_mode": serde_json::to_value(tollgate_core::EnforcementMode::Strict).unwrap()
+    });
+    let (mut connection, schema, _) = schema(&url).await;
+    catalogue(32).run(&mut connection).await.unwrap();
+    let provisioned = AccountId(2);
+    insert(&mut connection, provisioned, "Provisioner", "BestEffort").await;
+    for key in [1_u128, 2, 3, 4] {
+        credential(&mut connection, key, provisioned).await;
+    }
+    let row = |key: u128, document: &serde_json::Value| {
+        sqlx::query(
+            "INSERT INTO tollgate_snapshots (principal, generation, snapshot, deleted)
+             VALUES ($1, 1, $2, FALSE)",
+        )
+        .bind((key + 100).to_be_bytes().to_vec())
+        .bind(document.clone())
+    };
+    row(1, &elastic).execute(&mut connection).await.unwrap();
+    row(2, &strict).execute(&mut connection).await.unwrap();
+    catalogue(33).run(&mut connection).await.unwrap();
+    row(3, &elastic).execute(&mut connection).await.unwrap();
+    row(4, &strict).execute(&mut connection).await.unwrap();
+
+    let published = "SELECT published_by FROM tollgate_snapshots WHERE principal = $1";
+    for (key, expected) in [
+        (1_u128, "Operator"),
+        (2, "Provisioner"),
+        (3, "Operator"),
+        (4, "Provisioner"),
+    ] {
+        assert_eq!(
+            author(
+                &mut connection,
+                published,
+                (key + 100).to_be_bytes().to_vec()
+            )
+            .await,
+            expected,
+            "snapshot of key {key}"
+        );
+    }
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO public; DROP SCHEMA {schema} CASCADE"
+    )))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+}

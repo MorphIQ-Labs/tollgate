@@ -582,3 +582,15 @@ async fn provisioner_operations_refuse_accounts_outside_their_scope() {
     scenarios::setup(&*store).await;
     scenarios::provisioner_operations_refuse_accounts_outside_their_scope(&*store).await;
 }
+
+#[tokio::test]
+async fn a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold(
+        &*store,
+        i64::MAX as u64,
+    )
+    .await;
+}

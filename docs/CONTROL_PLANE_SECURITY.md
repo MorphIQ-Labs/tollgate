@@ -152,9 +152,11 @@ Migrations 0031 and 0032 attribute existing values, because the database never
 recorded who set them. Status kept its author from #39. An operator's
 account's values, and snapshots of principals that are not a provisioner's
 account's credential, are the operator's. A provisioner's `Assured` account is
-the operator's, since a provisioner could not promote before this release. A
-provisioner's `BestEffort` class, its schedule and its credentials' policies
-are the provisioner's, because that is who sets them in the self-service flow.
+the operator's, since a provisioner could not promote before this release, and
+so is an `Elastic` policy, since a provisioner can publish only `Strict` ones.
+A provisioner's `BestEffort` class, its schedule and its credentials' other
+policies are the provisioner's, because that is who sets them in the
+self-service flow.
 The database cannot tell those from a demotion, schedule or policy an operator
 set on such an account before the upgrade. Re-issue each as an operator to
 record the hold — before listing `Assured` for the owning identity, in the

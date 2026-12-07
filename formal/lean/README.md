@@ -153,9 +153,12 @@ This Lean package contains exact models for critical contracts:
   Watch-channel closure, task cancellation, HTTP delivery and finite counters
   remain separate implementation obligations.
 - `ControlPlane` models disjoint role evidence, route role-set admission, the
-  provisioner's account provenance and operator hold (#39), the operator hold
-  on capacity class, under which every provisioner write to a class an
-  operator set is refused or changes nothing (#186), per-identity
+  provisioner's account provenance and operator hold (#39), the operator holds
+  on capacity class, budget schedule and key policy, under which every
+  provisioner write to a class or schedule an operator set, or to a policy an
+  operator published or withdrew, is refused or changes nothing, with an
+  operator's withdrawal of a policy that never existed recording nothing
+  (#186), per-identity
   ownership, in which a provisioned account is reachable by the identity that
   created it or, when it has no recorded creator, by the manifest's single owner,
   so no account has two provisioner owners (#187), whole-template policy

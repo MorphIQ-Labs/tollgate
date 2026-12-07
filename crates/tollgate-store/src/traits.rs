@@ -2745,8 +2745,14 @@ pub trait KeyDirectory: crate::KeySource {
     ///
     /// Repeats are new publications, ordered by the store. All credential and
     /// ledger checks from [`Self::publish_key_snapshot`] still apply, and it
-    /// records the operator as the author as that does. A provisioner
-    /// publishes through
+    /// records the operator as the author as that does.
+    ///
+    /// **Not a provisioner's operation** (#186). It once was the one a
+    /// provisioner's publication had to use; a caller still publishing a
+    /// provisioner's policy through it now records the operator as the
+    /// author, which holds that credential's policy against every later
+    /// provisioner write, and skips the ownership check. Publish for a
+    /// provisioner through
     /// [`publish_provisioned_key_snapshot`](Self::publish_provisioned_key_snapshot),
     /// which allocates the same way.
     async fn publish_key_snapshot_next(

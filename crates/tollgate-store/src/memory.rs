@@ -848,20 +848,8 @@ impl MemoryStore {
                 provisioner_reaches(&inner, account, scope)?;
             }
             let before = snapshot_audit(&inner, principal);
-            let snapshot = if allocate_generation {
-                let previous = inner
-                    .snapshots
-                    .get(&principal)
-                    .map_or(0, |s| s.generation().0);
-                let next = previous
-                    .checked_add(1)
-                    .ok_or_else(|| StoreError("snapshot generation overflow".into()))?;
-                snapshot.restamped(snapshot.status, Generation(next))
-            } else {
-                snapshot
-            };
             let Authored::Written(published) =
-                publish_locked(&mut inner, principal, snapshot, author)?
+                publish_locked_as(&mut inner, principal, snapshot, author, allocate_generation)?
             else {
                 return Err(KeySnapshotError::OperatorHold);
             };
@@ -2139,6 +2127,21 @@ fn publish_locked(
     snapshot: PublishableSnapshot,
     author: AdminAuthority,
 ) -> Result<Authored<Option<PublishableSnapshot>>, PublishSnapshotError> {
+    publish_locked_as(inner, principal, snapshot, author, false)
+}
+
+/// [`publish_locked`], allocating the generation when `allocate_generation`
+/// says so: the stored snapshot or tombstone's plus one, else 1. Allocation
+/// follows every refusal, the hold and the ledger comparisons included, which
+/// is where `PostgresStore` allocates, so the two answer the same refusal
+/// first (#186).
+fn publish_locked_as(
+    inner: &mut Inner,
+    principal: Principal,
+    snapshot: PublishableSnapshot,
+    author: AdminAuthority,
+    allocate_generation: bool,
+) -> Result<Authored<Option<PublishableSnapshot>>, PublishSnapshotError> {
     if let Some(key_id) = snapshot.key_id
         && !inner.keys.get(&key_id).is_some_and(|stored| {
             stored.record.principal == principal && stored.record.account_id == snapshot.account_id
@@ -2184,6 +2187,18 @@ fn publish_locked(
         }
         Some(_) => record.limits_revision,
         None => 1,
+    };
+    let snapshot = if allocate_generation {
+        let previous = inner
+            .snapshots
+            .get(&principal)
+            .map_or(0, |s| s.generation().0);
+        let next = previous
+            .checked_add(1)
+            .ok_or_else(|| StoreError("snapshot generation overflow".into()))?;
+        snapshot.restamped(snapshot.status, Generation(next))
+    } else {
+        snapshot
     };
     if let Some(existing) = inner.snapshots.get(&principal)
         && existing.generation() >= snapshot.generation

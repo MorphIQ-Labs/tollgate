@@ -7978,7 +7978,11 @@ reason 0031 attributes `BestEffort`: that is who sets them in the self-service
 flow. A snapshot inserted by an earlier server cannot say who published it,
 since both authorities publish, so a trigger fills an omitted author with the
 same reading. Defaulting it to the operator would pin every policy a
-provisioner publishes through an earlier server for good. Re-issuing a
+provisioner publishes through an earlier server for good. One kind of policy
+can be told apart, and the first version missed it: a provisioner publishes only
+`Strict` policy, so an `Elastic` snapshot is always an operator's. Migration
+0033 re-attributes those, and the insert trigger reads them the same way, the
+argument 0031 makes for an `Assured` class. Re-issuing a
 misattributed value as an operator records the hold, but a policy needs a
 generation above the stored one: an operator publication at or below it is the
 generation no-op, which writes no author either. Republication has usually
@@ -7994,7 +7998,10 @@ publishing a mismatched snapshot over an operator's policy got `operator-hold`
 from one backend and a mismatch from the other. PostgreSQL now reads it under
 the snapshot row's lock right after the account row's, the order the write
 takes them in, and still re-checks at the write for a row a racing creator
-inserted.
+inserted. The memory store likewise allocates a provisioner's generation only
+after every refusal, where PostgreSQL allocates, so at the generation ceiling an
+operator-held credential refuses for the hold in both rather than for overflow
+in one.
 
 Absent the manifest key, a provisioner's classes are `BestEffort` alone, so
 upgrading grants nothing new. The manifest rejects unknown fields, so a server

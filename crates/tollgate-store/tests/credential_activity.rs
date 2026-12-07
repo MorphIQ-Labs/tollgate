@@ -275,3 +275,14 @@ async fn provisioner_operations_refuse_accounts_outside_their_scope() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold(
+        &*store,
+        u64::MAX,
+    )
+    .await;
+}

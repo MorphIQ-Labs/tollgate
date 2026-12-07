@@ -1208,3 +1208,59 @@ pub async fn provisioner_operations_refuse_accounts_outside_their_scope(store: &
         .unwrap();
     assert_eq!(revoked.outcome, tollgate_store::Revocation::Retired);
 }
+
+/// At the generation ceiling, an operator-held credential refuses a
+/// provisioner's publication for the hold in both backends, not for the
+/// generation it could not allocate (#186): each decides the hold before it
+/// allocates. Nothing changes. Exhaustion itself is
+/// `exhausted_store_allocated_generation_changes_nothing`'s.
+pub async fn a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold(
+    store: &impl Backend,
+    ceiling: u64,
+) {
+    use tollgate_store::{KeySnapshotError, ProvisionerIdentity};
+    AdminStore::create_provisioned_account(
+        store,
+        AccountId(12),
+        ProvisionerIdentity::new("signup-service").unwrap(),
+    )
+    .await
+    .unwrap();
+    AdminStore::activate_provisioned(store, AccountId(12), &signup_scope())
+        .await
+        .unwrap();
+    let principal = Principal(112);
+    let mut digest = [0x12; 32];
+    digest[..16].copy_from_slice(&principal.0.to_be_bytes());
+    store
+        .insert_key(KeyRecord {
+            key_id: KeyId(12),
+            account_id: AccountId(12),
+            principal,
+            digest,
+            not_after: None,
+        })
+        .await
+        .unwrap();
+    let at = |generation: u64| {
+        snapshot(Some(KeyId(12)), AccountId(12), generation)
+            .reclassified(CapacityClass::BestEffort, Generation(generation))
+    };
+    store
+        .publish_key_snapshot(AccountId(12), KeyId(12), at(ceiling))
+        .await
+        .unwrap();
+    let mut pushes = store.subscribe();
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(AccountId(12), KeyId(12), at(0), &signup_scope())
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold
+    );
+    assert_eq!(
+        generation_of(store.snapshot(principal).await.unwrap()),
+        Some((ceiling, false))
+    );
+    assert!(pushes.try_recv().is_err());
+}

@@ -82,3 +82,35 @@ the account's facts has usually raised the stored generation since, so
 re-sending the audited request changes nothing. Publish the policy at a
 generation above the stored one, and confirm the receipt's `published_by` is
 `Operator`. `docs/CONTROL_PLANE_SECURITY.md` gives the procedure.
+
+The paragraph's attribution is also incomplete: it credits every snapshot of a
+provisioner's account's credential to the provisioner, including an `Elastic`
+one, which only an operator can publish. `0033_elastic_snapshots_are_operators.sql`
+re-attributes those to the operator and extends the insert trigger to read them
+the same way.
+
+### 0030 — compatibility and recovery
+
+`0030_account_creators.sql` states neither, unlike the migrations after it.
+
+**Compatibility.** Additive. A server from an earlier release neither reads nor
+writes `created_by`: it checks only that *a* provisioner created an account, so
+through it any provisioner identity reaches every provisioner-created account,
+and the accounts it creates have no recorded creator and pass to the owner of
+unattributed accounts. Per-identity isolation therefore holds only once every
+server runs a release that has it; `docs/CONTROL_PLANE_SECURITY.md` gives the
+rollout order that keeps the window from exposing one identity's accounts to
+another.
+
+**Recovery.** Reversible once no server that enforces ownership is running,
+since those rely on the column:
+
+```sql
+ALTER TABLE tollgate_accounts
+    DROP CONSTRAINT IF EXISTS tollgate_accounts_created_by_is_a_provisioner,
+    DROP COLUMN IF EXISTS created_by;
+DELETE FROM _sqlx_migrations WHERE version = 30;
+```
+
+Dropping it forgets which identity created each provisioned account; every one
+becomes unattributed. Balances, statuses and usage are untouched.

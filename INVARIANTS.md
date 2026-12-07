@@ -3605,7 +3605,8 @@ suites, each at its backend's highest storable total),
     an operator's withdrawal of a policy that never existed, which records
     nothing. Migration 0032 attributes existing schedules and the snapshots
     of provisioners' credentials to the provisioner and the rest to the
-    operator; an operator's earlier schedule or policy on a provisioned
+    operator, and 0033 gives every `Elastic` snapshot to the operator, since a
+    provisioner publishes only `Strict` policy; an operator's earlier schedule or policy on a provisioned
     account reads as the provisioner's until re-issued, a policy at a
     generation above the stored one, since an operator publication at or
     below it writes nothing, its author included. Rows a server
@@ -3623,7 +3624,10 @@ suites, each at its backend's highest storable total),
     `provisioned_budget_honours_provenance_and_operator_holds` and
     `provisioned_key_snapshots_honour_provenance_and_operator_holds`;
     PostgreSQL,
-    `existing_budgets_and_snapshots_are_attributed_and_older_writers_take_the_same_reading`;
+    `existing_budgets_and_snapshots_are_attributed_and_older_writers_take_the_same_reading`
+    and `elastic_snapshots_are_attributed_to_the_operator`; mirrored,
+    `a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold` (the hold
+    is decided before the generation is allocated, in both backends);
     HTTP, `an_operators_budget_and_key_policy_hold_against_the_provisioner`.
 
     **Per-identity ownership (#187).** `create_provisioned_account` records
