@@ -7931,12 +7931,7 @@ through `start_billing_period` with its own id and end, and the start is the
 existing boundary crossing on the caller's date: expire the unspent allowance,
 deposit the schedule's, keep top-ups, move the period start. Reusing the
 crossing keeps the drain-then-expire lease rule and the conservation equation
-unchanged, and makes a start replace funding rather than add to it. That one
-property bounds a provisioner's new funding power: whatever it does, an
-account never holds more than one ceiling of unspent allowance. A per-window
-cap on starts was considered and dropped, because it would add state and
-witnesses without narrowing what a compromised provisioner could reach by
-creating accounts.
+unchanged, and makes a start replace funding rather than add to it.
 
 The allowance comes from the account's schedule, not the request, so there is
 one place an allowance is set and bounded. A plan change is two calls: set the
@@ -7976,13 +7971,36 @@ expiry too. And the memory backend ordered a bounded rollover page by start
 across both kinds, unlike PostgreSQL's calendar-then-billing sweep; both now
 use PostgreSQL's order.
 
-What the provisioner bound covers was also restated. A refill (a start, or an
-exit to a calendar plan) replaces the unspent allowance with at most the
-ceiling, so an account never holds more than one ceiling. Refills are not
-counted, though, so repeated refills fund repeated spending at the rate the
-account's limits allow. #186 accepted that rather than a per-window counter,
-because an identity that creates accounts reaches the same spend, and it
-relies on the audit trail instead.
+**Each cycle funds at most its highest allowance.** The first design bounded
+only the unspent allowance: every start with a new id replaced it, so a
+provisioner could refill an account after each spend, and an owner decision
+had accepted that as equivalent to creating accounts. Review showed the
+caller-supplied end made it worse. A start is now decided against the account's
+current cycle, derived from its recorded starts: the latest cycle start, its
+latest end and its highest allowance. While the cycle is open, every start
+amends it. It deposits only the increase of the schedule over the cycle's
+highest allowance, and it may keep or extend the end, up to 45 days from the
+cycle's start, but never shorten it. So a new id, a later end, an upgrade, a
+downgrade or a resubscription adds at most the difference between plans, and
+moving the end later only delays the next full allowance. A new cycle, and with
+it a full allowance, begins only once the previous one has ended; an earlier
+renewal answers `409 billing-cycle-open`, and the billing system retries.
+
+This matches a subscription billing system's usual upgrade, which prorates
+within the current period and keeps the renewal date. An upgrade that resets
+the renewal date is accepted as an extension of the open cycle while the new
+end stays within 45 days of the cycle's start. The bound survives leaving the
+cycle, because otherwise leaving and re-entering would open fresh cycles. A
+refunded customer who resubscribes within the same cycle therefore gains only
+an increase, and an operator can deposit the difference.
+
+Leaving a cycle for a calendar plan is the other funding path, bounded the same
+way: the account records the calendar period it was funded for when it entered
+the cycle, and an exit deposits the calendar allowance only for a later
+calendar period. Otherwise it deposits nothing and keeps at most that allowance
+of what was unspent, so the free month a customer already received survives a
+cancellation and is not paid again. The rules live in `billing::plan_start` and
+`billing::plan_exit`, which both backends call under the account lock.
 
 Rollback: a server older than this release reads `billing_cycle` as an unknown
 period and refuses the row, so once any account has a billing-cycle schedule, do

@@ -14309,6 +14309,13 @@ async fn start_period(
     AdminStore::start_billing_period(store, ACCOUNT, period_start(id, ends_at), t(now)).await
 }
 
+fn amended(receipt: &AdminReceipt<BillingPeriodOutcome>) -> (BillingPeriod, CostUnits) {
+    match &receipt.outcome {
+        BillingPeriodOutcome::Amended { period, deposited } => (period.clone(), *deposited),
+        other => panic!("expected an amendment of the open cycle, got {other:?}"),
+    }
+}
+
 fn started(receipt: &AdminReceipt<BillingPeriodOutcome>) -> (BillingPeriod, CostUnits) {
     match &receipt.outcome {
         BillingPeriodOutcome::Started { period, expired } => (period.clone(), *expired),
@@ -14360,7 +14367,8 @@ async fn a_billing_period_start_replaces_the_allowance_and_keeps_top_ups() {
         }
     );
 
-    let second = start_period(&store, "in_2", JAN + 20 * DAY, FEB + 20 * DAY)
+    // The renewal, once the first cycle has ended.
+    let second = start_period(&store, "in_2", FEB + 5 * DAY, MAR + 5 * DAY)
         .await
         .unwrap();
     assert_eq!(
@@ -14378,8 +14386,8 @@ async fn a_billing_period_start_replaces_the_allowance_and_keeps_top_ups() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(view.period_start, t(JAN + 20 * DAY));
-    assert_eq!(view.billing_period_end, Some(t(FEB + 20 * DAY)));
+    assert_eq!(view.period_start, t(FEB + 5 * DAY));
+    assert_eq!(view.billing_period_end, Some(t(MAR + 5 * DAY)));
     assert_conserved(&store).await;
 }
 
@@ -14421,9 +14429,14 @@ async fn a_repeated_billing_period_start_moves_nothing() {
         })
     );
 
-    start_period(&store, "in_2", JAN + 2 * DAY, FEB + 2 * DAY)
+    let extended = start_period(&store, "in_2", JAN + 2 * DAY, FEB + 2 * DAY)
         .await
         .unwrap();
+    assert_eq!(
+        amended(&extended).1,
+        CostUnits::ZERO,
+        "a start in the open cycle at its allowance only moves its end"
+    );
     let stale = start_period(&store, "in_1", JAN + 3 * DAY, FEB)
         .await
         .unwrap();
@@ -14436,8 +14449,8 @@ async fn a_repeated_billing_period_start_moves_nothing() {
     let conservation = store.conservation(ACCOUNT).await.unwrap().unwrap();
     assert_eq!(
         conservation.deposited,
-        CostUnits(1_000),
-        "two starts, two deposits"
+        CostUnits(500),
+        "one cycle funds its allowance once"
     );
     assert_conserved(&store).await;
 }
@@ -14677,7 +14690,9 @@ async fn a_lease_from_a_replaced_billing_period_expires_its_unspent_allowance() 
     )
     .await
     .unwrap();
-    start_period(&store, "in_1", JAN, FEB).await.unwrap();
+    start_period(&store, "in_1", JAN, JAN + DAY + 1)
+        .await
+        .unwrap();
     let lease = store
         .acquire(ACCOUNT, CostUnits(200), TTL, t(JAN + DAY))
         .await
@@ -14728,12 +14743,14 @@ async fn a_billing_period_starts_after_the_one_it_replaces() {
     .await
     .unwrap();
     start_period(&store, "in_1", JAN + DAY, FEB).await.unwrap();
-    let behind = start_period(&store, "in_2", JAN, FEB).await.unwrap();
+    // The rollover closes the ended cycle at its end, which becomes the
+    // ledger's period start; a renewal at that same instant still starts after
+    // it.
+    roll(&store, FEB).await;
+    let behind = start_period(&store, "in_2", FEB, MAR).await.unwrap();
     assert_eq!(
         started(&behind).0.started_at,
-        t(JAN + DAY)
-            .checked_add(SignedDuration::from_micros(1))
-            .unwrap()
+        t(FEB).checked_add(SignedDuration::from_micros(1)).unwrap()
     );
     assert_conserved(&store).await;
 }
@@ -14848,7 +14865,9 @@ async fn leaving_a_billing_cycle_expires_its_allowance_at_once() {
     )
     .await
     .unwrap();
-    start_period(&store, "in_2", FEB + DAY, MAR).await.unwrap();
+    start_period(&store, "in_2", FEB + 5 * DAY, MAR)
+        .await
+        .unwrap();
     AdminStore::set_budget_schedule(&*store, ACCOUNT, None, jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
@@ -14909,10 +14928,23 @@ async fn an_earlier_billing_period_never_replaces_a_later_one() {
     let upgrade = start_period(&store, "in_upgrade", JAN + 2 * DAY, FEB)
         .await
         .unwrap();
-    assert_eq!(started(&upgrade).0.allowance, CostUnits(900));
-    start_period(&store, "in_jan", JAN + 3 * DAY, FEB + DAY)
+    assert_eq!(
+        amended(&upgrade),
+        (
+            BillingPeriod {
+                period_id: BillingPeriodId::new("in_upgrade").unwrap(),
+                started_at: t(JAN),
+                ends_at: t(FEB),
+                allowance: CostUnits(900),
+            },
+            CostUnits(400)
+        ),
+        "an upgrade adds the increase and keeps the cycle"
+    );
+    let extended = start_period(&store, "in_jan", JAN + 3 * DAY, FEB + DAY)
         .await
         .unwrap();
+    assert_eq!(amended(&extended).1, CostUnits::ZERO);
     assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(900));
     assert_conserved(&store).await;
 }
@@ -15022,9 +15054,10 @@ async fn leaving_a_billing_cycle_funds_the_current_calendar_period_once() {
             .unwrap()
             .unwrap()
             .deposited,
-        CostUnits(deposited.get() + 200),
-        "a second exit deposits again"
+        CostUnits(deposited.get() + 100),
+        "a second exit in the same month deposits nothing"
     );
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(100));
     assert_conserved(&store).await;
 }
 
@@ -15086,5 +15119,163 @@ async fn a_rollover_page_crosses_calendar_periods_before_closing_billing_periods
         vec![ACCOUNT],
         "then the ended billing period"
     );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::a_billing_cycle_funds_at_most_its_highest_allowance`.
+/// A cycle funds at most its highest authorized allowance, however many starts
+/// it receives (#186): new ids and later ends amend it, an upgrade adds only the
+/// increase, a downgrade adds nothing, and an end past the cycle's bound must
+/// wait for the next cycle. Only once the cycle has ended does a start fund a
+/// full allowance again.
+#[tokio::test]
+async fn a_billing_cycle_funds_at_most_its_highest_allowance() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let deposited = |store| async move {
+        let store: &PostgresStore = store;
+        store
+            .conservation(ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .deposited
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
+    start_period(&store, "in_1", JAN, FEB + 5 * DAY)
+        .await
+        .unwrap();
+    for day in 1..=5 {
+        let advanced = start_period(
+            &store,
+            &format!("in_more_{day}"),
+            JAN + day * DAY,
+            FEB + 5 * DAY + day,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            amended(&advanced).1,
+            CostUnits::ZERO,
+            "a later end refunds nothing"
+        );
+    }
+    assert_eq!(deposited(&store).await, CostUnits(500));
+    assert_eq!(
+        start_period(&store, "in_far", JAN + 6 * DAY, JAN + 46 * DAY).await,
+        Err(BillingPeriodError::CycleOpen {
+            open_until: t(FEB + 5 * DAY + 5)
+        }),
+        "a renewal waits for the cycle to end"
+    );
+    for (id, allowance, deposit) in [
+        ("in_up", 900, 400),
+        ("in_down", 300, 0),
+        ("in_up_again", 900, 0),
+    ] {
+        AdminStore::set_budget_schedule(
+            &*store,
+            ACCOUNT,
+            Some(billing(allowance)),
+            t(JAN + 7 * DAY),
+        )
+        .await
+        .unwrap();
+        let change = start_period(&store, id, JAN + 7 * DAY, FEB + 6 * DAY)
+            .await
+            .unwrap();
+        assert_eq!(amended(&change).1, CostUnits(deposit), "{id}");
+    }
+    assert_eq!(
+        deposited(&store).await,
+        CostUnits(900),
+        "the cycle's highest allowance"
+    );
+    let renewal = start_period(&store, "in_next", FEB + 6 * DAY, MAR + 6 * DAY)
+        .await
+        .unwrap();
+    assert_eq!(started(&renewal).0.allowance, CostUnits(900));
+    assert_eq!(
+        deposited(&store).await,
+        CostUnits(1_800),
+        "a new cycle funds again"
+    );
+    assert_conserved(&store).await;
+}
+
+/// Mirrors `store_suite::resubscribing_within_a_cycle_funds_only_the_increase`.
+/// Cancelling to a free plan and resubscribing within the same cycle funds
+/// only the increase over that cycle (#186). A month already funded keeps at
+/// most its allowance of what was unspent on exit and deposits nothing.
+#[tokio::test]
+async fn resubscribing_within_a_cycle_funds_only_the_increase() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
+        return;
+    };
+    let deposited = |store| async move {
+        let store: &PostgresStore = store;
+        store
+            .conservation(ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap()
+            .deposited
+    };
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(JAN))
+        .await
+        .unwrap();
+    assert!(
+        roll(&store, JAN).await.is_some(),
+        "the free month is funded"
+    );
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN + 5 * DAY))
+        .await
+        .unwrap();
+    start_period(&store, "in_standard", JAN + 5 * DAY, FEB + 5 * DAY)
+        .await
+        .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(JAN + 10 * DAY))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.balance(ACCOUNT).await.unwrap(),
+        CostUnits(100),
+        "keeps the free month's worth, deposits nothing"
+    );
+    assert_eq!(deposited(&store).await, CostUnits(600));
+
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN + 12 * DAY))
+        .await
+        .unwrap();
+    let again = start_period(&store, "in_standard_again", JAN + 12 * DAY, FEB + 12 * DAY)
+        .await
+        .unwrap();
+    assert_eq!(
+        amended(&again),
+        (
+            BillingPeriod {
+                period_id: BillingPeriodId::new("in_standard_again").unwrap(),
+                started_at: t(JAN + 5 * DAY),
+                ends_at: t(FEB + 12 * DAY),
+                allowance: CostUnits(500),
+            },
+            CostUnits::ZERO
+        ),
+        "the cycle is extended, not refunded"
+    );
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(900)), t(JAN + 13 * DAY))
+        .await
+        .unwrap();
+    let upgrade = start_period(&store, "in_pro", JAN + 13 * DAY, FEB + 12 * DAY)
+        .await
+        .unwrap();
+    assert_eq!(amended(&upgrade).1, CostUnits(400));
+    assert_eq!(deposited(&store).await, CostUnits(1_000));
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(500));
     assert_conserved(&store).await;
 }

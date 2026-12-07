@@ -2726,41 +2726,70 @@ suites, each at its backend's highest storable total),
     `new_instances_serve_correctly_against_a_0_33_0_server` and
     `new_instances_serve_correctly_against_a_0_32_2_server`.
 
-    **Billing-cycle periods (#186).** `Period::BillingCycle` has no calendar:
-    an external billing system starts each period through
-    `AdminStore::start_billing_period` with an id and an end, and the rollover
-    never deposits for it. A start is a boundary crossing on the caller's date:
-    in one transaction (account row lock, or the mutex) it expires the unspent
-    allowance, deposits the schedule's allowance, keeps top-ups, records the
-    period by id, and moves the period start strictly forward, so a lease from
-    the replaced period lapses as at a calendar boundary. It replaces the
-    allowance and never adds to it. The id is the idempotency key for the
-    account's lifetime: a repeat with the same end moves nothing, and a
-    different end is a conflict. Periods are ordered by their end, so a start
-    ending before the open started period is refused; a calendar allowance
-    carried into the cycle has an end but is not a billing period, and never
-    holds off the first start. A caller's ceiling is compared
-    with the schedule's allowance under the same lock. An end must follow the
-    start by at most 45 days, and the rollover closes a period whose end has
-    passed with no successor, expiring its allowance and depositing nothing.
-    Leaving a billing cycle expires its allowance at once; a calendar target
+    **Billing-cycle periods (#186): each cycle funds at most its highest
+    authorized allowance.** `Period::BillingCycle` has no calendar: an external
+    billing system starts each period through `AdminStore::start_billing_period`
+    with an id and an end, and the rollover never deposits for it. Starts group
+    into cycles, derived from the recorded starts: the latest cycle start, its
+    latest end and its highest allowance. In one transaction (account row lock,
+    or the mutex), a start that is not a repeat is decided by
+    `billing::plan_start`, shared by both backends:
+
+    - **While a cycle is open** (`now` before its end), the start belongs to it.
+      An end before the cycle's is a late event for an earlier cycle and is
+      refused (`Superseded`); an end more than 45 days after the cycle began is
+      a renewal that must wait (`CycleOpen`). Otherwise it deposits only the
+      increase of the schedule's allowance over the cycle's, nothing for an equal
+      or lower one, and keeps or extends the end. The period start does not
+      move, so the cycle's leases keep serving. A new id or a later end therefore
+      never refunds spent units, and a later end never brings the next full
+      allowance sooner.
+    - **Once the cycle has ended**, the start opens a new one as a boundary
+      crossing on the caller's date: it expires the unspent allowance, deposits
+      the schedule's allowance, keeps top-ups, and moves the period start
+      strictly forward, so a lease from the replaced period lapses as at a
+      calendar boundary.
+
+    The id is the idempotency key for the account's lifetime: a repeat with the
+    same end moves nothing, and a different end is a conflict. A caller's
+    ceiling is compared with the schedule's allowance under the same lock, so a
+    cycle's allowance never exceeds the ceiling of the callers that funded it.
+    The rollover closes a cycle whose end has passed, expiring its allowance and
+    depositing nothing. A calendar allowance carried into a cycle has an end but
+    is not a cycle, and never holds off the first start.
+
+    Leaving a billing cycle expires its allowance at once, and a calendar target
     opens its period containing the request's time, so the roller does not
-    cross it again, and deposits its allowance once per exit. Such a schedule
-    change's receipt is `AdminState::BudgetPeriod`, recording the period,
-    allowance, deposit and expiry it moved. A bounded rollover page takes
-    calendar crossings first, oldest start first, then billing closures,
-    earliest end first, on both backends. Migration 0031 adds
-    the period end and the period table; 0032 indexes the sweep. Exact-model
-    proof in `Conservation.lean`: `a_billing_start_preserves_conservation`,
-    `a_billing_start_replaces_the_allowance`,
+    cross it again. It deposits that calendar allowance only if the account had
+    none for that calendar period when it entered the cycle, which the account
+    records on entry. Otherwise it deposits nothing and keeps at most the
+    calendar allowance of what was unspent. Entering and leaving repeatedly
+    therefore funds a calendar period once. A cycle's funding bound persists
+    across an exit, so resubscribing in the same cycle funds only the increase.
+    Such a schedule change's receipt is `AdminState::BudgetPeriod`, recording
+    the period, allowance, deposit and expiry it moved. A bounded rollover page
+    takes calendar crossings first, oldest start first, then billing closures,
+    earliest end first, on both backends. Migration 0031 adds the period end,
+    the calendar marker and the start table; 0032 indexes the sweep.
+
+    Exact-model proof in `Conservation.lean`:
+    `a_cycle_funds_exactly_its_highest_allowance`,
+    `a_cycle_stays_within_the_ceiling`,
+    `an_open_cycle_start_adds_only_the_increase`,
+    `an_open_cycle_end_never_moves_earlier`,
+    `an_ended_cycle_is_replaced_by_the_next`,
     `a_first_billing_period_starts`,
-    `a_billing_allowance_stays_within_the_ceiling`,
+    `a_billing_start_preserves_conservation`,
+    `raise_allowance_preserves_conservation`,
     `a_billing_start_never_touches_a_top_up`,
     `a_started_period_never_starts_again`,
+    `a_billing_start_refuses_or_records`,
     `a_repeated_billing_start_is_idempotent`,
     `an_earlier_billing_period_never_replaces_a_later_one` and
     `a_lapsed_billing_period_expires_and_deposits_nothing`. Tests, on both
-    backends: `a_billing_period_start_replaces_the_allowance_and_keeps_top_ups`,
+    backends: `a_billing_cycle_funds_at_most_its_highest_allowance`,
+    `resubscribing_within_a_cycle_funds_only_the_increase`,
+    `a_billing_period_start_replaces_the_allowance_and_keeps_top_ups`,
     `a_repeated_billing_period_start_moves_nothing`,
     `racing_starts_of_one_billing_period_deposit_once`,
     `a_billing_period_needs_a_billing_cycle_account`,
@@ -3518,8 +3547,8 @@ suites, each at its backend's highest storable total),
     `an_observed_slot_read_answers_without_claiming_an_affinity`, and
     `a_runtime_report_carries_the_effective_shard_layout`.
 
-41. **A provisioner can neither deposit, leave an account more than its
-    ceiling of unspent allowance, close, grant a capacity class its identity
+41. **A provisioner can neither deposit, fund an account more than its ceiling
+    per billing cycle, close, grant a capacity class its identity
     does not list, exceed its budget ceiling, extend credit, reach an operator's
     account or one recorded as another provisioner identity's, nor undo an
     operator's status, exhaust snapshot generations through caller-selected
@@ -3664,18 +3693,17 @@ suites, each at its backend's highest storable total),
     schedule's allowance under the deposit's lock, so neither a schedule set by
     an operator nor one racing the start lets it deposit more; a refusal is
     `403 scope-forbidden` and moves nothing. A provisioner funds an account in
-    exactly two ways, each a refill that replaces the unspent allowance with at
-    most its ceiling: a billing-period start, and moving a billing-cycle
-    account to a calendar schedule, which deposits that schedule's allowance
-    for the current period. **What is bounded is the unspent allowance, not
-    consumption over time:** each start with a new id, and each exit from a
-    billing cycle, refills the account after it has spent, so a compromised
-    provisioner can fund an account's use repeatedly, at the rate its approved
-    limits allow. #186 decided against a per-window cap on refills, because an
-    identity that can create and fund new accounts already reaches the same
-    spend; the audit trail is the detection control, and every refill's receipt
-    records the deposit and expiry it caused. It still cannot deposit. Tests:
-    `a_provisioner_starts_bounded_idempotent_billing_periods` and
+    two ways, both bounded by time as well as amount. A billing cycle funds at
+    most its highest authorized allowance, at most the ceiling, whatever ids,
+    ends, upgrades, downgrades or exits it receives, and a new cycle starts
+    only once the previous one has ended (invariant 28). Leaving a cycle for a
+    calendar plan funds that calendar period at most once. A compromised
+    provisioner can therefore fund an account at most one ceiling per cycle
+    and one calendar allowance per calendar period. It cannot deposit, and
+    every funding receipt records the deposit and expiry it caused. Tests:
+    `a_provisioner_starts_bounded_idempotent_billing_periods`,
+    `a_billing_cycle_funds_at_most_its_highest_allowance`,
+    `resubscribing_within_a_cycle_funds_only_the_increase` and
     `leaving_a_billing_cycle_funds_the_current_calendar_period_once`.
 
     **Policy approval (#43).** `ProvisionerLimits` owns a nonempty, validated

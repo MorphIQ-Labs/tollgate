@@ -1634,14 +1634,17 @@ pub trait AdminStore: Send + Sync {
     /// - **Out of** a billing cycle, the billing allowance expires at once and
     ///   a new period begins, strictly after the current start so a lease
     ///   funded by the billing period lapses too. For a calendar target it
-    ///   begins no earlier than that calendar's period containing `now`, and
-    ///   the target's allowance is deposited for it: the exception, so that a
-    ///   cancelled subscription starts its free plan at once rather than
-    ///   holding nothing until the next boundary, and so the roller does not
-    ///   cross that period again. No target deposits nothing. A repeat is not
-    ///   a transition, so it moves nothing; each transition out of a billing
-    ///   cycle deposits once, so leaving, re-entering and leaving again funds
-    ///   the account again, as a billing-period start does.
+    ///   begins no earlier than that calendar's period containing `now`, so the
+    ///   roller does not cross that period again, and the target's allowance
+    ///   is deposited for it: the exception, so that a cancelled subscription
+    ///   starts its free plan at once rather than holding nothing until the
+    ///   next boundary. It is deposited only if the account had no calendar
+    ///   allowance for that period when it entered the cycle; otherwise
+    ///   nothing is deposited and at most that allowance of the unspent
+    ///   allowance is kept ([`billing::plan_exit`](crate::billing::plan_exit)),
+    ///   so entering and leaving repeatedly funds a calendar period once. No
+    ///   target deposits nothing. A repeat is not a transition, so it moves
+    ///   nothing.
     ///
     /// `now` is used only for that transition.
     ///
@@ -1720,14 +1723,18 @@ pub trait AdminStore: Send + Sync {
     /// Start a billing period on a [`Period::BillingCycle`](tollgate_core::Period::BillingCycle)
     /// account (#186).
     ///
-    /// The ledger effect is a boundary crossing: the unspent allowance
-    /// expires, top-ups persist, the schedule's allowance is deposited, and a
-    /// lease funded by the replaced period lapses. A start replaces the
-    /// allowance rather than adding to it, so an account never holds more
-    /// than one allowance at a time. The period begins at `now`, or one
-    /// microsecond after the current start if that is later
-    /// ([`billing::next_period_start`](crate::billing::next_period_start)), and
-    /// its end must follow within [`MAX_BILLING_PERIOD`](crate::MAX_BILLING_PERIOD).
+    /// Starts group into cycles, and a cycle funds at most its highest
+    /// authorized allowance ([`billing::plan_start`](crate::billing::plan_start)).
+    /// With no cycle open, a start opens one with a boundary crossing: the
+    /// unspent allowance expires, top-ups persist, the schedule's allowance is
+    /// deposited, and a lease funded by the replaced period lapses. The cycle
+    /// begins at `now`, or one microsecond after the current start if that is
+    /// later ([`billing::next_period_start`](crate::billing::next_period_start)),
+    /// and its end must follow within
+    /// [`MAX_BILLING_PERIOD`](crate::MAX_BILLING_PERIOD). While a cycle is open,
+    /// a start amends it: it deposits only the increase of the schedule's
+    /// allowance over the cycle's, keeps or extends the end within the cycle's
+    /// bound, and never shortens it.
     ///
     /// `period_id` is the idempotency key, and it is remembered for the
     /// account's lifetime: a period an account has started never starts
@@ -1739,9 +1746,11 @@ pub trait AdminStore: Send + Sync {
     /// written under one lock or transaction, so two racing starts of the same
     /// id deposit once.
     ///
-    /// Ordering between different ids is the caller's: a start is not refused
-    /// for being older in the caller's own timeline, because only the caller
-    /// knows that timeline.
+    /// Ids are opaque, so starts are ordered by their ends: one ending before
+    /// the open cycle is refused as
+    /// [`Superseded`](crate::BillingPeriodError::Superseded), and a renewal
+    /// that arrives before the cycle has ended is
+    /// [`CycleOpen`](crate::BillingPeriodError::CycleOpen).
     async fn start_billing_period(
         &self,
         account: AccountId,

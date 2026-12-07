@@ -1281,11 +1281,13 @@ async fn a_provisioner_starts_bounded_idempotent_billing_periods() {
             StatusCode::CONFLICT,
             "billing-period-superseded",
         ),
+        // In the open cycle, an end past its bound is a renewal that must
+        // wait for the cycle to end.
         (
             "in_2",
             ends_in(46),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid-period-end",
+            StatusCode::CONFLICT,
+            "billing-cycle-open",
         ),
         // A past end is earlier than the open period's, so order refuses it
         // first.
@@ -1347,6 +1349,12 @@ async fn a_provisioner_starts_bounded_idempotent_billing_periods() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "an operator has no ceiling: {body}");
+    assert_eq!(body["outcome"], "amended");
+    assert_eq!(
+        body["deposited"],
+        common::PROVISIONER_MAX_BUDGET + 1 - 600,
+        "the open cycle gains only the increase"
+    );
 
     let (status, body) = call(
         &app,

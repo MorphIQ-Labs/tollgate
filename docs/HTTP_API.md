@@ -362,7 +362,7 @@ written to the audit log with the actor, the role and the action.
 | `POST …/status` | `Active` | `Suspended`, `Closed` |
 | `POST …/capacity-class` | a class its identity's `allowed_capacity_classes` lists; `BestEffort` alone by default | any other class |
 | `PUT …/budget` | an allowance up to its `max_budget_allowance`, or `null` | a larger allowance |
-| `POST …/budget/periods` | a period whose schedule's allowance is at most its `max_budget_allowance` | a larger allowance, compared under the deposit's lock |
+| `POST …/budget/periods` | a period whose schedule's allowance is at most its `max_budget_allowance`; a cycle funds at most its highest such allowance | a larger allowance, compared under the deposit's lock |
 | `PUT …/keys/{key}/snapshot` | a `Strict` snapshot with a store-allocated generation | `Elastic`, which extends unfunded credit |
 | `POST …/deposit`, `…/usage/{request_id}`, `…/credit`, `…/restore-forfeited`, `/snapshots/{principal}` | nothing | every call |
 
@@ -429,9 +429,9 @@ account created before creators were recorded; a server that predates it omits
 it.
 
 `billing_period_end` is set only for a `BillingCycle` schedule (#186): when its
-allowance expires if no later period starts, either the open billing period's
-`ends_at` or the end of the calendar period carried into the cycle. It is
-`null` otherwise, and a server that predates it omits it.
+allowance expires if no new cycle starts, either the open cycle's `ends_at` or
+the end of the calendar period carried into the cycle. It is `null` otherwise,
+and a server that predates it omits it.
 
 `restored` is the third funding term and `overage_forgiven` is overage no
 longer owed ([reading an account](ACCOUNT_ADMINISTRATION.md#reading-an-account)).
@@ -467,17 +467,29 @@ the calendar. Setting it deposits nothing; each period starts with
 [`POST …/budget/periods`](#post-v1adminaccountsaccountbudgetperiods), and the
 rollover never deposits for it. Moving into a billing cycle keeps a calendar
 allowance until that calendar period's end unless a billing period starts
-first. Moving out expires the billing allowance at once; a calendar target then
-opens its period containing the request's time and deposits its allowance for
-it, once per exit, and `null` deposits nothing.
+first. Moving out expires the billing allowance at once. A calendar target then
+opens its period containing the request's time and deposits its allowance,
+unless the account already had that calendar period's allowance. In that case
+it deposits nothing and keeps at most the calendar allowance of what was
+unspent. `null` deposits nothing. A cycle's funding bound survives the exit.
 
 ### `POST /v1/admin/accounts/{account}/budget/periods`
 
 Start one period of a `BillingCycle` account's allowance (#186), for example
-when the billing system reports a paid invoice. The unspent allowance expires,
-top-ups are kept, and the schedule's `allowance` is deposited in its place: a
-start replaces the allowance and never adds to it. A plan change therefore sets
-the schedule first and then starts the period that pays for it.
+when the billing system reports a paid invoice. The allowance is the account's
+schedule's, so a plan change sets the schedule first and then starts the period
+that pays for it. **A billing cycle funds at most its highest allowance**,
+however many starts it receives:
+
+- **When no cycle is open** (none yet, or the last one's end has passed), a
+  start opens a new cycle. The unspent allowance expires, top-ups are kept, and
+  the schedule's allowance is deposited in its place, never beside it. The
+  cycle starts at the server's time, or one microsecond after the previous
+  period's start if that is later.
+- **While a cycle is open**, a start amends it. It deposits only the increase
+  of the schedule's allowance over the cycle's highest so far, nothing for an
+  equal or lower one, and keeps or extends the cycle's end. Nothing expires.
+  This is what an upgrade or a resubscription within the cycle sends.
 
 Request `StartBillingPeriodRequest`:
 
@@ -487,19 +499,15 @@ Request `StartBillingPeriodRequest`:
 
 - `period_id` is 1 to 128 visible ASCII bytes and is the idempotency key for
   the account's lifetime. Repeating a started id with the same `ends_at`
-  answers `already_started` and moves nothing, whether or not that period is
-  still current.
-- `ends_at` is when the allowance expires if no later period starts. It must be
-  after the period's start and at most 45 days after it, so a subscription that
-  stops renewing stops funding the account within weeks. When it passes, the
-  rollover expires the allowance and deposits nothing.
-- Periods are ordered by their end. A start whose `ends_at` is before an open
-  billing period's (the account's `billing_period_end`) is a late event for an
-  earlier cycle and is refused; an equal or later end starts, so an upgrade
-  that keeps the renewal date works. A calendar allowance carried into the
-  cycle does not order the first start.
-- The period starts at the server's time, or one microsecond after the
-  previous period's start if that is later.
+  answers `already_started` and moves nothing.
+- `ends_at` is when the cycle's allowance expires if no new cycle starts. A new
+  cycle's end is after its start and at most 45 days after it, so a
+  subscription that stops renewing stops funding the account within weeks.
+  When it passes, the rollover expires the allowance and deposits nothing.
+- An open cycle's end never moves earlier: an `ends_at` before it (the
+  account's `billing_period_end`) is a late event for an earlier cycle and is
+  refused. An end more than 45 days after the cycle began is a renewal and is
+  refused until the cycle has ended. Retry it then.
 
 `200` with `StartBillingPeriodResponse`:
 
@@ -508,13 +516,16 @@ Request `StartBillingPeriodRequest`:
  "ends_at": "2027-01-06T00:00:00Z", "allowance": 500}, "expired": 120}
 ```
 
-`expired` is the unspent allowance the previous period lost. A repeat answers
-`{"outcome": "already_started", "period": {…}}` with the period as first
-recorded.
+`expired` is the unspent allowance the previous period lost. An amendment
+answers `{"outcome": "amended", "period": {…}, "deposited": 400}`. Its `period`
+is the cycle after it: the cycle's `started_at`, its new `ends_at`, and its
+highest `allowance`. A repeat answers `{"outcome": "already_started", "period":
+{…}}` with the start as first recorded.
 
 Errors: `404 unknown-account`; `409 not-billing-cycle` when the schedule is not
 `BillingCycle`; `409 billing-period-conflict` for a started id with a different
-`ends_at`; `409 billing-period-superseded` when the open period ends later;
+`ends_at`; `409 billing-period-superseded` when the open cycle ends later; `409
+billing-cycle-open` when a renewal arrives before the open cycle has ended;
 `422 invalid-period-end`; `422 units-out-of-range`. For a provisioner, `403
 scope-forbidden` when the schedule's allowance is above its ceiling, and `403
 account-not-provisioned` or `403 account-not-owned`. A refusal moves nothing.

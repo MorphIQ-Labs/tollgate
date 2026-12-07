@@ -8,13 +8,21 @@
 -- before this migration has no billing period, so every existing row is NULL
 -- and every existing calendar schedule rolls exactly as before.
 --
--- `tollgate_billing_periods` records every period an account has started, by
--- the caller's id. The primary key is what makes a start idempotent: a period
--- an account has started never starts again, whatever the caller retries. The
--- id is 1 to 128 visible ASCII bytes, as `BillingPeriodId` validates; instants
--- are microseconds, the precision `period_start_us` already uses.
+-- `calendar_funded_us` is the start of the last calendar period an account was
+-- funded for when it entered a billing cycle, so leaving the cycle deposits a
+-- calendar allowance at most once per calendar period. NULL until an account
+-- enters a cycle from a calendar schedule.
 --
--- Locks: adding two nullable columns with CHECK constraints takes ACCESS
+-- `tollgate_billing_periods` records every accepted start, by the caller's id.
+-- The primary key is what makes a start idempotent: a period an account has
+-- started never starts again, whatever the caller retries. Starts that amend
+-- an open cycle share its `started_at_us`; the latest start time, its latest
+-- end and its highest allowance are the current cycle, which bounds what a
+-- cycle funds. The id is 1 to 128 visible ASCII bytes, as `BillingPeriodId`
+-- validates; instants are microseconds, the precision `period_start_us`
+-- already uses.
+--
+-- Locks: adding three nullable columns, two with CHECK constraints, takes ACCESS
 -- EXCLUSIVE on `tollgate_accounts` briefly and validates the constraints with
 -- one scan, during which account writes wait. The new table is empty. The
 -- expiry sweep's index is built CONCURRENTLY by 0032.
@@ -25,6 +33,7 @@
 
 ALTER TABLE tollgate_accounts
     ADD COLUMN billing_period_end_us BIGINT,
+    ADD COLUMN calendar_funded_us BIGINT,
     ADD CONSTRAINT tollgate_accounts_billing_period_end_needs_billing_cycle
         CHECK (billing_period_end_us IS NULL OR budget_period = 'billing_cycle'),
     ADD CONSTRAINT tollgate_accounts_billing_period_ends_after_it_starts

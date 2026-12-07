@@ -478,6 +478,7 @@ impl From<tollgate_store::BillingPeriodError> for ApiError {
             E::NotBillingCycle => (StatusCode::CONFLICT, "not-billing-cycle"),
             E::Conflict { .. } => (StatusCode::CONFLICT, "billing-period-conflict"),
             E::Superseded { .. } => (StatusCode::CONFLICT, "billing-period-superseded"),
+            E::CycleOpen { .. } => (StatusCode::CONFLICT, "billing-cycle-open"),
             E::EndOutOfRange { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "invalid-period-end"),
             // The store compares the ceiling with the schedule under the
             // deposit's own lock; to the caller it is the same refusal the

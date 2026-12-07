@@ -40,8 +40,9 @@ pub use audit::{
     ProvisionerIdentity,
 };
 pub use billing::{
-    BillingPeriod, BillingPeriodError, BillingPeriodId, BillingPeriodOutcome, BillingPeriodStart,
-    InvalidBillingPeriodId, MAX_BILLING_PERIOD, MAX_BILLING_PERIOD_ID_LEN,
+    BillingCycle, BillingPeriod, BillingPeriodError, BillingPeriodId, BillingPeriodOutcome,
+    BillingPeriodStart, ExitPlan, InvalidBillingPeriodId, MAX_BILLING_PERIOD,
+    MAX_BILLING_PERIOD_ID_LEN, StartPlan,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use credentials::{

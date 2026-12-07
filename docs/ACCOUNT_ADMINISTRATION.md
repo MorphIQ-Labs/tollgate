@@ -23,8 +23,8 @@ refused. TLS is required outside loopback.
 
 A self-service signup service should hold a **provisioner**, not an operator.
 It can run this whole sequence except deposits, and nothing else: it funds an
-account only by refills of at most its ceiling (a billing-period start, or
-leaving a billing cycle for a calendar plan), and it cannot credit a charge, suspend or close one, grant a capacity class
+account at most its ceiling per billing cycle and one calendar allowance per
+calendar period, and it cannot credit a charge, suspend or close one, grant a capacity class
 its identity does not list (`Assured` by default), set a budget above its
 `max_budget_allowance`, publish an `Elastic` snapshot, or touch an account an
 operator created, one recorded as another provisioner identity's, or one with no
@@ -116,27 +116,38 @@ POST /v1/admin/accounts/{account}/budget/periods
 { "period_id": "in_1QXa2b", "ends_at": "2027-01-06T00:00:00Z" }
 ```
 
-The start expires what the previous period left, keeps top-ups, and deposits
-the schedule's allowance in its place, never beside it. Use the invoice id as
-`period_id`: a webhook delivered twice, or by two replicas at once, funds the
-account once. Set `ends_at` to the end of the paid period, at most 45 days
-ahead. If no later period starts by then, the allowance expires and nothing
-replaces it, so a subscription that stops paying stops funding the account. A
-late event for an earlier cycle (an `ends_at` before the open period's) is
-refused with `409 billing-period-superseded`.
+The first start of a cycle expires what the previous period left, keeps
+top-ups, and deposits the schedule's allowance in its place, never beside it.
+**A cycle funds at most its highest allowance:** until its end, every further
+start amends it, depositing only an increase in the plan's allowance. Use the
+invoice id as `period_id`: a webhook delivered twice, or by two replicas at
+once, funds the account once. Set `ends_at` to the end of the paid period, at
+most 45 days ahead. If no new cycle starts by then, the allowance expires and
+nothing replaces it, so a subscription that stops paying stops funding the
+account.
 
-- **Upgrade:** set the new schedule, then start the period the upgrade
-  invoice pays for. An equal `ends_at` keeps the renewal date.
-- **Downgrade at renewal:** set the smaller schedule; the next renewal's start
-  deposits it.
+- **Renewal:** start the next period once the current one has ended. One that
+  arrives earlier answers `409 billing-cycle-open`; retry after the account's
+  `billing_period_end`.
+- **Upgrade:** set the new schedule, then start the period the upgrade invoice
+  pays for. It adds the difference between the plans and keeps the renewal
+  date, as a billing system's proration does; an `ends_at` may stay or move
+  later, but never earlier.
+- **Downgrade:** set the smaller schedule. The current cycle keeps what it has,
+  and the next renewal deposits the smaller allowance.
 - **Cancel immediately:** set a calendar schedule, such as a free plan's
-  monthly allowance, or `null`. The paid allowance expires at once, and a
-  calendar schedule deposits its allowance for the current month, which the
-  next rollover does not repeat. Each such exit deposits once, so re-entering
-  the cycle and leaving again funds the account again.
-- **Late webhooks:** `GET /v1/admin/accounts/{account}` reports
-  `billing_period_end`, the end a new start must not precede while a billing
-  period is open.
+  monthly allowance, or `null`. The paid allowance expires at once. A calendar
+  schedule deposits its allowance for the current month unless the account
+  already had it this month, in which case it keeps at most that much of what
+  was unspent. Prefer cancelling at the period's end: the subscription then
+  simply does not renew.
+- **Resubscribe within the cycle:** the cycle's bound survives a cancellation,
+  so a new subscription before the old cycle ends adds only an increase over
+  that cycle's allowance, and its end extends the cycle. An operator can
+  deposit units if a refunded customer resubscribes in the same cycle.
+- **Late webhooks:** an `ends_at` before the open cycle's is a late event for
+  an earlier cycle and answers `409 billing-period-superseded`.
+  `GET /v1/admin/accounts/{account}` reports the cycle's `billing_period_end`.
 
 A provisioner may start periods only on its own accounts, and only while the
 schedule's allowance is within its `max_budget_allowance`.

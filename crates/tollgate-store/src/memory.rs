@@ -254,6 +254,10 @@ struct AccountRecord {
     /// period's allowance expires (#186). `None` under a calendar schedule and
     /// for a billing cycle with no open period.
     billing_period_end: Option<Timestamp>,
+    /// Mirrors `tollgate_accounts.calendar_funded_us`: the start of the last
+    /// calendar period the account was funded for when it entered a billing
+    /// cycle, so leaving it funds that period at most once (#186).
+    calendar_funded: Option<Timestamp>,
     /// Mirrors `tollgate_billing_periods`: every billing period this account
     /// has started, by id, so a start is never repeated (#186).
     billing_periods: HashMap<BillingPeriodId, BillingPeriod>,
@@ -1043,6 +1047,7 @@ impl MemoryStore {
                 schedule: None,
                 period_start: Timestamp::UNIX_EPOCH,
                 billing_period_end: None,
+                calendar_funded: None,
                 billing_periods: HashMap::new(),
                 expired: CostUnits::ZERO,
                 status: config.status,
@@ -2220,6 +2225,9 @@ impl AdminStore for MemoryStore {
                 record.billing_period_end = record
                     .schedule
                     .and_then(|calendar| calendar.period.end_after(record.period_start));
+                record.calendar_funded = record
+                    .schedule
+                    .and_then(|calendar| calendar.period.start_of(record.period_start));
                 record.schedule = schedule;
                 Ok(crate::AdminReceipt::new(
                     (),
@@ -2234,10 +2242,23 @@ impl AdminStore for MemoryStore {
                 let started_at =
                     crate::billing::period_after_leaving(schedule, record.period_start, now)
                         .map_err(BudgetError::Storage)?;
-                let allowance = schedule.map_or(CostUnits::ZERO, |calendar| calendar.allowance);
-                record
-                    .replace_allowance(allowance, started_at)
-                    .ok_or(BudgetError::UnitsOutOfRange)?;
+                match crate::billing::plan_exit(schedule, record.calendar_funded, now) {
+                    crate::ExitPlan::Deposit(allowance) => {
+                        record
+                            .replace_allowance(allowance, started_at)
+                            .ok_or(BudgetError::UnitsOutOfRange)?;
+                    }
+                    crate::ExitPlan::KeepAtMost(limit) => {
+                        let kept = record.balance.allowance.min(limit);
+                        let lost = CostUnits(record.balance.allowance.get() - kept.get());
+                        record.expired = record
+                            .expired
+                            .checked_add(lost)
+                            .ok_or(BudgetError::UnitsOutOfRange)?;
+                        record.balance.allowance = kept;
+                        record.period_start = started_at;
+                    }
+                }
                 record.billing_period_end = None;
                 record.schedule = schedule;
                 Ok(crate::AdminReceipt::new(
@@ -2305,19 +2326,6 @@ impl AdminStore for MemoryStore {
             .schedule
             .filter(|schedule| schedule.period == Period::BillingCycle)
             .ok_or(BillingPeriodError::NotBillingCycle)?;
-        // Only a started period orders the next: a calendar allowance carried
-        // into the cycle has an end but is not a billing period, and must not
-        // hold off the first one (#186).
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "at most one period starts at the ledger's period start, so the search order cannot change the answer"
-        )]
-        let open_until = record
-            .billing_periods
-            .values()
-            .find(|period| period.started_at == record.period_start)
-            .map(|period| period.ends_at);
-        crate::billing::check_not_superseded(open_until, ends_at)?;
         if let Some(ceiling) = start.allowance_ceiling
             && schedule.allowance > ceiling
         {
@@ -2326,28 +2334,79 @@ impl AdminStore for MemoryStore {
                 ceiling,
             });
         }
-        let started_at = crate::billing::next_period_start(now, record.period_start)?;
-        crate::billing::check_period_end(started_at, ends_at)?;
-        let before = record.period_state();
-        let expired = record
-            .replace_allowance(schedule.allowance, started_at)
-            .ok_or(BillingPeriodError::UnitsOutOfRange)?;
-        record.billing_period_end = Some(ends_at);
-        let period = BillingPeriod {
-            period_id: start.period_id,
-            started_at,
+        // The history's current cycle decides whether this start opens a
+        // cycle or amends the open one (#186). Folding over every start is
+        // order-free: it keeps the latest cycle start and, within it, the
+        // latest end and the highest allowance.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the fold keeps maxima only, so iteration order cannot change the cycle"
+        )]
+        let cycle = crate::BillingCycle::of(record.billing_periods.values());
+        let plan = crate::billing::plan_start(
+            cycle,
+            schedule.allowance,
             ends_at,
-            allowance: schedule.allowance,
+            now,
+            record.period_start,
+        )?;
+        let before = record.period_state();
+        let (outcome_of, period) = match plan {
+            crate::StartPlan::NewCycle { started_at } => {
+                let expired = record
+                    .replace_allowance(schedule.allowance, started_at)
+                    .ok_or(BillingPeriodError::UnitsOutOfRange)?;
+                let period = BillingPeriod {
+                    period_id: start.period_id,
+                    started_at,
+                    ends_at,
+                    allowance: schedule.allowance,
+                };
+                (
+                    BillingPeriodOutcome::Started {
+                        period: period.clone(),
+                        expired,
+                    },
+                    period,
+                )
+            }
+            crate::StartPlan::Amend {
+                started_at,
+                deposit,
+                allowance,
+            } => {
+                let funding = record
+                    .funding
+                    .deposit(deposit)
+                    .ok_or(BillingPeriodError::UnitsOutOfRange)?;
+                let balance = record
+                    .balance
+                    .allowance
+                    .checked_add(deposit)
+                    .ok_or(BillingPeriodError::UnitsOutOfRange)?;
+                record.funding = funding;
+                record.balance.allowance = balance;
+                let period = BillingPeriod {
+                    period_id: start.period_id,
+                    started_at,
+                    ends_at,
+                    allowance,
+                };
+                (
+                    BillingPeriodOutcome::Amended {
+                        period: period.clone(),
+                        deposited: deposit,
+                    },
+                    period,
+                )
+            }
         };
+        record.billing_period_end = Some(ends_at);
         record
             .billing_periods
-            .insert(period.period_id.clone(), period.clone());
+            .insert(period.period_id.clone(), period);
         let after = record.period_state();
-        Ok(AdminReceipt::new(
-            BillingPeriodOutcome::Started { period, expired },
-            before,
-            after,
-        ))
+        Ok(AdminReceipt::new(outcome_of, before, after))
     }
 
     async fn set_account_status(

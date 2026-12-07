@@ -5561,7 +5561,7 @@ impl AdminStore for PostgresStore {
         // All three columns are written together, NULL together, which is what
         // the row's all-or-nothing CHECK enforces: half a schedule satisfies
         // neither branch of the rollover.
-        let allowance = schedule
+        let allowance_column = schedule
             .map(|s| i64::try_from(s.allowance.get()))
             .transpose()
             .map_err(|_| BudgetError::UnitsOutOfRange)?;
@@ -5574,7 +5574,7 @@ impl AdminStore for PostgresStore {
                 &mut tx,
                 sqlx::query(
                     "SELECT budget_allowance, budget_period, budget_rollover, period_start_us,
-                            deposited, billing_period_end_us, allowance_balance, expired
+                            deposited, calendar_funded_us
                  FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
                 )
                 .bind(id_bytes(account.0)),
@@ -5626,56 +5626,89 @@ impl AdminStore for PostgresStore {
                 // Into a billing cycle: the calendar period's end is when its
                 // allowance expires if no billing period starts first.
                 (false, true) => {
-                    let end = before
-                        .and_then(|calendar| {
-                            micros_ts(period_start_us, "period_start_us")
-                                .map(|start| calendar.period.end_after(start))
-                                .transpose()
-                        })
-                        .transpose()?;
+                    let start = micros_ts(period_start_us, "period_start_us")?;
+                    let end = before.and_then(|calendar| calendar.period.end_after(start));
+                    // The calendar period funded on entry, so an exit funds
+                    // each calendar period at most once.
+                    let funded = before.and_then(|calendar| calendar.period.start_of(start));
                     sqlx::query(
                         "UPDATE tollgate_accounts
                          SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
-                             billing_period_end_us = $5
+                             billing_period_end_us = $5, calendar_funded_us = $6
                          WHERE account_id = $1",
                     )
                     .bind(id_bytes(account.0))
-                    .bind(allowance)
+                    .bind(allowance_column)
                     .bind(schedule.map(|s| s.period.as_str()))
                     .bind(schedule.map(|s| s.rollover.as_str()))
                     .bind(end.map(ts_micros))
+                    .bind(funded.map(ts_micros))
                 }
                 // Out of one: the paid allowance ends now, the next period
-                // begins one microsecond on so its leases lapse, and a calendar
-                // schedule opens it with its allowance.
+                // begins strictly later so its leases lapse, and a calendar
+                // schedule opens its period containing `now` with its
+                // allowance, unless the account already had it.
                 (true, false) => {
-                    let deposit = allowance.unwrap_or(0);
-                    let deposited: i64 = row.get(4);
-                    if deposited.checked_add(deposit).is_none() {
-                        return Err(BudgetError::UnitsOutOfRange);
-                    }
+                    let funded = row
+                        .get::<Option<i64>, _>(5)
+                        .map(|micros| micros_ts(micros, "calendar_funded_us"))
+                        .transpose()?;
                     let next_start = ts_micros(tollgate_store::billing::period_after_leaving(
                         schedule,
                         micros_ts(period_start_us, "period_start_us")?,
                         now,
                     )?);
-                    sqlx::query(
-                        "UPDATE tollgate_accounts
-                         SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
-                             deposited = deposited + $5,
-                             expired = expired + allowance_balance,
-                             balance = balance - allowance_balance + $5,
-                             allowance_balance = $5,
-                             period_start_us = $6,
-                             billing_period_end_us = NULL
-                         WHERE account_id = $1",
-                    )
-                    .bind(id_bytes(account.0))
-                    .bind(allowance)
-                    .bind(schedule.map(|s| s.period.as_str()))
-                    .bind(schedule.map(|s| s.rollover.as_str()))
-                    .bind(deposit)
-                    .bind(next_start)
+                    let bound = |units: CostUnits| {
+                        i64::try_from(units.get()).map_err(|_| BudgetError::UnitsOutOfRange)
+                    };
+                    match tollgate_store::billing::plan_exit(schedule, funded, now) {
+                        tollgate_store::ExitPlan::Deposit(allowance) => {
+                            let deposit = bound(allowance)?;
+                            let deposited: i64 = row.get(4);
+                            if deposited.checked_add(deposit).is_none() {
+                                return Err(BudgetError::UnitsOutOfRange);
+                            }
+                            sqlx::query(
+                                "UPDATE tollgate_accounts
+                                 SET budget_allowance = $2, budget_period = $3,
+                                     budget_rollover = $4,
+                                     deposited = deposited + $5,
+                                     expired = expired + allowance_balance,
+                                     balance = balance - allowance_balance + $5,
+                                     allowance_balance = $5,
+                                     period_start_us = $6,
+                                     billing_period_end_us = NULL
+                                 WHERE account_id = $1",
+                            )
+                            .bind(id_bytes(account.0))
+                            .bind(allowance_column)
+                            .bind(schedule.map(|s| s.period.as_str()))
+                            .bind(schedule.map(|s| s.rollover.as_str()))
+                            .bind(deposit)
+                            .bind(next_start)
+                        }
+                        // Deposit nothing; keep what the calendar period
+                        // allows of the unspent allowance and expire the rest.
+                        tollgate_store::ExitPlan::KeepAtMost(limit) => sqlx::query(
+                            "UPDATE tollgate_accounts
+                             SET budget_allowance = $2, budget_period = $3,
+                                 budget_rollover = $4,
+                                 expired = expired + allowance_balance
+                                     - LEAST(allowance_balance, $5),
+                                 balance = balance - allowance_balance
+                                     + LEAST(allowance_balance, $5),
+                                 allowance_balance = LEAST(allowance_balance, $5),
+                                 period_start_us = $6,
+                                 billing_period_end_us = NULL
+                             WHERE account_id = $1",
+                        )
+                        .bind(id_bytes(account.0))
+                        .bind(allowance_column)
+                        .bind(schedule.map(|s| s.period.as_str()))
+                        .bind(schedule.map(|s| s.rollover.as_str()))
+                        .bind(bound(limit)?)
+                        .bind(next_start),
+                    }
                 }
                 (false, false) | (true, true) => sqlx::query(
                     "UPDATE tollgate_accounts
@@ -5683,7 +5716,7 @@ impl AdminStore for PostgresStore {
                      WHERE account_id = $1",
                 )
                 .bind(id_bytes(account.0))
-                .bind(allowance)
+                .bind(allowance_column)
                 .bind(schedule.map(|s| s.period.as_str()))
                 .bind(schedule.map(|s| s.rollover.as_str())),
             };
@@ -5783,22 +5816,6 @@ impl AdminStore for PostgresStore {
             let schedule = decode_schedule(row.get(0), row.get(1), row.get(2))?
                 .filter(|schedule| schedule.period == Period::BillingCycle)
                 .ok_or(BillingPeriodError::NotBillingCycle)?;
-            // Only a started period orders the next: a calendar allowance
-            // carried into the cycle has an end but is not a billing period,
-            // and must not hold off the first one (#186). Starts are strictly
-            // ordered, so at most one began at the ledger's period start.
-            let open_until = sqlx::query_scalar::<_, i64>(
-                "SELECT ends_at_us FROM tollgate_billing_periods
-                 WHERE account_id = $1 AND started_at_us = $2",
-            )
-            .bind(id_bytes(account.0))
-            .bind(row.get::<i64, _>(3))
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage)?
-            .map(|micros| micros_ts(micros, "ends_at_us"))
-            .transpose()?;
-            tollgate_store::billing::check_not_superseded(open_until, ends_at)?;
             if let Some(ceiling) = start.allowance_ceiling
                 && schedule.allowance > ceiling
             {
@@ -5807,41 +5824,120 @@ impl AdminStore for PostgresStore {
                     ceiling,
                 });
             }
-            let previous = micros_ts(row.get(3), "period_start_us")?;
-            let started_at = tollgate_store::billing::next_period_start(now, previous)?;
-            tollgate_store::billing::check_period_end(started_at, ends_at)?;
-            let allowance = i64::try_from(schedule.allowance.get())
-                .map_err(|_| BillingPeriodError::UnitsOutOfRange)?;
+            // The history's current cycle decides whether this start opens a
+            // cycle or amends the open one (#186): the latest cycle start, its
+            // latest end and its highest allowance, read under the row lock
+            // that serializes every start on the account.
+            let cycle = sqlx::query(
+                "SELECT started_at_us, max(ends_at_us), max(allowance)
+                 FROM tollgate_billing_periods
+                 WHERE account_id = $1
+                   AND started_at_us = (SELECT max(started_at_us) FROM tollgate_billing_periods
+                                        WHERE account_id = $1)
+                 GROUP BY started_at_us",
+            )
+            .bind(id_bytes(account.0))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?
+            .map(|cycle| -> Result<_, StoreError> {
+                Ok(tollgate_store::BillingCycle {
+                    started_at: micros_ts(cycle.get(0), "started_at_us")?,
+                    ends_at: micros_ts(cycle.get(1), "ends_at_us")?,
+                    allowance: to_units(cycle.get(2), "billing period allowance")?,
+                })
+            })
+            .transpose()?;
+            let plan = tollgate_store::billing::plan_start(
+                cycle,
+                schedule.allowance,
+                ends_at,
+                now,
+                micros_ts(row.get(3), "period_start_us")?,
+            )?;
             let deposited: i64 = row.get(6);
-            if deposited.checked_add(allowance).is_none() {
-                return Err(BillingPeriodError::UnitsOutOfRange);
-            }
             let before = sqlx::query(state_sql)
                 .bind(id_bytes(account.0))
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(storage)?;
             let before = state(&before)?;
-            let expired = to_units(row.get(5), "allowance_balance")?;
-            let after = sqlx::query(
-                "UPDATE tollgate_accounts
-                 SET deposited = deposited + $2,
-                     expired = expired + allowance_balance,
-                     balance = balance - allowance_balance + $2,
-                     allowance_balance = $2,
-                     period_start_us = $3,
-                     billing_period_end_us = $4
-                 WHERE account_id = $1
-                 RETURNING period_start_us, billing_period_end_us, allowance_balance,
-                           deposited, expired",
-            )
-            .bind(id_bytes(account.0))
-            .bind(allowance)
-            .bind(ts_micros(started_at))
-            .bind(ts_micros(ends_at))
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(storage)?;
+            let units = |units: CostUnits| {
+                i64::try_from(units.get())
+                    .ok()
+                    .filter(|units| deposited.checked_add(*units).is_some())
+                    .ok_or(BillingPeriodError::UnitsOutOfRange)
+            };
+            let (after, outcome, period) = match plan {
+                tollgate_store::StartPlan::NewCycle { started_at } => {
+                    let allowance = units(schedule.allowance)?;
+                    let expired = to_units(row.get(5), "allowance_balance")?;
+                    let after = sqlx::query(
+                        "UPDATE tollgate_accounts
+                         SET deposited = deposited + $2,
+                             expired = expired + allowance_balance,
+                             balance = balance - allowance_balance + $2,
+                             allowance_balance = $2,
+                             period_start_us = $3,
+                             billing_period_end_us = $4
+                         WHERE account_id = $1
+                         RETURNING period_start_us, billing_period_end_us, allowance_balance,
+                                   deposited, expired",
+                    )
+                    .bind(id_bytes(account.0))
+                    .bind(allowance)
+                    .bind(ts_micros(started_at))
+                    .bind(ts_micros(ends_at))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                    let period = BillingPeriod {
+                        period_id: start.period_id.clone(),
+                        started_at,
+                        ends_at,
+                        allowance: schedule.allowance,
+                    };
+                    let outcome = BillingPeriodOutcome::Started {
+                        period: period.clone(),
+                        expired,
+                    };
+                    (after, outcome, period)
+                }
+                tollgate_store::StartPlan::Amend {
+                    started_at,
+                    deposit,
+                    allowance,
+                } => {
+                    let units = units(deposit)?;
+                    let after = sqlx::query(
+                        "UPDATE tollgate_accounts
+                         SET deposited = deposited + $2,
+                             balance = balance + $2,
+                             allowance_balance = allowance_balance + $2,
+                             billing_period_end_us = $3
+                         WHERE account_id = $1
+                         RETURNING period_start_us, billing_period_end_us, allowance_balance,
+                                   deposited, expired",
+                    )
+                    .bind(id_bytes(account.0))
+                    .bind(units)
+                    .bind(ts_micros(ends_at))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                    let period = BillingPeriod {
+                        period_id: start.period_id.clone(),
+                        started_at,
+                        ends_at,
+                        allowance,
+                    };
+                    let outcome = BillingPeriodOutcome::Amended {
+                        period: period.clone(),
+                        deposited: deposit,
+                    };
+                    (after, outcome, period)
+                }
+            };
             let after = state(&after)?;
             sqlx::query(
                 "INSERT INTO tollgate_billing_periods
@@ -5849,26 +5945,17 @@ impl AdminStore for PostgresStore {
                  VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(id_bytes(account.0))
-            .bind(start.period_id.as_str())
-            .bind(ts_micros(started_at))
-            .bind(ts_micros(ends_at))
-            .bind(allowance)
+            .bind(period.period_id.as_str())
+            .bind(ts_micros(period.started_at))
+            .bind(ts_micros(period.ends_at))
+            .bind(
+                i64::try_from(period.allowance.get())
+                    .map_err(|_| BillingPeriodError::UnitsOutOfRange)?,
+            )
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
-            Ok(AdminReceipt::new(
-                BillingPeriodOutcome::Started {
-                    period: BillingPeriod {
-                        period_id: start.period_id,
-                        started_at,
-                        ends_at,
-                        allowance: schedule.allowance,
-                    },
-                    expired,
-                },
-                before,
-                after,
-            ))
+            Ok(AdminReceipt::new(outcome, before, after))
         }
         .await;
         finish_transaction(tx, result).await
