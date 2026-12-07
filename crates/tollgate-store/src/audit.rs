@@ -107,18 +107,6 @@ impl ProvisionerScope {
         }
     }
 
-    /// The identity's name, as its accounts record it.
-    #[must_use]
-    pub fn identity(&self) -> &ProvisionerIdentity {
-        &self.identity
-    }
-
-    /// Whether it owns accounts with no recorded creator.
-    #[must_use]
-    pub fn owns_unattributed(&self) -> bool {
-        self.owns_unattributed
-    }
-
     /// Whether it may administer a provisioner's account recorded as created
     /// by `created_by`: one it created, or, with no recorded creator, one the
     /// manifest makes it the owner of. Provenance, that a provisioner created

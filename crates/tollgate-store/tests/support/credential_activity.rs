@@ -1007,6 +1007,13 @@ pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(stor
         .publish_provisioned_key_snapshot(AccountId(15), KeyId(15), policy(15, 15), &signup_scope())
         .await
         .expect("nothing was held");
+
+    // An operator's withdrawal through the principal route holds the account
+    // as the key route does.
+    AdminStore::remove_snapshot(store, Principal(115))
+        .await
+        .unwrap();
+    assert!(held(15).await);
 }
 
 /// The scope the provisioned scenarios act with: `signup-service`'s own

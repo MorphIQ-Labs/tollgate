@@ -11279,6 +11279,138 @@ async fn repeating_an_operator_class_establishes_a_hold() {
     assert!(view.capacity_class_held);
 }
 
+/// A provisioned account with one credential policy published, so its limits
+/// are set, and a second credential, both unheld (#186).
+async fn unheld_policy_account(store: &PostgresStore, account: AccountId) -> (KeyId, KeyId) {
+    AdminStore::create_provisioned_account(store, account, signup())
+        .await
+        .unwrap();
+    AdminStore::activate_provisioned(store, account, &signup_scope())
+        .await
+        .unwrap();
+    let keys = (KeyId(account.0 * 10), KeyId(account.0 * 10 + 1));
+    for key_id in [keys.0, keys.1] {
+        store
+            .insert_key(KeyRecord {
+                account_id: account,
+                ..key(key_id.0, key_id.0, 0xb7, None)
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .publish_provisioned_key_snapshot(
+            account,
+            keys.0,
+            provisioned_policy(account, keys.0, 1),
+            &signup_scope(),
+        )
+        .await
+        .unwrap();
+    (keys.0, keys.1)
+}
+
+fn provisioned_policy(account: AccountId, key_id: KeyId, generation: u64) -> PublishableSnapshot {
+    let mut snapshot = account_snapshot(account, generation, AccountStatus::Active);
+    snapshot.key_id = Some(key_id);
+    publishable(Arc::new(snapshot)).reclassified(CapacityClass::BestEffort, Generation(generation))
+}
+
+/// Hold `account`'s row `FOR SHARE` from another connection, as a concurrent
+/// publication does.
+async fn share_account_row(
+    pool: &sqlx::PgPool,
+    account: AccountId,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM tollgate_accounts WHERE account_id = $1 FOR SHARE")
+        .bind(account.0.to_be_bytes().to_vec())
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    blocker
+}
+
+/// Concurrent operator policy writes on an unheld account both succeed (#186).
+/// An operator publication that may set `key_policy_held` writes the account
+/// row, so it takes the row exclusively from the start: two that took it
+/// shared and upgraded to set the flag would each wait on the other's shared
+/// lock, and one would fail. Another connection sharing the row while both
+/// start puts both behind it at once.
+#[tokio::test]
+async fn concurrent_operator_policy_writes_on_an_unheld_account_both_succeed() {
+    let _guard = DB_LOCK.lock().await;
+    if empty_store(full_grant_policy()).await.is_none() {
+        return;
+    }
+    let store = store_with_options("", 10).await;
+    let pool = corruption_pool().await;
+    let account = AccountId(186);
+    let (first, second) = unheld_policy_account(&store, account).await;
+
+    let blocker = share_account_row(&pool, account).await;
+    let writes: Vec<_> = [first, second]
+        .into_iter()
+        .map(|key_id| {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .publish_key_snapshot(account, key_id, provisioned_policy(account, key_id, 5))
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    blocker.rollback().await.unwrap();
+    for write in writes {
+        write.await.unwrap().expect("neither operator write fails");
+    }
+    let view = AdminStore::account_view(&*store, account)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view.key_policy_held);
+}
+
+/// A publication that cannot set `key_policy_held` shares the account row
+/// (#186): a provisioner's on an unheld account, and an operator's on an
+/// already held one, each proceed while another connection shares it, rather
+/// than queueing behind it as an exclusive lock would.
+#[tokio::test]
+async fn publications_that_set_no_hold_share_the_account_row() {
+    let _guard = DB_LOCK.lock().await;
+    if empty_store(full_grant_policy()).await.is_none() {
+        return;
+    }
+    let store = store_with_options("", 10).await;
+    let pool = corruption_pool().await;
+    let account = AccountId(187);
+    let (first, second) = unheld_policy_account(&store, account).await;
+
+    let blocker = share_account_row(&pool, account).await;
+    store
+        .publish_provisioned_key_snapshot(
+            account,
+            second,
+            provisioned_policy(account, second, 0),
+            &signup_scope(),
+        )
+        .await
+        .expect("an unheld provisioner publication shares the row");
+    blocker.rollback().await.unwrap();
+
+    store
+        .publish_key_snapshot(account, first, provisioned_policy(account, first, 5))
+        .await
+        .unwrap();
+    let blocker = share_account_row(&pool, account).await;
+    store
+        .publish_key_snapshot(account, first, provisioned_policy(account, first, 6))
+        .await
+        .expect("an operator publication on a held account shares the row");
+    blocker.rollback().await.unwrap();
+}
+
 /// A row written without the #39 columns — every account that predates the
 /// migration — reads as an operator's, which grants a provisioner nothing.
 #[tokio::test]

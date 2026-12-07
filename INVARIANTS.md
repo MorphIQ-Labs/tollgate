@@ -3595,8 +3595,11 @@ suites, each at its backend's highest storable total),
     `provisioned_key_snapshots_honour_provenance_and_operator_holds` (revoking
     and reissuing does not escape the hold) and
     `a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold`;
-    PostgreSQL, `existing_holds_are_attributed_and_older_writers_hold_nothing`
-    and `accounts_predating_provenance_belong_to_operators`; HTTP,
+    PostgreSQL, `existing_holds_are_attributed_and_older_writers_hold_nothing`,
+    `accounts_predating_provenance_belong_to_operators`, and, for the lock an
+    operator publication takes so setting the flag cannot deadlock two of
+    them, `concurrent_operator_policy_writes_on_an_unheld_account_both_succeed`
+    and `publications_that_set_no_hold_share_the_account_row`; HTTP,
     `an_operator_capacity_class_holds_against_the_provisioner` and
     `an_operators_budget_and_key_policy_hold_against_the_provisioner`; wire,
     `an_account_response_without_holds_reads_as_unheld`.
