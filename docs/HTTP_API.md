@@ -468,11 +468,10 @@ the calendar. Setting it deposits nothing; each period starts with
 rollover never deposits for it. Moving into a billing cycle keeps a calendar
 allowance until that calendar period's end unless a billing period starts
 first. Re-entering a cycle that is still open uses that cycle's end instead, so
-a carried allowance expires there. Moving out expires the billing allowance at once. A calendar target then
-opens its period containing the request's time and deposits its allowance,
-unless the account already had that calendar period's allowance. In that case
-it deposits nothing and keeps at most the calendar allowance of what was
-unspent. `null` deposits nothing. A cycle's funding bound survives the exit.
+a carried allowance expires there. Moving out expires the allowance at once and
+deposits nothing. A calendar target is funded by the rollover: on its next pass
+if the cycle began in an earlier month, otherwise at the next boundary. A
+cycle's funding bound survives the exit.
 
 ### `POST /v1/admin/accounts/{account}/budget/periods`
 
@@ -503,14 +502,14 @@ Request `StartBillingPeriodRequest`:
   answers `already_started` and moves nothing.
 - `ends_at` is when the cycle's allowance expires if no new cycle starts. A new
   cycle's end is after its start, within 45 days of it and, after a first
-  cycle, at least 28 days after the previous cycle's end, so cycles are
+  cycle, at least 27 days after the previous cycle's end, so cycles are
   monthly and short cycles cannot refill an account. The spacing is between
   ends, so a renewal processed late still starts. A subscription that stops
   renewing stops funding the account within weeks.
   When it passes, the rollover expires the allowance and deposits nothing.
 - A cycle's end never moves earlier: an `ends_at` before the open cycle's (the
   account's `billing_period_end`), or no later than an ended cycle's, is a late
-  event and is refused. An end 28 days or more past the open cycle's is the
+  event and is refused. An end 27 days or more past the open cycle's is the
   next cycle arriving early and is refused until the cycle has ended; retry it
   then. An amendment cannot reach more than 45 days after the cycle began; that
   is refused for good.

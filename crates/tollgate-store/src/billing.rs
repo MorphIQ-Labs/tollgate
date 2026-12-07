@@ -5,7 +5,7 @@
 //! subscription renews on the customer's own date, and an upgrade starts a new
 //! cycle mid-month, so a [`Period::BillingCycle`](tollgate_core::Period::BillingCycle)
 //! account's periods are started by [`AdminStore::start_billing_period`]
-//! instead. Starts group into cycles whose ends advance at least 28 days each
+//! instead. Starts group into cycles whose ends advance at least 27 days each
 //! time, and a cycle funds at most its highest authorized allowance
 //! ([`plan_start`]). The start that opens
 //! a cycle has the ledger effect of a boundary crossing: the unspent allowance
@@ -29,7 +29,9 @@ use crate::StoreError;
 pub const MAX_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(45 * 24);
 
 /// The least a new billing cycle's end must advance past the previous cycle's
-/// end: a calendar month at its shortest.
+/// end: a calendar month at its shortest, less a day, so a billing system that
+/// anchors periods at local midnight still renews across a daylight-saving
+/// change, which shortens a 28-day February period by an hour in UTC.
 ///
 /// It is what bounds funding over time. A cycle funds at most one allowance,
 /// and is funded before its end, so with ends at least this far apart a caller
@@ -40,7 +42,7 @@ pub const MAX_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(45 * 2
 /// retries, still starts. It also tells a renewal from an amendment: a start
 /// while a cycle is open that ends this far past the cycle's end is the next
 /// cycle arriving early, and is refused rather than taken as an amendment.
-pub const MIN_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(28 * 24);
+pub const MIN_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(27 * 24);
 
 /// The longest [`BillingPeriodId`], in bytes.
 pub const MAX_BILLING_PERIOD_ID_LEN: usize = 128;
@@ -271,40 +273,6 @@ pub fn plan_start(
     Ok(StartPlan::NewCycle { started_at })
 }
 
-/// What leaving a billing cycle does to the allowance (#186).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitPlan {
-    /// Expire the unspent allowance and deposit this calendar allowance in its
-    /// place: the account has not had one for the calendar period containing
-    /// the exit.
-    Deposit(CostUnits),
-    /// Deposit nothing, and keep at most this much of the unspent allowance,
-    /// expiring the rest: the account already had the calendar period's
-    /// allowance, so it holds no more than that, and units it keeps were
-    /// already funded. Zero for no calendar target.
-    KeepAtMost(CostUnits),
-}
-
-/// Plan leaving a billing cycle for `target` at `now`. `funded` is how far the
-/// account's calendar funding had reached when it last left a calendar
-/// schedule ([`calendar_funded_after`]), if it ever did, so a calendar period is
-/// funded at most once however often the account enters and leaves.
-pub fn plan_exit(
-    target: Option<tollgate_core::BudgetSchedule>,
-    funded: Option<Timestamp>,
-    now: Timestamp,
-) -> ExitPlan {
-    let Some(calendar) = target else {
-        return ExitPlan::KeepAtMost(CostUnits::ZERO);
-    };
-    match calendar.period.start_of(now) {
-        Some(boundary) if funded.is_none_or(|funded| boundary > funded) => {
-            ExitPlan::Deposit(calendar.allowance)
-        }
-        _ => ExitPlan::KeepAtMost(calendar.allowance),
-    }
-}
-
 /// What a start did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
@@ -359,7 +327,8 @@ pub enum BillingPeriodError {
     },
     /// The next cycle arrived while this one is open: its end is
     /// [`MIN_BILLING_PERIOD`] or more past the open cycle's. Retry after the
-    /// open cycle has ended.
+    /// open cycle has ended; a new cycle must also end within
+    /// [`MAX_BILLING_PERIOD`] of when it starts.
     CycleOpen {
         /// When the open cycle ends.
         open_until: Timestamp,
@@ -367,7 +336,9 @@ pub enum BillingPeriodError {
     /// A new cycle's `ends_at` is not after its start, more than
     /// [`MAX_BILLING_PERIOD`] after it, or less than [`MIN_BILLING_PERIOD`]
     /// after the previous cycle's end; or an amendment's is more than
-    /// [`MAX_BILLING_PERIOD`] after the open cycle began. No retry succeeds.
+    /// [`MAX_BILLING_PERIOD`] after the open cycle began. Only an end more than
+    /// [`MAX_BILLING_PERIOD`] after a new cycle's start can succeed later, once
+    /// that end is near enough; no other retry does.
     EndOutOfRange {
         /// The start the period would have had.
         started_at: Timestamp,
@@ -447,22 +418,21 @@ pub fn next_period_start(now: Timestamp, previous: Timestamp) -> Result<Timestam
     Ok(now.max(successor))
 }
 
-/// Where the period opened by leaving a billing cycle for `target` starts
-/// (#186): strictly after `previous`, so a lease the billing period funded
-/// lapses, and no earlier than `target`'s calendar period containing `now`, so
-/// the roller does not cross that period again and deposit twice.
+/// Where the period opened by leaving a billing cycle starts (#186): one
+/// microsecond after the billing period's start, so a lease that period funded
+/// lapses. Leaving deposits nothing. A calendar target's allowance arrives
+/// through the rollover, which crosses this period on its next pass if it began
+/// in an earlier calendar period, and otherwise at the next boundary. The
+/// rollover deposits only when it crosses into a later period, and nothing moves
+/// the period start backwards, so a calendar period is funded at most once
+/// however often an account enters and leaves a cycle.
 ///
 /// # Errors
-/// As [`next_period_start`].
-pub fn period_after_leaving(
-    target: Option<tollgate_core::BudgetSchedule>,
-    previous: Timestamp,
-    now: Timestamp,
-) -> Result<Timestamp, StoreError> {
-    let floor = target
-        .and_then(|calendar| calendar.period.start_of(now))
-        .unwrap_or(previous);
-    next_period_start(floor, previous)
+/// A start past the representable range, which only a corrupt ledger reaches.
+pub fn period_after_leaving(previous: Timestamp) -> Result<Timestamp, StoreError> {
+    previous
+        .checked_add(SignedDuration::from_micros(1))
+        .map_err(|_| StoreError("billing period start overflow".into()))
 }
 
 /// `at` truncated to whole microseconds, the precision every backend stores
@@ -502,42 +472,20 @@ pub fn check_period_end(
 /// When the allowance of an account entering a billing cycle expires if no
 /// start comes first (#186): the open cycle's end, if the account re-enters a
 /// cycle it left, so the end it reports is the one its starts are judged
-/// against; otherwise the end of the calendar period it carries in, if any.
+/// against; otherwise the end of the calendar period it carries in, if any. A
+/// cycle is open as [`plan_start`] judges it: before its end by the caller's
+/// clock, and not already passed by the ledger's period start, which the
+/// caller read before the account lock.
 pub fn end_on_entry(
     cycle: Option<BillingCycle>,
     carried_end: Option<Timestamp>,
     now: Timestamp,
-) -> Option<Timestamp> {
-    cycle
-        .filter(|cycle| now < cycle.ends_at)
-        .map(|cycle| cycle.ends_at)
-        .or(carried_end)
-}
-
-/// The calendar funding an account records after a schedule change from
-/// `before` to `after` (#186). While a calendar schedule is in force, its
-/// period start is the start of the calendar period it was last funded for:
-/// by a crossing, or by the exit that opened it. So when an account leaves a
-/// calendar schedule, for no schedule or a billing cycle, it records the later
-/// of that and what it recorded before. An exit from a billing cycle funds a
-/// calendar period only if that period begins after the recorded instant, so
-/// no path through other schedules funds a calendar period twice, and a
-/// change that funded nothing, such as leaving a cycle for no schedule,
-/// records nothing.
-pub fn calendar_funded_after(
-    before: Option<tollgate_core::BudgetSchedule>,
-    after: Option<tollgate_core::BudgetSchedule>,
-    recorded: Option<Timestamp>,
     period_start: Timestamp,
 ) -> Option<Timestamp> {
-    let calendar = |schedule: Option<tollgate_core::BudgetSchedule>| {
-        schedule.is_some_and(|s| s.period != tollgate_core::Period::BillingCycle)
-    };
-    if calendar(before) && !calendar(after) {
-        Some(recorded.map_or(period_start, |recorded| recorded.max(period_start)))
-    } else {
-        recorded
-    }
+    cycle
+        .filter(|cycle| now < cycle.ends_at && period_start < cycle.ends_at)
+        .map(|cycle| cycle.ends_at)
+        .or(carried_end)
 }
 
 #[cfg(test)]
@@ -584,12 +532,12 @@ mod tests {
         let start = at("2026-12-06T00:00:00Z");
         let previous = Some(at("2026-12-05T00:00:00Z"));
         assert!(check_period_end(None, start, at("2026-12-06T00:00:00.000001Z")).is_ok());
-        assert!(check_period_end(previous, start, at("2027-01-02T00:00:00Z")).is_ok());
+        assert!(check_period_end(previous, start, at("2027-01-01T00:00:00Z")).is_ok());
         assert!(check_period_end(previous, start, at("2027-01-20T00:00:00Z")).is_ok());
         for bad in [
             "2026-12-06T00:00:00Z",
             "2026-12-05T00:00:00Z",
-            "2027-01-01T23:59:59.999999Z",
+            "2026-12-31T23:59:59.999999Z",
             "2027-01-20T00:00:00.000001Z",
         ] {
             assert_eq!(
@@ -627,30 +575,6 @@ mod tests {
         assert_eq!(BillingCycle::of(&history), expected);
         assert_eq!(BillingCycle::of(history.iter().rev()), expected);
         assert_eq!(BillingCycle::of(&[]), None);
-    }
-
-    /// An exit funds a calendar period the account has not had, and otherwise
-    /// keeps at most that allowance; no calendar target keeps nothing.
-    #[test]
-    fn an_exit_funds_each_calendar_period_once() {
-        let free = tollgate_core::BudgetSchedule::monthly(CostUnits(100));
-        let now = at("2026-12-20T00:00:00Z");
-        assert_eq!(
-            plan_exit(Some(free), None, now),
-            ExitPlan::Deposit(CostUnits(100))
-        );
-        assert_eq!(
-            plan_exit(Some(free), Some(at("2026-11-01T00:00:00Z")), now),
-            ExitPlan::Deposit(CostUnits(100))
-        );
-        assert_eq!(
-            plan_exit(Some(free), Some(at("2026-12-01T00:00:00Z")), now),
-            ExitPlan::KeepAtMost(CostUnits(100))
-        );
-        assert_eq!(
-            plan_exit(None, None, now),
-            ExitPlan::KeepAtMost(CostUnits::ZERO)
-        );
     }
 
     /// An open cycle reaches exactly 45 days from its start and no further.
@@ -711,13 +635,28 @@ mod tests {
             allowance: CostUnits(500),
         };
         let carried = Some(at("2027-01-01T00:00:00Z"));
+        let before = at("2027-01-05T23:59:59Z");
         assert_eq!(
-            end_on_entry(Some(cycle), carried, at("2027-01-05T23:59:59Z")),
+            end_on_entry(Some(cycle), carried, before, cycle.started_at),
             Some(cycle.ends_at)
         );
-        assert_eq!(end_on_entry(Some(cycle), carried, cycle.ends_at), carried);
-        assert_eq!(end_on_entry(Some(cycle), None, cycle.ends_at), None);
-        assert_eq!(end_on_entry(None, carried, cycle.started_at), carried);
+        assert_eq!(
+            end_on_entry(Some(cycle), carried, cycle.ends_at, cycle.started_at),
+            carried
+        );
+        assert_eq!(
+            end_on_entry(Some(cycle), None, cycle.ends_at, cycle.started_at),
+            None
+        );
+        assert_eq!(
+            end_on_entry(Some(cycle), carried, before, cycle.ends_at),
+            carried,
+            "a clock read before the lock does not reopen a cycle the ledger has passed"
+        );
+        assert_eq!(
+            end_on_entry(None, carried, cycle.started_at, cycle.started_at),
+            carried
+        );
     }
 
     /// Within an open cycle, only the next cycle arriving early is retryable;

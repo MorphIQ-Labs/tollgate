@@ -1611,8 +1611,8 @@ pub trait AdminStore: Send + Sync {
 
     /// Give an account a periodic allowance, or take it away.
     ///
-    /// Setting a schedule does not deposit anything, with the one exception
-    /// below: the first allowance arrives at the first
+    /// Setting a schedule does not deposit anything: the first allowance
+    /// arrives at the first
     /// [`roll_due_periods`](Self::roll_due_periods) pass after the schedule
     /// exists. Depositing here would make "set a schedule" and "give this
     /// account units now" the same operation, and an operator correcting a
@@ -1636,23 +1636,16 @@ pub trait AdminStore: Send + Sync {
     ///   from a calendar schedule, expires there. Nothing is deposited either
     ///   way; a
     ///   [`start_billing_period`](Self::start_billing_period) is what funds it.
-    /// - **Out of** a billing cycle, the billing allowance expires at once and
-    ///   a new period begins, strictly after the current start so a lease
-    ///   funded by the billing period lapses too. For a calendar target it
-    ///   begins no earlier than that calendar's period containing `now`, so the
-    ///   roller does not cross that period again, and the target's allowance
-    ///   is deposited for it: the exception, so that a cancelled subscription
-    ///   starts its free plan at once rather than holding nothing until the
-    ///   next boundary. It is deposited only for a calendar period that begins
-    ///   after the calendar funding the account recorded when it last left a
-    ///   calendar schedule; otherwise
-    ///   nothing is deposited and at most that allowance of the unspent
-    ///   allowance is kept ([`billing::plan_exit`](crate::billing::plan_exit)),
-    ///   so entering and leaving repeatedly funds a calendar period once. No
-    ///   target deposits nothing. A repeat is not a transition, so it moves
-    ///   nothing.
+    /// - **Out of** a billing cycle, the allowance expires at once, a carried
+    ///   calendar allowance included, and nothing is deposited. A new period
+    ///   begins one microsecond after the current start, so a lease funded by
+    ///   the billing period lapses
+    ///   ([`billing::period_after_leaving`](crate::billing::period_after_leaving)).
+    ///   A calendar target is funded by the rollover: on its next pass if the
+    ///   cycle began in an earlier calendar period, otherwise at the next
+    ///   boundary. A repeat is not a transition, so it moves nothing.
     ///
-    /// `now` is used only for that transition.
+    /// `now` decides only whether a cycle re-entered is still open.
     ///
     /// Changing a billing cycle's allowance applies from the next start.
     ///

@@ -122,7 +122,7 @@ top-ups, and deposits the schedule's allowance in its place, never beside it.
 start amends it, depositing only an increase in the plan's allowance. Use the
 invoice id as `period_id`: a webhook delivered twice, or by two replicas at
 once, funds the account once. Set `ends_at` to the end of the paid period, at
-most 45 days ahead. Each new cycle must end at least 28 days after the previous
+most 45 days ahead. Each new cycle must end at least 27 days after the previous
 one, so plans are monthly; a first period may be shorter, such as one aligning
 a subscription to the 1st, but weekly plans are refused. If no new cycle starts by then, the allowance expires and
 nothing replaces it, so a subscription that stops paying stops funding the
@@ -138,11 +138,11 @@ account.
 - **Downgrade:** set the smaller schedule. The current cycle keeps what it has,
   and the next renewal deposits the smaller allowance.
 - **Cancel immediately:** set a calendar schedule, such as a free plan's
-  monthly allowance, or `null`. The paid allowance expires at once. A calendar
-  schedule deposits its allowance for the current month unless the account
-  already had it this month, in which case it keeps at most that much of what
-  was unspent. Prefer cancelling at the period's end: the subscription then
-  simply does not renew.
+  monthly allowance, or `null`. The paid allowance expires at once and nothing
+  is deposited. The rollover funds the calendar schedule on its next pass if
+  the paid cycle began in an earlier month, and otherwise on the 1st. Prefer
+  cancelling at the period's end: the subscription then simply does not
+  renew.
 - **Resubscribe within the cycle:** the cycle's bound survives a cancellation,
   so a new subscription before the old cycle ends adds only an increase over
   that cycle's allowance, and its end extends the cycle up to 45 days from the

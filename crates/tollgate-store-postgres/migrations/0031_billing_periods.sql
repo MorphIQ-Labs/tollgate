@@ -8,13 +8,6 @@
 -- before this migration has no billing period, so every existing row is NULL
 -- and every existing calendar schedule rolls exactly as before.
 --
--- `calendar_funded_us` is the instant an account's calendar funding had reached
--- when it last left a calendar schedule, for no schedule or a billing cycle: the
--- later of its previous value and that schedule's period start. Leaving a
--- billing cycle deposits a calendar allowance only for a calendar period that
--- begins after it, so at most once per calendar period. NULL until an account
--- first leaves a calendar schedule.
---
 -- `tollgate_billing_periods` records every accepted start, by the caller's id.
 -- The primary key is what makes a start idempotent: a period an account has
 -- started never starts again, whatever the caller retries. Starts that amend
@@ -24,7 +17,7 @@
 -- validates; instants are microseconds, the precision `period_start_us`
 -- already uses.
 --
--- Locks: adding three nullable columns, two with CHECK constraints, takes ACCESS
+-- Locks: adding a nullable column with CHECK constraints takes ACCESS
 -- EXCLUSIVE on `tollgate_accounts` briefly and validates the constraints with
 -- one scan, during which account writes wait. The new table is empty. The
 -- expiry sweep's index is built CONCURRENTLY by 0032.
@@ -35,7 +28,6 @@
 
 ALTER TABLE tollgate_accounts
     ADD COLUMN billing_period_end_us BIGINT,
-    ADD COLUMN calendar_funded_us BIGINT,
     ADD CONSTRAINT tollgate_accounts_billing_period_end_needs_billing_cycle
         CHECK (billing_period_end_us IS NULL OR budget_period = 'billing_cycle'),
     ADD CONSTRAINT tollgate_accounts_billing_period_ends_after_it_starts

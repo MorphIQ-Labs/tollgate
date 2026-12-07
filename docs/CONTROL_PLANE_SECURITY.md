@@ -113,14 +113,14 @@ snapshots — all on accounts this identity created (#187). It cannot deposit,
 credit a charge, suspend, close, grant a class its entry does not list
 (`Assured` by default), publish a principal snapshot, reach an account an
 operator or another provisioner identity created, or lift a status an operator
-set. It funds an account in two ways, both bounded in time as well as amount:
-a billing cycle funds at most the highest allowance started in it, never above
-the ceiling, and a new cycle begins only once the previous one has ended and
-ends at least 28 days after it; and
-leaving a cycle for a calendar plan funds that calendar period at most once.
-Compromising the provisioner therefore funds an account at most one ceiling
-per cycle and one calendar allowance per month, whatever ids, end dates or
-plan changes it sends. Each funding receipt records the deposit. It cannot
+set. It funds an account only through billing cycles, bounded in time as well
+as amount: a cycle funds at most the highest allowance started in it, never
+above the ceiling, and a new cycle begins only once the previous one has ended
+and ends at least 27 days after it. A calendar plan it sets is funded by the
+rollover, once per month; leaving a cycle deposits nothing. Compromising the
+provisioner therefore funds an account at most one ceiling per cycle and one
+calendar allowance per month, whatever ids, end dates or plan changes it
+sends. Each funding receipt records the deposit. It cannot
 undo an abuse suspension. Keep `operator` for people and trusted tooling.
 
 `max_budget_allowance` and a nonempty `allowed_policy_templates` list are

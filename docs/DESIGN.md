@@ -7952,23 +7952,24 @@ clock is behind, so a lease from the replaced period always compares as older.
 Every cycle carries a required end, within 45 days of its start: long enough
 for a month and its payment retries, and short enough that a lapsed
 subscription stops funding its account within weeks. After the first cycle,
-each new cycle must also end at least 28 days after the previous cycle's end.
+each new cycle must also end at least 27 days after the previous cycle's end.
 That spacing is what makes the per-cycle cap bound funding over time: each
 cycle is funded before its end, so the number of cycles in any window is
-bounded by its length over 28 days, and a caller cannot refill an account
+bounded by its length over 27 days, and a caller cannot refill an account
 through one-microsecond cycles. An earlier version measured a 28-day floor from
 when a start was processed. That refused a 28-day February renewal processed
 seconds late, and a renewal paid days late after retries. Measuring between
 ends ignores processing delay, and lets a first period be a short stub.
 Spacing also separates renewals from amendments: while a cycle is open, a start
-ending 28 days or more past its end is the next cycle arriving early and is
-refused, not absorbed. Weekly plans are out of scope. The rollover pass closes an ended period
+ending 27 days or more past its end is the next cycle arriving early and is
+refused, not absorbed. The spacing is 27 days rather than 28 so that a billing
+system anchoring periods at local midnight still renews across a daylight-saving
+change, which shortens a 28-day February by an hour in UTC. Weekly plans are
+out of scope. The rollover pass closes an ended period
 with no successor, expiring its allowance and depositing nothing, from a partial
 index of open billing periods (migration 0032, built concurrently). Leaving a
 billing cycle expires its allowance at once, which is what an immediate
-cancellation means. A calendar target then deposits its allowance for the
-current period, since otherwise a cancelled customer would hold nothing until
-the 1st.
+cancellation means, and deposits nothing.
 
 Review found four consequences of these transitions. Leaving a cycle started
 the calendar period one microsecond after the billing period, which could lie
@@ -8005,19 +8006,22 @@ cycle, because otherwise leaving and re-entering would open fresh cycles. A
 refunded customer who resubscribes within the same cycle therefore gains only
 an increase, and an operator can deposit the difference.
 
-Leaving a cycle for a calendar plan is the other funding path, bounded the same
-way: whenever the account leaves a calendar schedule, for no schedule or a
-cycle, it records the later of what it recorded before and that schedule's
-period start, an instant independent of the period type. An exit from a cycle
-deposits the calendar allowance only for a calendar period that begins after
-it. Passing through no schedule or another period type cannot reset it, and a
-cancellation to no schedule records nothing. Re-entering a cycle that is still
-open reports that cycle's end as `billing_period_end`, the end its starts are
-judged against; a calendar allowance carried in then expires at that end,
-which keeps a single end for a caller to retry against. Otherwise it deposits nothing and keeps at most that allowance
-of what was unspent, so the free month a customer already received survives a
-cancellation and is not paid again. The rules live in `billing::plan_start` and
-`billing::plan_exit`, which both backends call under the account lock.
+**Leaving a cycle deposits nothing.** An earlier version deposited a calendar
+allowance on leaving, so that a cancelled subscription started its free plan at
+once. Each way an account could enter and leave a cycle then needed a rule to
+stop the same month being funded twice, and every rule had edge cases: a
+recorded "funded through" instant, its reset through no schedule, its migration
+for existing accounts, the allowance kept on a repeat exit. Leaving now expires
+the allowance and moves the period start one microsecond past the billing
+period's, and the rollover funds a calendar target as it funds any schedule: on
+its next pass if the cycle began in an earlier month, otherwise at the next
+boundary. The rollover deposits only when it crosses into a later period and
+nothing moves the period start backwards, so a calendar month is funded at most
+once by construction. The cost is that a customer who cancels a cycle begun
+this month waits for the 1st. Re-entering a cycle that is still open reports
+that cycle's end as `billing_period_end`, the end its starts are judged
+against, so a calendar allowance carried in expires there. The start rules live
+in `billing::plan_start`, which both backends call under the account lock.
 
 Rollback: a server older than this release reads `billing_cycle` as an unknown
 period and refuses the row, so once any account has a billing-cycle schedule, do

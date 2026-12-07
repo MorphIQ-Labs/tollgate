@@ -14806,32 +14806,32 @@ async fn entering_a_billing_cycle_keeps_the_calendar_allowance_until_its_period_
 }
 
 /// Mirrors `store_suite::leaving_a_billing_cycle_expires_its_allowance_at_once`.
-/// Out of a billing cycle: the paid allowance ends at once, and a calendar
-/// schedule opens its period with its allowance instead of leaving the account
-/// empty until the next boundary. No schedule deposits nothing.
+/// Leaving a billing cycle expires its allowance at once and deposits nothing;
+/// a calendar schedule is funded by the rollover, once, at its next crossing.
 #[tokio::test]
 async fn leaving_a_billing_cycle_expires_its_allowance_at_once() {
     let _guard = DB_LOCK.lock().await;
     let Some(store) = store_with_balance(full_grant_policy(), 70).await else {
         return;
     };
-    AdminStore::set_budget_schedule(
-        &*store,
-        ACCOUNT,
-        Some(billing(500)),
-        jiff::Timestamp::UNIX_EPOCH,
-    )
-    .await
-    .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(JAN))
+        .await
+        .unwrap();
     start_period(&store, "in_1", JAN + 5 * DAY, FEB + 5 * DAY)
         .await
         .unwrap();
     AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(JAN + 6 * DAY))
         .await
         .unwrap();
-    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(170));
-    let conservation = store.conservation(ACCOUNT).await.unwrap().unwrap();
-    assert_eq!(conservation.expired, CostUnits(500));
+    assert_eq!(
+        store.balance(ACCOUNT).await.unwrap(),
+        CostUnits(70),
+        "only the top-up remains"
+    );
+    assert_eq!(
+        store.conservation(ACCOUNT).await.unwrap().unwrap().expired,
+        CostUnits(500)
+    );
     let view = AdminStore::account_view(&*store, ACCOUNT)
         .await
         .unwrap()
@@ -14844,29 +14844,23 @@ async fn leaving_a_billing_cycle_expires_its_allowance_at_once() {
     assert_eq!(
         roll(&store, JAN + 6 * DAY).await,
         None,
-        "the calendar period is open"
+        "January is not crossed again"
     );
     assert_eq!(
         roll(&store, FEB).await,
         Some(RolledAccount {
             account_id: ACCOUNT,
             deposited: CostUnits(100),
-            expired: CostUnits(100),
+            expired: CostUnits::ZERO,
         })
     );
-
-    AdminStore::set_budget_schedule(
-        &*store,
-        ACCOUNT,
-        Some(billing(500)),
-        jiff::Timestamp::UNIX_EPOCH,
-    )
-    .await
-    .unwrap();
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(FEB + DAY))
+        .await
+        .unwrap();
     start_period(&store, "in_2", FEB + 5 * DAY, MAR + 5 * DAY)
         .await
         .unwrap();
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, None, jiff::Timestamp::UNIX_EPOCH)
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, None, t(FEB + 6 * DAY))
         .await
         .unwrap();
     assert_eq!(
@@ -15000,13 +14994,12 @@ async fn a_carried_calendar_allowance_never_holds_off_the_first_billing_period()
     assert_conserved(&store).await;
 }
 
-/// Mirrors `store_suite::leaving_a_billing_cycle_funds_the_current_calendar_period_once`.
-/// Leaving a billing cycle in a later month opens the calendar period that
-/// contains `now`, deposits its allowance once, and the roller does not cross
-/// it again; the receipt records the movement. Each exit funds the account,
-/// as a billing-period start does (#186).
+/// Mirrors `store_suite::leaving_a_billing_cycle_waits_for_the_rollover_to_fund_a_calendar_plan`.
+/// Leaving a cycle that began in an earlier month: the rollover funds the
+/// calendar plan on its next pass, and only once that month, however the
+/// account enters and leaves again; the receipt records the expiry (#186).
 #[tokio::test]
-async fn leaving_a_billing_cycle_funds_the_current_calendar_period_once() {
+async fn leaving_a_billing_cycle_waits_for_the_rollover_to_fund_a_calendar_plan() {
     let _guard = DB_LOCK.lock().await;
     let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
         return;
@@ -15024,42 +15017,51 @@ async fn leaving_a_billing_cycle_funds_the_current_calendar_period_once() {
     let ledger = |state: &AdminState| match state {
         AdminState::BudgetPeriod {
             period_start,
+            period_end,
             allowance,
             deposited,
             expired,
             ..
-        } => (*period_start, *allowance, *deposited, *expired),
+        } => (*period_start, *period_end, *allowance, *deposited, *expired),
         other => panic!("expected the period in the receipt, got {other:?}"),
     };
-    let (_, _, deposited, expired) = ledger(&leave.before);
-    let (period_start, allowance, after_deposited, after_expired) = ledger(&leave.after);
-    assert_eq!(period_start, t(FEB), "the calendar period containing now");
-    let period_end = |state: &AdminState| match state {
-        AdminState::BudgetPeriod { period_end, .. } => *period_end,
-        other => panic!("expected the period in the receipt, got {other:?}"),
-    };
+    let (start, end, _, deposited, expired) = ledger(&leave.before);
+    assert_eq!(start, t(JAN + 20 * DAY));
+    assert_eq!(end, Some(t(FEB + 20 * DAY)), "the open cycle's end");
     assert_eq!(
-        period_end(&leave.before),
-        Some(t(FEB + 20 * DAY)),
-        "the open cycle's end"
+        ledger(&leave.after),
+        (
+            t(JAN + 20 * DAY)
+                .checked_add(SignedDuration::from_micros(1))
+                .unwrap(),
+            None,
+            CostUnits::ZERO,
+            deposited,
+            CostUnits(expired.get() + 500)
+        ),
+        "the paid allowance expires and nothing is deposited"
     );
-    assert_eq!(period_end(&leave.after), None, "no billing period is open");
-    assert_eq!(allowance, CostUnits(100));
-    assert_eq!(after_deposited, CostUnits(deposited.get() + 100));
-    assert_eq!(after_expired, CostUnits(expired.get() + 500));
     assert_eq!(
         roll(&store, FEB + 6 * DAY).await,
-        None,
-        "no second crossing this month"
+        Some(RolledAccount {
+            account_id: ACCOUNT,
+            deposited: CostUnits(100),
+            expired: CostUnits::ZERO,
+        }),
+        "the cycle began in January, so February is crossed at once"
     );
-    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(100));
-
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(FEB + 7 * DAY))
+    assert_eq!(roll(&store, FEB + 7 * DAY).await, None);
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(FEB + 8 * DAY))
         .await
         .unwrap();
-    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(FEB + 8 * DAY))
+    AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(monthly(100)), t(FEB + 9 * DAY))
         .await
         .unwrap();
+    assert_eq!(
+        roll(&store, FEB + 10 * DAY).await,
+        None,
+        "February is not funded twice"
+    );
     assert_eq!(
         store
             .conservation(ACCOUNT)
@@ -15067,10 +15069,9 @@ async fn leaving_a_billing_cycle_funds_the_current_calendar_period_once() {
             .unwrap()
             .unwrap()
             .deposited,
-        CostUnits(deposited.get() + 100),
-        "a second exit in the same month deposits nothing"
+        CostUnits(600)
     );
-    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(100));
+    assert!(roll(&store, MAR).await.is_some(), "March is");
     assert_conserved(&store).await;
 }
 
@@ -15262,8 +15263,8 @@ async fn resubscribing_within_a_cycle_funds_only_the_increase() {
         .unwrap();
     assert_eq!(
         store.balance(ACCOUNT).await.unwrap(),
-        CostUnits(100),
-        "keeps the free month's worth, deposits nothing"
+        CostUnits::ZERO,
+        "the paid allowance expires and nothing is deposited"
     );
     assert_eq!(deposited(&store).await, CostUnits(600));
 
@@ -15294,7 +15295,7 @@ async fn resubscribing_within_a_cycle_funds_only_the_increase() {
         .unwrap();
     assert_eq!(amended(&upgrade).1, CostUnits(400));
     assert_eq!(deposited(&store).await, CostUnits(1_000));
-    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(500));
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(400));
     assert_conserved(&store).await;
 }
 
@@ -15333,7 +15334,7 @@ async fn a_calendar_month_is_funded_once_through_any_schedule_path() {
         CostUnits(100),
         "January once"
     );
-    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(100));
+    assert_eq!(roll(&store, JAN + 20 * DAY).await, None, "and never again");
     assert_conserved(&store).await;
 }
 
@@ -15398,9 +15399,9 @@ async fn a_short_cycle_cannot_refill_the_allowance() {
     start_period(&store, "in_stub", JAN, JAN + DAY)
         .await
         .unwrap();
-    // Its successor must end at least 28 days after it, however soon it starts.
+    // Its successor must end at least 27 days after it, however soon it starts.
     assert_eq!(
-        start_period(&store, "in_refill", JAN + DAY, JAN + 28 * DAY).await,
+        start_period(&store, "in_refill", JAN + DAY, JAN + 28 * DAY - 1).await,
         Err(BillingPeriodError::EndOutOfRange {
             started_at: t(JAN + DAY)
         })
@@ -15468,12 +15469,11 @@ async fn a_renewal_processed_late_still_starts() {
     assert_conserved(&store).await;
 }
 
-/// Mirrors `store_suite::a_cancellation_to_no_plan_is_not_calendar_funding`.
-/// Leaving a cycle for no plan funds nothing, so it does not count as calendar
-/// funding: a later exit to a calendar plan in the same month still funds it
-/// (#186).
+/// Mirrors `store_suite::leaving_a_cycle_begun_this_month_funds_the_calendar_plan_next_month`.
+/// Leaving a cycle that began this month funds the calendar plan at the next
+/// boundary, not again for this month (#186).
 #[tokio::test]
-async fn a_cancellation_to_no_plan_is_not_calendar_funding() {
+async fn leaving_a_cycle_begun_this_month_funds_the_calendar_plan_next_month() {
     let _guard = DB_LOCK.lock().await;
     let Some(store) = store_with_balance(full_grant_policy(), 0).await else {
         return;
@@ -15491,11 +15491,6 @@ async fn a_cancellation_to_no_plan_is_not_calendar_funding() {
     AdminStore::set_budget_schedule(&*store, ACCOUNT, None, t(FEB + 5 * DAY))
         .await
         .unwrap();
-    assert_eq!(
-        store.balance(ACCOUNT).await.unwrap(),
-        CostUnits::ZERO,
-        "a cancellation to no plan keeps nothing"
-    );
     AdminStore::set_budget_schedule(&*store, ACCOUNT, Some(billing(500)), t(FEB + 6 * DAY))
         .await
         .unwrap();
@@ -15504,9 +15499,16 @@ async fn a_cancellation_to_no_plan_is_not_calendar_funding() {
         .unwrap();
     assert_eq!(
         store.balance(ACCOUNT).await.unwrap(),
-        CostUnits(100),
-        "February's free allowance"
+        CostUnits::ZERO,
+        "the paid allowance expired"
     );
+    assert_eq!(
+        roll(&store, FEB + 8 * DAY).await,
+        None,
+        "February began a paid cycle"
+    );
+    assert!(roll(&store, MAR).await.is_some(), "March is funded");
+    assert_eq!(store.balance(ACCOUNT).await.unwrap(), CostUnits(100));
     assert_eq!(
         store
             .conservation(ACCOUNT)

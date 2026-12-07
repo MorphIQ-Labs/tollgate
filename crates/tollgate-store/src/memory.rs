@@ -254,10 +254,6 @@ struct AccountRecord {
     /// period's allowance expires (#186). `None` under a calendar schedule and
     /// for a billing cycle with no open period.
     billing_period_end: Option<Timestamp>,
-    /// Mirrors `tollgate_accounts.calendar_funded_us`: how far the account's
-    /// calendar funding had reached when it last left a calendar schedule, so
-    /// leaving a billing cycle funds each calendar period at most once (#186).
-    calendar_funded: Option<Timestamp>,
     /// Mirrors `tollgate_billing_periods`: every billing period this account
     /// has started, by id, so a start is never repeated (#186).
     billing_periods: HashMap<BillingPeriodId, BillingPeriod>,
@@ -1047,7 +1043,6 @@ impl MemoryStore {
                 schedule: None,
                 period_start: Timestamp::UNIX_EPOCH,
                 billing_period_end: None,
-                calendar_funded: None,
                 billing_periods: HashMap::new(),
                 expired: CostUnits::ZERO,
                 status: config.status,
@@ -2217,14 +2212,6 @@ impl AdminStore for MemoryStore {
         let billing = |schedule: Option<BudgetSchedule>| {
             schedule.is_some_and(|schedule| schedule.period == Period::BillingCycle)
         };
-        // Leaving a calendar schedule records the calendar period it was last
-        // funded for, so no path back to one funds that period twice (#186).
-        let calendar_funded = crate::billing::calendar_funded_after(
-            record.schedule,
-            schedule,
-            record.calendar_funded,
-            record.period_start,
-        );
         match (billing(record.schedule), billing(schedule)) {
             // Into a billing cycle: the calendar period's end is when its
             // allowance expires if no billing period starts first.
@@ -2238,8 +2225,8 @@ impl AdminStore for MemoryStore {
                 let carried = record
                     .schedule
                     .and_then(|calendar| calendar.period.end_after(record.period_start));
-                record.billing_period_end = crate::billing::end_on_entry(cycle, carried, now);
-                record.calendar_funded = calendar_funded;
+                record.billing_period_end =
+                    crate::billing::end_on_entry(cycle, carried, now, record.period_start);
                 record.schedule = schedule;
                 Ok(crate::AdminReceipt::new(
                     (),
@@ -2247,30 +2234,15 @@ impl AdminStore for MemoryStore {
                     record.budget_period_state(),
                 ))
             }
-            // Out of one: the paid allowance ends now, and a calendar schedule
-            // opens its period containing `now` with its allowance (#186).
+            // Out of one: the paid allowance expires now and nothing is
+            // deposited; a calendar schedule is funded by the rollover (#186).
             (true, false) => {
                 let before = record.budget_period_state();
-                let started_at =
-                    crate::billing::period_after_leaving(schedule, record.period_start, now)
-                        .map_err(BudgetError::Storage)?;
-                match crate::billing::plan_exit(schedule, record.calendar_funded, now) {
-                    crate::ExitPlan::Deposit(allowance) => {
-                        record
-                            .replace_allowance(allowance, started_at)
-                            .ok_or(BudgetError::UnitsOutOfRange)?;
-                    }
-                    crate::ExitPlan::KeepAtMost(limit) => {
-                        let kept = record.balance.allowance.min(limit);
-                        let lost = CostUnits(record.balance.allowance.get() - kept.get());
-                        record.expired = record
-                            .expired
-                            .checked_add(lost)
-                            .ok_or(BudgetError::UnitsOutOfRange)?;
-                        record.balance.allowance = kept;
-                        record.period_start = started_at;
-                    }
-                }
+                let started_at = crate::billing::period_after_leaving(record.period_start)
+                    .map_err(BudgetError::Storage)?;
+                record
+                    .replace_allowance(CostUnits::ZERO, started_at)
+                    .ok_or(BudgetError::UnitsOutOfRange)?;
                 record.billing_period_end = None;
                 record.schedule = schedule;
                 Ok(crate::AdminReceipt::new(
@@ -2283,7 +2255,6 @@ impl AdminStore for MemoryStore {
                 let before = AdminState::Budget {
                     schedule: record.schedule,
                 };
-                record.calendar_funded = calendar_funded;
                 record.schedule = schedule;
                 Ok(crate::AdminReceipt::new(
                     (),
