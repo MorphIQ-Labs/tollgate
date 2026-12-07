@@ -7955,9 +7955,11 @@ for a month and its payment retries, and short enough that a lapsed
 subscription stops funding its account within weeks. After the first cycle,
 each new cycle must also end at least 27 days after the previous cycle's end.
 That spacing is what makes the per-cycle cap bound funding over time: each
-cycle is funded before its end, so the number of cycles in any window is
-bounded by its length over 27 days, and a caller cannot refill an account
-through one-microsecond cycles. An earlier version measured a 28-day floor from
+cycle is funded before its end, so a window of length W holds at most
+(W + 45 days) / 27 days + 1 funded cycles, and a caller cannot refill an
+account through one-microsecond cycles. Two cycles can be funded close together
+once, when a renewal processed late ends just after the cycle before it, but
+the next must end 27 days later still. An earlier version measured a 28-day floor from
 when a start was processed. That refused a 28-day February renewal processed
 seconds late, and a renewal paid days late after retries. Measuring between
 ends ignores processing delay, and lets a first period be a short stub.

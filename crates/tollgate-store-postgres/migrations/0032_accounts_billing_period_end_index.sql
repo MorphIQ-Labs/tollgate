@@ -14,5 +14,5 @@
 -- and if it is false, `DROP INDEX tollgate_accounts_billing_period_due;` before
 -- re-running. Dropping it is always safe: only query cost depends on it.
 CREATE INDEX CONCURRENTLY tollgate_accounts_billing_period_due
-    ON tollgate_accounts (budget_period, billing_period_end_us)
+    ON tollgate_accounts (budget_period, billing_period_end_us, account_id)
     WHERE billing_period_end_us IS NOT NULL;

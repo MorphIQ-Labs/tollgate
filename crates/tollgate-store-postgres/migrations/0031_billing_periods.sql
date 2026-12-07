@@ -8,6 +8,12 @@
 -- before this migration has no billing period, so every existing row is NULL
 -- and every existing calendar schedule rolls exactly as before.
 --
+-- `billing_cycle_start_us`, `billing_cycle_end_us` and `billing_cycle_allowance`
+-- are the account's current billing cycle: its start, latest end and highest
+-- authorized allowance, written with each start and read under the account row
+-- lock to decide the next, so no start reads the history. NULL together until
+-- the account's first start; they outlive leaving the cycle, so its bound does.
+--
 -- `tollgate_billing_periods` records every accepted start, by the caller's id.
 -- The primary key is what makes a start idempotent: a period an account has
 -- started never starts again, whatever the caller retries. Starts that amend
@@ -17,7 +23,7 @@
 -- validates; instants are microseconds, the precision `period_start_us`
 -- already uses.
 --
--- Locks: adding a nullable column with CHECK constraints takes ACCESS
+-- Locks: adding nullable columns with CHECK constraints takes ACCESS
 -- EXCLUSIVE on `tollgate_accounts` briefly and validates the constraints with
 -- one scan, during which account writes wait. The new table is empty. The
 -- expiry sweep's index is built CONCURRENTLY by 0032.
@@ -31,7 +37,17 @@ ALTER TABLE tollgate_accounts
     ADD CONSTRAINT tollgate_accounts_billing_period_end_needs_billing_cycle
         CHECK (billing_period_end_us IS NULL OR budget_period = 'billing_cycle'),
     ADD CONSTRAINT tollgate_accounts_billing_period_ends_after_it_starts
-        CHECK (billing_period_end_us IS NULL OR billing_period_end_us > period_start_us);
+        CHECK (billing_period_end_us IS NULL OR billing_period_end_us > period_start_us),
+    ADD COLUMN billing_cycle_start_us BIGINT,
+    ADD COLUMN billing_cycle_end_us BIGINT,
+    ADD COLUMN billing_cycle_allowance BIGINT,
+    ADD CONSTRAINT tollgate_accounts_billing_cycle_whole
+        CHECK ((billing_cycle_start_us IS NULL) = (billing_cycle_end_us IS NULL)
+           AND (billing_cycle_start_us IS NULL) = (billing_cycle_allowance IS NULL)),
+    ADD CONSTRAINT tollgate_accounts_billing_cycle_ends_after_it_starts
+        CHECK (billing_cycle_end_us IS NULL OR billing_cycle_end_us > billing_cycle_start_us),
+    ADD CONSTRAINT tollgate_accounts_billing_cycle_allowance_nonneg
+        CHECK (billing_cycle_allowance IS NULL OR billing_cycle_allowance >= 0);
 
 CREATE TABLE tollgate_billing_periods (
     account_id     BYTEA NOT NULL REFERENCES tollgate_accounts (account_id),

@@ -257,6 +257,10 @@ struct AccountRecord {
     /// Mirrors `tollgate_billing_periods`: every billing period this account
     /// has started, by id, so a start is never repeated (#186).
     billing_periods: HashMap<BillingPeriodId, BillingPeriod>,
+    /// Mirrors `tollgate_accounts.billing_cycle_*`: the account's current
+    /// cycle, its start, latest end and highest allowance, kept with each
+    /// start so deciding the next one reads no history (#186).
+    billing_cycle: Option<crate::BillingCycle>,
     /// Units funded but never spendable again, because the period that funded
     /// them closed. Monotonic.
     expired: CostUnits,
@@ -1044,6 +1048,7 @@ impl MemoryStore {
                 period_start: Timestamp::UNIX_EPOCH,
                 billing_period_end: None,
                 billing_periods: HashMap::new(),
+                billing_cycle: None,
                 expired: CostUnits::ZERO,
                 status: config.status,
                 capacity_class: config.capacity_class,
@@ -2227,11 +2232,7 @@ impl AdminStore for MemoryStore {
             // allowance expires if no billing period starts first.
             (false, true) => {
                 let before = record.budget_period_state();
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "the fold keeps maxima only, so iteration order cannot change the cycle"
-                )]
-                let cycle = crate::BillingCycle::of(record.billing_periods.values());
+                let cycle = record.billing_cycle;
                 let carried = record
                     .schedule
                     .and_then(|calendar| calendar.period.end_after(record.period_start));
@@ -2328,15 +2329,9 @@ impl AdminStore for MemoryStore {
                 ceiling,
             });
         }
-        // The history's current cycle decides whether this start opens a
-        // cycle or amends the open one (#186). Folding over every start is
-        // order-free: it keeps the latest cycle start and, within it, the
-        // latest end and the highest allowance.
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the fold keeps maxima only, so iteration order cannot change the cycle"
-        )]
-        let cycle = crate::BillingCycle::of(record.billing_periods.values());
+        // The current cycle decides whether this start opens a cycle or
+        // amends the open one (#186).
+        let cycle = record.billing_cycle;
         let plan = crate::billing::plan_start(
             cycle,
             schedule.allowance,
@@ -2396,6 +2391,13 @@ impl AdminStore for MemoryStore {
             }
         };
         record.billing_period_end = Some(ends_at);
+        // A new cycle's start, end and allowance, or the open cycle's start
+        // with its new end and highest allowance: the period recorded.
+        record.billing_cycle = Some(crate::BillingCycle {
+            started_at: period.started_at,
+            ends_at: period.ends_at,
+            allowance: period.allowance,
+        });
         record
             .billing_periods
             .insert(period.period_id.clone(), period);

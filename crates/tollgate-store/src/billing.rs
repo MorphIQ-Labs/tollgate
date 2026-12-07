@@ -36,8 +36,10 @@ pub const MAX_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(45 * 2
 /// It is what bounds funding over time. A cycle funds at most one allowance,
 /// and is funded before its end, so with ends at least this far apart a caller
 /// cannot refill an account by opening short cycles: however late a renewal is
-/// processed, the number of cycles in any window is bounded by the window's
-/// length over this. It is measured between ends, not from the processing
+/// processed, a window of length W holds at most (W + 45 days) / 27 days + 1
+/// funded cycles. Two can be funded close together once, when a renewal
+/// processed late ends just after the cycle before it; the next must then end
+/// 27 days later still. It is measured between ends, not from the processing
 /// time, so a renewal of a 28-day February period, or one paid late after
 /// retries, still starts. It also tells a renewal from an amendment: a start
 /// while a cycle is open that ends this far past the cycle's end is the next
@@ -151,31 +153,6 @@ pub struct BillingCycle {
     pub ends_at: Timestamp,
     /// The most it has funded.
     pub allowance: CostUnits,
-}
-
-impl BillingCycle {
-    /// The current cycle of `periods`, an account's whole start history.
-    pub fn of<'a>(periods: impl IntoIterator<Item = &'a BillingPeriod>) -> Option<Self> {
-        periods
-            .into_iter()
-            .fold(None, |cycle: Option<Self>, period| {
-                let this = Self {
-                    started_at: period.started_at,
-                    ends_at: period.ends_at,
-                    allowance: period.allowance,
-                };
-                Some(match cycle {
-                    None => this,
-                    Some(cycle) if period.started_at > cycle.started_at => this,
-                    Some(cycle) if period.started_at < cycle.started_at => cycle,
-                    Some(cycle) => Self {
-                        started_at: cycle.started_at,
-                        ends_at: cycle.ends_at.max(period.ends_at),
-                        allowance: cycle.allowance.max(period.allowance),
-                    },
-                })
-            })
-    }
 }
 
 /// What an accepted start does to the ledger (#186).
@@ -548,35 +525,6 @@ mod tests {
                 "{bad}"
             );
         }
-    }
-
-    fn start(id: &str, started_at: &str, ends_at: &str, allowance: u64) -> BillingPeriod {
-        BillingPeriod {
-            period_id: BillingPeriodId::new(id).unwrap(),
-            started_at: at(started_at),
-            ends_at: at(ends_at),
-            allowance: CostUnits(allowance),
-        }
-    }
-
-    /// The current cycle is the latest start's, with its latest end and its
-    /// highest allowance, whatever order the history is read in.
-    #[test]
-    fn the_current_cycle_is_order_free() {
-        let history = [
-            start("old", "2026-11-06T00:00:00Z", "2026-12-06T00:00:00Z", 900),
-            start("dec", "2026-12-06T00:00:00Z", "2027-01-06T00:00:00Z", 500),
-            start("up", "2026-12-06T00:00:00Z", "2027-01-06T00:00:00Z", 800),
-            start("late", "2026-12-06T00:00:00Z", "2027-01-08T00:00:00Z", 300),
-        ];
-        let expected = Some(BillingCycle {
-            started_at: at("2026-12-06T00:00:00Z"),
-            ends_at: at("2027-01-08T00:00:00Z"),
-            allowance: CostUnits(800),
-        });
-        assert_eq!(BillingCycle::of(&history), expected);
-        assert_eq!(BillingCycle::of(history.iter().rev()), expected);
-        assert_eq!(BillingCycle::of(&[]), None);
     }
 
     /// An open cycle reaches exactly 45 days from its start and no further.

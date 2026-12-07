@@ -8824,3 +8824,47 @@ async fn a_rollover_page_reports_its_accounts_oldest_period_start_first() {
     assert_eq!(rolled, vec![CALENDAR, ACCOUNT, LATER]);
     assert_conserved(&store);
 }
+
+/// Billing closes that end together are taken lowest account id first, on
+/// both backends, so a bounded page selects the same accounts (#186).
+#[tokio::test]
+async fn billing_closes_ending_together_are_taken_lowest_account_first() {
+    let store = store_with_balance(full_grant_policy(), 0).await;
+    const SECOND: AccountId = AccountId(2);
+    AdminStore::create_account(
+        &*store,
+        AccountConfig {
+            account_id: SECOND,
+            initial_balance: CostUnits(0),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        },
+    )
+    .await
+    .unwrap();
+    // The higher id is started first, so neither insertion nor start order
+    // agrees with the id order.
+    for (account, id) in [(SECOND, "in_second"), (ACCOUNT, "in_first")] {
+        AdminStore::set_budget_schedule(&*store, account, Some(billing(500)), t(JAN))
+            .await
+            .unwrap();
+        AdminStore::start_billing_period(&*store, account, period_start(id, FEB), t(JAN))
+            .await
+            .unwrap();
+    }
+    let page = |now: i64| {
+        let store = &store;
+        async move {
+            AdminStore::roll_due_periods(&**store, t(now), NonZeroUsize::new(1).unwrap())
+                .await
+                .unwrap()
+                .rolled()
+                .iter()
+                .map(|rolled| rolled.account_id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(page(FEB).await, vec![ACCOUNT]);
+    assert_eq!(page(FEB).await, vec![SECOND]);
+    assert_conserved(&store);
+}

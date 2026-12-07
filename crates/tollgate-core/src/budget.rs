@@ -213,8 +213,10 @@ pub struct BudgetView {
     #[cfg_attr(feature = "serde", serde(rename = "balance_at_publish"))]
     pub balance: CostUnits,
     /// When the current period's allowance stops being spendable, for an
-    /// account that has a [`BudgetSchedule`]. `None` means no schedule — the
-    /// balance does not expire — and is not the same as "unknown".
+    /// account that has a [`BudgetSchedule`]. `None` means no schedule, or a
+    /// [`Period::BillingCycle`] with no period open (#186): either way the
+    /// balance does not expire until something changes. It is not the same as
+    /// "unknown".
     pub period_end: Option<Timestamp>,
     /// Everything the ledger had consumed or lost when this was observed:
     /// recorded usage, settlement loss and expired allowance. It places the
@@ -234,7 +236,8 @@ pub struct BudgetView {
 pub struct BalanceExhaustion {
     /// When the current period ends, after which a new allowance may fund
     /// the account and this evidence no longer holds. `None` for an account
-    /// without a schedule, whose exhaustion lasts until a deposit.
+    /// without a schedule, or a billing cycle with no period open (#186),
+    /// whose exhaustion lasts until a deposit or a billing-period start.
     #[cfg_attr(feature = "serde", serde(deserialize_with = "required_period_end"))]
     pub period_end: Option<Timestamp>,
 }
@@ -254,7 +257,8 @@ pub struct BalanceShortfall {
     /// An upper bound, never a balance to display.
     pub remaining: CostUnits,
     /// When the current period ends, bounding how long this evidence holds;
-    /// `None` for an account without a schedule.
+    /// `None` for an account without a schedule, or a billing cycle with no
+    /// period open (#186).
     #[cfg_attr(feature = "serde", serde(deserialize_with = "required_period_end"))]
     pub period_end: Option<Timestamp>,
 }

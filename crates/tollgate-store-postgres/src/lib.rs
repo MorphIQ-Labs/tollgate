@@ -1569,7 +1569,7 @@ macro_rules! close_billing_periods {
 const ENDED_BILLING_PERIODS_SQL: &str = close_billing_periods!(
     "$1",
     "$2",
-    "ORDER BY billing_period_end_us LIMIT $3 FOR UPDATE SKIP LOCKED"
+    "ORDER BY billing_period_end_us, account_id LIMIT $3 FOR UPDATE SKIP LOCKED"
 );
 
 macro_rules! overdue_billing_periods {
@@ -1580,7 +1580,7 @@ macro_rules! overdue_billing_periods {
        AND budget_period = $1 AND billing_period_end_us <= $2",
             $filter,
             "
-     ORDER BY billing_period_end_us LIMIT $3"
+     ORDER BY billing_period_end_us, account_id LIMIT $3"
         )
     };
 }
@@ -1622,34 +1622,21 @@ impl Sweep {
     }
 }
 
-/// The billing cycle an account's start history leaves current (#186): the
-/// latest cycle start, its latest end and its highest allowance. Read inside
-/// the caller's transaction, under the account row lock that serializes every
-/// start and schedule change on the account.
-async fn current_cycle(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    account: AccountId,
+/// The account's current billing cycle from three of `row`'s columns, from
+/// `at`: its start, end and highest allowance (#186). NULL together before
+/// the account's first start.
+fn decode_cycle(
+    row: &PgRow,
+    at: usize,
 ) -> Result<Option<tollgate_store::BillingCycle>, StoreError> {
-    sqlx::query(
-        "SELECT started_at_us, max(ends_at_us), max(allowance)
-         FROM tollgate_billing_periods
-         WHERE account_id = $1
-           AND started_at_us = (SELECT max(started_at_us) FROM tollgate_billing_periods
-                                WHERE account_id = $1)
-         GROUP BY started_at_us",
-    )
-    .bind(id_bytes(account.0))
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(storage)?
-    .map(|cycle| {
-        Ok(tollgate_store::BillingCycle {
-            started_at: micros_ts(cycle.get(0), "started_at_us")?,
-            ends_at: micros_ts(cycle.get(1), "ends_at_us")?,
-            allowance: to_units(cycle.get(2), "billing period allowance")?,
-        })
-    })
-    .transpose()
+    let Some(started) = row.get::<Option<i64>, _>(at) else {
+        return Ok(None);
+    };
+    Ok(Some(tollgate_store::BillingCycle {
+        started_at: micros_ts(started, "billing_cycle_start_us")?,
+        ends_at: micros_ts(row.get(at + 1), "billing_cycle_end_us")?,
+        allowance: to_units(row.get(at + 2), "billing_cycle_allowance")?,
+    }))
 }
 
 /// The longest the store waits for a row another session holds: each wait a
@@ -5604,7 +5591,8 @@ impl AdminStore for PostgresStore {
             let row = lock_row(
                 &mut tx,
                 sqlx::query(
-                    "SELECT budget_allowance, budget_period, budget_rollover, period_start_us
+                    "SELECT budget_allowance, budget_period, budget_rollover, period_start_us,
+                            billing_cycle_start_us, billing_cycle_end_us, billing_cycle_allowance
                  FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
                 )
                 .bind(id_bytes(account.0)),
@@ -5656,7 +5644,7 @@ impl AdminStore for PostgresStore {
                 (false, true) => {
                     let start = micros_ts(period_start_us, "period_start_us")?;
                     let carried = before.and_then(|calendar| calendar.period.end_after(start));
-                    let cycle = current_cycle(&mut tx, account).await?;
+                    let cycle = decode_cycle(&row, 4)?;
                     let end = tollgate_store::billing::end_on_entry(cycle, carried, now, start);
                     sqlx::query(
                         "UPDATE tollgate_accounts
@@ -5742,7 +5730,8 @@ impl AdminStore for PostgresStore {
                 &mut tx,
                 sqlx::query(
                     "SELECT budget_allowance, budget_period, budget_rollover, period_start_us,
-                            billing_period_end_us, allowance_balance, deposited, expired
+                            billing_period_end_us, allowance_balance, deposited, expired,
+                            billing_cycle_start_us, billing_cycle_end_us, billing_cycle_allowance
                      FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
                 )
                 .bind(id_bytes(account.0)),
@@ -5808,11 +5797,10 @@ impl AdminStore for PostgresStore {
                     ceiling,
                 });
             }
-            // The history's current cycle decides whether this start opens a
-            // cycle or amends the open one (#186): the latest cycle start, its
-            // latest end and its highest allowance, read under the row lock
+            // The account's current cycle decides whether this start opens a
+            // cycle or amends the open one (#186), read under the row lock
             // that serializes every start on the account.
-            let cycle = current_cycle(&mut tx, account).await?;
+            let cycle = decode_cycle(&row, 8)?;
             let plan = tollgate_store::billing::plan_start(
                 cycle,
                 schedule.allowance,
@@ -5904,6 +5892,8 @@ impl AdminStore for PostgresStore {
                 }
             };
             let after = state(&after)?;
+            let cycle_allowance = i64::try_from(period.allowance.get())
+                .map_err(|_| BillingPeriodError::UnitsOutOfRange)?;
             sqlx::query(
                 "INSERT INTO tollgate_billing_periods
                      (account_id, period_id, started_at_us, ends_at_us, allowance)
@@ -5913,10 +5903,23 @@ impl AdminStore for PostgresStore {
             .bind(period.period_id.as_str())
             .bind(ts_micros(period.started_at))
             .bind(ts_micros(period.ends_at))
-            .bind(
-                i64::try_from(period.allowance.get())
-                    .map_err(|_| BillingPeriodError::UnitsOutOfRange)?,
+            .bind(cycle_allowance)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+            // A new cycle's start, end and allowance, or the open cycle's
+            // start with its new end and highest allowance: the period
+            // recorded.
+            sqlx::query(
+                "UPDATE tollgate_accounts
+                 SET billing_cycle_start_us = $2, billing_cycle_end_us = $3,
+                     billing_cycle_allowance = $4
+                 WHERE account_id = $1",
             )
+            .bind(id_bytes(account.0))
+            .bind(ts_micros(period.started_at))
+            .bind(ts_micros(period.ends_at))
+            .bind(cycle_allowance)
             .execute(&mut *tx)
             .await
             .map_err(storage)?;

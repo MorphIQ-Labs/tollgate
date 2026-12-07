@@ -2757,7 +2757,9 @@ suites, each at its backend's highest storable total),
       previous cycle, at least 27 days after that cycle's end, measured
       between ends so a late-processed renewal still starts. Cycle ends
       therefore advance at least 27 days each time, and each cycle is funded
-      before its end, so short cycles cannot refill an account.
+      before its end, so a window of length W funds at most
+      (W + 45 days) / 27 days + 1 cycles and short cycles cannot refill an
+      account; two can be funded close together once, after a late renewal.
 
     The id is the idempotency key for the account's lifetime: a repeat with the
     same end moves nothing, and a different end is a conflict. A caller's
@@ -2788,7 +2790,9 @@ suites, each at its backend's highest storable total),
     earliest end first, on both backends. Migration 0031 adds the period end,
     and the start table; 0032 indexes the sweep.
 
-    Exact-model proof in `Conservation.lean`:
+    Exact-model proof in `Conservation.lean`, which states where it departs
+    from `billing::plan_start` (the closed-cycle guard, the start instant and
+    the distinct refusals are tested, not modelled):
     `a_cycle_funds_exactly_its_highest_allowance`,
     `a_cycle_stays_within_the_ceiling`,
     `cycle_ends_advance_at_least_the_minimum`,
@@ -2821,6 +2825,8 @@ suites, each at its backend's highest storable total),
     `a_carried_calendar_allowance_never_holds_off_the_first_billing_period`,
     `leaving_a_billing_cycle_waits_for_the_rollover_to_fund_a_calendar_plan` and
     `a_rollover_page_crosses_calendar_periods_before_closing_billing_periods`,
+    `a_rollover_page_reports_its_accounts_oldest_period_start_first`,
+    `billing_closes_ending_together_are_taken_lowest_account_first`,
     `a_calendar_month_is_funded_once_through_any_schedule_path`,
     `reentering_an_open_cycle_reports_its_end`,
     `a_short_cycle_cannot_refill_the_allowance`,

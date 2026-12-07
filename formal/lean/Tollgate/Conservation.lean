@@ -636,9 +636,15 @@ opens a new one, ending within `bound` of its start and at least `least` after
 the previous cycle's end: a `rollover` on the caller's date. A repeated id and an
 allowance above the caller's ceiling move nothing. A cycle that ends with no
 successor lapses: its allowance expires and nothing is deposited. Instants are
-modelled by number. The store's microsecond start ordering and its locks are
-separate obligations, as is leaving a cycle for a calendar plan; both
-backends test those. -/
+modelled by number. The model departs from `billing::plan_start` in three ways,
+each a separate obligation that both backends test: a cycle the rollover has
+closed counts as ended whatever the caller's clock (the code also tests the
+ledger's period start), a new cycle starts one microsecond after the previous
+period's start when the clock is behind (the model starts it at `now`), and the
+code distinguishes its refusals (superseded, the next cycle arriving early, an
+end out of range) where the model only refuses. The store's locks, the order
+of a rollover page, and leaving a cycle, which deposits nothing, are tested,
+not modelled. -/
 structure Cycle where
   start : Nat
   ends : Nat
