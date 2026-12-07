@@ -1312,12 +1312,10 @@ pub const CATALOG: &[Mutant] = &[
         id: "memory-push-publish",
         disables: "pushing a publication",
         file: STORE_MEMORY,
-        find: "                snapshot_audit(inner.snapshots.get(&principal)),
-            )
+        find: "            (published, before, snapshot_audit(&inner, principal))
         };
         if let Some(snapshot) = published {",
-        replace: "                snapshot_audit(inner.snapshots.get(&principal)),
-            )
+        replace: "            (published, before, snapshot_audit(&inner, principal))
         };
         if let Some(snapshot) = published.filter(|_| false) {",
         witnesses: &[
@@ -1328,10 +1326,10 @@ pub const CATALOG: &[Mutant] = &[
         id: "memory-push-publish-inherent",
         disables: "pushing a publication made through the inherent helper",
         file: STORE_MEMORY,
-        find: "            publish_locked(&mut inner, principal, snapshot)?
+        find: "            publish_locked(&mut inner, principal, snapshot, AdminAuthority::Operator)?
         };
         if let Some(snapshot) = published {",
-        replace: "            publish_locked(&mut inner, principal, snapshot)?
+        replace: "            publish_locked(&mut inner, principal, snapshot, AdminAuthority::Operator)?
         };
         if let Some(snapshot) = published.filter(|_| false) {",
         witnesses: &[
@@ -1343,11 +1341,16 @@ pub const CATALOG: &[Mutant] = &[
         id: "memory-push-removal",
         disables: "pushing a removal",
         file: STORE_MEMORY,
-        find: "        if receipt.before != receipt.after
-            && let AdminState::Snapshot { generation, .. } = receipt.after
+        find: "        if let AdminState::Snapshot { revoked: false, .. } = receipt.before
+            && let AdminState::Snapshot {
+                generation,
+                revoked: true,
 ",
         replace: "        if false
-            && let AdminState::Snapshot { generation, .. } = receipt.after
+            && let AdminState::Snapshot { revoked: false, .. } = receipt.before
+            && let AdminState::Snapshot {
+                generation,
+                revoked: true,
 ",
         witnesses: &[
             store(Target::Test("store_suite"), "snapshot_publish_fetch_and_push"),
@@ -1424,11 +1427,16 @@ pub const CATALOG: &[Mutant] = &[
         id: "postgres-push-removal",
         disables: "pushing a removal",
         file: STORE_POSTGRES_LIB,
-        find: "        if receipt.before != receipt.after
-            && let AdminState::Snapshot { generation, .. } = receipt.after
+        find: "        if let AdminState::Snapshot { revoked: false, .. } = receipt.before
+            && let AdminState::Snapshot {
+                generation,
+                revoked: true,
 ",
         replace: "        if false
-            && let AdminState::Snapshot { generation, .. } = receipt.after
+            && let AdminState::Snapshot { revoked: false, .. } = receipt.before
+            && let AdminState::Snapshot {
+                generation,
+                revoked: true,
 ",
         witnesses: &[
             store_postgres(Target::Test("postgres_suite"), "publish_pushes_to_subscribers_only_when_the_row_changes"),

@@ -2383,10 +2383,12 @@ async fn key_snapshot_audits_name_the_key_and_never_the_principal() {
     let live = AdminState::Snapshot {
         generation: tollgate_core::Generation(1),
         revoked: false,
+        published_by: tollgate_store::AdminAuthority::Operator,
     };
     let tombstone = AdminState::Snapshot {
         generation: tollgate_core::Generation(1),
         revoked: true,
+        published_by: tollgate_store::AdminAuthority::Operator,
     };
     assert_eq!(confirmed.len(), 3);
     for (event, (action, before, after)) in confirmed.iter().zip([

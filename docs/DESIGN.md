@@ -7947,6 +7947,39 @@ its class to operators for good. An insert trigger instead records the row's
 writes it. An earlier server neither checks nor records the hold, so an
 operator class change made through one is re-issued once the rollout ends.
 
+**The hold covers every value a provisioner writes.** Class was the case review
+named, but the defect was the pattern: a provisioner-writable account value with
+no author. The search for siblings among the provisioner's routes found two
+more. A budget allowance an operator lowered was reset by the next plan sync,
+within the provisioner's ceiling. A credential's policy, which an operator may
+publish outside the provisioner's templates, was replaced by the provisioner's
+template, and a policy an operator withdrew was republished. Both now carry an
+author in the same shape: `budget_set_by` on the account, read under its row
+lock, and `published_by` on every snapshot record, live or withdrawn, read under
+the snapshot row's lock inside the write. That placement is what makes the
+check sound against a racing operator whose insert wins the row. Withdrawal is
+held too, because withdrawing an operator's policy and then publishing a
+template would otherwise walk around the publication hold. Republication of an
+account's facts restamps snapshots without writing their author: it records no
+one's choice of policy.
+
+Two writes stay unheld. Revocation only removes access, is terminal, and is
+how a customer retires a leaked credential, which must not depend on who
+issued it. An operator's withdrawal of a policy that never existed records
+nothing, because there is no record to carry an author, and inventing one would
+make a credential that never had a policy refuse its provisioner forever; an
+operator who wants a credential to carry no policy revokes it.
+`ControlPlane.lean` proves both holds and states that boundary
+(`withdrawing_nothing_records_nothing`).
+
+Migration 0032 attributes existing schedules, and snapshots of provisioners'
+credentials, to the provisioner, and everything else to the operator, for the
+reason 0031 attributes `BestEffort`: that is who sets them in the self-service
+flow. A snapshot inserted by an earlier server cannot say who published it,
+since both authorities publish, so a trigger fills an omitted author with the
+same reading. Defaulting it to the operator would pin every policy a
+provisioner publishes through an earlier server for good.
+
 Absent the manifest key, a provisioner's classes are `BestEffort` alone, so
 upgrading grants nothing new. The manifest rejects unknown fields, so a server
 older than this change refuses one that uses the key: fatally at startup, while

@@ -273,6 +273,9 @@ struct AccountRecord {
     /// wrote `capacity_class` last, the fact its operator hold is read from
     /// (#186).
     capacity_class_set_by: AdminAuthority,
+    /// Mirrors `tollgate_accounts.budget_set_by`: which authority wrote
+    /// `schedule` last, the fact its operator hold is read from (#186).
+    budget_set_by: AdminAuthority,
     next_fence: u64,
     /// Usage accepted into the billing ledger.
     usage_recorded: CostUnits,
@@ -427,6 +430,12 @@ struct Inner {
     accounts: HashMap<AccountId, AccountRecord>,
     leases: Leases,
     snapshots: HashMap<Principal, SnapshotRecord>,
+    /// Mirrors `tollgate_snapshots.published_by`: which authority wrote each
+    /// principal's current snapshot or tombstone, the fact a key snapshot's
+    /// operator hold is read from (#186). Written beside every publication and
+    /// withdrawal, never by republication, which restamps an account's facts
+    /// without changing who chose the policy.
+    snapshot_authors: HashMap<Principal, AdminAuthority>,
     usage: HashMap<tollgate_core::RequestId, UsageEvent>,
     /// One compensating credit per credited event, never replaced (#98).
     credits: HashMap<tollgate_core::RequestId, UsageCredit>,
@@ -819,9 +828,11 @@ impl MemoryStore {
         key: KeyId,
         snapshot: PublishableSnapshot,
         allocate_generation: bool,
+        author: AdminAuthority,
     ) -> Result<crate::AdminReceipt<()>, KeySnapshotError> {
-        // One guard across resolution, the retirement check and publication,
-        // so a revocation cannot land between them.
+        // One guard across resolution, the retirement check, the hold and
+        // publication, so neither a revocation nor an operator's write can
+        // land between them.
         let (principal, published, before, after) = {
             let mut inner = self.lock();
             let stored = account_key(&inner, account, key)?;
@@ -832,7 +843,10 @@ impl MemoryStore {
             if snapshot.key_id != Some(key) {
                 return Err(PublishSnapshotError::CredentialMismatch { key_id: key }.into());
             }
-            let before = snapshot_audit(inner.snapshots.get(&principal));
+            if author == AdminAuthority::Provisioner {
+                provisioner_may_replace(&inner, account, principal, false)?;
+            }
+            let before = snapshot_audit(&inner, principal);
             let snapshot = if allocate_generation {
                 let previous = inner
                     .snapshots
@@ -845,8 +859,8 @@ impl MemoryStore {
             } else {
                 snapshot
             };
-            let published = publish_locked(&mut inner, principal, snapshot)?;
-            let after = snapshot_audit(inner.snapshots.get(&principal));
+            let published = publish_locked(&mut inner, principal, snapshot, author)?;
+            let after = snapshot_audit(&inner, principal);
             (principal, published, before, after)
         };
         if let Some(snapshot) = published {
@@ -856,6 +870,26 @@ impl MemoryStore {
             });
         }
         Ok(AdminReceipt::new((), before, after))
+    }
+
+    /// Withdraw a credential's snapshot for either authority, the hold read
+    /// under the same guard as the write (#186).
+    fn remove_key_snapshot_as(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        author: AdminAuthority,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        let (principal, receipt) = {
+            let mut inner = self.lock();
+            let principal = account_key(&inner, account, key)?.record.principal;
+            if author == AdminAuthority::Provisioner {
+                provisioner_may_replace(&inner, account, principal, true)?;
+            }
+            (principal, remove_locked(&mut inner, principal, author))
+        };
+        self.announce_removal(principal, &receipt);
+        Ok(receipt)
     }
 
     /// Create an empty store that sizes grants with `policy`.
@@ -991,6 +1025,7 @@ impl MemoryStore {
                 created_by,
                 status_set_by: origin,
                 capacity_class_set_by: origin,
+                budget_set_by: origin,
                 next_fence: 1,
                 usage_recorded: CostUnits::ZERO,
                 settlement_loss: CostUnits::ZERO,
@@ -1006,6 +1041,52 @@ impl MemoryStore {
                 capacity_class: config.capacity_class,
                 origin,
             },
+        ))
+    }
+
+    /// The one budget-schedule write, for either authority (#186). The hold is
+    /// read under the same guard as the write, so a racing operator change is
+    /// ordered, never lost.
+    fn set_budget_as(
+        &self,
+        account: AccountId,
+        schedule: Option<BudgetSchedule>,
+        authority: AdminAuthority,
+    ) -> Result<AdminReceipt<()>, BudgetError> {
+        let mut inner = self.lock();
+        let record = inner
+            .accounts
+            .get_mut(&account)
+            .ok_or(BudgetError::UnknownAccount)?;
+        if authority == AdminAuthority::Provisioner && record.origin != AdminAuthority::Provisioner
+        {
+            return Err(BudgetError::NotProvisioned);
+        }
+        if authority == AdminAuthority::Provisioner
+            && record.schedule != schedule
+            && record.budget_set_by == AdminAuthority::Operator
+        {
+            return Err(BudgetError::OperatorHold);
+        }
+        // A provisioner repeating the schedule changes nothing, not even the
+        // author: a schedule an operator set stays the operator's.
+        let set_by = if authority == AdminAuthority::Provisioner && record.schedule == schedule {
+            record.budget_set_by
+        } else {
+            authority
+        };
+        // Read before write, under the one guard, so the receipt reports what
+        // this call replaced rather than what a later reader happens to find.
+        let before = AdminState::Budget {
+            schedule: record.schedule,
+            set_by: record.budget_set_by,
+        };
+        record.schedule = schedule;
+        record.budget_set_by = set_by;
+        Ok(AdminReceipt::new(
+            (),
+            before,
+            AdminState::Budget { schedule, set_by },
         ))
     }
 
@@ -1359,7 +1440,7 @@ impl MemoryStore {
     ) -> Result<(), PublishSnapshotError> {
         let published = {
             let mut inner = self.lock();
-            publish_locked(&mut inner, principal, snapshot)?
+            publish_locked(&mut inner, principal, snapshot, AdminAuthority::Operator)?
         };
         if let Some(snapshot) = published {
             self.push_to_subscribers(SnapshotPush {
@@ -1396,15 +1477,21 @@ impl MemoryStore {
     }
 
     fn remove_snapshot_audited(&self, principal: Principal) -> AdminReceipt<()> {
-        let receipt = remove_locked(&mut self.lock(), principal);
+        let receipt = remove_locked(&mut self.lock(), principal, AdminAuthority::Operator);
         self.announce_removal(principal, &receipt);
         receipt
     }
 
-    /// Push a tombstone only when the removal changed something.
+    /// Push a tombstone only when the removal withdrew a live snapshot. An
+    /// operator repeating a withdrawal takes authorship and changes nothing an
+    /// instance can see.
     fn announce_removal(&self, principal: Principal, receipt: &AdminReceipt<()>) {
-        if receipt.before != receipt.after
-            && let AdminState::Snapshot { generation, .. } = receipt.after
+        if let AdminState::Snapshot { revoked: false, .. } = receipt.before
+            && let AdminState::Snapshot {
+                generation,
+                revoked: true,
+                ..
+            } = receipt.after
         {
             self.push_to_subscribers(SnapshotPush {
                 principal,
@@ -1919,6 +2006,7 @@ fn publish_locked(
     inner: &mut Inner,
     principal: Principal,
     snapshot: PublishableSnapshot,
+    author: AdminAuthority,
 ) -> Result<Option<PublishableSnapshot>, PublishSnapshotError> {
     if let Some(key_id) = snapshot.key_id
         && !inner.keys.get(&key_id).is_some_and(|stored| {
@@ -1982,20 +2070,60 @@ fn publish_locked(
     inner
         .snapshots
         .insert(principal, SnapshotRecord::Present(snapshot.clone()));
+    inner.snapshot_authors.insert(principal, author);
     Ok(Some(snapshot))
 }
 
 /// Tombstone a live snapshot, keeping its generation as the watermark, and
-/// report the predecessor and result under the caller's guard.
-fn remove_locked(inner: &mut Inner, principal: Principal) -> AdminReceipt<()> {
-    let before = snapshot_audit(inner.snapshots.get(&principal));
-    if let Some(SnapshotRecord::Present(snapshot)) = inner.snapshots.get(&principal) {
-        let generation = snapshot.generation;
-        inner
-            .snapshots
-            .insert(principal, SnapshotRecord::Revoked(generation));
+/// report the predecessor and result under the caller's guard. `author`
+/// becomes the record's author when a live snapshot is withdrawn, and an
+/// operator takes authorship of an existing tombstone too, so repeating a
+/// withdrawal holds it (#186).
+fn remove_locked(
+    inner: &mut Inner,
+    principal: Principal,
+    author: AdminAuthority,
+) -> AdminReceipt<()> {
+    let before = snapshot_audit(inner, principal);
+    match inner.snapshots.get(&principal) {
+        Some(SnapshotRecord::Present(snapshot)) => {
+            let generation = snapshot.generation;
+            inner
+                .snapshots
+                .insert(principal, SnapshotRecord::Revoked(generation));
+            inner.snapshot_authors.insert(principal, author);
+        }
+        Some(SnapshotRecord::Revoked(_)) if author == AdminAuthority::Operator => {
+            inner.snapshot_authors.insert(principal, author);
+        }
+        Some(SnapshotRecord::Revoked(_)) | None => {}
     }
-    AdminReceipt::new((), before, snapshot_audit(inner.snapshots.get(&principal)))
+    AdminReceipt::new((), before, snapshot_audit(inner, principal))
+}
+
+/// Whether a provisioner may write `principal`'s snapshot: its account is a
+/// provisioner's, and no operator wrote the current record. Withdrawing an
+/// operator's tombstone again changes nothing, so `withdrawal` lets that
+/// through as the no-op it is (#186).
+fn provisioner_may_replace(
+    inner: &Inner,
+    account: AccountId,
+    principal: Principal,
+    withdrawal: bool,
+) -> Result<(), KeySnapshotError> {
+    let record = inner
+        .accounts
+        .get(&account)
+        .ok_or(KeySnapshotError::UnknownCredential)?;
+    if record.origin != AdminAuthority::Provisioner {
+        return Err(KeySnapshotError::NotProvisioned);
+    }
+    let held = inner.snapshot_authors.get(&principal) == Some(&AdminAuthority::Operator);
+    match inner.snapshots.get(&principal) {
+        Some(SnapshotRecord::Revoked(_)) if withdrawal => Ok(()),
+        Some(_) if held => Err(KeySnapshotError::OperatorHold),
+        Some(_) | None => Ok(()),
+    }
 }
 
 /// Resolve `account`'s credential `key` to its stored record under the
@@ -2202,22 +2330,15 @@ impl AdminStore for MemoryStore {
         account: AccountId,
         schedule: Option<BudgetSchedule>,
     ) -> Result<crate::AdminReceipt<()>, BudgetError> {
-        let mut inner = self.lock();
-        let record = inner
-            .accounts
-            .get_mut(&account)
-            .ok_or(BudgetError::UnknownAccount)?;
-        // Read before write, under the one guard, so the receipt reports what
-        // this call replaced rather than what a later reader happens to find.
-        let before = AdminState::Budget {
-            schedule: record.schedule,
-        };
-        record.schedule = schedule;
-        Ok(crate::AdminReceipt::new(
-            (),
-            before,
-            AdminState::Budget { schedule },
-        ))
+        self.set_budget_as(account, schedule, AdminAuthority::Operator)
+    }
+
+    async fn set_provisioned_budget_schedule(
+        &self,
+        account: AccountId,
+        schedule: Option<BudgetSchedule>,
+    ) -> Result<crate::AdminReceipt<()>, BudgetError> {
+        self.set_budget_as(account, schedule, AdminAuthority::Provisioner)
     }
 
     async fn roll_due_periods(
@@ -2336,13 +2457,10 @@ impl AdminStore for MemoryStore {
         // `FOR UPDATE` serialises against.
         let (published, before, after) = {
             let mut inner = self.lock();
-            let before = snapshot_audit(inner.snapshots.get(&principal));
-            let published = publish_locked(&mut inner, principal, snapshot)?;
-            (
-                published,
-                before,
-                snapshot_audit(inner.snapshots.get(&principal)),
-            )
+            let before = snapshot_audit(&inner, principal);
+            let published =
+                publish_locked(&mut inner, principal, snapshot, AdminAuthority::Operator)?;
+            (published, before, snapshot_audit(&inner, principal))
         };
         if let Some(snapshot) = published {
             self.push_to_subscribers(SnapshotPush {
@@ -2506,6 +2624,7 @@ impl AdminStore for MemoryStore {
             created_by: record.created_by.clone(),
             status_set_by: record.status_set_by,
             capacity_class_set_by: record.capacity_class_set_by,
+            budget_set_by: record.budget_set_by,
             schedule: record.schedule,
             period_start: record.period_start,
             conservation: Conservation {
@@ -2892,7 +3011,13 @@ impl KeyDirectory for MemoryStore {
         key: KeyId,
         snapshot: PublishableSnapshot,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        self.publish_key_snapshot_with_generation(account, key, snapshot, false)
+        self.publish_key_snapshot_with_generation(
+            account,
+            key,
+            snapshot,
+            false,
+            AdminAuthority::Operator,
+        )
     }
 
     async fn publish_key_snapshot_next(
@@ -2901,7 +3026,28 @@ impl KeyDirectory for MemoryStore {
         key: KeyId,
         snapshot: PublishableSnapshot,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        self.publish_key_snapshot_with_generation(account, key, snapshot, true)
+        self.publish_key_snapshot_with_generation(
+            account,
+            key,
+            snapshot,
+            true,
+            AdminAuthority::Operator,
+        )
+    }
+
+    async fn publish_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        snapshot: PublishableSnapshot,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        self.publish_key_snapshot_with_generation(
+            account,
+            key,
+            snapshot,
+            true,
+            AdminAuthority::Provisioner,
+        )
     }
 
     async fn remove_key_snapshot(
@@ -2909,13 +3055,15 @@ impl KeyDirectory for MemoryStore {
         account: AccountId,
         key: KeyId,
     ) -> Result<crate::AdminReceipt<()>, KeySnapshotError> {
-        let (principal, receipt) = {
-            let mut inner = self.lock();
-            let principal = account_key(&inner, account, key)?.record.principal;
-            (principal, remove_locked(&mut inner, principal))
-        };
-        self.announce_removal(principal, &receipt);
-        Ok(receipt)
+        self.remove_key_snapshot_as(account, key, AdminAuthority::Operator)
+    }
+
+    async fn remove_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+    ) -> Result<crate::AdminReceipt<()>, KeySnapshotError> {
+        self.remove_key_snapshot_as(account, key, AdminAuthority::Provisioner)
     }
 
     async fn revoke_key_audited(
@@ -3210,16 +3358,25 @@ impl crate::KeySource for MemoryStore {
     }
 }
 
-fn snapshot_audit(record: Option<&SnapshotRecord>) -> AdminState {
-    match record {
+fn snapshot_audit(inner: &Inner, principal: Principal) -> AdminState {
+    // Every write of a record writes its author, so a missing one is never
+    // read; `Operator` is the reading that grants a provisioner nothing.
+    let published_by = inner
+        .snapshot_authors
+        .get(&principal)
+        .copied()
+        .unwrap_or(AdminAuthority::Operator);
+    match inner.snapshots.get(&principal) {
         None => AdminState::Absent,
         Some(SnapshotRecord::Present(snapshot)) => AdminState::Snapshot {
             generation: snapshot.generation,
             revoked: false,
+            published_by,
         },
         Some(SnapshotRecord::Revoked(generation)) => AdminState::Snapshot {
             generation: *generation,
             revoked: true,
+            published_by,
         },
     }
 }

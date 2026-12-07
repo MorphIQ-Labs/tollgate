@@ -260,6 +260,149 @@ theorem an_operator_class_holds (a t : Classified) (c target : CapacityClass)
   subst set
   cases origin <;> cases c <;> cases target <;> decide
 
+/-! Budget-schedule authority (#186): the class hold's rule on a value with no
+closed state, since a closed account's schedule is not refused. A schedule is
+modelled as an optional allowance; what matters is equality, not its parts. -/
+structure Scheduled where
+  origin : Authority
+  schedule : Option Nat
+  setBy : Authority
+  deriving DecidableEq, Repr
+
+/-- An operator's schedule write; every write, a repeat included, records the
+operator as the author. -/
+def operatorSetSchedule (a : Scheduled) (target : Option Nat) : Scheduled :=
+  { a with schedule := target, setBy := .operator }
+
+/-- A provisioner's schedule write, within its ceiling. -/
+def provisionerSetSchedule (a : Scheduled) (target : Option Nat) :
+    Except Refusal Scheduled :=
+  if a.origin ≠ .provisioner then .error .notProvisioned
+  else if a.schedule = target then .ok a
+  else if a.setBy = .operator then .error .operatorHold
+  else .ok { a with schedule := target, setBy := .provisioner }
+
+theorem a_provisioner_changes_a_schedule_it_set (s target : Option Nat) :
+    provisionerSetSchedule ⟨.provisioner, s, .provisioner⟩ target =
+      .ok ⟨.provisioner, target, .provisioner⟩ := by
+  by_cases same : s = target
+  · subst same; simp [provisionerSetSchedule]
+  · simp [provisionerSetSchedule, same]
+
+theorem an_operators_account_schedule_is_out_of_reach
+    (s target : Option Nat) (setBy : Authority) :
+    provisionerSetSchedule ⟨.operator, s, setBy⟩ target = .error .notProvisioned := by
+  rfl
+
+theorem repeating_a_schedule_keeps_its_author (s : Option Nat) (setBy : Authority) :
+    provisionerSetSchedule ⟨.provisioner, s, setBy⟩ s = .ok ⟨.provisioner, s, setBy⟩ := by
+  simp [provisionerSetSchedule]
+
+/-- Once an operator sets an account's schedule, every provisioner write is
+refused or changes nothing, clearing it included. -/
+theorem an_operator_schedule_holds (a : Scheduled) (s target : Option Nat) :
+    provisionerSetSchedule (operatorSetSchedule a s) target =
+        .ok (operatorSetSchedule a s) ∨
+      ∃ r, provisionerSetSchedule (operatorSetSchedule a s) target = .error r := by
+  obtain ⟨origin, schedule, setBy⟩ := a
+  by_cases same : s = target
+  · subst same; cases origin <;> simp [operatorSetSchedule, provisionerSetSchedule]
+  · cases origin <;> simp [operatorSetSchedule, provisionerSetSchedule, same]
+
+/-! Key-policy authority (#186). A credential's snapshot record is absent, live
+or withdrawn, and records who wrote it. A provisioner may not replace or
+withdraw a live policy an operator published, nor republish one an operator
+withdrew; withdrawing a withdrawn policy is a no-op whoever asks. Store
+republication of an account's facts restamps a live policy without writing its
+author, so it is not a transition here. -/
+inductive Record | absent | live | withdrawn
+  deriving DecidableEq, Repr
+
+structure Policy where
+  origin : Authority
+  record : Record
+  publishedBy : Authority
+  deriving DecidableEq, Repr
+
+/-- An operator's publication. -/
+def operatorPublish (p : Policy) : Policy := { p with record := .live, publishedBy := .operator }
+
+/-- An operator's withdrawal: of a live policy, or again of a withdrawn one,
+which takes it over. Nothing to withdraw changes nothing. -/
+def operatorWithdraw (p : Policy) : Policy :=
+  match p.record with
+  | .absent => p
+  | .live | .withdrawn => { p with record := .withdrawn, publishedBy := .operator }
+
+/-- A provisioner's publication of an approved policy. -/
+def provisionerPublish (p : Policy) : Except Refusal Policy :=
+  if p.origin ≠ .provisioner then .error .notProvisioned
+  else if p.record ≠ .absent ∧ p.publishedBy = .operator then .error .operatorHold
+  else .ok { p with record := .live, publishedBy := .provisioner }
+
+/-- A provisioner's withdrawal. -/
+def provisionerWithdraw (p : Policy) : Except Refusal Policy :=
+  if p.origin ≠ .provisioner then .error .notProvisioned
+  else if p.record = .withdrawn then .ok p
+  else if p.record = .live ∧ p.publishedBy = .operator then .error .operatorHold
+  else if p.record = .absent then .ok p
+  else .ok { p with record := .withdrawn, publishedBy := .provisioner }
+
+/-- Whether a write's result leaves `p` as it was: refused, or a no-op. -/
+def policyUnchanged (p : Policy) : Except Refusal Policy → Bool
+  | .ok q => q == p
+  | .error _ => true
+
+theorem a_provisioner_manages_its_own_policy (by_ : Authority) :
+    provisionerPublish ⟨.provisioner, .absent, by_⟩ = .ok ⟨.provisioner, .live, .provisioner⟩ ∧
+    provisionerPublish ⟨.provisioner, .live, .provisioner⟩ =
+      .ok ⟨.provisioner, .live, .provisioner⟩ ∧
+    provisionerPublish ⟨.provisioner, .withdrawn, .provisioner⟩ =
+      .ok ⟨.provisioner, .live, .provisioner⟩ ∧
+    provisionerWithdraw ⟨.provisioner, .live, .provisioner⟩ =
+      .ok ⟨.provisioner, .withdrawn, .provisioner⟩ := by
+  cases by_ <;> exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem an_operators_account_policy_is_out_of_reach (record : Record) (by_ : Authority) :
+    provisionerPublish ⟨.operator, record, by_⟩ = .error .notProvisioned ∧
+    provisionerWithdraw ⟨.operator, record, by_⟩ = .error .notProvisioned := ⟨rfl, rfl⟩
+
+theorem withdrawing_nothing_or_again_changes_nothing (by_ : Authority) :
+    provisionerWithdraw ⟨.provisioner, .absent, by_⟩ = .ok ⟨.provisioner, .absent, by_⟩ ∧
+    provisionerWithdraw ⟨.provisioner, .withdrawn, by_⟩ =
+      .ok ⟨.provisioner, .withdrawn, by_⟩ := by
+  cases by_ <;> exact ⟨rfl, rfl⟩
+
+theorem an_operator_policy_refuses_the_provisioner :
+    provisionerPublish ⟨.provisioner, .live, .operator⟩ = .error .operatorHold ∧
+    provisionerWithdraw ⟨.provisioner, .live, .operator⟩ = .error .operatorHold ∧
+    provisionerPublish ⟨.provisioner, .withdrawn, .operator⟩ = .error .operatorHold :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Once an operator publishes a credential's policy, every provisioner
+publication or withdrawal is refused or changes nothing. -/
+theorem an_operator_publication_holds (p : Policy) :
+    policyUnchanged (operatorPublish p) (provisionerPublish (operatorPublish p)) = true ∧
+    policyUnchanged (operatorPublish p) (provisionerWithdraw (operatorPublish p)) = true := by
+  obtain ⟨origin, record, by_⟩ := p
+  cases origin <;> cases record <;> cases by_ <;> decide
+
+/-- Once an operator withdraws a credential's policy, every provisioner
+publication or withdrawal is refused or changes nothing. A withdrawal of a
+policy that never existed records nothing, so it is not a hold: an operator who
+wants a credential to carry no policy revokes the credential. -/
+theorem an_operator_withdrawal_holds (p : Policy) (exists_ : p.record ≠ .absent) :
+    policyUnchanged (operatorWithdraw p) (provisionerPublish (operatorWithdraw p)) = true ∧
+    policyUnchanged (operatorWithdraw p) (provisionerWithdraw (operatorWithdraw p)) = true := by
+  obtain ⟨origin, record, by_⟩ := p
+  cases record
+  · exact absurd rfl exists_
+  all_goals cases origin <;> cases by_ <;> decide
+
+theorem withdrawing_nothing_records_nothing (origin by_ : Authority) :
+    operatorWithdraw ⟨origin, .absent, by_⟩ = ⟨origin, .absent, by_⟩ := by
+  rfl
+
 /-! Per-identity ownership (#187). A provisioned account records the identity
 that created it, written once like `origin`; one created before the record
 existed has none. Identities are modelled by number. `ownsUnattributed` is the

@@ -358,6 +358,7 @@ fn snapshot_state(generation: u64, revoked: bool) -> tollgate_store::AdminState 
     tollgate_store::AdminState::Snapshot {
         generation: Generation(generation),
         revoked,
+        published_by: tollgate_store::AdminAuthority::Operator,
     }
 }
 
@@ -796,5 +797,214 @@ pub async fn store_allocated_publication_preserves_binding_retirement_and_ledger
     assert_eq!(
         generation_of(store.snapshot(Principal(101)).await.unwrap()),
         None
+    );
+}
+
+/// A provisioner's key-snapshot writes read provenance and the snapshot's
+/// author in the same atomic step as the write (#186): once an operator
+/// publishes or withdraws a credential's policy, no provisioner replaces or
+/// withdraws it, while a credential whose policy only the provisioner wrote
+/// stays its own, through republication of the account's facts included.
+pub async fn provisioned_key_snapshots_honour_provenance_and_operator_holds(store: &impl Backend) {
+    use tollgate_store::{AdminAuthority, AdminState, KeySnapshotError, ProvisionerIdentity};
+    let provisioned_snapshot = |key: u128, generation: u64| {
+        snapshot(Some(KeyId(key)), AccountId(7), generation)
+            .reclassified(CapacityClass::BestEffort, Generation(generation))
+    };
+    let state =
+        |generation: u64, revoked: bool, published_by: AdminAuthority| AdminState::Snapshot {
+            generation: Generation(generation),
+            revoked,
+            published_by,
+        };
+
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(
+                AccountId(1),
+                KeyId(1),
+                snapshot(Some(KeyId(1)), AccountId(1), 1)
+            )
+            .await
+            .unwrap_err(),
+        KeySnapshotError::NotProvisioned,
+        "an operator's account's credential is out of a provisioner's reach"
+    );
+    assert_eq!(
+        store
+            .remove_provisioned_key_snapshot(AccountId(1), KeyId(1))
+            .await
+            .unwrap_err(),
+        KeySnapshotError::NotProvisioned
+    );
+
+    AdminStore::create_provisioned_account(
+        store,
+        AccountId(7),
+        ProvisionerIdentity::new("signup-service").unwrap(),
+    )
+    .await
+    .unwrap();
+    AdminStore::activate_provisioned(store, AccountId(7))
+        .await
+        .unwrap();
+    for (id, key) in [(107, 7), (108, 8)] {
+        let principal = Principal(id);
+        let mut digest = [0x77; 32];
+        digest[..16].copy_from_slice(&principal.0.to_be_bytes());
+        store
+            .insert_key(KeyRecord {
+                key_id: KeyId(key),
+                account_id: AccountId(7),
+                principal,
+                digest,
+                not_after: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // The provisioner writes its own credential's policy freely.
+    let first = store
+        .publish_provisioned_key_snapshot(AccountId(7), KeyId(7), provisioned_snapshot(7, 99))
+        .await
+        .unwrap();
+    assert_eq!(first.before, AdminState::Absent);
+    assert_eq!(first.after, state(1, false, AdminAuthority::Provisioner));
+    let second = store
+        .publish_provisioned_key_snapshot(AccountId(7), KeyId(7), provisioned_snapshot(7, 0))
+        .await
+        .unwrap();
+    assert_eq!(second.after, state(2, false, AdminAuthority::Provisioner));
+
+    // An operator's publication holds against replacement and withdrawal.
+    let operators = store
+        .publish_key_snapshot(AccountId(7), KeyId(7), provisioned_snapshot(7, 3))
+        .await
+        .unwrap();
+    assert_eq!(operators.after, state(3, false, AdminAuthority::Operator));
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(AccountId(7), KeyId(7), provisioned_snapshot(7, 0))
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold
+    );
+    assert_eq!(
+        store
+            .remove_provisioned_key_snapshot(AccountId(7), KeyId(7))
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold,
+        "withdrawing it would let the provisioner publish over it next"
+    );
+    assert_eq!(
+        generation_of(store.snapshot(Principal(107)).await.unwrap()),
+        Some((3, false))
+    );
+
+    // The provisioner's other credential, and republication of the account's
+    // facts, which restamps both snapshots without changing their authors.
+    store
+        .publish_provisioned_key_snapshot(AccountId(7), KeyId(8), provisioned_snapshot(8, 0))
+        .await
+        .unwrap();
+    AdminStore::set_capacity_class(store, AccountId(7), CapacityClass::Assured)
+        .await
+        .unwrap();
+    assert_eq!(
+        generation_of(store.snapshot(Principal(107)).await.unwrap()),
+        Some((4, false)),
+        "republished"
+    );
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(
+                AccountId(7),
+                KeyId(7),
+                snapshot(Some(KeyId(7)), AccountId(7), 0)
+            )
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold,
+        "republication keeps the operator as the author"
+    );
+    let own = store
+        .publish_provisioned_key_snapshot(
+            AccountId(7),
+            KeyId(8),
+            snapshot(Some(KeyId(8)), AccountId(7), 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        own.before,
+        state(2, false, AdminAuthority::Provisioner),
+        "republication keeps the provisioner as the author"
+    );
+
+    // An operator's withdrawal holds against republishing, and repeating a
+    // withdrawal is a no-op for the provisioner.
+    let withdrawn = store
+        .remove_key_snapshot(AccountId(7), KeyId(7))
+        .await
+        .unwrap();
+    assert_eq!(withdrawn.after, state(4, true, AdminAuthority::Operator));
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(
+                AccountId(7),
+                KeyId(7),
+                snapshot(Some(KeyId(7)), AccountId(7), 0)
+            )
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold
+    );
+    let repeated = store
+        .remove_provisioned_key_snapshot(AccountId(7), KeyId(7))
+        .await
+        .unwrap();
+    assert_eq!(repeated.before, repeated.after);
+    assert_eq!(repeated.after, state(4, true, AdminAuthority::Operator));
+
+    // The provisioner's own withdrawal is its own to undo, until an operator
+    // repeats it, which takes it over.
+    let own_withdrawal = store
+        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8))
+        .await
+        .unwrap();
+    assert_eq!(
+        own_withdrawal.after,
+        state(3, true, AdminAuthority::Provisioner)
+    );
+    store
+        .publish_provisioned_key_snapshot(
+            AccountId(7),
+            KeyId(8),
+            snapshot(Some(KeyId(8)), AccountId(7), 0),
+        )
+        .await
+        .unwrap();
+    store
+        .remove_provisioned_key_snapshot(AccountId(7), KeyId(8))
+        .await
+        .unwrap();
+    let taken = store
+        .remove_key_snapshot(AccountId(7), KeyId(8))
+        .await
+        .unwrap();
+    assert_eq!(taken.before, state(4, true, AdminAuthority::Provisioner));
+    assert_eq!(taken.after, state(4, true, AdminAuthority::Operator));
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(
+                AccountId(7),
+                KeyId(8),
+                snapshot(Some(KeyId(8)), AccountId(7), 0)
+            )
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold
     );
 }

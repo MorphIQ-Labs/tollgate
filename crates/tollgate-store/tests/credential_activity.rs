@@ -255,3 +255,13 @@ async fn store_allocated_publication_preserves_binding_retirement_and_ledger_che
     support::credential_activity::setup(&*store).await;
     support::credential_activity::store_allocated_publication_preserves_binding_retirement_and_ledger_checks(&*store).await;
 }
+
+#[tokio::test]
+async fn provisioned_key_snapshots_honour_provenance_and_operator_holds() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::provisioned_key_snapshots_honour_provenance_and_operator_holds(
+        &*store,
+    )
+    .await;
+}

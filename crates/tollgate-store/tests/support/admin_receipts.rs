@@ -51,7 +51,10 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
     while let Some(result) = tasks.join_next().await {
         receipts.push(result.unwrap());
     }
-    let mut previous = AdminState::Budget { schedule: None };
+    let mut previous = AdminState::Budget {
+        schedule: None,
+        set_by: tollgate_store::AdminAuthority::Operator,
+    };
     while !receipts.is_empty() {
         let next = receipts
             .iter()
@@ -63,13 +66,20 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
     assert_eq!(
         previous,
         AdminState::Budget {
-            schedule: view.schedule
+            schedule: view.schedule,
+            set_by: tollgate_store::AdminAuthority::Operator,
         }
     );
     assert_eq!(view.conservation.balance, CostUnits(1000));
     let cleared = store.set_budget_schedule(ACCOUNT, None).await.unwrap();
     assert_eq!(cleared.before, previous);
-    assert_eq!(cleared.after, AdminState::Budget { schedule: None });
+    assert_eq!(
+        cleared.after,
+        AdminState::Budget {
+            schedule: None,
+            set_by: tollgate_store::AdminAuthority::Operator,
+        }
+    );
     let repeated = store.set_budget_schedule(ACCOUNT, None).await.unwrap();
     assert_eq!(repeated.before, cleared.after);
     assert_eq!(repeated.after, cleared.after);

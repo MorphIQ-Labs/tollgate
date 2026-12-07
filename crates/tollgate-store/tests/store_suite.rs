@@ -4593,6 +4593,7 @@ async fn racing_publication_and_revocation_receipts_name_the_actual_predecessor(
         AdminState::Snapshot {
             generation,
             revoked,
+            published_by: tollgate_store::AdminAuthority::Operator,
         } => (generation.0, revoked),
         _ => panic!("wrong publication receipt"),
     });
@@ -4611,10 +4612,12 @@ async fn racing_publication_and_revocation_receipts_name_the_actual_predecessor(
         SnapshotResolution::Present(snapshot) => AdminState::Snapshot {
             generation: snapshot.generation,
             revoked: false,
+            published_by: tollgate_store::AdminAuthority::Operator,
         },
         SnapshotResolution::Revoked { generation } => AdminState::Snapshot {
             generation,
             revoked: true,
+            published_by: tollgate_store::AdminAuthority::Operator,
         },
         SnapshotResolution::Unknown => AdminState::Absent,
         SnapshotResolution::Unreadable { .. } => panic!("a row the store wrote must read"),
@@ -5507,6 +5510,11 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
         AdminAuthority::Provisioner,
         "its creator set its class (#186)"
     );
+    assert_eq!(
+        view.budget_set_by,
+        AdminAuthority::Provisioner,
+        "its creator set its (absent) schedule (#186)"
+    );
     assert_eq!(view.conservation.deposited, CostUnits::ZERO);
     assert_eq!(view.conservation.balance, CostUnits::ZERO);
     assert_eq!(
@@ -5745,6 +5753,107 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
             .await
             .unwrap_err(),
         SetStatusError::AccountClosed
+    );
+}
+
+/// A provisioner's budget write reads provenance and the schedule's author in
+/// the same serialization point as the write (#186): once an operator sets a
+/// provisioned account's schedule, no provisioner changes or clears it.
+#[tokio::test]
+async fn provisioned_budget_honours_provenance_and_operator_holds() {
+    let store = store_with_balance(GrantPolicy::default(), 1_000).await;
+    assert_eq!(
+        AdminStore::set_provisioned_budget_schedule(&*store, AccountId(999), Some(monthly(5)))
+            .await
+            .unwrap_err(),
+        BudgetError::UnknownAccount
+    );
+    assert_eq!(
+        AdminStore::set_provisioned_budget_schedule(&*store, ACCOUNT, Some(monthly(5)))
+            .await
+            .unwrap_err(),
+        BudgetError::NotProvisioned,
+        "an operator's account is out of a provisioner's reach"
+    );
+
+    let provisioned = AccountId(1861);
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
+        .await
+        .unwrap();
+    let set = AdminStore::set_provisioned_budget_schedule(&*store, provisioned, Some(monthly(500)))
+        .await
+        .unwrap();
+    assert_eq!(
+        set.before,
+        AdminState::Budget {
+            schedule: None,
+            set_by: AdminAuthority::Provisioner,
+        }
+    );
+    assert_eq!(
+        set.after,
+        AdminState::Budget {
+            schedule: Some(monthly(500)),
+            set_by: AdminAuthority::Provisioner,
+        }
+    );
+
+    // An operator's schedule holds against a change and against clearing it,
+    // and a provisioner repeating it succeeds and changes nothing.
+    AdminStore::set_budget_schedule(&*store, provisioned, Some(monthly(100)))
+        .await
+        .unwrap();
+    for refused in [Some(monthly(500)), None] {
+        assert_eq!(
+            AdminStore::set_provisioned_budget_schedule(&*store, provisioned, refused)
+                .await
+                .unwrap_err(),
+            BudgetError::OperatorHold,
+            "{refused:?}"
+        );
+    }
+    let agreed =
+        AdminStore::set_provisioned_budget_schedule(&*store, provisioned, Some(monthly(100)))
+            .await
+            .unwrap();
+    assert_eq!(agreed.before, agreed.after);
+    assert_eq!(
+        agreed.after,
+        AdminState::Budget {
+            schedule: Some(monthly(100)),
+            set_by: AdminAuthority::Operator,
+        }
+    );
+    let view = AdminStore::account_view(&*store, provisioned)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.schedule, Some(monthly(100)));
+    assert_eq!(view.budget_set_by, AdminAuthority::Operator);
+
+    // An operator confirming a provisioner's schedule takes it over too.
+    let confirmed = AccountId(1862);
+    AdminStore::create_provisioned_account(&*store, confirmed, signup())
+        .await
+        .unwrap();
+    AdminStore::set_provisioned_budget_schedule(&*store, confirmed, Some(monthly(300)))
+        .await
+        .unwrap();
+    let receipt = AdminStore::set_budget_schedule(&*store, confirmed, Some(monthly(300)))
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.after,
+        AdminState::Budget {
+            schedule: Some(monthly(300)),
+            set_by: AdminAuthority::Operator,
+        }
+    );
+    assert_eq!(
+        AdminStore::set_provisioned_budget_schedule(&*store, confirmed, None)
+            .await
+            .unwrap_err(),
+        BudgetError::OperatorHold
     );
 }
 

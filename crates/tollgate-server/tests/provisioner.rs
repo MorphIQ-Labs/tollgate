@@ -1217,6 +1217,105 @@ async fn operators_can_publish_policies_outside_provisioner_templates() {
     );
 }
 
+/// A schedule and a key policy an operator sets hold against the provisioner
+/// too (#186): its plan sync can neither change nor clear the operator's
+/// allowance, nor replace or withdraw a policy the operator published, nor
+/// republish one the operator withdrew. Agreeing with the operator's schedule,
+/// and withdrawing an already withdrawn policy, succeed and change nothing.
+/// Each refusal is found in the store, so it is a `failed` audit event.
+#[tokio::test]
+async fn an_operators_budget_and_key_policy_hold_against_the_provisioner() {
+    let (store, app) = app();
+    let account = AccountId(186);
+    let key = provisioned(&app, account).await;
+    let budget_path = format!("/v1/admin/accounts/{account}/budget");
+    let snapshot_path = format!("/v1/admin/accounts/{account}/keys/{key}/snapshot");
+    let refused = |method: &'static str, path: String, body: Value| {
+        let app = app.clone();
+        async move {
+            let capture = common::EventCapture::default();
+            let (status, problem) = capture
+                .during(call(&app, common::PROVISIONER, method, &path, body))
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {problem}");
+            assert_eq!(problem["code"], "operator-hold", "{method} {path}");
+            assert!(
+                audit(&capture)
+                    .iter()
+                    .any(|fields| fields["outcome"] == "failed"
+                        && fields["role"] == "provisioner"
+                        && fields["code"] == "operator-hold"),
+                "{method} {path}"
+            );
+        }
+    };
+
+    let (status, body) = call(&app, common::PROVISIONER, "PUT", &budget_path, budget(100)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, common::OPERATOR, "PUT", &budget_path, budget(50)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let held = view(&store, account).await.unwrap();
+    assert_eq!(held.budget_set_by, AdminAuthority::Operator);
+    refused("PUT", budget_path.clone(), budget(100)).await;
+    refused("PUT", budget_path.clone(), json!({"budget": null})).await;
+    let (status, body) = call(&app, common::PROVISIONER, "PUT", &budget_path, budget(50)).await;
+    assert_eq!(status, StatusCode::OK, "agreeing is not refused: {body}");
+    assert_eq!(view(&store, account).await.unwrap(), held);
+
+    let template = key_snapshot(account, EnforcementMode::Strict);
+    let (status, body) = call(
+        &app,
+        common::PROVISIONER,
+        "PUT",
+        &snapshot_path,
+        template.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let mut operators = key_snapshot(account, EnforcementMode::Strict);
+    operators["snapshot"]["generation"] = json!(50);
+    operators["snapshot"]["cost_table"]["minimum_charge"] = json!(0);
+    let (status, body) = call(&app, common::OPERATOR, "PUT", &snapshot_path, operators).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    refused("PUT", snapshot_path.clone(), template.clone()).await;
+    refused("DELETE", snapshot_path.clone(), Value::Null).await;
+
+    let (status, body) = call(
+        &app,
+        common::OPERATOR,
+        "DELETE",
+        &snapshot_path,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    refused("PUT", snapshot_path.clone(), template).await;
+    let (status, body) = call(
+        &app,
+        common::PROVISIONER,
+        "DELETE",
+        &snapshot_path,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "withdrawing a withdrawn policy changes nothing: {body}"
+    );
+
+    let (status, body) = call(
+        &app,
+        common::PROVISIONER,
+        "GET",
+        format!("/v1/admin/accounts/{account}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["budget_set_by"], "Operator");
+}
+
 /// A class an operator sets holds against the provisioner (#186): a
 /// provisioner whose identity lists `Assured` cannot restore it after an
 /// operator moved the account to `BestEffort`, nor demote an account an

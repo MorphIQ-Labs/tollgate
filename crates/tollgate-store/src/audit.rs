@@ -196,6 +196,9 @@ pub enum AdminState {
         generation: Generation,
         /// Whether the record is a revocation tombstone rather than a live snapshot.
         revoked: bool,
+        /// Which authority wrote the record, publication or withdrawal. Store
+        /// republication of an account's facts keeps it (#186).
+        published_by: AdminAuthority,
     },
     /// Durable credential identity and retirement state, without digest material.
     /// Expiry is independent of revocation; `revoked: false` does not imply live.
@@ -215,6 +218,8 @@ pub enum AdminState {
     Budget {
         /// The schedule in force, or `None` when the account has none.
         schedule: Option<tollgate_core::BudgetSchedule>,
+        /// Which authority set that schedule (#186).
+        set_by: AdminAuthority,
     },
 }
 

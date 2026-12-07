@@ -499,6 +499,7 @@ mod tests {
             origin: crate::AdminAuthority::Operator,
             status_set_by: crate::AdminAuthority::Operator,
             capacity_class_set_by: crate::AdminAuthority::Operator,
+            budget_set_by: crate::AdminAuthority::Operator,
             created_by: None,
             budget: None,
             period_start: Timestamp::UNIX_EPOCH,
@@ -553,25 +554,30 @@ mod tests {
         assert_eq!(older.created_by, None);
     }
 
-    /// #186: the class author travels, and a response from a server that
-    /// predates it reads as an operator's, the reading that grants nothing.
+    /// #186: the class and budget authors travel, and a response from a
+    /// server that predates them reads as an operator's, the reading that
+    /// grants nothing.
     #[test]
     fn an_account_response_without_a_class_author_reads_as_the_operators() {
         let mut response = account_response();
         response.capacity_class_set_by = crate::AdminAuthority::Provisioner;
+        response.budget_set_by = crate::AdminAuthority::Provisioner;
         let mut wire = serde_json::to_value(&response).unwrap();
         assert_eq!(wire["capacity_class_set_by"], "Provisioner");
+        assert_eq!(wire["budget_set_by"], "Provisioner");
         let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(
             parsed.capacity_class_set_by,
             crate::AdminAuthority::Provisioner
         );
+        assert_eq!(parsed.budget_set_by, crate::AdminAuthority::Provisioner);
 
-        wire.as_object_mut()
-            .unwrap()
-            .remove("capacity_class_set_by");
+        let fields = wire.as_object_mut().unwrap();
+        fields.remove("capacity_class_set_by");
+        fields.remove("budget_set_by");
         let older: AccountResponse = serde_json::from_value(wire).unwrap();
         assert_eq!(older.capacity_class_set_by, crate::AdminAuthority::Operator);
+        assert_eq!(older.budget_set_by, crate::AdminAuthority::Operator);
     }
 
     fn event(seq: u128) -> UsageEvent {
@@ -739,6 +745,10 @@ pub struct AccountResponse {
     /// hold a provisioner cannot change (#186). Defaults as `origin` does.
     #[serde(default = "operator_authority")]
     pub capacity_class_set_by: crate::AdminAuthority,
+    /// Which authority set the current `budget`. An operator's is a hold a
+    /// provisioner cannot change (#186). Defaults as `origin` does.
+    #[serde(default = "operator_authority")]
+    pub budget_set_by: crate::AdminAuthority,
     /// The provisioner identity that created the account (#187), or `None`
     /// for an operator's account and for a provisioner's account created
     /// before creators were recorded. Absent from a server predating it.

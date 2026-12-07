@@ -566,3 +566,11 @@ async fn store_allocated_publication_preserves_binding_retirement_and_ledger_che
     scenarios::store_allocated_publication_preserves_binding_retirement_and_ledger_checks(&*store)
         .await;
 }
+
+#[tokio::test]
+async fn provisioned_key_snapshots_honour_provenance_and_operator_holds() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::provisioned_key_snapshots_honour_provenance_and_operator_holds(&*store).await;
+}

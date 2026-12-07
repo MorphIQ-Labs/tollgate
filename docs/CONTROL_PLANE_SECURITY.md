@@ -125,22 +125,44 @@ template rejects startup. Failed reloads retain the last valid generation.
 other roles. Absent, it is `["BestEffort"]`. A service that sells assured
 capacity lists `["BestEffort", "Assured"]`; a list without `BestEffort` rejects
 startup, because every provisioned account is created `BestEffort` and its
-service must be able to return it there. A class an operator sets holds: every
-operator class change, a repeat included, records the operator as the class
-author (`capacity_class_set_by` on the account read), and a provisioner asking
-for any other class is refused `403 operator-hold`. A provisioner repeating
-the operator's class succeeds and changes nothing, so a plan sync that agrees
-is not an error. The account's class is the operator's to manage from then on.
+service must be able to return it there.
 
-Migration 0031 attributes existing classes: a provisioner's `Assured` account
-to the operator, since a provisioner could not promote before this release, and
-a provisioner's `BestEffort` account to the provisioner. An account an operator
-demoted to `BestEffort` before the migration therefore reads as the
-provisioner's. Before listing `Assured` for an identity, re-issue the class as an
-operator on each such account it owns; the audit log's `confirmed`
-`set_capacity_class` events with role `operator` name them. A server from an
-earlier release neither enforces nor records the hold, so re-issue any operator
-class change made through one during the rollout too.
+**What an operator sets on a provisioned account holds** (#186). Each value a
+provisioner can write records the authority that wrote it, and an operator's
+write, a repeat included, makes it the operator's:
+
+| Value | Author on the account read or receipt | A provisioner may |
+|---|---|---|
+| status | `status_set_by` | activate only an account whose status it set |
+| capacity class | `capacity_class_set_by` | repeat the operator's class, not change it |
+| budget schedule | `budget_set_by` | repeat the operator's schedule, not change or clear it |
+| a credential's policy | `published_by` in the snapshot receipt | neither replace nor withdraw a policy the operator published, nor republish one it withdrew |
+
+Anything else is refused `403 operator-hold`, found inside the store's own
+transaction and audited as a `failed` event. Repeating the operator's value
+succeeds and changes nothing, so a plan sync that agrees is not an error. The
+value is the operator's to manage from then on; for a held credential policy
+the provisioner's way forward is a new credential. Two writes are left
+unheld deliberately. Revoking a credential only removes access, cannot be
+undone, and a customer revoking a leaked credential must not depend on who
+issued it. An operator withdrawing a policy that never existed records
+nothing; to keep a credential from carrying any policy, revoke it.
+
+Migrations 0031 and 0032 attribute existing values, because the database never
+recorded who set them. Status kept its author from #39. An operator's
+account's values, and snapshots of principals that are not a provisioner's
+account's credential, are the operator's. A provisioner's `Assured` account is
+the operator's, since a provisioner could not promote before this release. A
+provisioner's `BestEffort` class, its schedule and its credentials' policies
+are the provisioner's, because that is who sets them in the self-service flow.
+The database cannot tell those from a demotion, schedule or policy an operator
+set on such an account before the upgrade. Re-issue each as an operator to
+record the hold — before listing `Assured` for the owning identity, in the
+class's case. The audit log's `confirmed` events with role `operator` and action
+`set_capacity_class`, `set_budget_schedule`, `publish_key_snapshot` or
+`remove_key_snapshot` name them. A server from an earlier release neither
+enforces nor records the holds, so re-issue any operator change made through
+one during the rollout too.
 
 Each provisioned account records the identity that created it, and only that
 identity administers it (#187). The identity name is therefore the ownership
@@ -624,10 +646,11 @@ PostgreSQL transaction that serialized the mutation. It never substitutes a
 separate read that could describe somebody else's concurrent write.
 
 Receipts identify changed fields: creation balance/status/class/origin,
-deposited and top-up totals, status and the authority that set it, capacity
-class and the authority that set it, an account's restored and forgiven counters around a
+deposited and top-up totals, status, capacity class and budget schedule each
+with the authority that set it, an account's restored and forgiven counters around a
 [credit](USAGE_CREDITS.md), or snapshot generation plus revocation state. The resource identifies the account or principal, and a credit's names the request too. Snapshot receipts name
-the immutable publication generation; they do not copy its full policy graph.
+the immutable publication generation and the authority that wrote it; they do
+not copy its full policy graph.
 No-op operations report equal states. `failed` carries a stable code/status;
 `cancelled_unknown` marks an interrupted operation. Neither invents a before/after
 pair or asserts that a storage error ruled out a commit. Unmatched `started`
@@ -645,8 +668,8 @@ its action is the operation name (`create_account`) and its code
 cannot read, is not refused for its scope but still leaves one event and no
 `started`: outcome `failed`, with the `code` and `status` it was answered with
 (`unknown-account`, `404`). An operator
-hold, on status or capacity class, is found inside the store transaction, so it
-is a `failed` event with code `operator-hold`. Alert on `refused` events from a provisioner, and on its
+hold, on any value in the table above, is found inside the store transaction,
+so it is a `failed` event with code `operator-hold`. Alert on `refused` events from a provisioner, and on its
 `unknown-account` failures: a signup service that asks for a deposit, or for
 accounts that do not exist, is not behaving like one.
 

@@ -859,6 +859,14 @@ where
         }
     }
 
+    async fn set_provisioned_budget_schedule(
+        &self,
+        account: AccountId,
+        schedule: Option<BudgetSchedule>,
+    ) -> Result<AdminReceipt<()>, BudgetError> {
+        AdminStore::set_provisioned_budget_schedule(&*self.inner, account, schedule).await
+    }
+
     async fn roll_due_periods(
         &self,
         now: Timestamp,
@@ -1016,6 +1024,23 @@ where
         key: KeyId,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
         KeyDirectory::remove_key_snapshot(&*self.inner, account, key).await
+    }
+
+    async fn publish_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        snapshot: PublishableSnapshot,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        KeyDirectory::publish_provisioned_key_snapshot(&*self.inner, account, key, snapshot).await
+    }
+
+    async fn remove_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        KeyDirectory::remove_provisioned_key_snapshot(&*self.inner, account, key).await
     }
 
     async fn active_keys(&self, now: Timestamp) -> Result<ActiveKeys, StoreError> {
@@ -1267,6 +1292,17 @@ impl AdminStore for RejectingStore {
         unreachable!("{}: AdminStore::set_budget_schedule", self.reason)
     }
 
+    async fn set_provisioned_budget_schedule(
+        &self,
+        _account: AccountId,
+        _schedule: Option<BudgetSchedule>,
+    ) -> Result<AdminReceipt<()>, BudgetError> {
+        unreachable!(
+            "{}: AdminStore::set_provisioned_budget_schedule",
+            self.reason
+        )
+    }
+
     async fn roll_due_periods(
         &self,
         _now: Timestamp,
@@ -1382,6 +1418,29 @@ impl KeyDirectory for RejectingStore {
         _key: KeyId,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
         unreachable!("{}: KeyDirectory::remove_key_snapshot", self.reason)
+    }
+
+    async fn publish_provisioned_key_snapshot(
+        &self,
+        _account: AccountId,
+        _key: KeyId,
+        _snapshot: PublishableSnapshot,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        unreachable!(
+            "{}: KeyDirectory::publish_provisioned_key_snapshot",
+            self.reason
+        )
+    }
+
+    async fn remove_provisioned_key_snapshot(
+        &self,
+        _account: AccountId,
+        _key: KeyId,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        unreachable!(
+            "{}: KeyDirectory::remove_provisioned_key_snapshot",
+            self.reason
+        )
     }
 
     async fn active_keys(&self, _now: Timestamp) -> Result<ActiveKeys, StoreError> {

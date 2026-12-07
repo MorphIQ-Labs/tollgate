@@ -3469,8 +3469,9 @@ suites, each at its backend's highest storable total),
 41. **A provisioner can neither fund, close, grant a capacity class its identity
     does not list, exceed its budget ceiling, extend credit, reach an operator's
     account or one recorded as another provisioner identity's, nor undo an
-    operator's status or capacity class, exhaust snapshot generations through
-    caller-selected jumps, or publish unapproved policy.**
+    operator's status, capacity class, budget schedule or key policy, exhaust
+    snapshot generations through caller-selected jumps, or publish unapproved
+    policy.**
     A `provisioner` identity (#39) reaches every admin route except
     deposit, the usage and credit routes (42) and principal-snapshot
     publication. On those it reaches, it may
@@ -3488,8 +3489,8 @@ suites, each at its backend's highest storable total),
     Every account-scoped route requires the account's `origin` to be
     `Provisioner` and its recorded creator to be the calling identity (#187),
     activation refuses an account whose current status an operator set, and a
-    class change refuses an account whose current class an operator set
-    (#186). Every scope refusal is `403` and audited; none moves the store.
+    class, budget or key-policy write refuses a value an operator set (#186).
+    Every scope refusal is `403` and audited; none moves the store.
 
     Enforcement, top of the ladder first. *Unrepresentable:* a provisioner
     `ControlIdentity` cannot be built without `ProvisionerLimits`, nor any other
@@ -3585,6 +3586,43 @@ suites, each at its backend's highest storable total),
     and the class-author assertions in `accounts_predating_provenance_belong_to_operators`
     and `accounts_predating_creators_are_unattributed`; wire,
     `an_account_response_without_a_class_author_reads_as_the_operators`.
+
+    **Budget and key policy (#186).** The class hold's rule covers the other
+    values a provisioner writes. `set_budget_schedule` records the operator as
+    the schedule's author on every call, and `set_provisioned_budget_schedule`
+    refuses a provisioner any other schedule, clearing included, with
+    `operator-hold` under the account row lock or mutex, a repeat being a
+    no-op. Every snapshot record, live or withdrawn, carries the authority that
+    wrote it: an operator publication that writes, or any operator withdrawal
+    of an existing record, makes it the operator's, and
+    `publish_provisioned_key_snapshot` and `remove_provisioned_key_snapshot`
+    refuse a provisioner that record with `operator-hold`, read under the
+    snapshot row's lock or the store mutex inside the write itself, so a
+    racing insert's winner is the record checked. Withdrawing a withdrawn
+    policy is a no-op. Republication of an account's status, class or limits
+    restamps snapshots without writing their author. Two writes are not held,
+    deliberately: revocation, which only removes access and is terminal, and
+    an operator's withdrawal of a policy that never existed, which records
+    nothing. Migration 0032 attributes existing schedules and the snapshots
+    of provisioners' credentials to the provisioner and the rest to the
+    operator; an operator's earlier schedule or policy on a provisioned
+    account reads as the provisioner's until re-issued. Rows a server
+    predating 0032 inserts take the same readings, by trigger. Exact-model
+    proof in `ControlPlane.lean`: `an_operator_schedule_holds`,
+    `an_operator_publication_holds`, `an_operator_withdrawal_holds`,
+    `a_provisioner_changes_a_schedule_it_set`,
+    `an_operators_account_schedule_is_out_of_reach`,
+    `repeating_a_schedule_keeps_its_author`,
+    `a_provisioner_manages_its_own_policy`,
+    `an_operators_account_policy_is_out_of_reach`,
+    `withdrawing_nothing_or_again_changes_nothing`,
+    `an_operator_policy_refuses_the_provisioner` and
+    `withdrawing_nothing_records_nothing`. Tests, mirrored in both backends:
+    `provisioned_budget_honours_provenance_and_operator_holds` and
+    `provisioned_key_snapshots_honour_provenance_and_operator_holds`;
+    PostgreSQL,
+    `existing_budgets_and_snapshots_are_attributed_and_older_writers_take_the_same_reading`;
+    HTTP, `an_operators_budget_and_key_policy_hold_against_the_provisioner`.
 
     **Per-identity ownership (#187).** `create_provisioned_account` records
     the creating identity's name as `created_by`, written once and never

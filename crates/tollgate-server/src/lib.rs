@@ -1143,6 +1143,7 @@ async fn account<S: Backend>(
         created_by: view.created_by.clone(),
         status_set_by: view.status_set_by,
         capacity_class_set_by: view.capacity_class_set_by,
+        budget_set_by: view.budget_set_by,
         budget: view.schedule,
         period_start: view.period_start,
         balance: funding.balance,
@@ -1206,17 +1207,27 @@ async fn set_budget<S: Backend>(
             account,
             state.clock.as_ref(),
             async {
-                state
-                    .store
-                    .set_budget_schedule(account, request.budget)
-                    .await
-                    .map(|receipt| {
-                        let replaced = match receipt.before {
-                            AdminState::Budget { schedule } => schedule,
-                            _ => None,
-                        };
-                        tollgate_store::AdminReceipt::new(replaced, receipt.before, receipt.after)
-                    })
+                // A provisioner's write reads the schedule's author inside
+                // the store's transaction, so one an operator set holds
+                // against its plan sync (#186).
+                let written = if matches!(admin, AdminIdentity::Provisioner(..)) {
+                    state
+                        .store
+                        .set_provisioned_budget_schedule(account, request.budget)
+                        .await
+                } else {
+                    state
+                        .store
+                        .set_budget_schedule(account, request.budget)
+                        .await
+                };
+                written.map(|receipt| {
+                    let replaced = match receipt.before {
+                        AdminState::Budget { schedule, .. } => schedule,
+                        _ => None,
+                    };
+                    tollgate_store::AdminReceipt::new(replaced, receipt.before, receipt.after)
+                })
             },
         )
         .await?;
@@ -1473,10 +1484,14 @@ async fn publish_key_snapshot<S: Backend>(
             target,
             state.clock.as_ref(),
             async {
+                // A provisioner's publication allocates its generation, so it
+                // cannot exhaust them with a jump, and reads the snapshot's
+                // author in the same step, so a policy or withdrawal an
+                // operator made holds against it (#186).
                 if matches!(admin, AdminIdentity::Provisioner(..)) {
                     state
                         .store
-                        .publish_key_snapshot_next(account, key, snapshot)
+                        .publish_provisioned_key_snapshot(account, key, snapshot)
                         .await
                 } else {
                     state
@@ -1510,12 +1525,18 @@ async fn remove_key_snapshot<S: Backend>(
         )
         .await?;
     admin
-        .run(
-            "remove_key_snapshot",
-            target,
-            state.clock.as_ref(),
-            state.store.remove_key_snapshot(account, key),
-        )
+        .run("remove_key_snapshot", target, state.clock.as_ref(), async {
+            // A provisioner cannot withdraw a policy an operator published,
+            // which would let it publish its own over it next (#186).
+            if matches!(admin, AdminIdentity::Provisioner(..)) {
+                state
+                    .store
+                    .remove_provisioned_key_snapshot(account, key)
+                    .await
+            } else {
+                state.store.remove_key_snapshot(account, key).await
+            }
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
