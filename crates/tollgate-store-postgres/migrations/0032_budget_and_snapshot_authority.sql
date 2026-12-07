@@ -25,34 +25,47 @@
 --
 -- 3. Existing rows. An operator's account, and a snapshot of a principal that
 --    is not the credential of a provisioner's account, are the operator's,
---    which grants a provisioner nothing. A provisioner's account's schedule,
---    and its credentials' snapshots, are attributed to the provisioner,
---    because that is who sets them in the self-service flow. The database
---    cannot tell those from a schedule or policy an operator set on such an
---    account before this migration; re-issuing it as an operator records the
---    hold, and the audit log's operator `set_budget_schedule`,
---    `publish_key_snapshot` and `remove_key_snapshot` events name them
---    (CONTROL_PLANE_SECURITY.md).
+--    which grants a provisioner nothing. So is an `Elastic` snapshot: a
+--    provisioner may publish only `Strict` policy (#39, #43), so one that
+--    extends unfunded credit was published by an operator, the argument 0031
+--    makes for an `Assured` class. `enforcement_mode` is serde's externally
+--    tagged enum inside the stored document, `"Strict"` or
+--    `{"Elastic": {"overage_cap": n}}`, so the key test below is exact; a
+--    document with no mode decodes as `Strict`. A provisioner's account's
+--    schedule, and its credentials' other snapshots, are attributed to the
+--    provisioner, because that is who sets them in the self-service flow.
 --
--- 4. Rows a binary predating this migration inserts. An account's schedule
---    author is its `origin`, as 0031 records for class: the creator chose it.
---    A snapshot's author is derived the way existing rows' are, by a trigger
---    that fills only an omitted value, because both authorities publish and
---    an earlier binary says neither. Without it, a default would either pin
---    every snapshot a provisioner publishes through an earlier server to
---    operators, or hand a provisioner an operator's publication; the trigger
---    takes the second reading only for credentials of provisioners'
---    accounts, the same reading the backfill takes.
+--    The database cannot tell those from a schedule or `Strict` policy an
+--    operator set on such an account before this migration. Re-issuing a
+--    schedule as an operator records the hold, since every operator schedule
+--    write does, and so does withdrawing a policy again. Re-issuing a policy
+--    needs a generation above the stored one: an operator publication at or
+--    below it is a no-op that writes nothing, its author included, and
+--    republication of the account's facts has usually raised the stored
+--    generation since. The audit log's operator `set_budget_schedule`,
+--    `publish_key_snapshot` and `remove_key_snapshot` events name the values
+--    to re-issue (CONTROL_PLANE_SECURITY.md).
+--
+-- 4. No defaults, and triggers that fill an omitted author, for the reason
+--    0031 gives: a server predating this migration omits both columns, and a
+--    row that states its author, written by a current binary or replayed by a
+--    data-only restore, keeps it. An account's schedule author is its
+--    `origin`, since the creator chose it. A snapshot's is read the way
+--    existing rows' are, because both authorities publish and an earlier
+--    binary says neither: an `Elastic` one is the operator's, another for a
+--    provisioner's account's credential the provisioner's, any other the
+--    operator's. A default would either pin every snapshot a provisioner
+--    publishes through an earlier server to operators, or hand a provisioner
+--    an operator's publication.
 --
 -- 5. Named strings and CHECKs, as the other authority columns use them: the
 --    Rust decoder refuses any value outside the pair rather than defaulting.
 --
 -- 6. No index. Both columns are read only from an already-located row.
 --
--- Locks: neither ADD COLUMN rewrites its table; the DEFAULT on
--- `published_by` exists only so the ADD does not, and is dropped at once, so
--- every existing row keeps 'Operator' until the backfill updates the
--- provisioners'. The migration's transaction holds ACCESS EXCLUSIVE on both
+-- Locks: neither ADD COLUMN rewrites its table; each DEFAULT exists only so
+-- its ADD does not, and is dropped at once, so every existing row keeps
+-- 'Operator' until the backfill updates the provisioners'. The migration's transaction holds ACCESS EXCLUSIVE on both
 -- tables from the first ALTER until commit, through the UPDATEs of provisioned
 -- accounts and their credentials' snapshots, during which reads and writes of
 -- either wait.
@@ -84,6 +97,8 @@ ALTER TABLE tollgate_accounts
     ADD CONSTRAINT tollgate_accounts_budget_set_by_known
         CHECK (budget_set_by IN ('Operator', 'Provisioner'));
 
+ALTER TABLE tollgate_accounts ALTER COLUMN budget_set_by DROP DEFAULT;
+
 UPDATE tollgate_accounts
     SET budget_set_by = 'Provisioner'
     WHERE origin = 'Provisioner';
@@ -91,7 +106,9 @@ UPDATE tollgate_accounts
 CREATE FUNCTION tollgate_budget_set_by_creator() RETURNS trigger
     LANGUAGE plpgsql AS $$
 BEGIN
-    NEW.budget_set_by := NEW.origin;
+    IF NEW.budget_set_by IS NULL THEN
+        NEW.budget_set_by := NEW.origin;
+    END IF;
     RETURN NEW;
 END;
 $$;
@@ -111,13 +128,16 @@ UPDATE tollgate_snapshots AS s
     SET published_by = 'Provisioner'
     FROM tollgate_credential_keys AS k
     JOIN tollgate_accounts AS a ON a.account_id = k.account_id
-    WHERE k.principal = s.principal AND a.origin = 'Provisioner';
+    WHERE k.principal = s.principal AND a.origin = 'Provisioner'
+      AND s.snapshot -> 'enforcement_mode' -> 'Elastic' IS NULL;
 
 CREATE FUNCTION tollgate_snapshot_published_by_default() RETURNS trigger
     LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.published_by IS NULL THEN
         NEW.published_by := CASE
+            WHEN NEW.snapshot -> 'enforcement_mode' -> 'Elastic' IS NOT NULL
+                THEN 'Operator'
             WHEN EXISTS (
                 SELECT 1
                 FROM tollgate_credential_keys AS k

@@ -7925,7 +7925,13 @@ write, a repeat included, makes the operator the author; the store's
 `set_provisioned_capacity_class` refuses a provisioner any other class with
 `operator-hold`, reading the author under the row lock or mutex that orders the
 write. A provisioner repeating the operator's class succeeds and changes
-nothing, so a plan sync that agrees is not an error. There is no release: an
+nothing, so a plan sync that agrees is not an error, provided its grant lists
+that class. The grant is checked first, in the handler, so an unlisted class is
+`scope-forbidden` even as a repeat. Letting an unlisted repeat through by
+comparing it with the class the handler read would race the provisioner's own
+concurrent change: the store would see a different class and apply the
+unlisted one as a real change. Accepting it soundly would need the grant inside
+the store, and a plan sync never asks for a class its identity does not list. There is no release: an
 account whose class an operator set has an operator-managed class from then on,
 which is the same rule status follows, and the operator can still set either
 class at any time. `ControlPlane.lean` models it (`an_operator_class_holds`).
@@ -7942,9 +7948,11 @@ only once an operator lists `Assured` for the owning identity, and re-issuing
 the class as an operator restores the hold. Rows an earlier server inserts
 during a rolling upgrade omit the column, and a plain default would have made
 the operator the author of every account such a server provisioned, pinning
-its class to operators for good. An insert trigger instead records the row's
-`origin`, the authority that chose its class at creation, whichever binary
-writes it. An earlier server neither checks nor records the hold, so an
+its class to operators for good. The column therefore has no default, and an
+insert trigger fills an omitted author with the row's `origin`, the authority
+that chose its class at creation. It fills only an omitted one: the first
+version overwrote every inserted author, so a data-only restore would have
+replayed each operator hold on a provisioned account as the provisioner's. An earlier server neither checks nor records the hold, so an
 operator class change made through one is re-issued once the rollout ends.
 
 **The hold covers every value a provisioner writes.** Class was the case review
@@ -7981,8 +7989,10 @@ same reading. Defaulting it to the operator would pin every policy a
 provisioner publishes through an earlier server for good. One kind of policy
 can be told apart, and the first version missed it: a provisioner publishes only
 `Strict` policy, so an `Elastic` snapshot is always an operator's. Migration
-0033 re-attributes those, and the insert trigger reads them the same way, the
-argument 0031 makes for an `Assured` class. Re-issuing a
+0032 gives those to the operator, and the insert trigger reads them the same
+way, the argument 0031 makes for an `Assured` class. Migrations 0030 to 0032
+were revised in place while this change was unreleased, rather than corrected
+by later migrations, since no deployment had applied them. Re-issuing a
 misattributed value as an operator records the hold, but a policy needs a
 generation above the stored one: an operator publication at or below it is the
 generation no-op, which writes no author either. Republication has usually

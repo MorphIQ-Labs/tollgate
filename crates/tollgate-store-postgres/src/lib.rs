@@ -5905,13 +5905,7 @@ impl AdminStore for PostgresStore {
             status: decode_status(row.get::<String, _>(6))?,
             capacity_class: decode_capacity_class(row.get::<String, _>(7))?,
             origin: decode_authority(row.get::<String, _>(12))?,
-            created_by: row
-                .get::<Option<String>, _>(16)
-                .map(|name| {
-                    ProvisionerIdentity::new(name)
-                        .map_err(|error| StoreError(format!("stored account creator: {error}")))
-                })
-                .transpose()?,
+            created_by: decode_creator(row.get(16))?,
             status_set_by: decode_authority(row.get::<String, _>(13))?,
             capacity_class_set_by: decode_authority(row.get::<String, _>(17))?,
             budget_set_by: decode_authority(row.get::<String, _>(18))?,

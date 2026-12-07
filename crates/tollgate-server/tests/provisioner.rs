@@ -1367,8 +1367,8 @@ async fn an_operators_budget_and_key_policy_hold_against_the_provisioner() {
 /// A class an operator sets holds against the provisioner (#186): a
 /// provisioner whose identity lists `Assured` cannot restore it after an
 /// operator moved the account to `BestEffort`, nor demote an account an
-/// operator promoted. Repeating the operator's class succeeds and changes
-/// nothing, so a plan sync that agrees is not refused. The refusal is found in
+/// operator promoted. Repeating the operator's class, one its grant lists,
+/// succeeds and changes nothing, so a plan sync that agrees is not refused. The refusal is found in
 /// the store transaction, so it is a `failed` audit event.
 #[tokio::test]
 async fn an_operator_capacity_class_holds_against_the_provisioner() {

@@ -17,6 +17,26 @@
 -- Locks: adding a nullable column with a CHECK constraint takes ACCESS
 -- EXCLUSIVE on `tollgate_accounts` briefly and validates the constraint with
 -- one scan of existing rows, all NULL, during which account writes wait.
+--
+-- Compatibility: additive and forward-only. A server predating it neither
+-- reads nor writes `created_by`: it checks only that *a* provisioner created
+-- an account, so through it any provisioner identity reaches every
+-- provisioner-created account, and the accounts it creates have no recorded
+-- creator and pass to the owner of unattributed accounts. Per-identity
+-- isolation therefore holds only once every server runs a release that has
+-- it; CONTROL_PLANE_SECURITY.md gives the rollout order that keeps the window
+-- from exposing one identity's accounts to another.
+--
+-- Recovery: reversible once no server that enforces ownership is running,
+-- since those rely on the column.
+--
+--   ALTER TABLE tollgate_accounts
+--       DROP CONSTRAINT IF EXISTS tollgate_accounts_created_by_is_a_provisioner,
+--       DROP COLUMN IF EXISTS created_by;
+--   DELETE FROM _sqlx_migrations WHERE version = 30;
+--
+-- Dropping it forgets which identity created each provisioned account; every
+-- one becomes unattributed. Balances, statuses and usage are untouched.
 
 ALTER TABLE tollgate_accounts
     ADD COLUMN created_by TEXT,

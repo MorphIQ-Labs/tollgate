@@ -236,6 +236,16 @@ enum Grant {
     Provisioner(tollgate_store::ProvisionerIdentity, ProvisionerLimits),
 }
 
+/// Validate an identity name by the one rule every role's name follows, the
+/// rule a provisioned account's recorded creator follows too (#187). Owning it
+/// in [`tollgate_store::ProvisionerIdentity`] is what makes a provisioner's
+/// name a recordable creator by construction rather than by a test keeping
+/// two copies of the rule in step.
+fn identity_name(name: String) -> Result<tollgate_store::ProvisionerIdentity, SecurityError> {
+    tollgate_store::ProvisionerIdentity::new(name)
+        .map_err(|_| SecurityError("identity must be 1..=128 ASCII identifier characters"))
+}
+
 /// A stable, non-secret audit identity chosen by the deployment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlIdentity {
@@ -276,24 +286,15 @@ impl ControlIdentity {
         name: impl Into<String>,
         limits: ProvisionerLimits,
     ) -> Result<Self, SecurityError> {
-        let name = name.into();
-        let creator = tollgate_store::ProvisionerIdentity::new(name.clone()).map_err(|_| {
-            SecurityError("a provisioner identity must be a valid account creator name")
-        })?;
-        Self::with_grant(name, Grant::Provisioner(creator, limits))
+        let creator = identity_name(name.into())?;
+        Ok(Self {
+            name: creator.as_str().to_owned(),
+            grant: Grant::Provisioner(creator, limits),
+        })
     }
 
     fn with_grant(name: String, grant: Grant) -> Result<Self, SecurityError> {
-        if name.is_empty()
-            || name.len() > 128
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"@._:/-".contains(&b))
-        {
-            return Err(SecurityError(
-                "identity must be 1..=128 ASCII identifier characters",
-            ));
-        }
+        let name = identity_name(name)?.as_str().to_owned();
         Ok(Self { name, grant })
     }
 
@@ -948,7 +949,7 @@ impl AdminIdentity {
     /// response does not tell a provisioner whether another identity created
     /// it or nobody recorded one; the audit `reason` does.
     pub(crate) fn reaches(&self, view: &tollgate_store::AccountView) -> Result<(), Refusal> {
-        const NOT_OWNED: &str = "account is not administered by this provisioner identity";
+        const NOT_OWNED: &str = tollgate_store::NOT_OWNED;
         let Some(scope) = self.scope() else {
             return Ok(());
         };
@@ -1181,26 +1182,43 @@ mod tests {
 mod provisioner_policy_tests {
     use super::*;
 
-    /// A provisioner's grant holds its validated creator name (#187), so no
-    /// request can find it invalid. The identity-name rule and the creator
-    /// rule are written in two crates, and a divergence would refuse at
-    /// startup a provisioner name every other role accepts; this pins them to
-    /// the same answer for every byte and both length bounds.
+    /// Every role names its identity by the one rule a provisioned account's
+    /// creator follows (#187): 1 to 128 ASCII bytes, each alphanumeric or one
+    /// of `@ . _ : / -`, refused at startup otherwise. A provisioner's grant
+    /// holds the validated name, so recording it as a creator cannot fail.
     #[test]
-    fn every_identity_name_is_a_recordable_creator() {
-        let mut names: Vec<String> = (0_u8..=255)
-            .filter_map(|byte| String::from_utf8(vec![byte]).ok())
+    fn every_role_names_its_identity_by_the_creator_rule() {
+        let limits = || ProvisionerLimits::new(CostUnits(1), vec![template(1, 1)]).unwrap();
+        let alphabet = (0_u8..=127)
+            .map(char::from)
+            .filter(|c| c.is_ascii_alphanumeric() || "@._:/-".contains(*c))
+            .collect::<String>();
+        let mut names: Vec<(String, bool)> = (0_u8..=127)
+            .map(|byte| {
+                let c = char::from(byte);
+                (c.to_string(), alphabet.contains(c))
+            })
             .collect();
-        names.extend([String::new(), "x".repeat(128), "x".repeat(129), "é".into()]);
-        for name in names {
+        names.extend([
+            (String::new(), false),
+            ("x".repeat(128), true),
+            ("x".repeat(129), false),
+            ("é".into(), false),
+            (alphabet.clone(), true),
+        ]);
+        for (name, valid) in names {
             assert_eq!(
                 ControlIdentity::new(name.clone(), Role::Operator).is_ok(),
-                tollgate_store::ProvisionerIdentity::new(name.clone()).is_ok(),
+                valid,
+                "{name:?}"
+            );
+            assert_eq!(
+                ControlIdentity::provisioner(name.clone(), limits()).is_ok(),
+                valid,
                 "{name:?}"
             );
         }
-        let limits = ProvisionerLimits::new(CostUnits(1), vec![template(1, 1)]).unwrap();
-        let identity = ControlIdentity::provisioner("signup-service", limits).unwrap();
+        let identity = ControlIdentity::provisioner("signup-service", limits()).unwrap();
         assert_eq!(
             identity.provisioner_identity().unwrap().as_str(),
             "signup-service"

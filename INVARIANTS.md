@@ -3554,7 +3554,9 @@ suites, each at its backend's highest storable total),
     the same row lock or mutex as the write, so a racing operator change either
     lands first and holds or lands second and wins. A provisioner repeating the
     operator's class succeeds and changes nothing, author included, so a plan
-    sync that agrees is not refused. A provisioned account's class author
+    sync that agrees is not refused, provided its grant lists that class: the
+    handler checks the grant first, so an unlisted class is `scope-forbidden`
+    even as a repeat. A provisioned account's class author
     starts as its creator. Migration 0031 attributes existing classes: an
     operator's account and a provisioner's `Assured` one (only an operator
     could promote it before #186) to the operator, a provisioner's
@@ -3563,10 +3565,11 @@ suites, each at its backend's highest storable total),
     cannot distinguish; it matters only once an operator lists `Assured` for
     the owning identity, and re-issuing the class as an operator restores the
     hold (`docs/CONTROL_PLANE_SECURITY.md` names the audit events that find
-    those accounts). An insert trigger records an account's creator as its
-    class author whichever binary writes the row, so a server predating the
-    column cannot pin a provisioner's new account to operators during a
-    rolling upgrade; such a server neither enforces nor records the hold, so
+    those accounts). The column has no default; an insert trigger fills an
+    omitted class author with the account's creator, so a server predating
+    the column cannot pin a provisioner's new account to operators during a
+    rolling upgrade, and keeps a stated one, so a data-only restore does not
+    turn operator holds into the provisioner's; such a server neither enforces nor records the hold, so
     an operator class change made through one is re-issued afterwards.
     Exact-model proof in `ControlPlane.lean`: `an_operator_class_holds`
     (every provisioner write to a class an operator set is refused or changes
@@ -3605,14 +3608,19 @@ suites, each at its backend's highest storable total),
     an operator's withdrawal of a policy that never existed, which records
     nothing. Migration 0032 attributes existing schedules and the snapshots
     of provisioners' credentials to the provisioner and the rest to the
-    operator, and 0033 gives every `Elastic` snapshot to the operator, since a
+    operator, except an `Elastic` snapshot, which is the operator's, since a
     provisioner publishes only `Strict` policy; an operator's earlier schedule or policy on a provisioned
     account reads as the provisioner's until re-issued, a policy at a
     generation above the stored one, since an operator publication at or
-    below it writes nothing, its author included. Rows a server
+    below it writes nothing, its author included (the Lean model has that
+    no-op too: `a_stale_operator_publication_records_nothing`, and
+    `an_operator_publication_holds` covers only a publication that writes).
+    Rows a server
     predating 0032 inserts take the same readings, by trigger. Exact-model
     proof in `ControlPlane.lean`: `an_operator_schedule_holds`,
     `an_operator_publication_holds`, `an_operator_withdrawal_holds`,
+    `an_operator_publication_above_the_stored_generation_writes`,
+    `a_stale_operator_publication_records_nothing`,
     `a_provisioner_changes_a_schedule_it_set`,
     `an_operators_account_schedule_is_out_of_reach`,
     `repeating_a_schedule_keeps_its_author`,
@@ -3625,7 +3633,8 @@ suites, each at its backend's highest storable total),
     `provisioned_key_snapshots_honour_provenance_and_operator_holds`;
     PostgreSQL,
     `existing_budgets_and_snapshots_are_attributed_and_older_writers_take_the_same_reading`
-    and `elastic_snapshots_are_attributed_to_the_operator`; mirrored,
+    `elastic_snapshots_are_attributed_to_the_operator` and
+    `a_restored_row_keeps_the_authors_it_states`; mirrored,
     `a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold` (the hold
     is decided before the generation is allocated, in both backends);
     HTTP, `an_operators_budget_and_key_policy_hold_against_the_provisioner`.
@@ -3689,8 +3698,9 @@ suites, each at its backend's highest storable total),
     `a_provisioned_account_is_born_unfunded_suspended_and_best_effort` and
     `an_accounts_creator_never_changes` (both backends, the immutability the
     separate read relies on), `accounts_predating_creators_are_unattributed`,
-    `every_identity_name_is_a_recordable_creator` (the two name rules agree,
-    so no provisioner name another role accepts is refused at startup), `a_provisioner_identity_is_a_control_identity_name`
+    `every_role_names_its_identity_by_the_creator_rule` (every identity name
+    is validated by `ProvisionerIdentity`'s rule, so a provisioner's is a
+    recordable creator by construction), `a_provisioner_identity_is_a_control_identity_name`
     and `an_account_response_without_a_creator_reads_as_unattributed`,
     `pending_google_subjects_meet_the_ownership_rules_before_keys_arrive`,
     `a_misplaced_ownership_flag_is_reported_as_misplaced`, and

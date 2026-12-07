@@ -10,14 +10,14 @@
 --
 -- Column notes:
 --
--- 1. `capacity_class_set_by TEXT NOT NULL DEFAULT 'Operator'`, rewritten by
---    every class write: an operator's always records 'Operator', a
---    provisioner's records 'Provisioner' unless it repeated the class an
---    operator set, which changes nothing.
+-- 1. `capacity_class_set_by TEXT NOT NULL`, rewritten by every class write:
+--    an operator's always records 'Operator', a provisioner's records
+--    'Provisioner' unless it repeated the class an operator set, which changes
+--    nothing.
 --
--- 2. Existing rows. An operator's account takes the default, which grants a
+-- 2. Existing rows. An operator's account is the operator's, which grants a
 --    provisioner nothing (it cannot reach the account at all). A provisioner's
---    account at `Assured` takes it too, and that is the truth: before #186 a
+--    account at `Assured` is the operator's too, and that is the truth: before #186 a
 --    provisioner could set only `BestEffort`, so only an operator can have
 --    promoted it. A provisioner's account at `BestEffort` is updated to
 --    'Provisioner', because that is the class every provisioned account is
@@ -25,15 +25,19 @@
 --    demoted to `BestEffort` before this migration: the database cannot tell
 --    it from one never reclassified. It matters only once an operator lists
 --    `Assured` for the provisioner identity that owns it, and re-issuing the
---    class as an operator records the hold; operator `set_capacity_class`
---    audit events name the accounts to re-issue (CONTROL_PLANE_SECURITY.md).
+--    class as an operator records the hold, since every operator class write
+--    does; operator `set_capacity_class` audit events name the accounts to
+--    re-issue (CONTROL_PLANE_SECURITY.md).
 --
--- 3. The trigger. Whoever creates an account sets its class, so a new row's
---    author is its `origin`, whichever binary inserts it. Without the trigger
---    a server predating this migration, which omits the column, would create
---    a provisioner's account with the default and pin its class to operators
---    for good. Current binaries write the same value explicitly; the trigger
---    makes the two agree rather than trusting both.
+-- 3. No default, and a trigger that fills an omitted author. Whoever creates
+--    an account sets its class, so a row inserted without an author takes its
+--    `origin`: a server predating this migration omits the column, and a
+--    default would have created every provisioner's account it makes with an
+--    author no provisioner can change. A row that states its author keeps it,
+--    whether a current binary wrote it or a data-only restore replays it: a
+--    trigger that overwrote the stated value would turn every operator hold in
+--    a restored dump into the provisioner's. The default exists only for the
+--    ADD, which it keeps from rewriting the table, and is dropped at once.
 --
 -- 4. Named strings and a CHECK, as `status_set_by` uses them: the Rust decoder
 --    refuses any value outside the pair rather than defaulting, so corruption
@@ -70,6 +74,8 @@ ALTER TABLE tollgate_accounts
     ADD CONSTRAINT tollgate_accounts_capacity_class_set_by_known
         CHECK (capacity_class_set_by IN ('Operator', 'Provisioner'));
 
+ALTER TABLE tollgate_accounts ALTER COLUMN capacity_class_set_by DROP DEFAULT;
+
 UPDATE tollgate_accounts
     SET capacity_class_set_by = 'Provisioner'
     WHERE origin = 'Provisioner' AND capacity_class = 'BestEffort';
@@ -77,7 +83,9 @@ UPDATE tollgate_accounts
 CREATE FUNCTION tollgate_capacity_class_set_by_creator() RETURNS trigger
     LANGUAGE plpgsql AS $$
 BEGIN
-    NEW.capacity_class_set_by := NEW.origin;
+    IF NEW.capacity_class_set_by IS NULL THEN
+        NEW.capacity_class_set_by := NEW.origin;
+    END IF;
     RETURN NEW;
 END;
 $$;

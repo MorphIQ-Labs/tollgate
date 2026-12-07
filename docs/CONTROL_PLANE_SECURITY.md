@@ -140,7 +140,10 @@ write, a repeat included, makes it the operator's:
 
 Anything else is refused `403 operator-hold`, found inside the store's own
 transaction and audited as a `failed` event. Repeating the operator's value
-succeeds and changes nothing, so a plan sync that agrees is not an error. The
+succeeds and changes nothing, so a plan sync that agrees is not an error, with
+one bound: the identity's grant is checked first, so repeating a class it does
+not list is `403 scope-forbidden` even when an operator set that class. A plan
+sync only ever asks for classes its identity lists, so it does not meet this. The
 value is the operator's to manage from then on; for a held credential policy
 the provisioner's way forward is a new credential. Two writes are left
 unheld deliberately. Revoking a credential only removes access, cannot be

@@ -2340,8 +2340,9 @@ pub enum KeyError {
 }
 
 /// What every `NotOwned` refusal says, one answer whichever way the account
-/// is out of reach, as the HTTP surface gives (#187).
-const NOT_OWNED: &str = "account is not administered by this provisioner identity";
+/// is out of reach (#187). The HTTP surface answers its earlier ownership
+/// refusal with the same text, so a caller cannot tell which check refused.
+pub const NOT_OWNED: &str = "account is not administered by this provisioner identity";
 
 impl std::fmt::Display for KeyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

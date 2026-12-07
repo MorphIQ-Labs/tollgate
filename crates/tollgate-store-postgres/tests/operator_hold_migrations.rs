@@ -1,6 +1,7 @@
 //! Migrations 0031 and 0032 (#186): which authority set each existing
 //! account's capacity class and budget schedule, and wrote each existing
-//! snapshot, and the rules for rows a binary predating the columns inserts.
+//! snapshot; the rules for rows a binary predating the columns inserts; and
+//! that a row stating its author, as a data-only restore replays it, keeps it.
 use std::borrow::Cow;
 
 use sqlx::{Connection, PgConnection, migrate::Migrator};
@@ -298,9 +299,10 @@ fn signup_scope() -> tollgate_store::ProvisionerScope {
 }
 
 /// An `Elastic` key policy is an operator's (#186): a provisioner can publish
-/// only `Strict` policy, so 0033 re-attributes every stored `Elastic` snapshot
-/// 0032 gave a provisioner, and a server predating the author column that
-/// inserts one records the operator. `Strict` snapshots keep 0032's reading.
+/// only `Strict` policy, so 0032 gives every existing `Elastic` snapshot of a
+/// provisioner's credential to the operator, and a server predating the
+/// author column that inserts one records the operator. `Strict` snapshots of
+/// the same credentials are the provisioner's.
 #[tokio::test]
 async fn elastic_snapshots_are_attributed_to_the_operator() {
     let _guard = DB_LOCK.lock().await;
@@ -323,7 +325,7 @@ async fn elastic_snapshots_are_attributed_to_the_operator() {
         "enforcement_mode": serde_json::to_value(tollgate_core::EnforcementMode::Strict).unwrap()
     });
     let (mut connection, schema, _) = schema(&url).await;
-    catalogue(32).run(&mut connection).await.unwrap();
+    catalogue(31).run(&mut connection).await.unwrap();
     let provisioned = AccountId(2);
     insert(&mut connection, provisioned, "Provisioner", "BestEffort").await;
     for key in [1_u128, 2, 3, 4] {
@@ -339,7 +341,7 @@ async fn elastic_snapshots_are_attributed_to_the_operator() {
     };
     row(1, &elastic).execute(&mut connection).await.unwrap();
     row(2, &strict).execute(&mut connection).await.unwrap();
-    catalogue(33).run(&mut connection).await.unwrap();
+    catalogue(32).run(&mut connection).await.unwrap();
     row(3, &elastic).execute(&mut connection).await.unwrap();
     row(4, &strict).execute(&mut connection).await.unwrap();
 
@@ -361,6 +363,77 @@ async fn elastic_snapshots_are_attributed_to_the_operator() {
             "snapshot of key {key}"
         );
     }
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO public; DROP SCHEMA {schema} CASCADE"
+    )))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+}
+
+/// A row that states its authors keeps them (#186). A data-only restore
+/// replays every row with the authors it was dumped with; triggers that
+/// overwrote them would turn each operator hold on a provisioned account into
+/// the provisioner's. Only an omitted author is filled.
+#[tokio::test]
+async fn a_restored_row_keeps_the_authors_it_states() {
+    let _guard = DB_LOCK.lock().await;
+    let Ok(url) = std::env::var("TOLLGATE_PG_URL") else {
+        assert!(
+            std::env::var_os("TOLLGATE_REQUIRE_PG").is_none(),
+            "PostgreSQL is required"
+        );
+        eprintln!("SKIPPED: TOLLGATE_PG_URL not set");
+        return;
+    };
+    let (mut connection, schema, _) = schema(&url).await;
+    catalogue(32).run(&mut connection).await.unwrap();
+    let held = AccountId(5);
+    sqlx::query(
+        "INSERT INTO tollgate_accounts
+         (account_id, balance, deposited, status, capacity_class, next_fence,
+          usage_recorded, settlement_loss, overage_recorded, origin, status_set_by,
+          capacity_class_set_by, budget_set_by)
+         VALUES ($1, 0, 0, 'Active', 'BestEffort', 1, 0, 0, 0,
+                 'Provisioner', 'Operator', 'Operator', 'Operator')",
+    )
+    .bind(held.0.to_be_bytes().to_vec())
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    credential(&mut connection, 5, held).await;
+    sqlx::query(
+        "INSERT INTO tollgate_snapshots (principal, generation, snapshot, deleted, published_by)
+         VALUES ($1, 1, '{}'::jsonb, TRUE, 'Operator')",
+    )
+    .bind(105_u128.to_be_bytes().to_vec())
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    let id = held.0.to_be_bytes().to_vec();
+    for column in ["capacity_class_set_by", "budget_set_by"] {
+        assert_eq!(
+            author(
+                &mut connection,
+                &format!("SELECT {column} FROM tollgate_accounts WHERE account_id = $1"),
+                id.clone(),
+            )
+            .await,
+            "Operator",
+            "{column}"
+        );
+    }
+    assert_eq!(
+        author(
+            &mut connection,
+            "SELECT published_by FROM tollgate_snapshots WHERE principal = $1",
+            105_u128.to_be_bytes().to_vec(),
+        )
+        .await,
+        "Operator"
+    );
 
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SET search_path TO public; DROP SCHEMA {schema} CASCADE"

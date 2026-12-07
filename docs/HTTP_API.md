@@ -378,9 +378,10 @@ every other value an operator can set on a provisioned account (#186): a
 capacity-class or budget change answers `403 operator-hold` when an operator set
 the current class or schedule and the provisioner asks for a different one, and
 a key-snapshot publication or withdrawal answers it when an operator published
-or withdrew that credential's current policy. Repeating the operator's class or
-schedule, or withdrawing an already withdrawn policy, succeeds and changes
-nothing. Revoking a credential is never held: it only removes access. The
+or withdrew that credential's current policy. Repeating the operator's class,
+when the identity's grant lists it, or the operator's schedule, or withdrawing
+an already withdrawn policy, succeeds and changes nothing. The grant is checked
+first: repeating an unlisted class an operator set is `403 scope-forbidden`. Revoking a credential is never held: it only removes access. The
 account's `origin`, `created_by`, `status_set_by`, `capacity_class_set_by` and
 `budget_set_by` report these facts.
 
@@ -600,7 +601,10 @@ Request `SetCapacityClassRequest`: `{"capacity_class": "BestEffort"}` —
 `Assured` or `BestEffort`. `200` with `SetStatusResponse`, as for status.
 
 An operator's class, a repeat included, is recorded as an operator hold: a
-provisioner may repeat it, which changes nothing, but not change it (#186).
+provisioner whose grant lists that class may repeat it, which changes nothing,
+but not change it (#186). A class the grant does not list is refused
+`403 scope-forbidden` before the hold is consulted, even when it is the one the
+account holds.
 
 Errors: `404 unknown-account`, `409 account-closed`; for a provisioner,
 `403 scope-forbidden` for a class its identity does not list,

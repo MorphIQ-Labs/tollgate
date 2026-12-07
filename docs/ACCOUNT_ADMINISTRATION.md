@@ -61,8 +61,10 @@ budget and credentials exist.
 plan's class. A provisioner may set any class its identity's
 `allowed_capacity_classes` lists, `BestEffort` alone by default (#186), and
 gets `403 scope-forbidden` for any other. Once an operator sets an account's
-class, a provisioner may only repeat it: any other class is refused with
-`403 operator-hold`, and the class is the operator's to manage from then on.
+class, a provisioner may only repeat it, and only if its grant lists that
+class; an unlisted one is `403 scope-forbidden` first, whatever the account
+holds. Any other class is refused with `403 operator-hold`, and the class is
+the operator's to manage from then on.
 `POST /v1/admin/accounts/{account}/capacity-class` with
 `{"capacity_class": "BestEffort"}`. Idempotent; the response reports how many
 live snapshots the change republished.
