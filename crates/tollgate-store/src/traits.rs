@@ -1234,9 +1234,12 @@ pub enum SetStatusError {
     /// A provisioner addressed an account an operator created. Only
     /// [`AdminStore::activate_provisioned`] returns it (#39).
     NotProvisioned,
-    /// An operator set the account's current status, and a provisioner may
-    /// not undo it. Only [`AdminStore::activate_provisioned`] returns it, so an
-    /// abuse suspension cannot be reversed by retrying signup (#39).
+    /// An operator set the value a provisioner asked to change, and a
+    /// provisioner may not undo it. Only the provisioner's operations,
+    /// [`AdminStore::activate_provisioned`] and
+    /// [`AdminStore::set_provisioned_capacity_class`], return it, so an abuse
+    /// suspension cannot be reversed by retrying signup (#39) and a class an
+    /// operator set is not reverted by the next plan sync (#186).
     OperatorHold,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
@@ -1250,7 +1253,9 @@ impl std::fmt::Display for SetStatusError {
             SetStatusError::NotProvisioned => {
                 f.write_str("account was not created by a provisioner")
             }
-            SetStatusError::OperatorHold => f.write_str("an operator set this account's status"),
+            SetStatusError::OperatorHold => {
+                f.write_str("an operator set this value, and only an operator may change it")
+            }
             SetStatusError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -1445,6 +1450,9 @@ pub struct AccountView {
     pub created_by: Option<crate::ProvisionerIdentity>,
     /// Which authority set the current `status`.
     pub status_set_by: crate::AdminAuthority,
+    /// Which authority set the current `capacity_class`. An operator's is a
+    /// hold no provisioner can change (#186).
+    pub capacity_class_set_by: crate::AdminAuthority,
     /// The periodic allowance, if this account has one. `None` is "no
     /// schedule, the balance does not expire" — not "unknown".
     pub schedule: Option<BudgetSchedule>,
@@ -1595,11 +1603,44 @@ pub trait AdminStore: Send + Sync {
     ///   starts an already-funded request, so quota, leases, and outstanding
     ///   usage are untouched — an account reclassified mid-flight keeps every
     ///   charge it has already committed.
+    /// - Every call, a repeat included, records
+    ///   [`AdminAuthority::Operator`](crate::AdminAuthority::Operator) as the
+    ///   class author, so the class an operator sets on an account a
+    ///   provisioner created holds against
+    ///   [`set_provisioned_capacity_class`](Self::set_provisioned_capacity_class)
+    ///   (#186).
     ///
     /// Reuses [`SetStatusError`] rather than declaring a near-identical twin:
     /// the two refusals are the same two conditions about the same ledger row,
     /// and a second enum would be two vocabularies for one answer.
     async fn set_capacity_class(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+    ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError>;
+
+    /// Set a capacity class on behalf of a provisioner (#186), under the same
+    /// serialization point and with the same republication as
+    /// [`set_capacity_class`](Self::set_capacity_class). Which classes the
+    /// provisioner may ask for is its identity's grant, checked by the caller;
+    /// whether it may change this account's is decided here.
+    ///
+    /// Rules, checked in this order inside that serialization point:
+    /// - A missing account is [`SetStatusError::UnknownAccount`].
+    /// - An account an operator created is [`SetStatusError::NotProvisioned`].
+    /// - A closed account is [`SetStatusError::AccountClosed`].
+    /// - The class it already holds is an idempotent no-op that keeps its
+    ///   class author, so a plan sync repeating what an operator set succeeds
+    ///   and changes nothing.
+    /// - Any other class, on an account whose class an operator set, is
+    ///   [`SetStatusError::OperatorHold`]: the check reads the class author in
+    ///   the same transaction as the write, so a concurrent operator change
+    ///   either lands first and holds, or lands second and wins.
+    ///
+    /// A successful change records
+    /// [`AdminAuthority::Provisioner`](crate::AdminAuthority::Provisioner) as
+    /// the class author.
+    async fn set_provisioned_capacity_class(
         &self,
         account: AccountId,
         class: CapacityClass,

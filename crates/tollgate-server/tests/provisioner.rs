@@ -752,9 +752,9 @@ async fn a_provisioners_unresolved_account_check_is_audited() {
     assert!(audit(&capture).is_empty());
 
     let inner = MemoryStore::new(GrantPolicy::default()).unwrap();
-    let failing = delegating::DelegatingStore::wrapping(inner).on_account_view(
-        |_, _| async move { Err(tollgate_store::StoreError("injected read failure".into())) },
-    );
+    let failing = delegating::DelegatingStore::wrapping(inner).on_account_view(|_, _| async move {
+        Err(tollgate_store::StoreError("injected read failure".into()))
+    });
     let app = router(ServerState {
         store: Arc::new(failing),
         clock: Arc::new(SystemClock),
@@ -1217,34 +1217,71 @@ async fn operators_can_publish_policies_outside_provisioner_templates() {
     );
 }
 
-/// Capacity class has no operator hold (#186): a provisioner whose identity
-/// lists `Assured` may restore it on its own account after an operator moved
-/// that account to `BestEffort`. The operator's hold on a provisioned account
-/// is suspension, which the activation guard protects.
+/// A class an operator sets holds against the provisioner (#186): a
+/// provisioner whose identity lists `Assured` cannot restore it after an
+/// operator moved the account to `BestEffort`, nor demote an account an
+/// operator promoted. Repeating the operator's class succeeds and changes
+/// nothing, so a plan sync that agrees is not refused. The refusal is found in
+/// the store transaction, so it is a `failed` audit event.
 #[tokio::test]
-async fn capacity_class_has_no_operator_hold() {
+async fn an_operator_capacity_class_holds_against_the_provisioner() {
     let (store, app) = app();
     let account = AccountId(188);
     provisioned_by(&app, common::ASSURED_PROVISIONER, account).await;
     let class = format!("/v1/admin/accounts/{account}/capacity-class");
-    for (actor, target) in [
-        (common::ASSURED_PROVISIONER, "Assured"),
-        (common::OPERATOR, "BestEffort"),
-        (common::ASSURED_PROVISIONER, "Assured"),
-    ] {
-        let (status, body) = call(
-            &app,
-            actor,
-            "POST",
-            class.clone(),
-            json!({"capacity_class": target}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{target}: {body}");
+    let set = |actor: &'static str, target: &'static str| {
+        let (app, class) = (app.clone(), class.clone());
+        async move {
+            call(
+                &app,
+                actor,
+                "POST",
+                class,
+                json!({"capacity_class": target}),
+            )
+            .await
+        }
+    };
+    let (status, body) = set(common::ASSURED_PROVISIONER, "Assured").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let promoted = view(&store, account).await.unwrap();
+    assert_eq!(promoted.capacity_class_set_by, AdminAuthority::Provisioner);
+
+    for (operator, refused) in [("BestEffort", "Assured"), ("Assured", "BestEffort")] {
+        let (status, body) = set(common::OPERATOR, operator).await;
+        assert_eq!(status, StatusCode::OK, "{operator}: {body}");
+        let held = view(&store, account).await.unwrap();
+        assert_eq!(held.capacity_class_set_by, AdminAuthority::Operator);
+
+        let capture = common::EventCapture::default();
+        let (status, problem) = capture
+            .during(set(common::ASSURED_PROVISIONER, refused))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}: {problem}");
+        assert_eq!(problem["code"], "operator-hold");
+        assert_eq!(view(&store, account).await.unwrap(), held, "{refused}");
+        assert!(
+            audit(&capture)
+                .iter()
+                .any(|fields| fields["outcome"] == "failed"
+                    && fields["role"] == "provisioner"
+                    && fields["action"] == "set_capacity_class"
+                    && fields["code"] == "operator-hold"),
+            "{refused}"
+        );
+
+        let (status, body) = set(common::ASSURED_PROVISIONER, operator).await;
+        assert_eq!(status, StatusCode::OK, "{operator}: {body}");
+        assert_eq!(view(&store, account).await.unwrap(), held, "{operator}");
     }
-    assert_eq!(
-        view(&store, account).await.unwrap().capacity_class,
-        CapacityClass::Assured,
-        "the provisioner restored the class the operator removed"
-    );
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "GET",
+        format!("/v1/admin/accounts/{account}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["capacity_class_set_by"], "Operator");
 }

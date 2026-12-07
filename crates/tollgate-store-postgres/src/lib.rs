@@ -488,8 +488,8 @@ impl PostgresStore {
             "INSERT INTO tollgate_accounts
              (account_id, balance, deposited, status, capacity_class, next_fence,
               usage_recorded, settlement_loss, overage_recorded, origin, status_set_by,
-              created_by)
-             VALUES ($1, $2, $2, $3, $4, 1, 0, 0, 0, $5, $5, $6)
+              capacity_class_set_by, created_by)
+             VALUES ($1, $2, $2, $3, $4, 1, 0, 0, 0, $5, $5, $5, $6)
              ON CONFLICT (account_id) DO NOTHING",
         )
         .bind(id_bytes(config.account_id.0))
@@ -550,6 +550,121 @@ impl PostgresStore {
                 status: config.status,
                 capacity_class: config.capacity_class,
                 origin,
+            },
+        ))
+    }
+
+    /// The one capacity-class transition, for either authority (#186). The
+    /// hold and the write share the account row's `FOR UPDATE` lock, as they
+    /// do for status, so an operator change racing a provisioner's is ordered,
+    /// never lost.
+    async fn set_class_as(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+        authority: AdminAuthority,
+    ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = async {
+            // `FOR UPDATE` for the reason `set_status_as` takes it: the
+            // account row's lock is the serialization point, so two concurrent
+            // class changes cannot interleave their snapshot updates and leave
+            // the ledger saying one thing while some snapshots say another.
+            // It also serialises against a concurrent status change, which is
+            // what keeps the two account-owned facts from racing each other's
+            // republications.
+            let row = lock_row(
+                &mut tx,
+                sqlx::query(
+                    "SELECT status, capacity_class, origin, capacity_class_set_by
+                 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
+                )
+                .bind(id_bytes(account.0)),
+                self.waits.row,
+            )
+            .await
+            .map_err(storage)?
+            .ok_or(SetStatusError::UnknownAccount)?;
+
+            let before = decode_capacity_class(row.get::<String, _>(1))?;
+            let origin = decode_authority(row.get::<String, _>(2))?;
+            let before_set_by = decode_authority(row.get::<String, _>(3))?;
+            if authority == AdminAuthority::Provisioner && origin != AdminAuthority::Provisioner {
+                return Err(SetStatusError::NotProvisioned);
+            }
+            // Closed is terminal, so reclassifying is meaningless. Unlike a
+            // status change there is no "already at the target" escape: every
+            // class is equally meaningless on a closed account. Rolling back
+            // here is what makes the refusal change nothing.
+            if decode_status(row.get::<String, _>(0))? == AccountStatus::Closed {
+                return Err(SetStatusError::AccountClosed);
+            }
+            if authority == AdminAuthority::Provisioner
+                && before != class
+                && before_set_by == AdminAuthority::Operator
+            {
+                return Err(SetStatusError::OperatorHold);
+            }
+            // A provisioner repeating the class changes nothing, not even the
+            // author: a class an operator set stays the operator's.
+            let set_by = if authority == AdminAuthority::Provisioner && before == class {
+                before_set_by
+            } else {
+                authority
+            };
+
+            sqlx::query(
+                "UPDATE tollgate_accounts SET capacity_class = $2, capacity_class_set_by = $3
+                 WHERE account_id = $1",
+            )
+            .bind(id_bytes(account.0))
+            .bind(class.as_str())
+            .bind(set_by.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+
+            let restamped =
+                republish_patched_snapshots(&mut tx, account, "{capacity_class}", class.as_str())
+                    .await?;
+            Ok(((before, before_set_by, set_by), restamped))
+        }
+        .await;
+
+        let (
+            (before, before_set_by, set_by),
+            Restamped {
+                pushes,
+                republished,
+                unreadable,
+            },
+        ) = finish_transaction(tx, result).await?;
+        if pushes_exceed_capacity(pushes.len()) {
+            tracing::warn!(
+                %account,
+                principals = pushes.len(),
+                capacity = PUSH_CHANNEL_CAPACITY,
+                "capacity class change emitted more pushes than the channel holds; \
+                 subscribers will resync"
+            );
+        }
+        for push in pushes {
+            self.push_to_subscribers(push);
+        }
+        Ok(AdminReceipt::new(
+            StatusChange {
+                // Rows that changed durably, readable or not — the same
+                // accounting `set_status_as` reports.
+                republished,
+                unreadable,
+            },
+            AdminState::CapacityClass {
+                capacity_class: before,
+                set_by: before_set_by,
+            },
+            AdminState::CapacityClass {
+                capacity_class: class,
+                set_by,
             },
         ))
     }
@@ -5578,7 +5693,7 @@ impl AdminStore for PostgresStore {
                 "SELECT deposited, balance, usage_recorded, settlement_loss, overage_recorded,
                         expired, status, capacity_class, budget_allowance, budget_period,
                         budget_rollover, period_start_us, origin, status_set_by, restored,
-                        overage_forgiven, created_by
+                        overage_forgiven, created_by, capacity_class_set_by
                  FROM tollgate_accounts WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
@@ -5614,6 +5729,7 @@ impl AdminStore for PostgresStore {
                 })
                 .transpose()?,
             status_set_by: decode_authority(row.get::<String, _>(13))?,
+            capacity_class_set_by: decode_authority(row.get::<String, _>(17))?,
             schedule: decode_schedule(
                 row.get::<Option<i64>, _>(8),
                 row.get::<Option<String>, _>(9),
@@ -5760,78 +5876,17 @@ impl AdminStore for PostgresStore {
         account: AccountId,
         class: CapacityClass,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
-        let mut tx = self.begin_write().await.map_err(storage)?;
-        let result = async {
-            // `FOR UPDATE` for the reason `set_account_status` takes it: the
-            // account row's lock is the serialization point, so two concurrent
-            // class changes cannot interleave their snapshot updates and leave
-            // the ledger saying one thing while some snapshots say another.
-            // It also serialises against a concurrent status change, which is
-            // what keeps the two account-owned facts from racing each other's
-            // republications.
-            let row = lock_row(&mut tx, sqlx::query(
-                "SELECT status, capacity_class FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
-            )
-            .bind(id_bytes(account.0)), self.waits.row).await
-            .map_err(storage)?
-            .ok_or(SetStatusError::UnknownAccount)?;
+        self.set_class_as(account, class, AdminAuthority::Operator)
+            .await
+    }
 
-            let before = decode_capacity_class(row.get::<String, _>(1))?;
-            // Closed is terminal, so reclassifying is meaningless. Unlike a
-            // status change there is no "already at the target" escape: every
-            // class is equally meaningless on a closed account. Rolling back
-            // here is what makes the refusal change nothing.
-            if decode_status(row.get::<String, _>(0))? == AccountStatus::Closed {
-                return Err(SetStatusError::AccountClosed);
-            }
-
-            sqlx::query("UPDATE tollgate_accounts SET capacity_class = $2 WHERE account_id = $1")
-                .bind(id_bytes(account.0))
-                .bind(class.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(storage)?;
-
-            let restamped =
-                republish_patched_snapshots(&mut tx, account, "{capacity_class}", class.as_str()).await?;
-            Ok((before, restamped))
-        }
-        .await;
-
-        let (
-            before,
-            Restamped {
-                pushes,
-                republished,
-                unreadable,
-            },
-        ) = finish_transaction(tx, result).await?;
-        if pushes_exceed_capacity(pushes.len()) {
-            tracing::warn!(
-                %account,
-                principals = pushes.len(),
-                capacity = PUSH_CHANNEL_CAPACITY,
-                "capacity class change emitted more pushes than the channel holds; \
-                 subscribers will resync"
-            );
-        }
-        for push in pushes {
-            self.push_to_subscribers(push);
-        }
-        Ok(AdminReceipt::new(
-            StatusChange {
-                // Rows that changed durably, readable or not — the same
-                // accounting `set_account_status` reports.
-                republished,
-                unreadable,
-            },
-            AdminState::CapacityClass {
-                capacity_class: before,
-            },
-            AdminState::CapacityClass {
-                capacity_class: class,
-            },
-        ))
+    async fn set_provisioned_capacity_class(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+    ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
+        self.set_class_as(account, class, AdminAuthority::Provisioner)
+            .await
     }
 
     async fn publish_snapshot(

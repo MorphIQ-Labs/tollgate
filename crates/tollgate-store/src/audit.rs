@@ -179,6 +179,8 @@ pub enum AdminState {
     CapacityClass {
         /// The class the ledger holds.
         capacity_class: CapacityClass,
+        /// Which authority set that class (#186).
+        set_by: AdminAuthority,
     },
     /// An account's limits and their revision around a change of them.
     AccountLimits {

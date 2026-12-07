@@ -3469,8 +3469,8 @@ suites, each at its backend's highest storable total),
 41. **A provisioner can neither fund, close, grant a capacity class its identity
     does not list, exceed its budget ceiling, extend credit, reach an operator's
     account or one recorded as another provisioner identity's, nor undo an
-    operator's status, exhaust snapshot generations through caller-selected
-    jumps, or publish unapproved policy.**
+    operator's status or capacity class, exhaust snapshot generations through
+    caller-selected jumps, or publish unapproved policy.**
     A `provisioner` identity (#39) reaches every admin route except
     deposit, the usage and credit routes (42) and principal-snapshot
     publication. On those it reaches, it may
@@ -3487,7 +3487,9 @@ suites, each at its backend's highest storable total),
     operator's status or capacity-class republishing.
     Every account-scoped route requires the account's `origin` to be
     `Provisioner` and its recorded creator to be the calling identity (#187),
-    and activation refuses an account whose current status an operator set. Every scope refusal is `403` and audited; none moves the store.
+    activation refuses an account whose current status an operator set, and a
+    class change refuses an account whose current class an operator set
+    (#186). Every scope refusal is `403` and audited; none moves the store.
 
     Enforcement, top of the ladder first. *Unrepresentable:* a provisioner
     `ControlIdentity` cannot be built without `ProvisionerLimits`, nor any other
@@ -3544,15 +3546,45 @@ suites, each at its backend's highest storable total),
     must include `BestEffort`, the class every provisioned account is born
     with; any other role carrying the key fails to load. The handler refuses an
     unlisted class before any store call and audits `403 scope-forbidden`.
-    Capacity class has no operator hold: a provisioner whose identity lists a
-    class may set it on any account it reaches, including one whose class an
-    operator changed. An operator holds a provisioned account by suspending it,
-    which the activation guard above protects. Tests:
-    `provisioner_capacity_classes_default_to_best_effort_and_must_keep_it`,
+    A class an operator sets holds, as a status an operator sets does: every
+    `set_capacity_class`, a repeat included, records the operator as the class
+    author, and the store's `set_provisioned_capacity_class` refuses a
+    provisioner any other class with `operator-hold`, reading the author under
+    the same row lock or mutex as the write, so a racing operator change either
+    lands first and holds or lands second and wins. A provisioner repeating the
+    operator's class succeeds and changes nothing, author included, so a plan
+    sync that agrees is not refused. A provisioned account's class author
+    starts as its creator. Migration 0031 attributes existing classes: an
+    operator's account and a provisioner's `Assured` one (only an operator
+    could promote it before #186) to the operator, a provisioner's
+    `BestEffort` one to the provisioner. That last reading is wrong for an
+    account an operator demoted before the migration, which the database
+    cannot distinguish; it matters only once an operator lists `Assured` for
+    the owning identity, and re-issuing the class as an operator restores the
+    hold (`docs/CONTROL_PLANE_SECURITY.md` names the audit events that find
+    those accounts). An insert trigger records an account's creator as its
+    class author whichever binary writes the row, so a server predating the
+    column cannot pin a provisioner's new account to operators during a
+    rolling upgrade; such a server neither enforces nor records the hold, so
+    an operator class change made through one is re-issued afterwards.
+    Exact-model proof in `ControlPlane.lean`: `an_operator_class_holds`
+    (every provisioner write to a class an operator set is refused or changes
+    nothing), `a_provisioner_changes_a_class_it_set`,
+    `an_operators_account_class_is_out_of_reach`,
+    `a_closed_accounts_class_is_terminal`, `an_operator_sets_any_open_class`,
+    `repeating_a_class_keeps_its_author` and
+    `an_operator_class_refuses_a_change`, assuming each transition is atomic.
+    Tests: `provisioner_capacity_classes_default_to_best_effort_and_must_keep_it`,
     `a_listed_capacity_class_is_granted_only_to_its_identity`,
-    `capacity_class_has_no_operator_hold`, and the
-    `Assured` refusal in
-    `a_provisioner_is_refused_and_audited_before_the_store_moves`.
+    `an_operator_capacity_class_holds_against_the_provisioner`, the `Assured`
+    refusal in `a_provisioner_is_refused_and_audited_before_the_store_moves`;
+    mirrored in both backends,
+    `provisioned_capacity_class_honours_provenance_and_operator_holds` and
+    `repeating_an_operator_class_establishes_a_hold`; PostgreSQL,
+    `existing_classes_are_attributed_and_older_writers_record_their_creator`
+    and the class-author assertions in `accounts_predating_provenance_belong_to_operators`
+    and `accounts_predating_creators_are_unattributed`; wire,
+    `an_account_response_without_a_class_author_reads_as_the_operators`.
 
     **Per-identity ownership (#187).** `create_provisioned_account` records
     the creating identity's name as `created_by`, written once and never
@@ -3564,7 +3596,11 @@ suites, each at its backend's highest storable total),
     the manifest marks `owns_unattributed_accounts`. The manifest refuses the
     flag on other roles, and every policy installation (`ServerSecurity::new`
     and `replace`, so a policy built in code too) refuses two different
-    identities holding it, so no account has two provisioner owners. Because
+    identities holding it, so no account has two provisioner owners. The
+    manifest loader applies the same rules after every entry has resolved its
+    role, so a misplaced flag is reported as misplaced, and over every
+    identity the manifest configures, including Google subjects still waiting
+    for signing keys, which count as owners. Because
     the name is the ownership key, the same installation refuses entries that
     name one provisioner identity with different limits, or that give its name
     to another role, so one identity has one authority under every credential
@@ -3602,8 +3638,14 @@ suites, each at its backend's highest storable total),
     `an_accounts_creator_never_changes` (both backends, the immutability the
     separate read relies on), `accounts_predating_creators_are_unattributed`,
     `every_identity_name_is_a_recordable_creator` (the two name rules agree,
-    so recording a creator cannot fail), `a_provisioner_identity_is_a_control_identity_name`
-    and `an_account_response_without_a_creator_reads_as_unattributed`.
+    so no provisioner name another role accepts is refused at startup), `a_provisioner_identity_is_a_control_identity_name`
+    and `an_account_response_without_a_creator_reads_as_unattributed`,
+    `pending_google_subjects_meet_the_ownership_rules_before_keys_arrive`,
+    `a_misplaced_ownership_flag_is_reported_as_misplaced`, and
+    `a_provisioners_unresolved_account_check_is_audited` (an unknown account
+    or failed read leaves one `failed` event, so probing is visible). The
+    grant holds the creator validated when the identity is built, so recording
+    one cannot fail on a request.
 
     **Policy approval (#43).** `ProvisionerLimits` owns a nonempty, validated
     set of operator-approved templates. A manifest's per-identity

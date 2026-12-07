@@ -179,6 +179,87 @@ theorem activation_only_activates (a t : Account) (activated : activate a = .ok 
   cases origin <;> cases status <;> cases setBy <;>
     simp [activate] at activated <;> subst activated <;> exact ⟨rfl, rfl⟩
 
+/-! Capacity-class authority (#186). A class an operator sets is held: a
+provisioner may repeat it, which changes nothing, but never change it. The
+class author is read inside the same serialization point as the write — the
+backends' row lock or mutex, witnessed by the mirrored store tests — which this
+model takes as given by treating each transition as atomic. Which classes an
+identity may ask for is its manifest grant, checked before the store and not
+modelled here. -/
+inductive CapacityClass | bestEffort | assured
+  deriving DecidableEq, Repr
+
+structure Classified where
+  origin : Authority
+  closed : Bool
+  capacityClass : CapacityClass
+  setBy : Authority
+  deriving DecidableEq, Repr
+
+/-- What a provisioner's creation records: the class its creator set. -/
+def createProvisionedClass : Classified := ⟨.provisioner, false, .bestEffort, .provisioner⟩
+
+/-- An operator's class write. Closed is terminal; every write, a repeat
+included, records the operator as the author. -/
+def operatorSetClass (a : Classified) (target : CapacityClass) : Except Refusal Classified :=
+  if a.closed then .error .closed
+  else .ok { a with capacityClass := target, setBy := .operator }
+
+/-- A provisioner's class write, for a class its grant lists. -/
+def provisionerSetClass (a : Classified) (target : CapacityClass) :
+    Except Refusal Classified :=
+  if a.origin ≠ .provisioner then .error .notProvisioned
+  else if a.closed then .error .closed
+  else if a.capacityClass = target then .ok a
+  else if a.setBy = .operator then .error .operatorHold
+  else .ok { a with capacityClass := target, setBy := .provisioner }
+
+/-- Whether a write's result leaves `a` as it was: refused, or a no-op. -/
+def leavesUnchanged (a : Classified) : Except Refusal Classified → Bool
+  | .ok b => b == a
+  | .error _ => true
+
+theorem a_provisioner_changes_a_class_it_set :
+    provisionerSetClass createProvisionedClass .assured =
+      .ok ⟨.provisioner, false, .assured, .provisioner⟩ := by rfl
+
+theorem an_operators_account_class_is_out_of_reach
+    (closed : Bool) (c target : CapacityClass) (setBy : Authority) :
+    provisionerSetClass ⟨.operator, closed, c, setBy⟩ target = .error .notProvisioned := by
+  rfl
+
+theorem a_closed_accounts_class_is_terminal
+    (origin : Authority) (c target : CapacityClass) (setBy : Authority) :
+    operatorSetClass ⟨origin, true, c, setBy⟩ target = .error .closed ∧
+    provisionerSetClass ⟨.provisioner, true, c, setBy⟩ target = .error .closed := ⟨rfl, rfl⟩
+
+theorem an_operator_sets_any_open_class
+    (origin : Authority) (c target : CapacityClass) (setBy : Authority) :
+    operatorSetClass ⟨origin, false, c, setBy⟩ target = .ok ⟨origin, false, target, .operator⟩ := by
+  rfl
+
+theorem repeating_a_class_keeps_its_author (c : CapacityClass) (setBy : Authority) :
+    provisionerSetClass ⟨.provisioner, false, c, setBy⟩ c =
+      .ok ⟨.provisioner, false, c, setBy⟩ := by
+  cases c <;> cases setBy <;> rfl
+
+theorem an_operator_class_refuses_a_change :
+    provisionerSetClass ⟨.provisioner, false, .bestEffort, .operator⟩ .assured =
+      .error .operatorHold ∧
+    provisionerSetClass ⟨.provisioner, false, .assured, .operator⟩ .bestEffort =
+      .error .operatorHold := ⟨rfl, rfl⟩
+
+/-- Once an operator sets an account's class, every provisioner write is
+refused or changes nothing, whatever it asks for. A refused or unchanged write
+leaves the state it found, so no sequence of them moves the class either. -/
+theorem an_operator_class_holds (a t : Classified) (c target : CapacityClass)
+    (set : operatorSetClass a c = .ok t) :
+    leavesUnchanged t (provisionerSetClass t target) = true := by
+  obtain ⟨origin, closed, cls, setBy⟩ := a
+  cases closed <;> simp [operatorSetClass] at set
+  subst set
+  cases origin <;> cases c <;> cases target <;> decide
+
 /-! Per-identity ownership (#187). A provisioned account records the identity
 that created it, written once like `origin`; one created before the record
 existed has none. Identities are modelled by number. `ownsUnattributed` is the

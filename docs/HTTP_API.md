@@ -373,8 +373,10 @@ creators were recorded has no `created_by`, and only the identity the security
 manifest marks `owns_unattributed_accounts` reaches it; every other provisioner
 gets `403 account-not-owned`. Activation additionally answers
 `403 operator-hold` when an operator set the account's current status: an
-operator's suspension holds until an operator lifts it. The account's
-`origin`, `created_by` and `status_set_by` report these facts.
+operator's suspension holds until an operator lifts it. A capacity-class change
+answers `403 operator-hold` when an operator set the account's current class
+and the provisioner asks for the other one (#186). The account's `origin`,
+`created_by`, `status_set_by` and `capacity_class_set_by` report these facts.
 
 A provisioner's snapshot must match one complete operator-approved template
 from its identity's `allowed_policy_templates` in the security manifest:
@@ -412,7 +414,8 @@ consistent backend snapshot as of `as_of`.
 ```json
 {"account_id": "…", "as_of": "…", "status": "Active",
  "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
- "created_by": null, "budget": null, "period_start": "…",
+ "capacity_class_set_by": "Operator", "created_by": null, "budget": null,
+ "period_start": "…",
  "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
  "expired_allowance": 0, "settlement_loss": 0, "deposited": 1000,
  "overage_recorded": 0, "restored": 0, "overage_forgiven": 0}
@@ -420,8 +423,9 @@ consistent backend snapshot as of `as_of`.
 
 `origin` is the authority that created the account, `Operator` or
 `Provisioner`, and never changes. `status_set_by` is the authority that set
-the current status. A client reading a server that predates them sees
-`Operator` for both. `created_by` is the provisioner identity that created the
+the current status, and `capacity_class_set_by` the one that set the current
+class (#186). A client reading a server that predates them sees `Operator` for
+each. `created_by` is the provisioner identity that created the
 account (#187), or `null` for an operator's account and for a provisioner's
 account created before creators were recorded; a server that predates it omits
 it.
@@ -584,9 +588,13 @@ Set the account's execution-capacity class and republish its live snapshots.
 Request `SetCapacityClassRequest`: `{"capacity_class": "BestEffort"}` —
 `Assured` or `BestEffort`. `200` with `SetStatusResponse`, as for status.
 
+An operator's class, a repeat included, is recorded as an operator hold: a
+provisioner may repeat it, which changes nothing, but not change it (#186).
+
 Errors: `404 unknown-account`, `409 account-closed`; for a provisioner,
-`403 scope-forbidden` for a class its identity does not list and
-`403 account-not-provisioned` or `403 account-not-owned`.
+`403 scope-forbidden` for a class its identity does not list,
+`403 account-not-provisioned` or `403 account-not-owned`, and
+`403 operator-hold` for a class other than the one an operator set.
 
 ## Credential administration
 

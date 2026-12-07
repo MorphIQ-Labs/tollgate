@@ -411,7 +411,10 @@ impl SecurityPolicy {
     }
 
     /// Identities the manifest configures but no credential verifies as yet.
-    pub(crate) fn with_pending(mut self, identities: impl IntoIterator<Item = ControlIdentity>) -> Self {
+    pub(crate) fn with_pending(
+        mut self,
+        identities: impl IntoIterator<Item = ControlIdentity>,
+    ) -> Self {
         self.pending.extend(identities);
         self
     }
@@ -864,7 +867,9 @@ impl OperatorIdentity {
 impl AdminIdentity {
     pub(crate) fn identity(&self) -> &ControlIdentity {
         match self {
-            AdminIdentity::Operator(identity) | AdminIdentity::Provisioner(identity, ..) => identity,
+            AdminIdentity::Operator(identity) | AdminIdentity::Provisioner(identity, ..) => {
+                identity
+            }
         }
     }
 

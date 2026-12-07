@@ -7901,23 +7901,59 @@ reach to every account and every operator route.
 `ProvisionerLimits` now owns the capacity classes an identity may set, and a
 manifest entry's optional `allowed_capacity_classes` replaces the default of
 `BestEffort` alone. The handler checks the requested class against the
-identity's set before the provenance read and the store call, on the existing
-audited `403 scope-forbidden` path; provenance still confines the grant to
-accounts a provisioner created. No store, schema or wire change is needed: the
-route, its DTO and the store's republishing are unchanged, and a key snapshot
-still has to carry the ledger's class.
+identity's set before the ownership read and the store call, on the existing
+audited `403 scope-forbidden` path; ownership (GH-187) confines the grant to
+accounts this identity created. The route and its request DTO are unchanged,
+and a key snapshot still has to carry the ledger's class.
 
 A set must include `BestEffort`. Every provisioned account is created with it,
 and an identity able to promote but not demote could not undo its own grant when
-a subscription ends. Class has no operator hold, unlike status: the service
-that sells the plan owns the class that follows from it, and an operator who
-must stop a provisioned account suspends it, which the activation guard already
-protects. The check is a membership test over at most two classes on an
+a subscription ends. The membership test covers at most two classes on an
 administrative request, with no request-path cost.
 
-Absent the key, behaviour is unchanged, so upgrading grants nothing. The
-manifest rejects unknown fields, so a server older than this change refuses a
-manifest that uses the key: upgrade every server before adding it.
+**A class an operator sets holds.** The grant first shipped without a hold, on
+the argument that the service selling a plan owns the class that follows from
+it and that an operator who must stop a provisioned account suspends it. Review
+showed the cost of that argument: an operator who moved an account to
+`BestEffort`, during a capacity incident or a contract dispute, saw the next
+plan sync silently put it back, and a provisioner granted only `BestEffort`
+could demote an account an operator had promoted. Suspension is too blunt a
+substitute, because it stops the account serving when the decision was only
+about its capacity. So the class now carries an author, as status does since
+#39: `capacity_class_set_by`, written by every class change. An operator's
+write, a repeat included, makes the operator the author; the store's
+`set_provisioned_capacity_class` refuses a provisioner any other class with
+`operator-hold`, reading the author under the row lock or mutex that orders the
+write. A provisioner repeating the operator's class succeeds and changes
+nothing, so a plan sync that agrees is not an error. There is no release: an
+account whose class an operator set has an operator-managed class from then on,
+which is the same rule status follows, and the operator can still set either
+class at any time. `ControlPlane.lean` models it (`an_operator_class_holds`).
+
+The author needed a schema change, migration 0031, and the account response
+carries it as `capacity_class_set_by`, defaulting to `Operator` when absent so a
+client of an older server reads the reading that grants nothing. Existing rows
+cannot all be attributed. A provisioner's `Assured` account was necessarily
+promoted by an operator, since a provisioner could not set `Assured` before
+this change, and a provisioner's `BestEffort` account is most likely untouched
+since creation, so the migration attributes them that way. An account an
+operator demoted before the migration reads as the provisioner's; it matters
+only once an operator lists `Assured` for the owning identity, and re-issuing
+the class as an operator restores the hold. Rows an earlier server inserts
+during a rolling upgrade omit the column, and a plain default would have made
+the operator the author of every account such a server provisioned, pinning
+its class to operators for good. An insert trigger instead records the row's
+`origin`, the authority that chose its class at creation, whichever binary
+writes it. An earlier server neither checks nor records the hold, so an
+operator class change made through one is re-issued once the rollout ends.
+
+Absent the manifest key, a provisioner's classes are `BestEffort` alone, so
+upgrading grants nothing new. The manifest rejects unknown fields, so a server
+older than this change refuses one that uses the key: fatally at startup, while
+a reload keeps its live configuration. Give each new server the key as it
+replaces an earlier one; with one shared manifest, add it when the first new
+server starts and restart no earlier server until all are replaced, the order
+`docs/CONTROL_PLANE_SECURITY.md` gives for GH-187's keys too.
 
 ## Per-identity provisioner ownership (GH-187)
 
@@ -7953,8 +7989,17 @@ manifest marks the existing account service as the owner of unattributed
 accounts, that service loses its reach to the accounts it already created.
 
 The single-owner rule is checked where every policy is installed, so a policy
-an embedder builds in code is held to it as well as a manifest; the loader's
-own check remains as an earlier, clearer diagnostic. The same check makes a
+an embedder builds in code is held to it as well as a manifest, and the loader
+runs the same check on the policy it stages. It first ran its own count over
+the raw manifest entries, before roles were resolved, so an operator entry
+carrying the owner flag beside the real owner was reported as a second owner
+rather than as a misplaced flag; the shared check now runs after every entry
+has resolved. It also used to see only identities that could authenticate:
+Google subjects waiting for signing keys are left out of authentication until
+keys arrive, so a conflicting subject was accepted and then refused on every
+reload once keys arrived, and an owner among them was reported missing. Such
+subjects now stay in the policy as pending identities, held to every rule and
+counted as owners, while still verifying nothing. The same check makes a
 provisioner name mean one authority: entries sharing the name must carry equal
 limits, and no other role may use it. Before, schemes were compared only when
 one token verified under both, so a bearer and a certificate entry for one
@@ -7975,6 +8020,26 @@ refuses the new manifest keys, but only fatally at startup: a reload keeps the
 live configuration. A server can therefore take the owner key with its new
 binary, so the common single-identity upgrade does not cut the account service
 off from its earlier accounts.
+
+Ownership governs who may act on an account, not who may learn that it exists.
+A provisioner addressing an account it does not reach is told why,
+`account-not-provisioned` or `account-not-owned`, rather than answered as if
+the account were unknown. Answering `404` would hide nothing: account
+identifiers are chosen by the caller, and creating an existing one answers
+`409 account-exists` whoever owns it, so hiding existence would need
+per-identity identifier spaces, a different design. It would cost
+diagnosability, since a renamed identity's refusals would read as vanished
+accounts. The two kinds of `account-not-owned`, another identity's and an
+unattributed one, share one response title, and the audit reason tells them
+apart. Probing stays visible: a refusal is a `refused` audit event, and a
+provisioner check that finds no account, or cannot read one, is now a `failed`
+event too. Before, it returned without one, so a series of unknown
+identifiers left no trace.
+
+The grant carries the creator name validated when the identity is built. The
+first version re-validated the name on every account creation behind an
+`expect`, safe only while the identity-name rule and the creator rule agreed.
+A test held them together, the lowest rung of the enforcement ladder.
 
 `created_by` has no reassignment route. `check_account` relies on the field
 never changing, and a reassignment would need the ownership check moved into

@@ -915,7 +915,9 @@ async fn create_account<S: Backend>(
                     "create_account",
                     account,
                     clock,
-                    state.store.create_provisioned_account(account, creator.clone()),
+                    state
+                        .store
+                        .create_provisioned_account(account, creator.clone()),
                 )
                 .await?;
         }
@@ -1140,6 +1142,7 @@ async fn account<S: Backend>(
         origin: view.origin,
         created_by: view.created_by.clone(),
         status_set_by: view.status_set_by,
+        capacity_class_set_by: view.capacity_class_set_by,
         budget: view.schedule,
         period_start: view.period_start,
         balance: funding.balance,
@@ -1564,16 +1567,35 @@ async fn set_capacity_class<S: Backend>(
     // 200 with the blast radius, for the reason `set_status` returns one: the
     // ledger half is one row and the snapshot half is however many credentials
     // the account has (GL-99).
-    let change = admin
-        .run(
-            "set_capacity_class",
-            account,
-            state.clock.as_ref(),
-            state
-                .store
-                .set_capacity_class(account, request.capacity_class),
-        )
-        .await?;
+    let change = match &admin {
+        AdminIdentity::Operator(_) => {
+            admin
+                .run(
+                    "set_capacity_class",
+                    account,
+                    clock,
+                    state
+                        .store
+                        .set_capacity_class(account, request.capacity_class),
+                )
+                .await?
+        }
+        // Through the store operation that reads the class author inside the
+        // same transaction as the write, so a class an operator set holds
+        // against this identity's plan sync (#186).
+        AdminIdentity::Provisioner(..) => {
+            admin
+                .run(
+                    "set_capacity_class",
+                    account,
+                    clock,
+                    state
+                        .store
+                        .set_provisioned_capacity_class(account, request.capacity_class),
+                )
+                .await?
+        }
+    };
     Ok(Json(SetStatusResponse {
         republished: change.republished,
         unreadable: change.unreadable,

@@ -269,6 +269,10 @@ struct AccountRecord {
     /// Mirrors `tollgate_accounts.status_set_by`: which authority wrote
     /// `status` last, the fact an operator hold is read from (#39).
     status_set_by: AdminAuthority,
+    /// Mirrors `tollgate_accounts.capacity_class_set_by`: which authority
+    /// wrote `capacity_class` last, the fact its operator hold is read from
+    /// (#186).
+    capacity_class_set_by: AdminAuthority,
     next_fence: u64,
     /// Usage accepted into the billing ledger.
     usage_recorded: CostUnits,
@@ -986,6 +990,7 @@ impl MemoryStore {
                 origin,
                 created_by,
                 status_set_by: origin,
+                capacity_class_set_by: origin,
                 next_fence: 1,
                 usage_recorded: CostUnits::ZERO,
                 settlement_loss: CostUnits::ZERO,
@@ -1000,6 +1005,92 @@ impl MemoryStore {
                 status: config.status,
                 capacity_class: config.capacity_class,
                 origin,
+            },
+        ))
+    }
+
+    /// The one capacity-class transition, for either authority (#186).
+    /// Structurally identical to [`set_status_as`](Self::set_status_as),
+    /// deliberately: one lock across both records, refusals before anything
+    /// moves, the whole snapshot plan computed before the ledger is touched,
+    /// and the operator hold read under the same guard as the write. What
+    /// differs is one field, and that difference lives in `Restamp` rather
+    /// than in a second copy of the republication.
+    fn set_class_as(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+        authority: AdminAuthority,
+    ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
+        let (republished, before, set_by) = {
+            let mut inner = self.lock();
+            let record = inner
+                .accounts
+                .get(&account)
+                .ok_or(SetStatusError::UnknownAccount)?;
+            if authority == AdminAuthority::Provisioner
+                && record.origin != AdminAuthority::Provisioner
+            {
+                return Err(SetStatusError::NotProvisioned);
+            }
+            // A closed account is terminal. Reclassifying one is meaningless,
+            // and refusing costs nothing that a caller wanted.
+            if record.status == AccountStatus::Closed {
+                return Err(SetStatusError::AccountClosed);
+            }
+            if authority == AdminAuthority::Provisioner
+                && record.capacity_class != class
+                && record.capacity_class_set_by == AdminAuthority::Operator
+            {
+                return Err(SetStatusError::OperatorHold);
+            }
+            // A provisioner repeating the class changes nothing, not even the
+            // author: a class an operator set stays the operator's.
+            let set_by =
+                if authority == AdminAuthority::Provisioner && record.capacity_class == class {
+                    record.capacity_class_set_by
+                } else {
+                    authority
+                };
+            let before = AdminState::CapacityClass {
+                capacity_class: record.capacity_class,
+                set_by: record.capacity_class_set_by,
+            };
+            let planned = plan_republish(&inner, account, Restamp::CapacityClass(class))?;
+            let record = inner
+                .accounts
+                .get_mut(&account)
+                .expect("the account was found under this same guard");
+            record.capacity_class = class;
+            record.capacity_class_set_by = set_by;
+            (apply_republish(&mut inner, planned), before, set_by)
+        };
+        if pushes_exceed_capacity(republished.len()) {
+            tracing::warn!(
+                %account,
+                principals = republished.len(),
+                capacity = PUSH_CHANNEL_CAPACITY,
+                "capacity class change emitted more pushes than the channel holds; \
+                 subscribers will resync"
+            );
+        }
+        let planned_pushes = republished;
+        let republished = planned_pushes.len();
+        for (principal, snapshot) in planned_pushes {
+            self.push_to_subscribers(SnapshotPush {
+                principal,
+                resolution: SnapshotResolution::Present(snapshot),
+            });
+        }
+        Ok(AdminReceipt::new(
+            StatusChange {
+                republished,
+                unreadable: 0,
+            },
+            before,
+            AdminState::CapacityClass {
+                capacity_class: class,
+                set_by,
             },
         ))
     }
@@ -2216,60 +2307,15 @@ impl AdminStore for MemoryStore {
         account: AccountId,
         class: CapacityClass,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError> {
-        // Structurally identical to `set_account_status`, deliberately: one
-        // lock across both records, refusals before anything moves, the whole
-        // snapshot plan computed before the ledger is touched. What differs is
-        // one field, and that difference lives in `Restamp` rather than in a
-        // second copy of this procedure.
-        let (republished, before) = {
-            let mut inner = self.lock();
-            let record = inner
-                .accounts
-                .get(&account)
-                .ok_or(SetStatusError::UnknownAccount)?;
-            // A closed account is terminal. Reclassifying one is meaningless,
-            // and refusing costs nothing that a caller wanted.
-            if record.status == AccountStatus::Closed {
-                return Err(SetStatusError::AccountClosed);
-            }
-            let before = AdminState::CapacityClass {
-                capacity_class: record.capacity_class,
-            };
-            let planned = plan_republish(&inner, account, Restamp::CapacityClass(class))?;
-            inner
-                .accounts
-                .get_mut(&account)
-                .expect("the account was found under this same guard")
-                .capacity_class = class;
-            (apply_republish(&mut inner, planned), before)
-        };
-        if pushes_exceed_capacity(republished.len()) {
-            tracing::warn!(
-                %account,
-                principals = republished.len(),
-                capacity = PUSH_CHANNEL_CAPACITY,
-                "capacity class change emitted more pushes than the channel holds; \
-                 subscribers will resync"
-            );
-        }
-        let planned_pushes = republished;
-        let republished = planned_pushes.len();
-        for (principal, snapshot) in planned_pushes {
-            self.push_to_subscribers(SnapshotPush {
-                principal,
-                resolution: SnapshotResolution::Present(snapshot),
-            });
-        }
-        Ok(AdminReceipt::new(
-            StatusChange {
-                republished,
-                unreadable: 0,
-            },
-            before,
-            AdminState::CapacityClass {
-                capacity_class: class,
-            },
-        ))
+        self.set_class_as(account, class, AdminAuthority::Operator)
+    }
+
+    async fn set_provisioned_capacity_class(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+    ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError> {
+        self.set_class_as(account, class, AdminAuthority::Provisioner)
     }
 
     async fn publish_snapshot(
@@ -2459,6 +2505,7 @@ impl AdminStore for MemoryStore {
             origin: record.origin,
             created_by: record.created_by.clone(),
             status_set_by: record.status_set_by,
+            capacity_class_set_by: record.capacity_class_set_by,
             schedule: record.schedule,
             period_start: record.period_start,
             conservation: Conservation {

@@ -60,7 +60,9 @@ budget and credentials exist.
 **2. Set the capacity class**, if the account does not already have the
 plan's class. A provisioner may set any class its identity's
 `allowed_capacity_classes` lists, `BestEffort` alone by default (#186), and
-gets `403 scope-forbidden` for any other.
+gets `403 scope-forbidden` for any other. Once an operator sets an account's
+class, a provisioner may only repeat it: any other class is refused with
+`403 operator-hold`, and the class is the operator's to manage from then on.
 `POST /v1/admin/accounts/{account}/capacity-class` with
 `{"capacity_class": "BestEffort"}`. Idempotent; the response reports how many
 live snapshots the change republished.
@@ -277,15 +279,17 @@ generation and whether it is withdrawn, and never a principal.
 ```json
 { "account_id": "…", "as_of": "…", "status": "Active",
   "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
-  "created_by": null, "budget": { … }, "period_start": "…",
+  "capacity_class_set_by": "Operator", "created_by": null, "budget": { … },
+  "period_start": "…",
   "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
   "expired_allowance": 0, "settlement_loss": 0,
   "deposited": 1000, "overage_recorded": 0,
   "restored": 0, "overage_forgiven": 0 }
 ```
 
-`origin` names the authority that created the account and `status_set_by` the
-one that set its current status, each `Operator` or `Provisioner`.
+`origin` names the authority that created the account, `status_set_by` the
+one that set its current status and `capacity_class_set_by` the one that set
+its current class, each `Operator` or `Provisioner`.
 `created_by` names the provisioner identity that created it, or is `null`
 (#187). They are what a provisioner's scope and an operator hold are decided
 from.

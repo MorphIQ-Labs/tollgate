@@ -832,6 +832,14 @@ where
         }
     }
 
+    async fn set_provisioned_capacity_class(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+    ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
+        AdminStore::set_provisioned_capacity_class(&*self.inner, account, class).await
+    }
+
     async fn set_account_limits(
         &self,
         account: AccountId,
@@ -1230,6 +1238,17 @@ impl AdminStore for RejectingStore {
         _class: CapacityClass,
     ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
         unreachable!("{}: AdminStore::set_capacity_class", self.reason)
+    }
+
+    async fn set_provisioned_capacity_class(
+        &self,
+        _account: AccountId,
+        _class: CapacityClass,
+    ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
+        unreachable!(
+            "{}: AdminStore::set_provisioned_capacity_class",
+            self.reason
+        )
     }
 
     async fn set_account_limits(

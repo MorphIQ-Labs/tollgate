@@ -125,8 +125,22 @@ template rejects startup. Failed reloads retain the last valid generation.
 other roles. Absent, it is `["BestEffort"]`. A service that sells assured
 capacity lists `["BestEffort", "Assured"]`; a list without `BestEffort` rejects
 startup, because every provisioned account is created `BestEffort` and its
-service must be able to return it there. Capacity class has no operator hold:
-to keep a provisioned account from serving, suspend it.
+service must be able to return it there. A class an operator sets holds: every
+operator class change, a repeat included, records the operator as the class
+author (`capacity_class_set_by` on the account read), and a provisioner asking
+for any other class is refused `403 operator-hold`. A provisioner repeating
+the operator's class succeeds and changes nothing, so a plan sync that agrees
+is not an error. The account's class is the operator's to manage from then on.
+
+Migration 0031 attributes existing classes: a provisioner's `Assured` account
+to the operator, since a provisioner could not promote before this release, and
+a provisioner's `BestEffort` account to the provisioner. An account an operator
+demoted to `BestEffort` before the migration therefore reads as the
+provisioner's. Before listing `Assured` for an identity, re-issue the class as an
+operator on each such account it owns; the audit log's `confirmed`
+`set_capacity_class` events with role `operator` name them. A server from an
+earlier release neither enforces nor records the hold, so re-issue any operator
+class change made through one during the rollout too.
 
 Each provisioned account records the identity that created it, and only that
 identity administers it (#187). The identity name is therefore the ownership
@@ -158,7 +172,10 @@ there.
 
 Every entry naming one provisioner identity, under any credential scheme, must
 carry the same limits, and no other role may use its name; startup and reload
-refuse a manifest that breaks either rule. No route reassigns an account's
+refuse a manifest that breaks either rule. Both rules and the single owner are
+checked over every entry the manifest configures, including Google subjects
+still waiting for signing keys, which count as the owner if they carry the
+flag. No route reassigns an account's
 creator yet (#188).
 
 **Per-identity isolation holds only once every server runs this release.** A
@@ -608,7 +625,7 @@ separate read that could describe somebody else's concurrent write.
 
 Receipts identify changed fields: creation balance/status/class/origin,
 deposited and top-up totals, status and the authority that set it, capacity
-class, an account's restored and forgiven counters around a
+class and the authority that set it, an account's restored and forgiven counters around a
 [credit](USAGE_CREDITS.md), or snapshot generation plus revocation state. The resource identifies the account or principal, and a credit's names the request too. Snapshot receipts name
 the immutable publication generation; they do not copy its full policy graph.
 No-op operations report equal states. `failed` carries a stable code/status;
@@ -628,8 +645,8 @@ its action is the operation name (`create_account`) and its code
 cannot read, is not refused for its scope but still leaves one event and no
 `started`: outcome `failed`, with the `code` and `status` it was answered with
 (`unknown-account`, `404`). An operator
-hold is found inside the store transaction, so it is a `failed` event with code
-`operator-hold`. Alert on `refused` events from a provisioner, and on its
+hold, on status or capacity class, is found inside the store transaction, so it
+is a `failed` event with code `operator-hold`. Alert on `refused` events from a provisioner, and on its
 `unknown-account` failures: a signup service that asks for a deposit, or for
 accounts that do not exist, is not behaving like one.
 
