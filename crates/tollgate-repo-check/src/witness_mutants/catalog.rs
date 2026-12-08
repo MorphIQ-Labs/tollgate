@@ -1778,25 +1778,91 @@ pub const CATALOG: &[Mutant] = &[
         ],
     },
     Mutant {
-        id: "postgres-hold-withdrawal-sees-tombstones",
-        disables: "finding the account of a policy being published over a tombstone",
-        file: STORE_POSTGRES_LIB,
-        find: r#""SELECT account_id FROM tollgate_snapshots WHERE principal = $1""#,
-        replace: r#""SELECT account_id FROM tollgate_snapshots WHERE principal = $1 AND NOT deleted""#,
-        witnesses: &[
-            store_postgres(Target::Test("postgres_suite"), "an_operator_withdrawal_overlapping_a_provisioner_publication_holds"),
-        ],
-    },
-    Mutant {
         id: "postgres-hold-withdrawal-lock-order",
         disables: "taking the account row before a principal-route withdrawal",
         file: STORE_POSTGRES_LIB,
-        find: r#"if let Some(account) = account {
+        find: r#"if let Some((account, _)) = holder {
                 lock_account_exclusively("#,
-        replace: r#"if let Some(account) = account.filter(|_| false) {
+        replace: r#"if let Some((account, _)) = holder.filter(|_| false) {
                 lock_account_exclusively("#,
         witnesses: &[
             store_postgres(Target::Test("postgres_suite"), "operator_withdrawals_lock_the_account_before_the_policy"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-key-withdrawal-lock-order",
+        disables: "taking the account row before a key-route withdrawal",
+        file: STORE_POSTGRES_LIB,
+        find: r#"None => lock_account_exclusively(&mut tx, account, self.waits.row).await?,"#,
+        replace: r#"None => {}"#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "operator_withdrawals_lock_the_account_before_the_policy"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-principal-account-order",
+        disables: "taking a principal-route publication's credential account before its policy",
+        file: STORE_POSTGRES_LIB,
+        find: r#"hold.filter(|account| *account != snapshot.account_id)"#,
+        replace: r#"hold.filter(|_| false)"#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_principal_route_publication_locks_the_credentials_account_before_the_policy"),
+        ],
+    },
+    Mutant {
+        id: "postgres-principal-lock-issuance",
+        disables: "ordering a credential's issuance against a principal-route write",
+        file: STORE_POSTGRES_LIB,
+        find: r#"lock_principal(&mut tx, record.principal, self.waits.row)
+            .await
+            .map_err(KeyError::Storage)?;"#,
+        replace: "",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "issuance_and_principal_route_writes_serialize_on_the_principal"),
+        ],
+    },
+    Mutant {
+        id: "postgres-principal-lock-publication",
+        disables: "ordering a principal-route publication against a credential's issuance",
+        file: STORE_POSTGRES_LIB,
+        find: r#"lock_principal(&mut tx, principal, self.waits.row).await?;
+            publish_in_tx("#,
+        replace: r#"publish_in_tx("#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "issuance_and_principal_route_writes_serialize_on_the_principal"),
+        ],
+    },
+    Mutant {
+        id: "postgres-principal-lock-withdrawal",
+        disables: "ordering a principal-route withdrawal against a credential's issuance",
+        file: STORE_POSTGRES_LIB,
+        find: r#"lock_principal(&mut tx, principal, self.waits.row).await?;
+            let holder"#,
+        replace: r#"let holder"#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "issuance_and_principal_route_writes_serialize_on_the_principal"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-issued-onto-a-policy",
+        disables: "holding the account of a credential issued for an operator's policy",
+        file: STORE_POSTGRES_LIB,
+        find: r#"if preceded {"#,
+        replace: r#"if preceded && false {"#,
+        witnesses: &[
+            store_postgres(Target::Test("credential_activity"), "issuing_a_credential_for_an_operators_policy_holds_its_account"),
+        ],
+    },
+    Mutant {
+        id: "memory-hold-issued-onto-a-policy",
+        disables: "holding the account of a credential issued for an operator's policy",
+        file: STORE_MEMORY,
+        find: r#"if inner.snapshots.contains_key(&record.principal)
+        && let"#,
+        replace: r#"if inner.snapshots.contains_key(&record.principal) && false
+        && let"#,
+        witnesses: &[
+            store(Target::Test("credential_activity"), "issuing_a_credential_for_an_operators_policy_holds_its_account"),
         ],
     },
     Mutant {

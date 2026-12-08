@@ -258,9 +258,13 @@ withdrawn, at a generation. An operator's publication states its generation
 and writes, holding the account, only above the stored one; its withdrawal of
 a policy that exists, again included, holds the account, and one of a policy
 that never existed records nothing. A provisioner's publication is allocated
-the stored generation plus one. Issuance and revocation are never held and
-are not transitions here; nor is store republication of the account's facts,
-which writes no flag, or generation exhaustion, the store's refusal. -/
+the stored generation plus one. The account is the credential's, which is what
+a provisioner's write is checked against, whatever account a principal-route
+policy names. Issuance and revocation are never held; issuing a credential
+whose policy already exists holds the account, since only an operator writes a
+policy before its credential. Revocation is not a transition here; nor is
+store republication of the account's facts, which writes no flag, or
+generation exhaustion, the store's refusal. -/
 inductive Record | absent | live | withdrawn
   deriving DecidableEq, Repr
 
@@ -284,6 +288,12 @@ def operatorWithdraw (a : PolicyAccount) (c : Credential) : PolicyAccount × Cre
   match c.record with
   | .absent => (a, c)
   | .live | .withdrawn => ({ a with held := true }, { c with record := .withdrawn })
+
+/-- Issuing the credential of a principal whose policy is `c`. -/
+def issue (a : PolicyAccount) (c : Credential) : PolicyAccount :=
+  match c.record with
+  | .absent => a
+  | .live | .withdrawn => { a with held := true }
 
 /-- A provisioner's publication of an approved policy for one credential. -/
 def provisionerPublish (a : PolicyAccount) (c : Credential) : Except Refusal Credential :=
@@ -349,6 +359,14 @@ theorem an_operator_policy_write_holds_the_account (a : PolicyAccount) (c : Cred
   cases record
   · exact absurd rfl exists_
   all_goals simp [operatorPublish, operatorWithdraw, above]
+
+/-- Issuing a credential for a principal with no policy records nothing; one
+for a principal whose policy an operator wrote first holds the account, so
+`a_held_account_holds_every_credential` covers that policy too. -/
+theorem issuing_onto_an_operators_policy_holds (a : PolicyAccount) (c : Credential) :
+    (c.record = .absent → issue a c = a) ∧ (c.record ≠ .absent → (issue a c).held = true) := by
+  obtain ⟨record, g⟩ := c
+  cases record <;> simp [issue]
 
 /-! Per-identity ownership (#187). A provisioned account records the identity
 that created it, written once like `origin`; one created before the record

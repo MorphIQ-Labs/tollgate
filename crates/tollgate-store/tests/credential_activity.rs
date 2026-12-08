@@ -274,6 +274,24 @@ async fn an_operator_withdrawing_again_holds_the_account() {
 }
 
 #[tokio::test]
+async fn a_principal_route_policy_holds_its_credentials_account() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::a_principal_route_policy_holds_its_credentials_account(&*store)
+        .await;
+}
+
+#[tokio::test]
+async fn issuing_a_credential_for_an_operators_policy_holds_its_account() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::issuing_a_credential_for_an_operators_policy_holds_its_account(
+        &*store,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn provisioner_operations_refuse_accounts_outside_their_scope() {
     let store = MemoryStore::new(GrantPolicy::default()).unwrap();
     support::credential_activity::setup(&*store).await;

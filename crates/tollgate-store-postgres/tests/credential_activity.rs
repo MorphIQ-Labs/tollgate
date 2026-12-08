@@ -586,6 +586,22 @@ async fn an_operator_withdrawing_again_holds_the_account() {
 }
 
 #[tokio::test]
+async fn a_principal_route_policy_holds_its_credentials_account() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::a_principal_route_policy_holds_its_credentials_account(&*store).await;
+}
+
+#[tokio::test]
+async fn issuing_a_credential_for_an_operators_policy_holds_its_account() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::issuing_a_credential_for_an_operators_policy_holds_its_account(&*store).await;
+}
+
+#[tokio::test]
 async fn provisioner_operations_refuse_accounts_outside_their_scope() {
     let _guard = DB_LOCK.lock().await;
     let Some(store) = store().await else { return };

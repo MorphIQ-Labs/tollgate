@@ -7939,7 +7939,8 @@ author, and the first version of those triggers overwrote stated authors,
 which a restore would have turned into lost holds. Existing rows hold only what
 the database can tell an operator set: a provisioner's `Assured` class, since a
 provisioner could not set it before this change, and a provisioner's account
-with an `Elastic` policy, since a provisioner publishes only `Strict`. An
+with a credential whose policy is `Elastic` or names another account, since a
+provisioner publishes only `Strict`, and only for its credential's account. An
 operator's earlier demotion, schedule or `Strict` policy reads as unheld until
 re-issued; a policy is re-issued at a generation above the stored one, because
 an operator publication at or below it is the generation no-op and writes
@@ -7965,6 +7966,27 @@ routes now lock the account first and decide from the removal's own
 predecessor. Tests that block a snapshot row place each interleaving, and
 witness mutants remove each ordering, because a sequential suite cannot tell a
 locked read from an unlocked one.
+
+**A policy's account is its credential's.** Review then found the principal
+routes holding the account the snapshot *names*, which a principal-route
+snapshot without a `key_id` may choose freely, while a provisioner's
+publication is checked against the account of the credential behind the
+principal. An operator who published a credential's principal under another
+account, or withdrew such a policy, left the credential's account unheld, and
+the withdrawal's unlocked read of the named account could also be moved by a
+publication committing in between. Holding the credential's account fixes
+both: a credential is never deleted and no two state one principal, so that
+account never changes, and reading it needs no lock. A principal with no
+credential has nothing to hold, but a credential can be issued for it later,
+so issuance holds its account when the principal already has a policy, which
+only an operator can have written. Retrying the withdrawal when a credential
+appears mid-way was considered and rejected: a credential still being issued
+is invisible to it, and the provisioner can publish through it once the
+withdrawal commits. On PostgreSQL a per-principal advisory lock, taken first,
+serializes issuance with the principal-route writes instead, so neither misses
+the other. Refusing a principal-route snapshot whose account differs from its
+credential's was the stricter alternative, but it would have changed the
+publish API and still needed the issuance rule.
 
 ## Per-identity provisioner ownership (GH-187)
 

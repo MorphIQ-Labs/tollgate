@@ -14,7 +14,9 @@
 -- * `key_policy_held`: covers every credential of the account, those issued
 --   later included, so revoking and reissuing a key does not escape it. A
 --   provisioner may still issue and revoke credentials; their policies are the
---   operator's. Withdrawing an already withdrawn policy stays a no-op.
+--   operator's. Withdrawing an already withdrawn policy stays a no-op. A
+--   policy's account here is its credential's, which a provisioner's write is
+--   checked against, not the account a principal-route snapshot names.
 --
 -- Booleans with a constant default rather than an author column: the default
 -- is the right reading for every row a server predating this migration
@@ -25,10 +27,12 @@
 -- operator set:
 -- * a provisioner's account at `Assured`: before #186 a provisioner could set
 --   only `BestEffort`, so an operator promoted it;
--- * a provisioner's account with an `Elastic` snapshot: a provisioner may
---   publish only `Strict` policy (#39, #43). `enforcement_mode` is serde's
---   externally tagged enum in the stored document, `"Strict"` or
---   `{"Elastic": {"overage_cap": n}}`, so the key test below is exact.
+-- * a provisioner's account with a credential whose policy, live or
+--   withdrawn, is `Elastic` or names another account: a provisioner may
+--   publish only `Strict` policy (#39, #43), and only for its credential's own
+--   account. `enforcement_mode` is serde's externally tagged enum in the
+--   stored document, `"Strict"` or `{"Elastic": {"overage_cap": n}}`, so the
+--   key test below is exact.
 -- An operator's earlier demotion, schedule or `Strict` policy on a
 -- provisioned account cannot be told apart and reads as unheld. Re-issuing
 -- it as an operator sets the flag; a policy is re-issued at a generation
@@ -39,8 +43,8 @@
 -- Locks: `ADD COLUMN ... DEFAULT` does not rewrite the table, but the
 -- migration's transaction holds ACCESS EXCLUSIVE on `tollgate_accounts` from
 -- the ALTER until commit, through the two UPDATEs, which read every
--- provisioned account and the snapshots of the `Assured` and `Elastic` ones;
--- account reads and writes wait.
+-- provisioned account and its credentials' snapshots; account reads and
+-- writes wait.
 --
 -- Compatibility: additive and forward-only. A server predating it neither
 -- reads nor writes the flags, so it neither enforces the holds nor records an
@@ -71,6 +75,8 @@ UPDATE tollgate_accounts AS a
     SET key_policy_held = TRUE
     WHERE a.origin = 'Provisioner'
       AND EXISTS (
-          SELECT 1 FROM tollgate_snapshots AS s
-          WHERE s.account_id = a.account_id
-            AND s.snapshot -> 'enforcement_mode' -> 'Elastic' IS NOT NULL);
+          SELECT 1 FROM tollgate_credential_keys AS k
+          JOIN tollgate_snapshots AS s USING (principal)
+          WHERE k.account_id = a.account_id
+            AND (s.snapshot -> 'enforcement_mode' -> 'Elastic' IS NOT NULL
+                 OR s.account_id IS DISTINCT FROM k.account_id));

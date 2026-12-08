@@ -145,12 +145,16 @@ identity's grant does not list is `403 scope-forbidden` first, even as a
 repeat; a plan sync only asks for classes its identity lists. Credential policy
 is held for the whole account because a provisioner may still revoke and issue
 credentials: a customer retiring a leaked key must not depend on who issued it,
-and a hold on one credential would end with it. An operator withdrawing a
-policy that never existed holds nothing.
+and a hold on one credential would end with it. A policy belongs to the account
+of the credential behind its principal, whatever account a principal-route
+snapshot names, and issuing a credential for a principal that already has a
+policy, which only an operator can have written, holds the credential's
+account. An operator withdrawing a policy that never existed holds nothing.
 
 Upgrading holds what the database can tell an operator set: a provisioner's
 account at `Assured` (a provisioner could not promote before this release) and
-one with an `Elastic` policy (a provisioner publishes only `Strict`). Anything
+one with a credential whose policy is `Elastic` or names another account (a
+provisioner publishes only `Strict`, for its credential's own account). Anything
 else an operator set on a provisioned account before the upgrade, or through a
 server from an earlier release during it, reads as unheld. Find it from the
 audit log's `confirmed` events with role `operator` and action
@@ -160,20 +164,26 @@ as an operator — before listing `Assured` for the owning identity, in the
 class's case. Sending the same class or schedule again sets its hold.
 Re-publishing a policy sets it only at a generation above the credential's
 stored one: an operator publication at or below it writes nothing. Withdrawing
-a withdrawn policy again sets the account's hold through the credential's route
-(`DELETE /v1/admin/accounts/{account}/keys/{key}/snapshot`), not through
-`DELETE /v1/admin/snapshots/{principal}`, which holds only when it withdraws a
-live policy. Confirm each re-issue on the account read.
+a withdrawn policy again, through either route, sets the account's hold.
+Confirm each re-issue on the account read.
 
-The last two actions name a principal, not an account. On PostgreSQL this finds
-the account and credential behind one, a withdrawn policy included:
+The last two actions name a principal, not an account. The hold lands on the
+account of the principal's credential, which a principal-route snapshot need
+not name, so re-issue through the credential's route,
+`/v1/admin/accounts/{account}/keys/{key}/snapshot`. On PostgreSQL this finds
+that account and credential, and the account the policy names, a withdrawn
+policy included:
 
 ```sql
-SELECT encode(s.account_id, 'hex') AS account, encode(k.key_id, 'hex') AS key
+SELECT encode(k.account_id, 'hex') AS account, encode(k.key_id, 'hex') AS key,
+       encode(s.account_id, 'hex') AS named_account
 FROM tollgate_snapshots AS s
 LEFT JOIN tollgate_credential_keys AS k USING (principal)
 WHERE s.principal = decode('<principal from the event>', 'hex');
 ```
+
+A row with no `account` has no credential, so nothing to re-issue: issuing one
+for that principal holds its account.
 
 Each provisioned account records the identity that created it, and only that
 identity administers it (#187). The identity name is therefore the ownership

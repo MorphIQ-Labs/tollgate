@@ -1009,6 +1009,11 @@ impl PostgresStore {
             .begin_write()
             .await
             .map_err(|e| KeyError::Storage(storage(e)))?;
+        // Before the account row: a principal-route policy for this
+        // principal, written meanwhile, must be seen below (#186).
+        lock_principal(&mut tx, record.principal, self.waits.row)
+            .await
+            .map_err(KeyError::Storage)?;
         // Take the account row first. Counting and inserting without it is the
         // race this method exists to prevent: under READ COMMITTED neither
         // transaction sees the other's uncommitted credential, so both count
@@ -1105,6 +1110,22 @@ impl PostgresStore {
             Err(e) => Err(KeyError::Storage(storage(e))),
         };
         outcome?;
+        // A principal with a policy before it has a credential was written by
+        // an operator: only the principal route writes one, and a credential
+        // is never deleted. Its new account is held, as if the operator had
+        // written the policy there (#186). The account row is already locked.
+        let preceded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tollgate_snapshots WHERE principal = $1)",
+        )
+        .bind(id_bytes(record.principal.0))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| KeyError::Storage(storage(e)))?;
+        if preceded {
+            hold_key_policy(&mut tx, record.account_id, self.waits.row)
+                .await
+                .map_err(KeyError::Storage)?;
+        }
         tx.commit()
             .await
             .map_err(|e| KeyError::Storage(storage(e)))?;
@@ -6086,14 +6107,20 @@ impl AdminStore for PostgresStore {
         let generation = submitted_generation(snapshot.generation)?;
 
         let mut tx = self.begin_write().await.map_err(storage)?;
-        let result = publish_in_tx(
-            &mut tx,
-            principal,
-            Some(generation),
-            snapshot,
-            AdminAuthority::Operator,
-            self.waits.row,
-        )
+        let result = async {
+            // The principal may have no credential yet: one issued while this
+            // runs must see the policy, or this must see the credential.
+            lock_principal(&mut tx, principal, self.waits.row).await?;
+            publish_in_tx(
+                &mut tx,
+                principal,
+                Some(generation),
+                snapshot,
+                AdminAuthority::Operator,
+                self.waits.row,
+            )
+            .await
+        }
         .await
         .and_then(|outcome| outcome.operators().map_err(PublishSnapshotError::from));
 
@@ -6113,36 +6140,21 @@ impl AdminStore for PostgresStore {
     async fn remove_snapshot(&self, principal: Principal) -> Result<AdminReceipt<()>, StoreError> {
         let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
-            // Withdrawing a live policy holds its account's credential
-            // policies, as the key route does (#186). The row names its
-            // account whether or not it is live, so the account row is locked
-            // first, the order every writer takes the two in, and whether
-            // anything live was withdrawn is read from the removal itself.
-            let row: Option<Option<Vec<u8>>> = sqlx::query_scalar(
-                "SELECT account_id FROM tollgate_snapshots WHERE principal = $1",
-            )
-            .bind(id_bytes(principal.0))
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage)?;
-            // Never published: nothing to withdraw. Looking again could find
-            // a publication that committed since, which no lock here orders.
-            let Some(account) = row else {
-                return Ok(AdminReceipt::new(
-                    (),
-                    AdminState::Absent,
-                    AdminState::Absent,
-                ));
-            };
-            let account = account
-                .map(|bytes| stored_id(&bytes, "snapshot account").map(AccountId))
-                .transpose()?;
-            if let Some(account) = account {
+            // Withdrawing a policy that exists, a withdrawn one again
+            // included, holds the credential policies of the account behind
+            // the principal, as the key route does (#186). That account never
+            // changes, and under the principal's lock no credential for it can
+            // be issued meanwhile, so it is read before the account row is
+            // locked, the account row before the snapshot row, the order every
+            // writer takes the two in.
+            lock_principal(&mut tx, principal, self.waits.row).await?;
+            let holder = principal_holder(&mut tx, principal).await?;
+            if let Some((account, _)) = holder {
                 lock_account_exclusively(&mut tx, account, self.waits.row).await?;
             }
             let receipt = remove_in_tx(&mut tx, principal, self.waits.row).await?;
-            if matches!(receipt.before, AdminState::Snapshot { revoked: false, .. })
-                && let Some(account) = account
+            if receipt.before != AdminState::Absent
+                && let Some((account, false)) = holder
             {
                 hold_key_policy(&mut tx, account, self.waits.row).await?;
             }
@@ -6162,8 +6174,11 @@ impl AdminStore for PostgresStore {
 /// key-bound publication and a revocation serialize: the publish either sees
 /// the retirement and is refused, or commits first.
 ///
-/// **Lock order: credential, then account, then snapshot.** A cycle needs a
-/// path that holds an account lock and then waits on a credential row lock.
+/// **Lock order: principal, then credential, then account, then snapshot.**
+/// The principal's advisory lock ([`lock_principal`]) is only ever taken
+/// first, so no transaction waits for it while holding a row. A transaction
+/// that takes two accounts takes them in account order. A cycle otherwise needs
+/// a path that holds an account lock and then waits on a credential row lock.
 /// None does:
 /// - `revoke_key_audited` locks only the credential row, never an account.
 /// - `insert_credential` takes the account `FOR UPDATE`, then inserts a *new*
@@ -6246,19 +6261,41 @@ async fn publish_in_tx(
     // Setting the account's first limits writes its row, so a publication
     // that may do so takes the row exclusively from the start. Limits are
     // never unset, so a row seen holding them still does under the shared lock.
-    // An operator's publication that writes holds the account's credential
-    // policies (#186), which also writes the row; the flag is never cleared,
-    // so a row seen holding them still does under the shared lock.
-    let unlocked: Option<(bool, bool)> = sqlx::query_as(
-        "SELECT account_limits IS NULL, key_policy_held FROM tollgate_accounts
-         WHERE account_id = $1",
+    let unset: Option<bool> = sqlx::query_scalar(
+        "SELECT account_limits IS NULL FROM tollgate_accounts WHERE account_id = $1",
     )
     .bind(id_bytes(snapshot.account_id.0))
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage)?;
-    let writes_row = unlocked
-        .is_some_and(|(unset, held)| unset || (author == AdminAuthority::Operator && !held));
+    // An operator's publication that writes holds the credential policies of
+    // the account behind the principal (#186), which writes that account's
+    // row, so it is taken exclusively before the snapshot row. It is the
+    // snapshot's own account unless a principal-route snapshot names another;
+    // then both are taken exclusively at once, in account order, as every
+    // writer of two takes them. The flag is never cleared, so an account seen holding them needs
+    // nothing. A provisioner's publication is key-bound, so its account is the
+    // credential's and its hold is read from the ledger row below.
+    let hold = match author {
+        AdminAuthority::Operator => principal_holder(tx, principal)
+            .await?
+            .and_then(|(account, held)| (!held).then_some(account)),
+        AdminAuthority::Provisioner => None,
+    };
+    if let Some(account) = hold.filter(|account| *account != snapshot.account_id) {
+        lock_rows_bounded(
+            tx,
+            sqlx::query(
+                "SELECT 1 FROM tollgate_accounts WHERE account_id = ANY($1)
+                 ORDER BY account_id FOR UPDATE",
+            )
+            .bind(vec![id_bytes(account.0), id_bytes(snapshot.account_id.0)]),
+            wait,
+        )
+        .await
+        .map_err(storage)?;
+    }
+    let writes_row = unset == Some(true) || hold == Some(snapshot.account_id);
     let selection = if writes_row {
         publication_ledger_sql!("FOR UPDATE")
     } else {
@@ -6330,7 +6367,7 @@ async fn publish_in_tx(
 
     let (written, before, after) =
         write_snapshot_audited(tx, principal, generation, value, wait).await?;
-    if written && author == AdminAuthority::Operator && !policy_held {
+    if written && let Some(account) = hold {
         hold_key_policy(tx, account, wait).await?;
     }
     // The first publication written for an account sets its limits.
@@ -6381,6 +6418,56 @@ async fn lock_account_exclusively(
         tx,
         sqlx::query("SELECT 1 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE")
             .bind(id_bytes(account.0)),
+        wait,
+    )
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// The account of the credential that states `principal`, and whether its
+/// credential policies are held (#186); `None` if no credential does. A
+/// credential is never deleted and no two state one principal, so the account
+/// never changes once there is one; under [`lock_principal`] none can appear.
+async fn principal_holder(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: Principal,
+) -> Result<Option<(AccountId, bool)>, StoreError> {
+    let row: Option<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT k.account_id, a.key_policy_held
+         FROM tollgate_credential_keys AS k
+         JOIN tollgate_accounts AS a USING (account_id)
+         WHERE k.principal = $1",
+    )
+    .bind(id_bytes(principal.0))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(storage)?;
+    row.map(|(account, held)| Ok((AccountId(stored_id(&account, "credential account")?), held)))
+        .transpose()
+}
+
+/// The advisory-lock class of [`lock_principal`], in PostgreSQL's two-key
+/// space, which no single-key lock (sqlx's migration lock among them) shares.
+const PRINCIPAL_LOCK_CLASS: i32 = 0x7467_0186;
+
+/// Serialize the writes that bind a principal's policy to an account (#186):
+/// a principal-route publication or withdrawal, and issuing the principal's
+/// credential. Without it, a policy written for a principal with no credential
+/// and that credential's issuance could each miss the other, and the
+/// credential's account would go unheld. Taken first in each transaction,
+/// before any row lock, with the bounded wait every write uses. Principals
+/// whose keys collide only wait for each other.
+async fn lock_principal(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: Principal,
+    wait: Duration,
+) -> Result<(), StoreError> {
+    lock_row(
+        tx,
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(encode($2, 'hex')))")
+            .bind(PRINCIPAL_LOCK_CLASS)
+            .bind(id_bytes(principal.0)),
         wait,
     )
     .await

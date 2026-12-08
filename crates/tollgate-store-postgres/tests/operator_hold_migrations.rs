@@ -39,6 +39,22 @@ async fn insert(connection: &mut PgConnection, account: AccountId, origin: &str,
     .unwrap();
 }
 
+async fn credential(connection: &mut PgConnection, principal: u128, account: AccountId) {
+    let mut digest = [0xc1; 32];
+    digest[..16].copy_from_slice(&principal.to_be_bytes());
+    sqlx::query(
+        "INSERT INTO tollgate_credential_keys
+         (key_id, account_id, principal, digest, not_after_is_lower_bound)
+         VALUES ($1, $2, $1, $3, FALSE)",
+    )
+    .bind(principal.to_be_bytes().to_vec())
+    .bind(account.0.to_be_bytes().to_vec())
+    .bind(digest.to_vec())
+    .execute(connection)
+    .await
+    .unwrap();
+}
+
 async fn snapshot(connection: &mut PgConnection, principal: u128, account: AccountId, mode: &str) {
     // The document's mode as the store writes it, not as this test spells it.
     let mode = match mode {
@@ -62,9 +78,12 @@ async fn snapshot(connection: &mut PgConnection, principal: u128, account: Accou
 
 /// Existing rows: nothing is held but what only an operator can have set, a
 /// provisioner's account at `Assured` (a provisioner could set only
-/// `BestEffort` before #186) and one with an `Elastic` policy (a provisioner
-/// publishes only `Strict`). Rows a server predating the migration inserts
-/// afterwards are held by nothing, which is what such a server enforces.
+/// `BestEffort` before #186) and one with a credential whose policy is
+/// `Elastic` or names another account (a provisioner publishes only `Strict`,
+/// for its credential's account). A policy with no credential holds nothing:
+/// no provisioner writes through it. Rows a server predating the migration
+/// inserts afterwards are held by nothing, which is what such a server
+/// enforces.
 #[tokio::test]
 async fn existing_holds_are_attributed_and_older_writers_hold_nothing() {
     let _guard = DB_LOCK.lock().await;
@@ -93,13 +112,23 @@ async fn existing_holds_are_attributed_and_older_writers_hold_nothing() {
     let provisioned = AccountId(3);
     let elastic = AccountId(4);
     let strict = AccountId(5);
+    let renamed = AccountId(7);
+    let uncredentialed = AccountId(8);
     insert(&mut connection, operators, "Operator", "Assured").await;
     insert(&mut connection, promoted, "Provisioner", "Assured").await;
     insert(&mut connection, provisioned, "Provisioner", "BestEffort").await;
     insert(&mut connection, elastic, "Provisioner", "BestEffort").await;
     insert(&mut connection, strict, "Provisioner", "BestEffort").await;
+    insert(&mut connection, renamed, "Provisioner", "BestEffort").await;
+    insert(&mut connection, uncredentialed, "Provisioner", "BestEffort").await;
+    credential(&mut connection, 104, elastic).await;
     snapshot(&mut connection, 104, elastic, "Elastic").await;
+    credential(&mut connection, 105, strict).await;
     snapshot(&mut connection, 105, strict, "Strict").await;
+    // `renamed`'s credential, its policy published under `strict`.
+    credential(&mut connection, 107, renamed).await;
+    snapshot(&mut connection, 107, strict, "Strict").await;
+    snapshot(&mut connection, 108, uncredentialed, "Elastic").await;
     catalogue(31).run(&mut connection).await.unwrap();
     let later = AccountId(6);
     insert(&mut connection, later, "Provisioner", "Assured").await;
@@ -110,6 +139,8 @@ async fn existing_holds_are_attributed_and_older_writers_hold_nothing() {
         (provisioned, false, false, false),
         (elastic, false, false, true),
         (strict, false, false, false),
+        (renamed, false, false, true),
+        (uncredentialed, false, false, false),
         (later, false, false, false),
     ] {
         let held: (bool, bool, bool) = sqlx::query_as(

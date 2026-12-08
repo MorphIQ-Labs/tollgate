@@ -3559,7 +3559,8 @@ suites, each at its backend's highest storable total),
     mutex that orders the write, so a racing operator write either lands first
     and holds or lands second and wins. An operator's withdrawal takes the
     account row before it looks at the policy, so what it holds is decided by
-    what it withdrew, and in the lock order every publication follows. `set_provisioned_capacity_class` and
+    what it withdrew, and in the lock order every publication follows.
+    `set_provisioned_capacity_class` and
     `set_provisioned_budget_schedule` refuse a provisioner any value other
     than the held one with `operator-hold`; repeating it changes nothing.
     `key_policy_held` is the account's, not a credential's: any operator
@@ -3568,16 +3569,24 @@ suites, each at its backend's highest storable total),
     account, a credential issued later included, and
     `remove_provisioned_key_snapshot` every withdrawal of a live policy.
     For a provisioner, withdrawing a withdrawn policy is a no-op; an operator
-    doing so through the credential's route sets the flag, and through the
-    principal route does not. Not held: issuance and
+    doing so, through either route, sets the flag. A policy's account is its
+    credential's, the one a provisioner's write is checked against: a
+    principal-route publication or withdrawal sets the flag there, whatever
+    account the snapshot names, and nowhere if the principal has no
+    credential. Issuing a credential whose principal already has a snapshot
+    or tombstone sets it, since only an operator writes a policy before its
+    credential exists, and credentials are never deleted. On PostgreSQL the
+    issuance and the principal-route writes take a per-principal advisory
+    lock first, so neither can miss the other. Not held otherwise: issuance and
     revocation, which change no policy, and an operator's withdrawal of a
     policy that never existed, which records nothing. The hold is decided
     before the ledger comparisons and before generation allocation in both
     backends, so a snapshot that is also wrong is refused for the hold.
     Migration 0031 adds the flags with a `FALSE` default, the right reading
     for every row a server predating it writes, and holds what only an
-    operator can have set: a provisioner's `Assured` class and a provisioner's
-    account with an `Elastic` snapshot. Exact-model proof in
+    operator can have set: a provisioner's `Assured` class, and a
+    provisioner's account with a credential whose policy is `Elastic` or
+    names another account. Exact-model proof in
     `ControlPlane.lean`, assuming each transition is atomic:
     `an_operator_value_holds`, `an_operator_write_sets_and_holds`,
     `repeating_a_value_changes_nothing`, `a_held_value_refuses_a_change`,
@@ -3590,6 +3599,7 @@ suites, each at its backend's highest storable total),
     `an_operator_publication_above_the_stored_generation_writes`,
     `withdrawing_nothing_records_nothing`,
     `withdrawing_nothing_or_again_changes_nothing`,
+    `issuing_onto_an_operators_policy_holds`,
     `a_provisioner_manages_an_unheld_accounts_policies` and
     `an_operators_account_policy_is_out_of_reach` for key policy. Tests,
     mirrored in both backends:
@@ -3608,6 +3618,13 @@ suites, each at its backend's highest storable total),
     `an_operators_budget_and_key_policy_hold_against_the_provisioner`; wire,
     `an_account_response_without_holds_reads_as_unheld`. A repeated
     withdrawal, mirrored: `an_operator_withdrawing_again_holds_the_account`.
+    The credential's account, mirrored:
+    `a_principal_route_policy_holds_its_credentials_account` and
+    `issuing_a_credential_for_an_operators_policy_holds_its_account`;
+    PostgreSQL, `a_principal_route_withdrawal_holds_the_credentials_account`,
+    `issuance_and_principal_route_writes_serialize_on_the_principal` and
+    `a_principal_route_publication_locks_the_credentials_account_before_the_policy`,
+    each lock removed by a witness mutant.
     Over generated sequences of operator and provisioner writes, both backends
     against one model:
     `operator_holds_and_ownership_survive_any_sequence_of_writes`. PostgreSQL

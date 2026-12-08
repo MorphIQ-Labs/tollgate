@@ -1025,33 +1025,36 @@ fn signup_scope() -> tollgate_store::ProvisionerScope {
     )
 }
 
-/// An operator withdrawing an already withdrawn policy holds the account
-/// through the key route (#186), which is how a withdrawal made before the
-/// hold existed is re-issued. Through the principal route it holds nothing: a
-/// tombstone there names no account in `MemoryStore`.
-pub async fn an_operator_withdrawing_again_holds_the_account(store: &impl Backend) {
-    use tollgate_store::{KeySnapshotError, ProvisionerIdentity};
-    let (account, key_id, principal) = (AccountId(16), KeyId(16), Principal(116));
-    let policy = || {
-        snapshot(Some(key_id), account, 0).reclassified(CapacityClass::BestEffort, Generation(0))
-    };
-    let held = || async {
-        AdminStore::account_view(store, account)
-            .await
-            .unwrap()
-            .unwrap()
-            .key_policy_held
-    };
+/// A provisioned, active account `n` of `signup-service` with credential `n`,
+/// whose principal is `100 + n`, and no policy.
+async fn provisioned_credential(store: &impl Backend, n: u128) -> (AccountId, KeyId, Principal) {
+    let (account, key_id, principal) = (AccountId(n), KeyId(n), Principal(100 + n));
+    provisioned_account(store, account).await;
+    issue_signup_key(store, account, key_id, principal)
+        .await
+        .unwrap();
+    (account, key_id, principal)
+}
+
+async fn provisioned_account(store: &impl Backend, account: AccountId) {
     AdminStore::create_provisioned_account(
         store,
         account,
-        ProvisionerIdentity::new("signup-service").unwrap(),
+        tollgate_store::ProvisionerIdentity::new("signup-service").unwrap(),
     )
     .await
     .unwrap();
     AdminStore::activate_provisioned(store, account, &signup_scope())
         .await
         .unwrap();
+}
+
+async fn issue_signup_key(
+    store: &impl Backend,
+    account: AccountId,
+    key_id: KeyId,
+    principal: Principal,
+) -> Result<tollgate_store::AdminReceipt<()>, tollgate_store::KeyError> {
     let mut digest = [0x16; 32];
     digest[..16].copy_from_slice(&principal.0.to_be_bytes());
     store
@@ -1068,25 +1071,126 @@ pub async fn an_operator_withdrawing_again_holds_the_account(store: &impl Backen
             &signup_scope(),
         )
         .await
-        .unwrap();
-    store
-        .publish_provisioned_key_snapshot(account, key_id, policy(), &signup_scope())
+}
+
+/// A provisioned account's policy as `signup-service` publishes it, or an
+/// operator through the principal route when `key_id` is `None`.
+fn provisioned_policy(key_id: Option<KeyId>, account: AccountId) -> PublishableSnapshot {
+    snapshot(key_id, account, 1).reclassified(CapacityClass::BestEffort, Generation(1))
+}
+
+async fn policy_held(store: &impl Backend, account: AccountId) -> bool {
+    AdminStore::account_view(store, account)
+        .await
+        .unwrap()
+        .unwrap()
+        .key_policy_held
+}
+
+/// An operator withdrawing an already withdrawn policy holds the account,
+/// through either route (#186), which is how a withdrawal made before the hold
+/// existed is re-issued.
+pub async fn an_operator_withdrawing_again_holds_the_account(store: &impl Backend) {
+    use tollgate_store::KeySnapshotError;
+    for (n, by_principal) in [(16, false), (17, true)] {
+        let (account, key_id, principal) = provisioned_credential(store, n).await;
+        store
+            .publish_provisioned_key_snapshot(
+                account,
+                key_id,
+                provisioned_policy(Some(key_id), account),
+                &signup_scope(),
+            )
+            .await
+            .unwrap();
+        store
+            .remove_provisioned_key_snapshot(account, key_id, &signup_scope())
+            .await
+            .unwrap();
+        assert!(!policy_held(store, account).await);
+
+        if by_principal {
+            AdminStore::remove_snapshot(store, principal).await.unwrap();
+        } else {
+            store.remove_key_snapshot(account, key_id).await.unwrap();
+        }
+        assert!(policy_held(store, account).await, "{account}");
+        assert_eq!(
+            store
+                .publish_provisioned_key_snapshot(
+                    account,
+                    key_id,
+                    provisioned_policy(Some(key_id), account),
+                    &signup_scope(),
+                )
+                .await
+                .unwrap_err(),
+            KeySnapshotError::OperatorHold
+        );
+    }
+}
+
+/// An operator's principal-route policy holds the account of the credential
+/// behind the principal, which is what a provisioner's publication is checked
+/// against, not the account the snapshot names (#186).
+pub async fn a_principal_route_policy_holds_its_credentials_account(store: &impl Backend) {
+    use tollgate_store::KeySnapshotError;
+    let (account, key_id, principal) = provisioned_credential(store, 18).await;
+    let named = AccountId(19);
+    provisioned_account(store, named).await;
+
+    AdminStore::publish_snapshot(store, principal, provisioned_policy(None, named))
         .await
         .unwrap();
-    store
-        .remove_provisioned_key_snapshot(account, key_id, &signup_scope())
-        .await
-        .unwrap();
-    assert!(!held().await);
-
-    AdminStore::remove_snapshot(store, principal).await.unwrap();
-    assert!(!held().await, "the principal route holds nothing here");
-
-    store.remove_key_snapshot(account, key_id).await.unwrap();
-    assert!(held().await);
+    assert!(policy_held(store, account).await);
+    assert!(
+        !policy_held(store, named).await,
+        "the named account has no credential of the principal"
+    );
     assert_eq!(
         store
-            .publish_provisioned_key_snapshot(account, key_id, policy(), &signup_scope())
+            .publish_provisioned_key_snapshot(
+                account,
+                key_id,
+                provisioned_policy(Some(key_id), account),
+                &signup_scope(),
+            )
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold
+    );
+}
+
+/// A principal's policy written before its credential exists is an
+/// operator's, so issuing the credential holds its account (#186). A
+/// credential for a principal with no policy holds nothing.
+pub async fn issuing_a_credential_for_an_operators_policy_holds_its_account(store: &impl Backend) {
+    use tollgate_store::KeySnapshotError;
+    let named = AccountId(20);
+    provisioned_account(store, named).await;
+    let (account, key_id, principal) = (AccountId(21), KeyId(21), Principal(121));
+    provisioned_account(store, account).await;
+    AdminStore::publish_snapshot(store, principal, provisioned_policy(None, named))
+        .await
+        .unwrap();
+    assert!(!policy_held(store, named).await, "no credential, no hold");
+
+    issue_signup_key(store, account, KeyId(22), Principal(122))
+        .await
+        .unwrap();
+    assert!(!policy_held(store, account).await);
+    issue_signup_key(store, account, key_id, principal)
+        .await
+        .unwrap();
+    assert!(policy_held(store, account).await);
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(
+                account,
+                key_id,
+                provisioned_policy(Some(key_id), account),
+                &signup_scope(),
+            )
             .await
             .unwrap_err(),
         KeySnapshotError::OperatorHold

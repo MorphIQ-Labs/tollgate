@@ -175,14 +175,9 @@ fn expected(account: &mut Account, actor: Actor, write: Write) -> Result<(), Ref
         Write::Withdraw(key) | Write::WithdrawPrincipal(key) => {
             let live = account.policies[key] == Policy::Live;
             refuse_if(account.policy_held && live)?;
-            // The principal route holds only what it found live; the key route
-            // holds any policy that exists.
-            let holds = if matches!(write, Write::WithdrawPrincipal(_)) {
-                live
-            } else {
-                account.policies[key] != Policy::Absent
-            };
-            account.policy_held |= by_operator && holds;
+            // Either route holds any policy that exists, a withdrawn one again
+            // included.
+            account.policy_held |= by_operator && account.policies[key] != Policy::Absent;
             if live {
                 account.policies[key] = Policy::Withdrawn;
             }

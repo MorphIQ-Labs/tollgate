@@ -157,8 +157,10 @@ This Lean package contains exact models for critical contracts:
   on capacity class and budget schedule (one model, under which every
   provisioner write to a value an operator set is refused or changes nothing)
   and on an account's credential policies (held for the whole account, so a
-  credential issued after the hold is held too, with an operator publication
-  at or below the stored generation recording nothing) (#186), per-identity
+  credential issued after the hold is held too, issuing a credential onto a
+  policy an operator wrote first holds the account, and an operator
+  publication at or below the stored generation records nothing) (#186),
+  per-identity
   ownership, in which a provisioned account is reachable by the identity that
   created it or, when it has no recorded creator, by the manifest's single owner,
   so no account has two provisioner owners (#187), whole-template policy

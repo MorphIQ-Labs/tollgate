@@ -782,11 +782,17 @@ snapshot names a `key_id` that does not bind this principal and account,
 `404 unknown-account` when the snapshot names an account that has not been
 created.
 
+A publication that writes holds the credential policies of the account whose
+credential states the principal, if any, against its provisioner, whatever
+account the snapshot names (#186).
+
 ### `DELETE /v1/admin/snapshots/{principal}`
 
 Role `operator`. Withdraw a principal's snapshot, replacing it with a tombstone
 at the same generation, which instances observe as `410 revoked-principal`.
 `204` with no body. A principal with no live snapshot is left unchanged and
-also answers `204`.
+also answers `204`. Withdrawing a snapshot, or a tombstone again, holds the
+credential policies of the account whose credential states the principal, if
+any, as the credential's route does (#186).
 
 Errors: only the common ones.
