@@ -23,6 +23,8 @@ use tollgate_store::{
     LeaseAllocator, MemoryStore, SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
 };
 
+#[path = "support/billing_walk.rs"]
+mod billing_walk;
 #[path = "support/operator_holds.rs"]
 mod operator_holds;
 
@@ -42,6 +44,23 @@ proptest! {
             .block_on(async {
                 let store = MemoryStore::new(GrantPolicy::default()).unwrap();
                 operator_holds::walk(&*store, &walk).await;
+            });
+    }
+
+    /// Whatever starts, schedule changes, rollovers and delays operators and
+    /// a provisioner send, both accounts read as the model says, and each
+    /// cycle funds exactly its highest allowance with its end never moving
+    /// earlier and new cycles spaced 27 days apart (#186).
+    #[test]
+    fn billing_cycles_hold_their_funding_rules_over_any_sequence_of_writes(
+        walk in billing_walk::walk_strategy(),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+                billing_walk::walk(&*store, &walk).await;
             });
     }
 }

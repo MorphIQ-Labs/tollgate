@@ -1568,6 +1568,26 @@ pub const CATALOG: &[Mutant] = &[
         ],
     },
     Mutant {
+        id: "postgres-billing-cycle-start-count",
+        disables: "recording how many starts the current billing cycle has taken",
+        file: STORE_POSTGRES_LIB,
+        find: "billing_cycle_allowance = $4, billing_cycle_starts = $5,",
+        replace: "billing_cycle_allowance = $4, billing_cycle_starts = LEAST($5, 1),",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_billing_cycle_records_at_most_its_start_limit"),
+        ],
+    },
+    Mutant {
+        id: "postgres-billing-cycle-operator-funded",
+        disables: "recording that an operator's start funded the current billing cycle",
+        file: STORE_POSTGRES_LIB,
+        find: "billing_cycle_operator_funded = $6",
+        replace: "billing_cycle_operator_funded = ($6 AND FALSE)",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_provisioner_cannot_leave_an_open_cycle_an_operator_funded"),
+        ],
+    },
+    Mutant {
         id: "postgres-rollover-page-bound",
         disables: "bounding the rollover page's wait for a held table",
         file: STORE_POSTGRES_LIB,

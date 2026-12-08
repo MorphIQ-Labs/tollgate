@@ -2795,7 +2795,11 @@ suites, each at its backend's highest storable total),
     the period, allowance, deposit and expiry it moved. A bounded rollover page
     takes calendar crossings first, oldest start first, then billing closures,
     earliest end first, on both backends. Migration 0032 adds the period end,
-    and the start table; 0033 indexes the sweep.
+    the current cycle's columns and the start table; 0033 indexes the sweep.
+    The two cycle columns written only in SQL, the start count and whether
+    an operator funded the cycle, are witnessed by the witness mutants
+    `postgres-billing-cycle-start-count` and
+    `postgres-billing-cycle-operator-funded`.
 
     Exact-model proof in `Conservation.lean`, which states where it departs
     from `billing::plan_start` (the closed-cycle guard, the start instant, the
@@ -2816,7 +2820,13 @@ suites, each at its backend's highest storable total),
     `a_repeated_billing_start_is_idempotent`,
     `an_earlier_billing_period_never_replaces_a_later_one` and
     `a_lapsed_billing_period_expires_and_deposits_nothing`. Tests, on both
-    backends: `a_billing_cycle_funds_at_most_its_highest_allowance`,
+    backends: the generated walk
+    `billing_cycles_hold_their_funding_rules_over_any_sequence_of_writes`,
+    which drives starts, schedule changes, rollovers and delays by an
+    operator and a provisioner against one model and checks from the store's
+    own outcomes that each cycle funds exactly its highest allowance, never
+    moves its end earlier, and ends 27 days after the last;
+    `a_billing_cycle_funds_at_most_its_highest_allowance`,
     `a_billing_date_reset_mid_cycle_re_anchors_the_open_cycle`,
     `a_billing_cycle_records_at_most_its_start_limit`,
     `resubscribing_within_a_cycle_funds_only_the_increase`,
@@ -3869,6 +3879,7 @@ suites, each at its backend's highest storable total),
     `a_calendar_month_is_funded_once_through_any_schedule_path`,
     `leaving_a_billing_cycle_waits_for_the_rollover_to_fund_a_calendar_plan`,
     `a_provisioner_cannot_leave_an_open_cycle_an_operator_funded`,
+    `billing_cycles_hold_their_funding_rules_over_any_sequence_of_writes`,
     `provisioner_operations_refuse_accounts_outside_their_scope` and
     `the_store_refuses_another_identitys_account_whatever_the_handler_read`.
 

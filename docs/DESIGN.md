@@ -8127,6 +8127,18 @@ operator's start hold the schedule permanently was rejected: one manual renewal
 would take the plan out of the provisioner's hands for good. The mark ends with
 the cycle, when the operator's funding expires anyway.
 
+**Testing.** Besides the mirrored scenarios, a generated walk
+(`billing_cycles_hold_their_funding_rules_over_any_sequence_of_writes`) runs
+random sequences of starts, schedule changes, rollovers and delays by an
+operator and a provisioner on both backends against one model, and checks
+the funding rules from the store's own outcomes rather than the model's. Its
+ends are drawn around every bound, from now and from the latest cycle's end,
+so every outcome is reached. Injecting a refill on amendment, dropping the
+re-anchor, an off-by-one start limit, an unrecorded operator mark or a missing
+exit hold each fails it, and on PostgreSQL so does breaking the SQL that
+saves the start count or the operator mark, which two witness mutants also
+cover.
+
 **Leaving a cycle deposits nothing.** An earlier version deposited a calendar
 allowance on leaving, so that a cancelled subscription started its free plan at
 once. Each way an account could enter and leave a cycle then needed a rule to
