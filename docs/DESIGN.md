@@ -7969,24 +7969,21 @@ locked read from an unlocked one.
 
 **A policy's account is its credential's.** Review then found the principal
 routes holding the account the snapshot *names*, which a principal-route
-snapshot without a `key_id` may choose freely, while a provisioner's
+snapshot without a `key_id` could choose freely, while a provisioner's
 publication is checked against the account of the credential behind the
 principal. An operator who published a credential's principal under another
 account, or withdrew such a policy, left the credential's account unheld, and
 the withdrawal's unlocked read of the named account could also be moved by a
-publication committing in between. Holding the credential's account fixes
-both: a credential is never deleted and no two state one principal, so that
-account never changes, and reading it needs no lock. A principal with no
-credential has nothing to hold, but a credential can be issued for it later,
-so issuance holds its account when the principal already has a policy, which
-only an operator can have written. Retrying the withdrawal when a credential
-appears mid-way was considered and rejected: a credential still being issued
-is invisible to it, and the provisioner can publish through it once the
-withdrawal commits. On PostgreSQL a per-principal advisory lock, taken first,
-serializes issuance with the principal-route writes instead, so neither misses
-the other. Refusing a principal-route snapshot whose account differs from its
-credential's was the stricter alternative, but it would have changed the
-publish API and still needed the issuance rule.
+publication committing in between. Both stores now refuse a principal-route
+snapshot naming another account than its credential's, as they already did
+when it stated the `key_id`, so the two routes address one account, and a
+withdrawal holds the credential's account, which never changes, so reading it
+needs no lock. Holding the credential's account while still accepting the
+mismatch was tried first: it needed two account locks in account order, and,
+for a policy published before its credential existed, a hold at issuance and a
+per-principal advisory lock. Both were removed as defending what cannot
+happen, since over HTTP the server mints every credential and no client
+chooses a principal.
 
 ## Per-identity provisioner ownership (GH-187)
 

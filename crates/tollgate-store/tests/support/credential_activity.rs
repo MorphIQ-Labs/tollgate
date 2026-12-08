@@ -1130,56 +1130,25 @@ pub async fn an_operator_withdrawing_again_holds_the_account(store: &impl Backen
     }
 }
 
-/// An operator's principal-route policy holds the account of the credential
-/// behind the principal, which is what a provisioner's publication is checked
-/// against, not the account the snapshot names (#186).
-pub async fn a_principal_route_policy_holds_its_credentials_account(store: &impl Backend) {
+/// A principal-route snapshot stating no credential must still name the
+/// account of the credential stating its principal, so an operator's policy
+/// is always its credential's account's, and holds that account (#186).
+pub async fn a_principal_route_snapshot_is_bound_to_its_credentials_account(store: &impl Backend) {
     use tollgate_store::KeySnapshotError;
     let (account, key_id, principal) = provisioned_credential(store, 18).await;
     let named = AccountId(19);
     provisioned_account(store, named).await;
 
-    AdminStore::publish_snapshot(store, principal, provisioned_policy(None, named))
-        .await
-        .unwrap();
-    assert!(policy_held(store, account).await);
-    assert!(
-        !policy_held(store, named).await,
-        "the named account has no credential of the principal"
-    );
     assert_eq!(
-        store
-            .publish_provisioned_key_snapshot(
-                account,
-                key_id,
-                provisioned_policy(Some(key_id), account),
-                &signup_scope(),
-            )
+        AdminStore::publish_snapshot(store, principal, provisioned_policy(None, named))
             .await
             .unwrap_err(),
-        KeySnapshotError::OperatorHold
+        PublishSnapshotError::CredentialMismatch { key_id }
     );
-}
-
-/// A principal's policy written before its credential exists is an
-/// operator's, so issuing the credential holds its account (#186). A
-/// credential for a principal with no policy holds nothing.
-pub async fn issuing_a_credential_for_an_operators_policy_holds_its_account(store: &impl Backend) {
-    use tollgate_store::KeySnapshotError;
-    let named = AccountId(20);
-    provisioned_account(store, named).await;
-    let (account, key_id, principal) = (AccountId(21), KeyId(21), Principal(121));
-    provisioned_account(store, account).await;
-    AdminStore::publish_snapshot(store, principal, provisioned_policy(None, named))
-        .await
-        .unwrap();
-    assert!(!policy_held(store, named).await, "no credential, no hold");
-
-    issue_signup_key(store, account, KeyId(22), Principal(122))
-        .await
-        .unwrap();
     assert!(!policy_held(store, account).await);
-    issue_signup_key(store, account, key_id, principal)
+    assert!(!policy_held(store, named).await);
+
+    AdminStore::publish_snapshot(store, principal, provisioned_policy(None, account))
         .await
         .unwrap();
     assert!(policy_held(store, account).await);

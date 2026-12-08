@@ -274,18 +274,10 @@ async fn an_operator_withdrawing_again_holds_the_account() {
 }
 
 #[tokio::test]
-async fn a_principal_route_policy_holds_its_credentials_account() {
+async fn a_principal_route_snapshot_is_bound_to_its_credentials_account() {
     let store = MemoryStore::new(GrantPolicy::default()).unwrap();
     support::credential_activity::setup(&*store).await;
-    support::credential_activity::a_principal_route_policy_holds_its_credentials_account(&*store)
-        .await;
-}
-
-#[tokio::test]
-async fn issuing_a_credential_for_an_operators_policy_holds_its_account() {
-    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
-    support::credential_activity::setup(&*store).await;
-    support::credential_activity::issuing_a_credential_for_an_operators_policy_holds_its_account(
+    support::credential_activity::a_principal_route_snapshot_is_bound_to_its_credentials_account(
         &*store,
     )
     .await;

@@ -775,16 +775,18 @@ Role `operator` only. Publish a principal's snapshot, generation-monotonically.
 Request `PublishSnapshotRequest`. `204` with no body.
 
 Errors: `422 invalid-snapshot-limits`, `422 invalid-credential-binding` when the
-snapshot names a `key_id` that does not bind this principal and account,
+snapshot names a `key_id` that does not bind this principal and account, or
+names an account other than that of the credential stating the principal,
 `422 generation-out-of-range` for a generation outside the backend's domain,
 `409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`,
 `409 snapshot-account-limits-mismatch`, and
 `404 unknown-account` when the snapshot names an account that has not been
 created.
 
-A publication that writes holds the credential policies of the account whose
-credential states the principal, if any, against its provisioner, whatever
-account the snapshot names (#186).
+When a credential states the principal, the snapshot must name that
+credential's account, whether or not it states `key_id`, or it answers
+`422 invalid-credential-binding`. A publication that writes then holds the
+account's credential policies against its provisioner (#186).
 
 ### `DELETE /v1/admin/snapshots/{principal}`
 

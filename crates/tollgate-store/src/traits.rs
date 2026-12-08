@@ -1340,9 +1340,11 @@ impl From<StoreError> for SetLimitsError {
 /// [`AdminStore::set_account_status`] exists to abolish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishSnapshotError {
-    /// The stated credential is missing or belongs to another principal/account.
+    /// The stated credential is missing or belongs to another principal/account,
+    /// or, stating none, the snapshot names an account other than that of the
+    /// credential stating its principal (#186).
     CredentialMismatch {
-        /// The credential the snapshot states.
+        /// The credential the snapshot states, or the one stating its principal.
         key_id: KeyId,
     },
     /// The ledger holds no such account, so nothing says what status or class
@@ -1481,10 +1483,7 @@ pub struct AccountView {
     /// Whether an operator has written any of the account's credential
     /// policies, publishing one or withdrawing one, which holds every one of
     /// them against a provisioner, including those of credentials issued
-    /// later (#186). A policy is the account's when one of its credentials
-    /// states the principal, whatever account the snapshot names; issuing a
-    /// credential whose principal already has a policy, which only an
-    /// operator writes, sets it too. Set like `capacity_class_held`.
+    /// later (#186). Set like `capacity_class_held`.
     pub key_policy_held: bool,
     /// The periodic allowance, if this account has one. `None` is "no
     /// schedule, the balance does not expire" — not "unknown".
@@ -1800,10 +1799,11 @@ pub trait AdminStore: Send + Sync {
     /// stored snapshot carries the account's limits revision, whatever the
     /// submitted one said.
     ///
-    /// A publication that writes sets `key_policy_held` on the account of the
-    /// credential that states `principal`, if any, which need not be the
-    /// account the snapshot names (#186). It serializes with that credential's
-    /// issuance, which holds the account if it finds the policy.
+    /// When a credential states `principal`, the snapshot must name its
+    /// account, whether or not it states the `key_id`, or it is refused with
+    /// [`PublishSnapshotError::CredentialMismatch`] naming that credential
+    /// (#186). A publication of such a policy that writes sets the account's
+    /// `key_policy_held`; one for a principal with no credential sets nothing.
     async fn publish_snapshot(
         &self,
         principal: Principal,
@@ -1833,7 +1833,8 @@ pub trait AdminStore: Send + Sync {
     ///
     /// Withdrawing a snapshot or tombstone sets `key_policy_held` on the
     /// account of the credential that states `principal`, if any, as the key
-    /// route does (#186); withdrawing nothing sets nothing.
+    /// route does (#186), whatever account a policy published before that
+    /// binding was enforced names; withdrawing nothing sets nothing.
     async fn remove_snapshot(
         &self,
         principal: Principal,
@@ -2607,11 +2608,6 @@ pub trait KeyDirectory: crate::KeySource {
     /// secret and computed its digest; this stores what remains. A record
     /// whose principal is not the leading 128 bits of its digest is refused
     /// with [`KeyError::PrincipalMismatch`] and stored nowhere.
-    ///
-    /// Every issuance, bounded or a provisioner's included, sets the account's
-    /// `key_policy_held` when the principal already has a snapshot or
-    /// tombstone: only an operator writes a policy before its credential
-    /// exists (#186).
     async fn insert_key(&self, record: KeyRecord) -> Result<(), KeyError>;
 
     /// Retire one credential, reporting whether it was live.

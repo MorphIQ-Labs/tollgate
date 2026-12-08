@@ -146,10 +146,9 @@ repeat; a plan sync only asks for classes its identity lists. Credential policy
 is held for the whole account because a provisioner may still revoke and issue
 credentials: a customer retiring a leaked key must not depend on who issued it,
 and a hold on one credential would end with it. A policy belongs to the account
-of the credential behind its principal, whatever account a principal-route
-snapshot names, and issuing a credential for a principal that already has a
-policy, which only an operator can have written, holds the credential's
-account. An operator withdrawing a policy that never existed holds nothing.
+of the credential behind its principal: a principal-route snapshot naming any
+other account is refused `422 invalid-credential-binding`. An operator
+withdrawing a policy that never existed holds nothing.
 
 Upgrading holds what the database can tell an operator set: a provisioner's
 account at `Assured` (a provisioner could not promote before this release) and
@@ -168,8 +167,8 @@ a withdrawn policy again, through either route, sets the account's hold.
 Confirm each re-issue on the account read.
 
 The last two actions name a principal, not an account. The hold lands on the
-account of the principal's credential, which a principal-route snapshot need
-not name, so re-issue through the credential's route,
+account of the principal's credential, which a policy published before this
+release may not name, so re-issue through the credential's route,
 `/v1/admin/accounts/{account}/keys/{key}/snapshot`. On PostgreSQL this finds
 that account and credential, and the account the policy names, a withdrawn
 policy included:
@@ -182,8 +181,9 @@ LEFT JOIN tollgate_credential_keys AS k USING (principal)
 WHERE s.principal = decode('<principal from the event>', 'hex');
 ```
 
-A row with no `account` has no credential, so nothing to re-issue: issuing one
-for that principal holds its account.
+A row with no `account` has no credential, so nothing to re-issue. A row whose
+`named_account` differs is refused if re-published as it is: re-publish it
+under `account`.
 
 Each provisioned account records the identity that created it, and only that
 identity administers it (#187). The identity name is therefore the ownership

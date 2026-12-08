@@ -2152,6 +2152,19 @@ fn publish_locked_as(
     {
         return Err(PublishSnapshotError::CredentialMismatch { key_id });
     }
+    // Stating no credential, a snapshot must still name the account of the
+    // one stating its principal, so a policy's account is always its
+    // credential's, the one a provisioner's write is checked against (#186).
+    if snapshot.key_id.is_none()
+        && let Some(stored) = credentials_of(inner, principal)
+            .next()
+            .and_then(|key| inner.keys.get(&key))
+        && stored.record.account_id != snapshot.account_id
+    {
+        return Err(PublishSnapshotError::CredentialMismatch {
+            key_id: stored.record.key_id,
+        });
+    }
     // A snapshot published ahead of its account could state anything, and
     // creating the account later would leave it contradicting the ledger.
     let record =
@@ -2223,7 +2236,7 @@ fn publish_locked_as(
         record.limits_revision = revision;
     }
     // An operator's holds the credential policies of the account behind the
-    // principal (#186), which the snapshot need not name.
+    // principal, if it has a credential (#186).
     if author == AdminAuthority::Operator {
         hold_principal_account(inner, principal);
     }
@@ -2269,8 +2282,9 @@ fn provisioner_reaches(
 
 /// An operator withdrawing `principal`'s policy through the principal route,
 /// a withdrawn one again included, holds the credential policies of the
-/// account behind the principal, as the key route does (#186). Withdrawing a
-/// policy that never existed records nothing.
+/// account behind the principal, as the key route does (#186), whatever
+/// account a policy written before the binding was enforced names.
+/// Withdrawing a policy that never existed records nothing.
 fn hold_withdrawn_policy(inner: &mut Inner, principal: Principal) {
     if inner.snapshots.contains_key(&principal) {
         hold_principal_account(inner, principal);
@@ -2279,11 +2293,10 @@ fn hold_withdrawn_policy(inner: &mut Inner, principal: Principal) {
 
 /// Hold the credential policies of the account whose credential states
 /// `principal` (#186). That is the account a provisioner's key-route write is
-/// checked against, whatever account a principal-route snapshot names, and it
-/// never changes: a credential is never deleted, and no two state one
-/// principal. A principal with no credential has no account to hold, and none
-/// a provisioner can write through; issuing one holds its account then
-/// ([`insert_key_locked`]).
+/// checked against, and it never changes: a credential is never deleted, and
+/// no two state one principal. A principal with no credential has no policy a
+/// provisioner can write, so nothing is held: the server mints every
+/// credential, so none is issued later for a principal an operator chose.
 fn hold_principal_account(inner: &mut Inner, principal: Principal) {
     let account = credentials_of(inner, principal)
         .next()
@@ -3443,15 +3456,6 @@ fn insert_key_locked(
         return Err(KeyError::AlreadyExists);
     }
     let revision = next_credential_revision(inner.credential_revision)?;
-    // A principal with a policy before it has a credential was written by an
-    // operator: only the principal route writes one, and a credential is never
-    // deleted. Its new account is held, as if the operator had written the
-    // policy there (#186).
-    if inner.snapshots.contains_key(&record.principal)
-        && let Some(account) = inner.accounts.get_mut(&record.account_id)
-    {
-        account.key_policy_held = true;
-    }
     inner
         .key_principals
         .insert((record.principal, record.key_id));

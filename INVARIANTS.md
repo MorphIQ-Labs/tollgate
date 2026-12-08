@@ -3570,14 +3570,13 @@ suites, each at its backend's highest storable total),
     `remove_provisioned_key_snapshot` every withdrawal of a live policy.
     For a provisioner, withdrawing a withdrawn policy is a no-op; an operator
     doing so, through either route, sets the flag. A policy's account is its
-    credential's, the one a provisioner's write is checked against: a
-    principal-route publication or withdrawal sets the flag there, whatever
-    account the snapshot names, and nowhere if the principal has no
-    credential. Issuing a credential whose principal already has a snapshot
-    or tombstone sets it, since only an operator writes a policy before its
-    credential exists, and credentials are never deleted. On PostgreSQL the
-    issuance and the principal-route writes take a per-principal advisory
-    lock first, so neither can miss the other. Not held otherwise: issuance and
+    credential's, the one a provisioner's write is checked against: both
+    backends refuse a principal-route snapshot naming another account with
+    `CredentialMismatch`, stated `key_id` or not, and a withdrawal holds the
+    credential's account whatever account an older policy names. A principal
+    with no credential holds nothing; over HTTP the server mints every
+    credential, so none is issued later for a principal an operator chose.
+    Not held otherwise: issuance and
     revocation, which change no policy, and an operator's withdrawal of a
     policy that never existed, which records nothing. The hold is decided
     before the ledger comparisons and before generation allocation in both
@@ -3599,7 +3598,6 @@ suites, each at its backend's highest storable total),
     `an_operator_publication_above_the_stored_generation_writes`,
     `withdrawing_nothing_records_nothing`,
     `withdrawing_nothing_or_again_changes_nothing`,
-    `issuing_onto_an_operators_policy_holds`,
     `a_provisioner_manages_an_unheld_accounts_policies` and
     `an_operators_account_policy_is_out_of_reach` for key policy. Tests,
     mirrored in both backends:
@@ -3619,12 +3617,9 @@ suites, each at its backend's highest storable total),
     `an_account_response_without_holds_reads_as_unheld`. A repeated
     withdrawal, mirrored: `an_operator_withdrawing_again_holds_the_account`.
     The credential's account, mirrored:
-    `a_principal_route_policy_holds_its_credentials_account` and
-    `issuing_a_credential_for_an_operators_policy_holds_its_account`;
-    PostgreSQL, `a_principal_route_withdrawal_holds_the_credentials_account`,
-    `issuance_and_principal_route_writes_serialize_on_the_principal` and
-    `a_principal_route_publication_locks_the_credentials_account_before_the_policy`,
-    each lock removed by a witness mutant.
+    `a_principal_route_snapshot_is_bound_to_its_credentials_account`;
+    PostgreSQL, for a policy written before the binding,
+    `a_principal_route_withdrawal_holds_the_credentials_account`.
     Over generated sequences of operator and provisioner writes, both backends
     against one model:
     `operator_holds_and_ownership_survive_any_sequence_of_writes`. PostgreSQL
