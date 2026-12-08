@@ -336,7 +336,9 @@ impl Deployment {
         let moved = begun.elapsed();
         self.boundaries += 1;
 
-        let current = Period::UtcCalendarMonth.start_of(Timestamp::now());
+        let current = Period::UtcCalendarMonth
+            .start_of(Timestamp::now())
+            .expect("a calendar month has a start");
         self.until("the server to cross the boundary", |deployment, views| {
             deployment
                 .accounts
@@ -445,7 +447,10 @@ async fn sustained_load_across_renewal_refresh_and_period_boundaries() {
     let now = Timestamp::now();
     let margin = SignedDuration::try_from(duration * 2).expect("a short run");
     assert!(
-        now + margin < Period::UtcCalendarMonth.end_after(now),
+        now + margin
+            < Period::UtcCalendarMonth
+                .end_after(now)
+                .expect("a calendar month ends"),
         "a calendar month ends during this run; start it after the boundary"
     );
 

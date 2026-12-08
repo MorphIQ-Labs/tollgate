@@ -56,6 +56,7 @@ async fn store(count: u128) -> Arc<MemoryStore> {
             &*store,
             AccountId(id),
             Some(BudgetSchedule::monthly(CostUnits(100))),
+            jiff::Timestamp::UNIX_EPOCH,
         )
         .await
         .unwrap();
@@ -281,7 +282,7 @@ async fn a_pass_with_a_refused_account_does_not_claim_its_cutoff() {
     assert_eq!(refused.stats.accounts_rolled, 0);
     assert_eq!(refused.last_successful_cutoff, None);
 
-    AdminStore::set_budget_schedule(&*store, AccountId(1), None)
+    AdminStore::set_budget_schedule(&*store, AccountId(1), None, jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     let current = observe(&mut monitor, |report| report.stats.passes_completed == 3).await;
@@ -324,7 +325,7 @@ async fn unchanged_periods_and_removed_schedules_do_not_deposit_again() {
     let mut monitor = roller.monitor();
     observe(&mut monitor, |r| r.stats.passes_completed == 2).await;
     assert_eq!(monitor.report().stats.accounts_rolled, 1);
-    AdminStore::set_budget_schedule(&*store, AccountId(1), None)
+    AdminStore::set_budget_schedule(&*store, AccountId(1), None, jiff::Timestamp::UNIX_EPOCH)
         .await
         .unwrap();
     clock.set(t("2026-02-01T00:00:00Z"));

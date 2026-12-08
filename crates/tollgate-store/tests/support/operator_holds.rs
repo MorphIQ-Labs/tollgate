@@ -423,11 +423,24 @@ async fn apply(
                 .await?;
         }
         (Write::Budget(allowance), None) => {
-            AdminStore::set_budget_schedule(store, account, schedule(allowance)).await?;
+            AdminStore::set_budget_schedule(
+                store,
+                account,
+                schedule(allowance),
+                jiff::Timestamp::UNIX_EPOCH,
+            )
+            .await?;
         }
         (Write::Budget(allowance), Some(scope)) => {
             let schedule = schedule(allowance);
-            AdminStore::set_provisioned_budget_schedule(store, account, schedule, &scope).await?;
+            AdminStore::set_provisioned_budget_schedule(
+                store,
+                account,
+                schedule,
+                jiff::Timestamp::UNIX_EPOCH,
+                &scope,
+            )
+            .await?;
         }
         (Write::Publish(key), None) => {
             let key = key_id(index, key, model.versions[key]);

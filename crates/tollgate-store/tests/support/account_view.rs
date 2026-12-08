@@ -64,7 +64,7 @@ pub async fn the_view_reports_what_was_administered(store: &impl Backend) {
         rollover: Rollover::None,
     };
     store
-        .set_budget_schedule(ACCOUNT, Some(schedule))
+        .set_budget_schedule(ACCOUNT, Some(schedule), jiff::Timestamp::UNIX_EPOCH)
         .await
         .expect("schedule set");
     store
@@ -170,7 +170,7 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
     };
 
     let introduced = store
-        .set_budget_schedule(ACCOUNT, Some(monthly(500)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(500)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .expect("schedule set");
     assert_eq!(
@@ -190,7 +190,7 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
     );
 
     let replaced = store
-        .set_budget_schedule(ACCOUNT, Some(monthly(900)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(900)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .expect("schedule replaced");
     assert_eq!(
@@ -203,7 +203,7 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
     );
 
     let repeated = store
-        .set_budget_schedule(ACCOUNT, Some(monthly(900)))
+        .set_budget_schedule(ACCOUNT, Some(monthly(900)), jiff::Timestamp::UNIX_EPOCH)
         .await
         .expect("schedule repeated");
     assert_eq!(
@@ -212,7 +212,7 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
     );
 
     let cleared = store
-        .set_budget_schedule(ACCOUNT, None)
+        .set_budget_schedule(ACCOUNT, None, jiff::Timestamp::UNIX_EPOCH)
         .await
         .expect("schedule cleared");
     assert_eq!(

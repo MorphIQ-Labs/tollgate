@@ -62,7 +62,8 @@ use tollgate_store::wire::{
     IssuedKeyResponse, MAX_INGEST_BODY_BYTES, MAX_SNAPSHOT_BODY_BYTES, PrincipalsResponse,
     PublishSnapshotRequest, ReleaseRequest, RestoreExpiredRequest, RestoreLeaseRequest,
     RestoreResponse, RevokeKeyResponse, SetBudgetRequest, SetBudgetResponse,
-    SetCapacityClassRequest, SetStatusRequest, SetStatusResponse, UsageResponse,
+    SetCapacityClassRequest, SetStatusRequest, SetStatusResponse, StartBillingPeriodRequest,
+    StartBillingPeriodResponse, UsageResponse,
 };
 use tollgate_store::{
     AccountConfig, AdminState, AdminStore, Clock, CreditNote, DEFAULT_KEY_PAGE_LIMIT,
@@ -214,6 +215,10 @@ fn router_with_maintenance<S: Backend>(
         .route("/accounts", post(create_account::<S>))
         .route("/accounts/{account}", get(account::<S>))
         .route("/accounts/{account}/budget", put(set_budget::<S>))
+        .route(
+            "/accounts/{account}/budget/periods",
+            post(start_billing_period::<S>),
+        )
         .route(
             "/accounts/{account}/keys",
             post(issue_key::<S>).get(list_account_keys::<S>),
@@ -1147,6 +1152,7 @@ async fn account<S: Backend>(
         key_policy_held: view.key_policy_held,
         budget: view.schedule,
         period_start: view.period_start,
+        billing_period_end: view.billing_period_end,
         balance: funding.balance,
         outstanding_lease_grants: funding.active_lease_grants,
         settled_usage: funding.settled_usage,
@@ -1174,8 +1180,12 @@ async fn set_budget<S: Backend>(
     let clock = state.clock.as_ref();
     // A periodic allowance funds admission, so a provisioner's is bounded by
     // its identity's ceiling (#39). Clearing a schedule funds nothing, so it
-    // skips the ceiling, but not the operator hold: the store refuses a
-    // provisioner clearing a schedule an operator set (#186).
+    // skips the ceiling. It can defund: leaving a billing cycle, by clearing
+    // the schedule or moving to a calendar one, expires the cycle's allowance
+    // (#186). So the store refuses a provisioner changing or clearing a
+    // schedule an operator set, or leaving an open cycle an operator's start
+    // funded, as `operator-hold`; the allowance a provisioner's own starts
+    // funded is its to expire.
     if let AdminIdentity::Provisioner(_, _, limits) = &admin
         && request
             .budget
@@ -1212,20 +1222,22 @@ async fn set_budget<S: Backend>(
                 // A provisioner's write reads the schedule's author inside
                 // the store's transaction, so one an operator set holds
                 // against its plan sync (#186).
+                let now = clock.now();
                 let written = if let Some(scope) = admin.scope() {
                     state
                         .store
-                        .set_provisioned_budget_schedule(account, request.budget, &scope)
+                        .set_provisioned_budget_schedule(account, request.budget, now, &scope)
                         .await
                 } else {
                     state
                         .store
-                        .set_budget_schedule(account, request.budget)
+                        .set_budget_schedule(account, request.budget, now)
                         .await
                 };
                 written.map(|receipt| {
                     let replaced = match receipt.before {
-                        AdminState::Budget { schedule, .. } => schedule,
+                        AdminState::Budget { schedule, .. }
+                        | AdminState::BudgetPeriod { schedule, .. } => schedule,
                         _ => None,
                     };
                     tollgate_store::AdminReceipt::new(replaced, receipt.before, receipt.after)
@@ -1237,6 +1249,65 @@ async fn set_budget<S: Backend>(
         previous,
         current: request.budget,
     }))
+}
+
+/// Start one period of a billing-cycle account's allowance (#186).
+///
+/// A billing cycle funds at most its highest authorized allowance: a start
+/// with no cycle open opens one, expiring the unspent allowance and depositing
+/// the schedule's in its place, and a start while one is open deposits only an
+/// increase over the cycle's allowance (`billing::plan_start`). A provisioner's
+/// ceiling is its identity's budget ceiling, which the store compares with
+/// the schedule under the deposit's own lock, so a schedule change racing
+/// this start cannot slip past it.
+async fn start_billing_period<S: Backend>(
+    admin: AdminIdentity,
+    State(state): State<ServerState<S>>,
+    ApiPath(account): ApiPath<AccountId>,
+    ApiJson(request): ApiJson<StartBillingPeriodRequest>,
+) -> Result<Json<StartBillingPeriodResponse>, ApiError> {
+    let clock = state.clock.as_ref();
+    let target = format!("{account}/budget/periods/{}", request.period_id.as_str());
+    admin
+        .check_account(
+            &*state.store,
+            account,
+            "start_billing_period",
+            &target,
+            clock,
+        )
+        .await?;
+    let allowance_ceiling = match &admin {
+        AdminIdentity::Provisioner(_, _, limits) => Some(limits.max_budget_allowance()),
+        AdminIdentity::Operator(_) => None,
+    };
+    let start = tollgate_store::BillingPeriodStart {
+        period_id: request.period_id.clone(),
+        ends_at: request.ends_at,
+        allowance_ceiling,
+    };
+    let outcome = admin
+        .run("start_billing_period", &target, clock, async {
+            // A provisioner's ownership is decided inside the store's lock
+            // as well as here (#187), and its start never marks the cycle
+            // operator-funded (#186).
+            match admin.scope() {
+                Some(scope) => {
+                    state
+                        .store
+                        .start_provisioned_billing_period(account, start, clock.now(), &scope)
+                        .await
+                }
+                None => {
+                    state
+                        .store
+                        .start_billing_period(account, start, clock.now())
+                        .await
+                }
+            }
+        })
+        .await?;
+    Ok(Json(outcome))
 }
 
 /// Issue one credential for an account, disclosing its secret exactly once.

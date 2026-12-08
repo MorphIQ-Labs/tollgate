@@ -1499,6 +1499,10 @@ pub struct AccountView {
     /// alongside a `schedule`; it is the marker rollover is idempotent
     /// against.
     pub period_start: Timestamp,
+    /// When the open billing period's allowance expires (#186). `None` for a
+    /// calendar schedule, whose end follows from `period_start`, and for a
+    /// billing cycle with no period open.
+    pub billing_period_end: Option<Timestamp>,
     /// Every term of the funding equation, so a caller can distinguish
     /// remaining funding from outstanding grants from settled usage.
     pub conservation: Conservation,
@@ -1694,14 +1698,44 @@ pub trait AdminStore: Send + Sync {
     /// Give an account a periodic allowance, or take it away.
     ///
     /// Setting a schedule does not deposit anything: the first allowance
-    /// arrives at the first [`roll_due_periods`](Self::roll_due_periods) pass after the
-    /// schedule exists. Depositing here would make "set a schedule" and "give
-    /// this account units now" the same operation, and an operator correcting
-    /// a mistyped allowance would fund the account twice.
+    /// arrives at the first
+    /// [`roll_due_periods`](Self::roll_due_periods) pass after the schedule
+    /// exists. Depositing here would make "set a schedule" and "give this
+    /// account units now" the same operation, and an operator correcting a
+    /// mistyped allowance would fund the account twice.
     ///
-    /// `None` removes the schedule and leaves the balance alone — including
-    /// any unspent allowance, which simply stops expiring. Removing a schedule
-    /// is not a way to claw units back.
+    /// `None` from a calendar schedule removes it and leaves the balance alone,
+    /// including any unspent allowance, which simply stops expiring. Removing a
+    /// calendar schedule is not a way to claw units back. Leaving a billing
+    /// cycle is different, below: its paid allowance expires.
+    ///
+    /// A billing cycle (#186) changes two transitions, because its allowance
+    /// is paid for one period at a time:
+    ///
+    /// - **Into** [`Period::BillingCycle`](tollgate_core::Period::BillingCycle)
+    ///   from a calendar schedule, the calendar period's end becomes the
+    ///   billing period end: if no billing period starts by then, the roller
+    ///   expires the allowance there. From no schedule, nothing expires until
+    ///   a period starts, unless the account re-enters a cycle that is still
+    ///   open: then the billing period end is that cycle's end, the end its
+    ///   starts are judged against, and the allowance, including one carried
+    ///   from a calendar schedule, expires there. Nothing is deposited either
+    ///   way; a
+    ///   [`start_billing_period`](Self::start_billing_period) is what funds it.
+    /// - **Out of** a billing cycle, the allowance expires at once, a carried
+    ///   calendar allowance included, and nothing is deposited. A new period
+    ///   begins one microsecond after the current start, so a lease funded by
+    ///   the billing period lapses
+    ///   ([`billing::period_after_leaving`](crate::billing::period_after_leaving)).
+    ///   A calendar target is funded by the rollover at the first calendar
+    ///   boundary after the ledger's period start: on its next pass if that
+    ///   start lies in an earlier calendar period, otherwise at the next
+    ///   boundary. The start is, for example the open cycle's start, a closed cycle's end, or a calendar boundary the rollover crossed after an earlier exit. A repeat is not a transition, so it moves nothing.
+    ///
+    /// `now` decides only whether a cycle re-entered is still open.
+    ///
+    /// Changing a billing cycle's allowance applies from the next start.
+    ///
     /// Set or clear an account's periodic allowance.
     ///
     /// Returns a receipt rather than `()` so the change can be audited like
@@ -1719,6 +1753,7 @@ pub trait AdminStore: Send + Sync {
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        now: Timestamp,
     ) -> Result<crate::AdminReceipt<()>, BudgetError>;
 
     /// Set or clear a budget schedule on behalf of a provisioner (#186),
@@ -1738,11 +1773,14 @@ pub trait AdminStore: Send + Sync {
     /// - Any other schedule, clearing one included, on an account whose
     ///   schedule is held is [`BudgetError::OperatorHold`].
     ///
-    /// A provisioner's write never sets or clears the hold.
+    /// A provisioner's write never sets or clears the hold. Otherwise it
+    /// moves the account's period as `set_budget_schedule` does: leaving a
+    /// billing cycle expires the cycle's allowance at `now` (#186).
     async fn set_provisioned_budget_schedule(
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        now: Timestamp,
         scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<()>, BudgetError>;
 
@@ -1789,11 +1827,76 @@ pub trait AdminStore: Send + Sync {
     /// it in [`RolloverBatch::refused`] and the call succeeds, so a caller has
     /// to read that list. Retrying cannot help; lowering or removing its
     /// schedule does.
+    ///
+    /// A billing-cycle account (#186) is due when its open period's end has
+    /// passed. Its crossing expires the allowance, deposits nothing, closes the
+    /// period at its end, and reports a [`RolledAccount`] with nothing
+    /// deposited. Only a [`start_billing_period`](Self::start_billing_period)
+    /// funds it again.
     async fn roll_due_periods(
         &self,
         now: Timestamp,
         limit: NonZeroUsize,
     ) -> Result<RolloverBatch, RolloverError>;
+
+    /// Start a billing period on a [`Period::BillingCycle`](tollgate_core::Period::BillingCycle)
+    /// account (#186).
+    ///
+    /// Starts group into cycles, and a cycle funds at most its highest
+    /// authorized allowance ([`billing::plan_start`](crate::billing::plan_start)).
+    /// With no cycle open, a start opens one with a boundary crossing: the
+    /// unspent allowance expires, top-ups persist, the schedule's allowance is
+    /// deposited, and a lease funded by the replaced period lapses. The cycle
+    /// begins at `now`, or one microsecond after the current start if that is
+    /// later ([`billing::next_period_start`](crate::billing::next_period_start)),
+    /// and its end must follow within
+    /// [`MAX_BILLING_PERIOD`](crate::MAX_BILLING_PERIOD) and, after a first
+    /// cycle, at least [`MIN_BILLING_PERIOD`](crate::MIN_BILLING_PERIOD) after
+    /// the previous cycle's end. While a cycle is open,
+    /// a start amends it: it deposits only the increase of the schedule's
+    /// allowance over the cycle's, keeps or extends the end within the cycle's
+    /// bound, and never shortens it.
+    ///
+    /// `period_id` is the idempotency key, and it is remembered for the
+    /// account's lifetime: a period an account has started never starts
+    /// again. A repeat with the same end returns
+    /// [`BillingPeriodOutcome::AlreadyStarted`](crate::BillingPeriodOutcome::AlreadyStarted)
+    /// whether or not that period is still current; one with a different end
+    /// is [`BillingPeriodError::Conflict`](crate::BillingPeriodError::Conflict).
+    /// The id, the schedule, the ceiling and the deposit are checked and
+    /// written under one lock or transaction, so two racing starts of the same
+    /// id deposit once.
+    ///
+    /// Ids are opaque, so starts are ordered by their ends: one ending before
+    /// the open cycle is refused as
+    /// [`Superseded`](crate::BillingPeriodError::Superseded), and a renewal
+    /// that arrives before the cycle has ended is
+    /// [`CycleOpen`](crate::BillingPeriodError::CycleOpen).
+    async fn start_billing_period(
+        &self,
+        account: AccountId,
+        start: crate::BillingPeriodStart,
+        now: Timestamp,
+    ) -> Result<crate::AdminReceipt<crate::BillingPeriodOutcome>, crate::BillingPeriodError>;
+
+    /// Start a billing period on behalf of a provisioner (#186), under the
+    /// same lock or transaction as
+    /// [`start_billing_period`](Self::start_billing_period). Before anything
+    /// else is read, a missing account is
+    /// [`UnknownAccount`](crate::BillingPeriodError::UnknownAccount), an
+    /// account an operator created is
+    /// [`NotProvisioned`](crate::BillingPeriodError::NotProvisioned), and one
+    /// outside `scope` is [`NotOwned`](crate::BillingPeriodError::NotOwned)
+    /// (#187); a repeated id is answered only after these. The ceiling is
+    /// the start's `allowance_ceiling`, as for an operator. A provisioner's
+    /// start never marks the cycle operator-funded.
+    async fn start_provisioned_billing_period(
+        &self,
+        account: AccountId,
+        start: crate::BillingPeriodStart,
+        now: Timestamp,
+        scope: &crate::ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<crate::BillingPeriodOutcome>, crate::BillingPeriodError>;
     /// Publish a principal's compiled snapshot.
     ///
     /// Refused with [`PublishSnapshotError::StatusMismatch`] when the

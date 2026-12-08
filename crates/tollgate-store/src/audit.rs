@@ -278,6 +278,46 @@ pub enum AdminState {
         /// provisioner (#186).
         held: bool,
     },
+    /// An account's period and allowance around a billing-period start
+    /// (#186). Equal when the period had already started. The period's own
+    /// record, with its id, is the operation's result and is durable.
+    Period {
+        /// The first instant of the period in force.
+        period_start: jiff::Timestamp,
+        /// When a billing period's allowance expires, or `None` when no
+        /// billing period is open.
+        period_end: Option<jiff::Timestamp>,
+        /// Unspent allowance: the part of the balance a period start expires.
+        allowance: CostUnits,
+        /// [`Conservation::deposited`](crate::Conservation::deposited).
+        deposited: CostUnits,
+        /// [`Conservation::expired`](crate::Conservation::expired).
+        expired: CostUnits,
+    },
+    /// A schedule change that also moves the account's period (#186):
+    /// entering a billing cycle sets when the allowance expires, and leaving
+    /// one expires the allowance and starts a new period; neither deposits.
+    /// The fields are [`Budget`](Self::Budget)'s and
+    /// [`Period`](Self::Period)'s, so the receipt records the funding the
+    /// change caused. A change that moves no period field reports `Budget`.
+    BudgetPeriod {
+        /// The schedule in force, or `None` when the account has none.
+        schedule: Option<tollgate_core::BudgetSchedule>,
+        /// Whether an operator has set the schedule (#186), as in
+        /// [`Budget`](Self::Budget).
+        held: bool,
+        /// The first instant of the period in force.
+        period_start: jiff::Timestamp,
+        /// When the allowance expires without a new billing period, or
+        /// `None`.
+        period_end: Option<jiff::Timestamp>,
+        /// Unspent allowance.
+        allowance: CostUnits,
+        /// [`Conservation::deposited`](crate::Conservation::deposited).
+        deposited: CostUnits,
+        /// [`Conservation::expired`](crate::Conservation::expired).
+        expired: CostUnits,
+    },
 }
 
 /// A successful operation and the exact before/after states of the fields it

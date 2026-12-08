@@ -244,6 +244,7 @@ async fn a_failed_pass_counts_what_it_committed_and_withdraws_readiness() {
         &*inner,
         ACCOUNT,
         Some(tollgate_core::BudgetSchedule::monthly(CostUnits(500))),
+        jiff::Timestamp::UNIX_EPOCH,
     )
     .await
     .unwrap();
@@ -899,6 +900,7 @@ async fn work_that_falls_due_while_the_server_runs_is_done_by_a_later_tick() {
         &*inner,
         ACCOUNT,
         Some(tollgate_core::BudgetSchedule::monthly(CostUnits(500))),
+        jiff::Timestamp::UNIX_EPOCH,
     )
     .await
     .unwrap();
@@ -1283,6 +1285,7 @@ async fn the_server_rolls_due_budget_periods_on_its_interval() {
         &*inner,
         ACCOUNT,
         Some(tollgate_core::BudgetSchedule::monthly(CostUnits(500))),
+        jiff::Timestamp::UNIX_EPOCH,
     )
     .await
     .unwrap();
@@ -1624,6 +1627,7 @@ async fn a_tick_names_the_accounts_it_cannot_fund() {
         &*inner,
         ACCOUNT,
         Some(tollgate_core::BudgetSchedule::monthly(CostUnits(500))),
+        jiff::Timestamp::UNIX_EPOCH,
     )
     .await
     .unwrap();

@@ -60,10 +60,11 @@ use tollgate_core::{
 };
 use tollgate_store::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt,
-    AdminState, AdminStore, AllocateError, Allocation, BudgetError, Conservation,
-    CreateAccountError, CreditAmounts, CreditAuthority, CreditError, CreditNote, CreditOutcome,
-    ForfeitScope, GrantPolicy, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError,
-    KeyRecord, KeySnapshotError, KeySummary, LeaseAllocator, LeaseCredits, LeaseRestoration,
+    AdminState, AdminStore, AllocateError, Allocation, BillingPeriod, BillingPeriodError,
+    BillingPeriodOutcome, BillingPeriodStart, BudgetError, Conservation, CreateAccountError,
+    CreditAmounts, CreditAuthority, CreditError, CreditNote, CreditOutcome, ForfeitScope,
+    GrantPolicy, IngestError, IngestOutcome, IngestReport, KeyDirectory, KeyError, KeyRecord,
+    KeySnapshotError, KeySummary, LeaseAllocator, LeaseCredits, LeaseRestoration,
     PUSH_CHANNEL_CAPACITY, ProvisionerIdentity, ProvisionerScope, PublishSnapshotError,
     ReclaimBatch, ReclaimError, ReclaimedLease, RecordedCharge, Reporter, RestoreError,
     RestoreOutcome, RestoredAmounts, RestoredLease, Revocation, RolledAccount, RolloverBatch,
@@ -694,19 +695,21 @@ impl PostgresStore {
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        now: Timestamp,
         scope: Option<&ProvisionerScope>,
     ) -> Result<AdminReceipt<()>, BudgetError> {
         let authority = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
-        // No deposit here. Were setting a schedule also a funding operation,
-        // an operator correcting a mistyped allowance would fund the account
-        // twice, and there would be no way to describe next month's budget
-        // without paying it today. The first allowance arrives at the first
-        // `roll_period` after this lands.
+        // No deposit here, leaving a billing cycle included (#186). Were
+        // setting a schedule also a funding operation, an operator correcting
+        // a mistyped allowance would fund the account twice, and there would
+        // be no way to describe next month's budget without paying it today.
+        // The first allowance arrives at the first `roll_period` after this
+        // lands.
         //
         // All three columns are written together, NULL together, which is what
         // the row's all-or-nothing CHECK enforces: half a schedule satisfies
         // neither branch of the rollover.
-        let allowance = schedule
+        let allowance_column = schedule
             .map(|s| i64::try_from(s.allowance.get()))
             .transpose()
             .map_err(|_| BudgetError::UnitsOutOfRange)?;
@@ -718,9 +721,11 @@ impl PostgresStore {
             let row = lock_row(
                 &mut tx,
                 sqlx::query(
-                    "SELECT budget_allowance, budget_period, budget_rollover, origin, budget_held,
-                        created_by
-                 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
+                    "SELECT budget_allowance, budget_period, budget_rollover, period_start_us,
+                            billing_cycle_start_us, billing_cycle_end_us, billing_cycle_allowance,
+                            billing_cycle_starts, billing_cycle_operator_funded,
+                            origin, budget_held, created_by
+                     FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
                 )
                 .bind(id_bytes(account.0)),
                 self.waits.row,
@@ -729,13 +734,14 @@ impl PostgresStore {
             .map_err(storage)?
             .ok_or(BudgetError::UnknownAccount)?;
             let before = decode_schedule(row.get(0), row.get(1), row.get(2))?;
-            let origin = decode_authority(row.get::<String, _>(3))?;
-            let before_held: bool = row.get(4);
+            let period_start_us: i64 = row.get(3);
+            let origin = decode_authority(row.get::<String, _>(9))?;
+            let before_held: bool = row.get(10);
             if authority == AdminAuthority::Provisioner && origin != AdminAuthority::Provisioner {
                 return Err(BudgetError::NotProvisioned);
             }
             if let Some(scope) = scope
-                && !scope.reaches(decode_creator(row.get(5))?.as_ref())
+                && !scope.reaches(decode_creator(row.get(11))?.as_ref())
             {
                 return Err(BudgetError::NotOwned);
             }
@@ -745,28 +751,369 @@ impl PostgresStore {
                 return Err(BudgetError::OperatorHold);
             }
             let held = before_held || authority == AdminAuthority::Operator;
-            sqlx::query(
-                "UPDATE tollgate_accounts
-                 SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
-                     budget_held = $5
-                 WHERE account_id = $1",
-            )
-            .bind(id_bytes(account.0))
-            .bind(allowance)
-            .bind(schedule.map(|s| s.period.as_str()))
-            .bind(schedule.map(|s| s.rollover.as_str()))
-            .bind(held)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
-            Ok(AdminReceipt::new(
-                (),
+            let billing =
+                |s: Option<BudgetSchedule>| s.is_some_and(|s| s.period == Period::BillingCycle);
+            let cycle = decode_cycle(&row, 4)?;
+            // Leaving a cycle expires its allowance, so a provisioner may not
+            // leave one an operator funded while it is open (#186).
+            let period_start = micros_ts(period_start_us, "period_start_us")?;
+            if authority == AdminAuthority::Provisioner
+                && billing(before)
+                && !billing(schedule)
+                && cycle.is_some_and(|cycle| cycle.holds_against_leaving(now, period_start))
+            {
+                return Err(BudgetError::OperatorHold);
+            }
+            // The receipt of a change that moves the period records the
+            // period with the schedule (#186); columns are period start,
+            // billing end, allowance, deposited, expired.
+            let budget_period = |schedule: Option<BudgetSchedule>,
+                                 held: bool,
+                                 row: &PgRow|
+             -> Result<AdminState, StoreError> {
+                Ok(AdminState::BudgetPeriod {
+                    schedule,
+                    held,
+                    period_start: micros_ts(row.get(0), "period_start_us")?,
+                    period_end: row
+                        .get::<Option<i64>, _>(1)
+                        .map(|micros| micros_ts(micros, "billing_period_end_us"))
+                        .transpose()?,
+                    allowance: to_units(row.get(2), "allowance_balance")?,
+                    deposited: to_units(row.get(3), "deposited")?,
+                    expired: to_units(row.get(4), "expired")?,
+                })
+            };
+            let period_sql = "SELECT period_start_us, billing_period_end_us, allowance_balance,
+                                     deposited, expired
+                              FROM tollgate_accounts WHERE account_id = $1";
+            let moves_period = billing(before) != billing(schedule);
+            let before_state = if moves_period {
+                let current = sqlx::query(period_sql)
+                    .bind(id_bytes(account.0))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                budget_period(before, before_held, &current)?
+            } else {
                 AdminState::Budget {
                     schedule: before,
                     held: before_held,
-                },
-                AdminState::Budget { schedule, held },
-            ))
+                }
+            };
+            let statement = match (billing(before), billing(schedule)) {
+                // Into a billing cycle: the calendar period's end is when its
+                // allowance expires if no billing period starts first.
+                (false, true) => {
+                    let carried =
+                        before.and_then(|calendar| calendar.period.end_after(period_start));
+                    let end =
+                        tollgate_store::billing::end_on_entry(cycle, carried, now, period_start);
+                    sqlx::query(
+                        "UPDATE tollgate_accounts
+                         SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
+                             budget_held = $5, billing_period_end_us = $6
+                         WHERE account_id = $1",
+                    )
+                    .bind(id_bytes(account.0))
+                    .bind(allowance_column)
+                    .bind(schedule.map(|s| s.period.as_str()))
+                    .bind(schedule.map(|s| s.rollover.as_str()))
+                    .bind(held)
+                    .bind(end.map(ts_micros))
+                }
+                // Out of one: the paid allowance expires now and nothing is
+                // deposited. The next period begins strictly later so its
+                // leases lapse; a calendar schedule is funded by the rollover
+                // (#186).
+                (true, false) => {
+                    let next_start =
+                        ts_micros(tollgate_store::billing::period_after_leaving(period_start)?);
+                    sqlx::query(
+                        "UPDATE tollgate_accounts
+                         SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
+                             budget_held = $5,
+                             expired = expired + allowance_balance,
+                             balance = balance - allowance_balance,
+                             allowance_balance = 0,
+                             period_start_us = $6,
+                             billing_period_end_us = NULL
+                         WHERE account_id = $1",
+                    )
+                    .bind(id_bytes(account.0))
+                    .bind(allowance_column)
+                    .bind(schedule.map(|s| s.period.as_str()))
+                    .bind(schedule.map(|s| s.rollover.as_str()))
+                    .bind(held)
+                    .bind(next_start)
+                }
+                (false, false) | (true, true) => sqlx::query(
+                    "UPDATE tollgate_accounts
+                     SET budget_allowance = $2, budget_period = $3, budget_rollover = $4,
+                         budget_held = $5
+                     WHERE account_id = $1",
+                )
+                .bind(id_bytes(account.0))
+                .bind(allowance_column)
+                .bind(schedule.map(|s| s.period.as_str()))
+                .bind(schedule.map(|s| s.rollover.as_str()))
+                .bind(held),
+            };
+            statement.execute(&mut *tx).await.map_err(storage)?;
+            let after_state = if moves_period {
+                let current = sqlx::query(period_sql)
+                    .bind(id_bytes(account.0))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                budget_period(schedule, held, &current)?
+            } else {
+                AdminState::Budget { schedule, held }
+            };
+            Ok(AdminReceipt::new((), before_state, after_state))
+        }
+        .await;
+        finish_transaction(tx, result).await
+    }
+
+    /// The one billing-period start, for either authority (#186): a
+    /// provisioner's provenance and ownership are read under the account row
+    /// lock that serializes every start, before the id's history.
+    async fn start_period_as(
+        &self,
+        account: AccountId,
+        start: BillingPeriodStart,
+        now: Timestamp,
+        scope: Option<&ProvisionerScope>,
+    ) -> Result<AdminReceipt<BillingPeriodOutcome>, BillingPeriodError> {
+        let ends_at = tollgate_store::billing::whole_micros(start.ends_at)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = async {
+            // The account row's lock serializes every start on the account, so
+            // the history read below sees any racing start of the same id that
+            // committed first, and the id, schedule, ceiling and deposit are
+            // judged against one state.
+            let row = lock_row(
+                &mut tx,
+                sqlx::query(
+                    "SELECT budget_allowance, budget_period, budget_rollover, period_start_us,
+                            billing_period_end_us, allowance_balance, deposited, expired,
+                            billing_cycle_start_us, billing_cycle_end_us, billing_cycle_allowance,
+                            billing_cycle_starts, billing_cycle_operator_funded, origin,
+                            created_by
+                     FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
+                )
+                .bind(id_bytes(account.0)),
+                self.waits.row,
+            )
+            .await
+            .map_err(storage)?
+            .ok_or(BillingPeriodError::UnknownAccount)?;
+            // A provisioner's provenance and ownership, under the same lock
+            // and before the id's history (#187).
+            if let Some(scope) = scope {
+                if decode_authority(row.get::<String, _>(13))? != AdminAuthority::Provisioner {
+                    return Err(BillingPeriodError::NotProvisioned);
+                }
+                if !scope.reaches(decode_creator(row.get(14))?.as_ref()) {
+                    return Err(BillingPeriodError::NotOwned);
+                }
+            }
+            let state = |row: &PgRow| -> Result<AdminState, StoreError> {
+                Ok(AdminState::Period {
+                    period_start: micros_ts(row.get(0), "period_start_us")?,
+                    period_end: row
+                        .get::<Option<i64>, _>(1)
+                        .map(|micros| micros_ts(micros, "billing_period_end_us"))
+                        .transpose()?,
+                    allowance: to_units(row.get(2), "allowance_balance")?,
+                    deposited: to_units(row.get(3), "deposited")?,
+                    expired: to_units(row.get(4), "expired")?,
+                })
+            };
+            let state_sql = "SELECT period_start_us, billing_period_end_us, allowance_balance,
+                                    deposited, expired
+                             FROM tollgate_accounts WHERE account_id = $1";
+            let history = sqlx::query(
+                "SELECT started_at_us, ends_at_us, allowance FROM tollgate_billing_periods
+                 WHERE account_id = $1 AND period_id = $2",
+            )
+            .bind(id_bytes(account.0))
+            .bind(start.period_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?;
+            if let Some(existing) = history {
+                let existing = BillingPeriod {
+                    period_id: start.period_id.clone(),
+                    started_at: micros_ts(existing.get(0), "started_at_us")?,
+                    ends_at: micros_ts(existing.get(1), "ends_at_us")?,
+                    allowance: to_units(existing.get(2), "billing period allowance")?,
+                };
+                if existing.ends_at != ends_at {
+                    return Err(BillingPeriodError::Conflict { existing });
+                }
+                let current = sqlx::query(state_sql)
+                    .bind(id_bytes(account.0))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                let current = state(&current)?;
+                return Ok(AdminReceipt::new(
+                    BillingPeriodOutcome::AlreadyStarted { period: existing },
+                    current,
+                    current,
+                ));
+            }
+            let schedule = decode_schedule(row.get(0), row.get(1), row.get(2))?
+                .filter(|schedule| schedule.period == Period::BillingCycle)
+                .ok_or(BillingPeriodError::NotBillingCycle)?;
+            if let Some(ceiling) = start.allowance_ceiling
+                && schedule.allowance > ceiling
+            {
+                return Err(BillingPeriodError::AboveCeiling {
+                    allowance: schedule.allowance,
+                    ceiling,
+                });
+            }
+            // The account's current cycle decides whether this start opens a
+            // cycle or amends the open one (#186), read under the row lock
+            // that serializes every start on the account.
+            let cycle = decode_cycle(&row, 8)?;
+            let plan = tollgate_store::billing::plan_start(
+                cycle,
+                schedule.allowance,
+                ends_at,
+                now,
+                micros_ts(row.get(3), "period_start_us")?,
+            )?;
+            let deposited: i64 = row.get(6);
+            let before = sqlx::query(state_sql)
+                .bind(id_bytes(account.0))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage)?;
+            let before = state(&before)?;
+            let units = |units: CostUnits| {
+                i64::try_from(units.get())
+                    .ok()
+                    .filter(|units| deposited.checked_add(*units).is_some())
+                    .ok_or(BillingPeriodError::UnitsOutOfRange)
+            };
+            let (after, outcome, period) = match plan {
+                tollgate_store::StartPlan::NewCycle { started_at } => {
+                    let allowance = units(schedule.allowance)?;
+                    let expired = to_units(row.get(5), "allowance_balance")?;
+                    let after = sqlx::query(
+                        "UPDATE tollgate_accounts
+                         SET deposited = deposited + $2,
+                             expired = expired + allowance_balance,
+                             balance = balance - allowance_balance + $2,
+                             allowance_balance = $2,
+                             period_start_us = $3,
+                             billing_period_end_us = $4
+                         WHERE account_id = $1
+                         RETURNING period_start_us, billing_period_end_us, allowance_balance,
+                                   deposited, expired",
+                    )
+                    .bind(id_bytes(account.0))
+                    .bind(allowance)
+                    .bind(ts_micros(started_at))
+                    .bind(ts_micros(ends_at))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                    let period = BillingPeriod {
+                        period_id: start.period_id.clone(),
+                        started_at,
+                        ends_at,
+                        allowance: schedule.allowance,
+                    };
+                    let outcome = BillingPeriodOutcome::Started {
+                        period: period.clone(),
+                        expired,
+                    };
+                    (after, outcome, period)
+                }
+                tollgate_store::StartPlan::Amend {
+                    started_at,
+                    deposit,
+                    allowance,
+                } => {
+                    let units = units(deposit)?;
+                    let after = sqlx::query(
+                        "UPDATE tollgate_accounts
+                         SET deposited = deposited + $2,
+                             balance = balance + $2,
+                             allowance_balance = allowance_balance + $2,
+                             billing_period_end_us = $3
+                         WHERE account_id = $1
+                         RETURNING period_start_us, billing_period_end_us, allowance_balance,
+                                   deposited, expired",
+                    )
+                    .bind(id_bytes(account.0))
+                    .bind(units)
+                    .bind(ts_micros(ends_at))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                    let period = BillingPeriod {
+                        period_id: start.period_id.clone(),
+                        started_at,
+                        ends_at,
+                        allowance,
+                    };
+                    let outcome = BillingPeriodOutcome::Amended {
+                        period: period.clone(),
+                        deposited: deposit,
+                    };
+                    (after, outcome, period)
+                }
+            };
+            let after = state(&after)?;
+            let cycle_allowance = i64::try_from(period.allowance.get())
+                .map_err(|_| BillingPeriodError::UnitsOutOfRange)?;
+            sqlx::query(
+                "INSERT INTO tollgate_billing_periods
+                     (account_id, period_id, started_at_us, ends_at_us, allowance)
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(id_bytes(account.0))
+            .bind(period.period_id.as_str())
+            .bind(ts_micros(period.started_at))
+            .bind(ts_micros(period.ends_at))
+            .bind(cycle_allowance)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+            // A new cycle's start, end and allowance, or the open cycle's
+            // start with its new end and highest allowance: the period
+            // recorded, with the cycle's start count and whether an operator
+            // funded it.
+            let next = tollgate_store::BillingCycle::after(
+                cycle,
+                plan,
+                period.allowance,
+                period.ends_at,
+                scope.is_none(),
+            );
+            sqlx::query(
+                "UPDATE tollgate_accounts
+                 SET billing_cycle_start_us = $2, billing_cycle_end_us = $3,
+                     billing_cycle_allowance = $4, billing_cycle_starts = $5,
+                     billing_cycle_operator_funded = $6
+                 WHERE account_id = $1",
+            )
+            .bind(id_bytes(account.0))
+            .bind(ts_micros(next.started_at))
+            .bind(ts_micros(next.ends_at))
+            .bind(cycle_allowance)
+            .bind(i32::try_from(next.starts).map_err(|_| BillingPeriodError::UnitsOutOfRange)?)
+            .bind(next.operator_funded)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+            Ok(AdminReceipt::new(outcome, before, after))
         }
         .await;
         finish_transaction(tx, result).await
@@ -1784,8 +2131,9 @@ impl Crossings {
 
     /// The report of a call limited to `limit`.
     fn into_batch(mut self, limit: NonZeroUsize) -> RolloverBatch {
-        // Oldest boundary first, account id breaking ties, which is the order
-        // `MemoryStore` reports and therefore the one this backend owes. The
+        // Oldest period start crossed from first, account id breaking ties,
+        // for calendar crossings and billing closes alike (#186), which is the
+        // order `MemoryStore` reports and therefore the one this backend owes. The
         // rows arrive unordered from `RETURNING` and, across more than one
         // period kind, in per-period groups; sorting the assembled page is
         // what makes the report a function of the stored state rather than of
@@ -1877,6 +2225,123 @@ const REFUSED_CROSSINGS: NameableSelection = NameableSelection {
     all: refused_crossings!(""),
     nameable: refused_crossings!(" AND octet_length(account_id) = 16"),
 };
+
+/// Close the ended billing periods (#186) that `$selection` picks and locks:
+/// expire each one's allowance, deposit nothing, and begin the account's next
+/// period at the end, so a lease the period funded lapses. The result rows have
+/// [`cross_periods!`]'s shape, with nothing deposited.
+///
+/// `$now` is the instant a period must have ended by. The predicate restates
+/// `billing_period_end_us IS NOT NULL` so the planner can use the partial index
+/// `tollgate_accounts_billing_period_due` (0033).
+macro_rules! close_billing_periods {
+    ($period:literal, $now:literal, $selection:literal) => {
+        concat!(
+            "WITH due AS (
+         SELECT account_id, allowance_balance AS prior, period_start_us AS crossed_from,
+                billing_period_end_us AS ended
+         FROM tollgate_accounts
+         WHERE billing_period_end_us IS NOT NULL
+           AND budget_period = ",
+            $period,
+            " AND billing_period_end_us <= ",
+            $now,
+            "
+         ",
+            $selection,
+            "
+     )
+     UPDATE tollgate_accounts AS account SET
+         expired = account.expired + due.prior,
+         balance = account.balance - due.prior,
+         allowance_balance = 0,
+         period_start_us = due.ended,
+         billing_period_end_us = NULL
+     FROM due
+     WHERE account.account_id = due.account_id
+     RETURNING due.account_id, 0::BIGINT, due.prior, due.crossed_from"
+        )
+    };
+}
+
+/// [`DUE_PERIODS_SQL`] for billing-cycle periods: oldest end first, which the
+/// partial index answers without a sort.
+const ENDED_BILLING_PERIODS_SQL: &str = close_billing_periods!(
+    "$1",
+    "$2",
+    "ORDER BY billing_period_end_us, account_id LIMIT $3 FOR UPDATE SKIP LOCKED"
+);
+
+macro_rules! overdue_billing_periods {
+    ($filter:literal) => {
+        concat!(
+            "SELECT account_id FROM tollgate_accounts
+     WHERE billing_period_end_us IS NOT NULL
+       AND budget_period = $1 AND billing_period_end_us <= $2",
+            $filter,
+            "
+     ORDER BY billing_period_end_us, account_id LIMIT $3"
+        )
+    };
+}
+
+/// [`OVERDUE_ACCOUNTS`] for billing-cycle periods.
+const OVERDUE_BILLING_PERIODS: NameableSelection = NameableSelection {
+    all: overdue_billing_periods!(""),
+    nameable: overdue_billing_periods!(" AND octet_length(account_id) = 16"),
+};
+
+/// How one period kind is swept: its page, its held-row selection, and its
+/// unfundable-row selection, if it deposits anything that could not fit, all
+/// binding `$1` period, `$2` instant and `$3` limit. A calendar period's
+/// instant is its boundary; a billing cycle's is `now`, which its periods must
+/// have ended by.
+struct Sweep {
+    page: &'static str,
+    overdue: &'static NameableSelection,
+    refused: Option<&'static NameableSelection>,
+    instant: Timestamp,
+}
+
+impl Sweep {
+    fn of(period: Period, now: Timestamp) -> Self {
+        match period.start_of(now) {
+            Some(boundary) => Sweep {
+                page: DUE_PERIODS_SQL,
+                overdue: &OVERDUE_ACCOUNTS,
+                refused: Some(&REFUSED_CROSSINGS),
+                instant: boundary,
+            },
+            None => Sweep {
+                page: ENDED_BILLING_PERIODS_SQL,
+                overdue: &OVERDUE_BILLING_PERIODS,
+                refused: None,
+                instant: now,
+            },
+        }
+    }
+}
+
+/// The account's current billing cycle from three of `row`'s columns, from
+/// `at`: its start, end and highest allowance (#186). NULL together before
+/// the account's first start.
+fn decode_cycle(
+    row: &PgRow,
+    at: usize,
+) -> Result<Option<tollgate_store::BillingCycle>, StoreError> {
+    let Some(started) = row.get::<Option<i64>, _>(at) else {
+        return Ok(None);
+    };
+    let starts = u32::try_from(row.get::<i32, _>(at + 3))
+        .map_err(|_| StoreError("stored billing_cycle_starts is negative".into()))?;
+    Ok(Some(tollgate_store::BillingCycle {
+        started_at: micros_ts(started, "billing_cycle_start_us")?,
+        ends_at: micros_ts(row.get(at + 1), "billing_cycle_end_us")?,
+        allowance: to_units(row.get(at + 2), "billing_cycle_allowance")?,
+        starts,
+        operator_funded: row.get(at + 4),
+    }))
+}
 
 /// The longest the store waits for a row another session holds: each wait a
 /// write makes, one row-locking selection's waits together, one queued rollover
@@ -2000,27 +2465,47 @@ async fn lock_rows_bounded(
 /// Autocommitted, it holds no other row lock while it waits and cannot be part
 /// of a deadlock. The boundary test is re-applied to the row it eventually
 /// locks, so a pass that lost the race changes nothing.
+///
+/// For a billing cycle `boundary_us` is the sweep's `now`, which a period must
+/// have ended by (#186).
 fn queued_crossing_sql(
     period: Period,
     boundary_us: i64,
     account: u128,
     timeout_ms: u128,
 ) -> String {
-    format!(
-        concat!(
-            tighten_timeout_sql!("'statement_timeout'", "{timeout_ms}"),
-            "; ",
-            cross_periods!(
-                "'{period}'",
-                "{boundary_us}",
-                "AND account_id = decode('{account:032x}', 'hex') FOR UPDATE"
-            )
+    match period {
+        Period::BillingCycle => format!(
+            concat!(
+                tighten_timeout_sql!("'statement_timeout'", "{timeout_ms}"),
+                "; ",
+                close_billing_periods!(
+                    "'{period}'",
+                    "{boundary_us}",
+                    "AND account_id = decode('{account:032x}', 'hex') FOR UPDATE"
+                )
+            ),
+            timeout_ms = timeout_ms,
+            period = period.as_str(),
+            boundary_us = boundary_us,
+            account = account,
         ),
-        timeout_ms = timeout_ms,
-        period = period.as_str(),
-        boundary_us = boundary_us,
-        account = account,
-    )
+        _ => format!(
+            concat!(
+                tighten_timeout_sql!("'statement_timeout'", "{timeout_ms}"),
+                "; ",
+                cross_periods!(
+                    "'{period}'",
+                    "{boundary_us}",
+                    "AND account_id = decode('{account:032x}', 'hex') FOR UPDATE"
+                )
+            ),
+            timeout_ms = timeout_ms,
+            period = period.as_str(),
+            boundary_us = boundary_us,
+            account = account,
+        ),
+    }
 }
 
 /// Whether the database gave up on a statement for time: `query_canceled`
@@ -3118,7 +3603,8 @@ impl PostgresStore {
         // a new variant a compile error here rather than a silently unswept
         // schedule.
         'periods: for period in Period::ALL {
-            let boundary_us = ts_micros(period.start_of(now));
+            let sweep = Sweep::of(*period, now);
+            let boundary_us = ts_micros(sweep.instant);
             loop {
                 let room = limit.get() - crossings.rolled.len();
                 if room == 0 {
@@ -3139,7 +3625,7 @@ impl PostgresStore {
                 // Skipping locked rows does not skip a locked table, so the
                 // page runs under the write bound like every other lock.
                 let mut tx = self.begin_write().await.map_err(storage)?;
-                let page = sqlx::query(DUE_PERIODS_SQL)
+                let page = sqlx::query(sweep.page)
                     .bind(period.as_str())
                     .bind(boundary_us)
                     .bind(room_i)
@@ -3166,7 +3652,7 @@ impl PostgresStore {
             let mut connection = self.pool.acquire().await.map_err(storage)?;
             let rows = nameable_rows(
                 &mut connection,
-                &OVERDUE_ACCOUNTS,
+                sweep.overdue,
                 &[0],
                 "accounts due to cross their budget boundary are held and cannot be named",
                 |sql| {
@@ -3222,18 +3708,23 @@ impl PostgresStore {
         // limit from each period is enough to tell that the list was cut.
         let mut refused = Vec::new();
         for period in Period::ALL {
+            let sweep = Sweep::of(*period, now);
+            // A period that deposits nothing cannot be refused for it.
+            let Some(refused_selection) = sweep.refused else {
+                continue;
+            };
             let mut connection = self.pool.acquire().await.map_err(storage)?;
             // Refused rows stay at the head of the due index, so unnameable
             // ones are excluded rather than left to take the places of others.
             let rows = nameable_rows(
                 &mut connection,
-                &REFUSED_CROSSINGS,
+                refused_selection,
                 &[1],
                 "accounts with an unfundable allowance cannot be named in the report",
                 |sql| {
                     sqlx::query(sql)
                         .bind(period.as_str())
-                        .bind(ts_micros(period.start_of(now)))
+                        .bind(ts_micros(sweep.instant))
                         .bind(limit_i.saturating_add(1))
                 },
             )
@@ -4435,6 +4926,7 @@ fn decode_schedule(
     };
     let period = match period.as_str() {
         s if s == Period::UtcCalendarMonth.as_str() => Period::UtcCalendarMonth,
+        s if s == Period::BillingCycle.as_str() => Period::BillingCycle,
         other => return Err(StoreError(format!("unrecognized budget period {other:?}"))),
     };
     let rollover = match rollover.as_str() {
@@ -5151,7 +5643,7 @@ async fn credit_in_tx(
 /// the grant's own transaction.
 const BUDGET_VIEW_SQL: &str = "SELECT account_id, deposited, overage_recorded, usage_recorded,
             settlement_loss, expired, budget_allowance, budget_period,
-            budget_rollover, period_start_us, restored
+            budget_rollover, period_start_us, restored, billing_period_end_us
      FROM tollgate_accounts WHERE account_id = $1";
 
 /// A principal's stored snapshot joined to its account's ledger row, the
@@ -5160,7 +5652,7 @@ const BUDGET_VIEW_SQL: &str = "SELECT account_id, deposited, overage_recorded, u
 const SNAPSHOT_READ_SQL: &str =
     "SELECT a.account_id, a.deposited, a.overage_recorded, a.usage_recorded,
             a.settlement_loss, a.expired, a.budget_allowance, a.budget_period,
-            a.budget_rollover, a.period_start_us, a.restored,
+            a.budget_rollover, a.period_start_us, a.restored, a.billing_period_end_us,
             s.generation, s.snapshot, s.deleted
      FROM tollgate_snapshots s
      LEFT JOIN tollgate_accounts a ON a.account_id = s.account_id
@@ -5175,7 +5667,7 @@ const GRANT_DEBIT_SQL: &str = "UPDATE tollgate_accounts
      WHERE account_id = $1
      RETURNING account_id, deposited, overage_recorded, usage_recorded,
                settlement_loss, expired, budget_allowance, budget_period,
-               budget_rollover, period_start_us, restored";
+               budget_rollover, period_start_us, restored, billing_period_end_us";
 
 /// What the account could still spend, for a snapshot's budget view (GL-97).
 ///
@@ -5226,8 +5718,15 @@ fn budget_view(row: &sqlx::postgres::PgRow) -> Result<BudgetView, StoreError> {
         // The period the account is *in*, which is what it can spend against.
         // An account whose schedule was set but whose first rollover has not
         // run yet is still in its previous period, and says so, until the next
-        // sweep tick moves it.
-        period_end: schedule.map(|schedule| schedule.period.end_after(period_start)),
+        // sweep tick moves it. A billing cycle's end is stored (#186).
+        period_end: match schedule {
+            Some(schedule) if schedule.period == Period::BillingCycle => row
+                .get::<Option<i64>, _>("billing_period_end_us")
+                .map(|micros| micros_ts(micros, "billing_period_end_us"))
+                .transpose()?,
+            Some(schedule) => schedule.period.end_after(period_start),
+            None => None,
+        },
     })
 }
 
@@ -5772,17 +6271,39 @@ impl AdminStore for PostgresStore {
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        now: Timestamp,
     ) -> Result<AdminReceipt<()>, BudgetError> {
-        self.set_budget_as(account, schedule, None).await
+        self.set_budget_as(account, schedule, now, None).await
     }
 
     async fn set_provisioned_budget_schedule(
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
+        now: Timestamp,
         scope: &ProvisionerScope,
     ) -> Result<AdminReceipt<()>, BudgetError> {
-        self.set_budget_as(account, schedule, Some(scope)).await
+        self.set_budget_as(account, schedule, now, Some(scope))
+            .await
+    }
+
+    async fn start_billing_period(
+        &self,
+        account: AccountId,
+        start: BillingPeriodStart,
+        now: Timestamp,
+    ) -> Result<AdminReceipt<BillingPeriodOutcome>, BillingPeriodError> {
+        self.start_period_as(account, start, now, None).await
+    }
+
+    async fn start_provisioned_billing_period(
+        &self,
+        account: AccountId,
+        start: BillingPeriodStart,
+        now: Timestamp,
+        scope: &ProvisionerScope,
+    ) -> Result<AdminReceipt<BillingPeriodOutcome>, BillingPeriodError> {
+        self.start_period_as(account, start, now, Some(scope)).await
     }
 
     async fn credit_usage(
@@ -5892,7 +6413,7 @@ impl AdminStore for PostgresStore {
                         expired, status, capacity_class, budget_allowance, budget_period,
                         budget_rollover, period_start_us, origin, status_set_by, restored,
                         overage_forgiven, created_by, capacity_class_held, budget_held,
-                        key_policy_held
+                        key_policy_held, billing_period_end_us
                  FROM tollgate_accounts WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
@@ -5935,6 +6456,10 @@ impl AdminStore for PostgresStore {
                 submicro_nanos: 0,
             }
             .timestamp()?,
+            billing_period_end: row
+                .get::<Option<i64>, _>(20)
+                .map(|micros| micros_ts(micros, "billing_period_end_us"))
+                .transpose()?,
             conservation: Conservation {
                 deposited: to_units(row.get::<i64, _>(0), "deposited")?,
                 overage_recorded: to_units(row.get::<i64, _>(4), "overage_recorded")?,
@@ -6500,7 +7025,8 @@ macro_rules! publication_ledger_sql {
         concat!(
             "SELECT status, deposited, overage_recorded, usage_recorded, settlement_loss,
                     expired, budget_allowance, budget_period, budget_rollover, period_start_us,
-                    capacity_class, restored, account_limits, limits_revision, key_policy_held
+                    capacity_class, restored, account_limits, limits_revision, key_policy_held,
+                    billing_period_end_us
              FROM tollgate_accounts WHERE account_id = $1 ",
             $lock
         )

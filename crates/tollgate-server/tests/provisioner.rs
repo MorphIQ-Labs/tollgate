@@ -409,6 +409,11 @@ async fn a_provisioner_cannot_reach_an_account_an_operator_created() {
         ("PUT", format!("{base}/budget"), budget(1)),
         (
             "POST",
+            format!("{base}/budget/periods"),
+            json!({"period_id": "in_scope", "ends_at": "2030-01-01T00:00:00Z"}),
+        ),
+        (
+            "POST",
             format!("{base}/capacity-class"),
             json!({"capacity_class": "BestEffort"}),
         ),
@@ -493,6 +498,11 @@ fn account_routes(account: AccountId, key: KeyId) -> Vec<(&'static str, String, 
     vec![
         ("GET", base.clone(), Value::Null),
         ("PUT", format!("{base}/budget"), budget(1)),
+        (
+            "POST",
+            format!("{base}/budget/periods"),
+            json!({"period_id": "in_scope", "ends_at": "2030-01-01T00:00:00Z"}),
+        ),
         (
             "POST",
             format!("{base}/capacity-class"),
@@ -1463,4 +1473,203 @@ async fn an_operator_capacity_class_holds_against_the_provisioner() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["capacity_class_held"], true);
+}
+
+/// A billing-cycle schedule body for the budget route (#186).
+fn billing_budget(allowance: u64) -> Value {
+    json!({"budget": {"allowance": allowance, "period": "BillingCycle", "rollover": "None"}})
+}
+
+/// `ends_at` for a period `days` from now, as the wire carries it.
+fn ends_in(days: i64) -> Value {
+    use tollgate_store::Clock as _;
+    json!(
+        SystemClock
+            .now()
+            .checked_add(jiff::SignedDuration::from_hours(24 * days))
+            .unwrap()
+            .to_string()
+    )
+}
+
+/// A provisioner starts billing periods on its own billing-cycle accounts,
+/// bounded by its ceiling under the deposit's lock; every refusal carries its
+/// published code and moves nothing (#186).
+#[tokio::test]
+async fn a_provisioner_starts_bounded_idempotent_billing_periods() {
+    let (store, app) = app();
+    let account = AccountId(186);
+    provisioned_by(&app, common::ASSURED_PROVISIONER, account).await;
+    let base = format!("/v1/admin/accounts/{account}");
+    let periods = format!("{base}/budget/periods");
+    let deposited = |view: Option<AccountView>| view.unwrap().conservation.deposited;
+
+    let ends = ends_in(30);
+    let start = |id: &str, ends: &Value| json!({"period_id": id, "ends_at": ends});
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "POST",
+        &periods,
+        start("in_1", &ends),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "not-billing-cycle");
+
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "PUT",
+        format!("{base}/budget"),
+        billing_budget(600),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        deposited(view(&store, account).await),
+        CostUnits(0),
+        "a schedule deposits nothing"
+    );
+
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "POST",
+        &periods,
+        start("in_1", &ends),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "started");
+    assert_eq!(body["period"]["allowance"], 600);
+    assert_eq!(deposited(view(&store, account).await), CostUnits(600));
+    let ended = body["period"]["ends_at"].clone();
+    let (status, body) = call(&app, common::ASSURED_PROVISIONER, "GET", &base, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["billing_period_end"], ended,
+        "the account read reports the end a new start must not precede"
+    );
+
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "POST",
+        &periods,
+        start("in_1", &ends),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["outcome"], "already_started",
+        "a retried event moves nothing"
+    );
+    for (id, ends, status, code) in [
+        (
+            "in_1",
+            ends_in(31),
+            StatusCode::CONFLICT,
+            "billing-period-conflict",
+        ),
+        (
+            "in_0",
+            ends_in(29),
+            StatusCode::CONFLICT,
+            "billing-period-superseded",
+        ),
+        // In the open cycle, an amendment past its 45-day bound can never
+        // start, and the next cycle must wait for this one to end.
+        (
+            "in_2",
+            ends_in(46),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid-period-end",
+        ),
+        (
+            "in_2",
+            ends_in(59),
+            StatusCode::CONFLICT,
+            "billing-cycle-open",
+        ),
+        // A past end is earlier than the open period's, so order refuses it
+        // first.
+        (
+            "in_2",
+            ends_in(-1),
+            StatusCode::CONFLICT,
+            "billing-period-superseded",
+        ),
+    ] {
+        let (got, body) = call(
+            &app,
+            common::ASSURED_PROVISIONER,
+            "POST",
+            &periods,
+            start(id, &ends),
+        )
+        .await;
+        assert_eq!(
+            (got, body["code"].as_str()),
+            (status, Some(code)),
+            "{id}: {body}"
+        );
+    }
+    assert_eq!(
+        deposited(view(&store, account).await),
+        CostUnits(600),
+        "refusals move nothing"
+    );
+
+    // The ceiling is the identity's, checked against the schedule the store
+    // holds: an operator's larger schedule cannot be started by the provisioner.
+    let (status, _) = call(
+        &app,
+        common::OPERATOR,
+        "PUT",
+        format!("{base}/budget"),
+        billing_budget(common::PROVISIONER_MAX_BUDGET + 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &app,
+        common::ASSURED_PROVISIONER,
+        "POST",
+        &periods,
+        start("in_2", &ends_in(32)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "scope-forbidden");
+    assert_eq!(deposited(view(&store, account).await), CostUnits(600));
+    let (status, body) = call(
+        &app,
+        common::OPERATOR,
+        "POST",
+        &periods,
+        start("in_2", &ends_in(32)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "an operator has no ceiling: {body}");
+    assert_eq!(body["outcome"], "amended");
+    assert_eq!(
+        body["deposited"],
+        common::PROVISIONER_MAX_BUDGET + 1 - 600,
+        "the open cycle gains only the increase"
+    );
+
+    let (status, body) = call(
+        &app,
+        common::PROVISIONER,
+        "POST",
+        &periods,
+        start("in_3", &ends_in(33)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["code"], "account-not-owned",
+        "only the creating identity starts its periods"
+    );
 }

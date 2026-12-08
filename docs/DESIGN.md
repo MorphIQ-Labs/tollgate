@@ -8007,6 +8007,161 @@ than placing them, so it is a net under the race tests, not a witness:
 removing a provisioner's row lock failed it in every one of five runs, but no
 run is guaranteed to.
 
+## Billing-cycle periods (GH-186)
+
+Calendar months roll every account at one instant, but a subscription renews
+on the customer's own date, and a mid-cycle upgrade starts a new cycle. A
+schedule change deposited nothing until the next 1st, so an upgrade on the
+20th left the old allowance in force for ten days.
+
+`Period::BillingCycle` has no calendar. The billing system starts each period
+through `start_billing_period` with its own id and end, and the start is the
+existing boundary crossing on the caller's date: expire the unspent allowance,
+deposit the schedule's, keep top-ups, move the period start. Reusing the
+crossing keeps the drain-then-expire lease rule and the conservation equation
+unchanged, and makes a start replace funding rather than add to it.
+
+The allowance comes from the account's schedule, not the request, so there is
+one place an allowance is set and bounded. A plan change is two calls: set the
+schedule, then start the period. The provisioner ceiling is compared with the
+schedule inside the start's transaction, because a ceiling checked against the
+request could be bypassed by an operator's larger schedule or a racing
+schedule change.
+
+The id is the idempotency key for the account's lifetime, held in
+`tollgate_billing_periods` under the account row lock, so a webhook delivered
+twice or by two replicas deposits once. Ids are opaque, such as invoice ids,
+so they cannot order periods; the end can. A start ending before the open
+cycle is a late event for an earlier cycle and is refused, while an equal end
+amends the cycle, which is what an upgrade that keeps the renewal date sends. A
+new cycle's start instant is the server's, moved one microsecond past the
+previous start when a clock is behind, so a lease from the replaced period
+always compares as older.
+
+Every cycle carries a required end, within 45 days of its start: long enough
+for a month and its payment retries, and short enough that a lapsed
+subscription stops funding its account within weeks. After the first cycle,
+each new cycle must also end at least 27 days after the previous cycle's end.
+That spacing is what makes the per-cycle cap bound funding over time: each
+cycle is funded before its end, so a window of length W holds at most
+(W + 45 days) / 27 days + 1 funded cycles, and a caller cannot refill an
+account through one-microsecond cycles. Two cycles can be funded close together
+once, when a renewal processed late ends just after the cycle before it, but
+the next must end 27 days later still. An earlier version measured a 28-day floor from
+when a start was processed. That refused a 28-day February renewal processed
+seconds late, and a renewal paid days late after retries. Measuring between
+ends ignores processing delay, and lets a first period be a short stub.
+Spacing also separates renewals from amendments: while a cycle is open, a start
+ending 27 days or more past its end is the next cycle arriving early and is
+refused, not absorbed. The spacing is 27 days rather than 28 so that a billing
+system anchoring periods at local midnight still renews across a daylight-saving
+change, which shortens a 28-day February by an hour in UTC. Weekly plans are
+out of scope. The rollover pass closes an ended period
+with no successor, expiring its allowance and depositing nothing, from a partial
+index of open billing periods (migration 0033, built concurrently). Leaving a
+billing cycle expires its allowance at once, which is what an immediate
+cancellation means, and deposits nothing.
+
+Review also found that the carried calendar allowance's end must not order
+the first start, so only a started cycle does; that a schedule change moving
+the ledger must record its deposit and expiry, so it reports
+`AdminState::BudgetPeriod`; and that both backends must select and report a
+bounded rollover page in one order: calendar crossings first, then billing
+closures by end, reported oldest period start first.
+
+**Each cycle funds at most its highest allowance.** The first design bounded
+only the unspent allowance: every start with a new id replaced it, so a
+provisioner could refill an account after each spend, and an owner decision
+had accepted that as equivalent to creating accounts. Review showed the
+caller-supplied end made it worse. A start is now decided against the account's
+current cycle, derived from its recorded starts: the latest cycle start, its
+latest end and its highest allowance. While the cycle is open, every start
+amends it. It deposits only the increase of the schedule over the cycle's
+highest allowance, and it may keep or extend the end, re-anchoring the cycle
+when the end is more than 45 days from its start, but never shorten it. So a new id, a later end, an upgrade, a
+downgrade or a resubscription adds at most the difference between plans, and
+moving the end later only delays the next full allowance. A new cycle, and with
+it a full allowance, begins only once the previous one has ended; an earlier
+renewal answers `409 billing-cycle-open`, and the billing system retries.
+
+This matches a subscription billing system's usual upgrade, which prorates
+within the current period and keeps the renewal date. The bound survives
+leaving the cycle, because otherwise leaving and re-entering would open fresh
+cycles. A refunded customer who resubscribes within the same cycle therefore
+gains only an increase, and an operator can deposit the difference.
+
+**An upgrade that resets the billing date re-anchors the open cycle.** At
+first such an upgrade was an amendment only while its new end stayed within 45
+days of the cycle's start. Review showed that refused every anchor-resetting
+upgrade sent after about the middle of a cycle, permanently: too late to amend,
+too early to renew, so the customer paid for the upgrade and the account was
+defunded when the old cycle ended. Now an end past the cycle's bound restarts
+the cycle at the start's own time, with the same funding rule as any
+amendment: only the increase is deposited, nothing expires, and the ledger's
+period start stays, so leases continue. The cycle's end still moves only
+later and stays short of the next cycle's earliest end, so the funding-over-time
+argument is unchanged, and the next renewal is spaced from the new end. Only
+an end more than 45 days from the start itself is refused, and a retry nearer
+it succeeds. `Conservation.lean` models the anchor
+(`a_reset_billing_date_re_anchors_the_open_cycle`).
+
+**A cycle records at most 64 starts.** Every start is kept for the account's
+lifetime, because its id is the idempotency key, and while a cycle is open any
+new id was accepted, even one that funded nothing. Review found that left the
+record unbounded under a looping or compromised integration. A cycle's starts
+are its opening and one per plan change in it, so 64 admits a change every
+half day of a long month; a start past it answers `409 billing-cycle-full`
+until the cycle ends. With cycle ends 27 days apart, that bounds the record to
+64 rows per 27 days per account. Refusing a zero-effect amendment instead was
+rejected, because it would make an id's outcome depend on the schedule at
+retry time.
+
+**A provisioner may not leave an open cycle an operator funded.** Leaving a
+cycle expires its allowance, so after the per-identity holds (GH-187) review
+found a provisioner could still defund an account whose open cycle an operator
+had started. A schedule an operator sets is already held, but an operator may
+also start a period on a provisioner's schedule, for example to renew by hand.
+The cycle now records whether an operator's start opened or amended it, and a
+provisioner leaving it while it is open is `operator-hold`. Making an
+operator's start hold the schedule permanently was rejected: one manual renewal
+would take the plan out of the provisioner's hands for good. The mark ends with
+the cycle, when the operator's funding expires anyway.
+
+**Testing.** Besides the mirrored scenarios, a generated walk
+(`billing_cycles_hold_their_funding_rules_over_any_sequence_of_writes`) runs
+random sequences of starts, schedule changes, rollovers and delays by an
+operator and a provisioner on both backends against one model, and checks
+the funding rules from the store's own outcomes rather than the model's. Its
+ends are drawn around every bound, from now and from the latest cycle's end,
+so every outcome is reached. Injecting a refill on amendment, dropping the
+re-anchor, an off-by-one start limit, an unrecorded operator mark or a missing
+exit hold each fails it, and on PostgreSQL so does breaking the SQL that
+saves the start count or the operator mark, which two witness mutants also
+cover.
+
+**Leaving a cycle deposits nothing.** An earlier version deposited a calendar
+allowance on leaving, so that a cancelled subscription started its free plan at
+once. Each way an account could enter and leave a cycle then needed a rule to
+stop the same month being funded twice, and every rule had edge cases: a
+recorded "funded through" instant, its reset through no schedule, its migration
+for existing accounts, the allowance kept on a repeat exit. Leaving now expires
+the allowance and moves the period start one microsecond past the billing
+period start, and the rollover funds a calendar target as it funds any
+schedule, at the first boundary after the ledger's period start: on its next
+pass if that start lies in an earlier month, otherwise at the next boundary.
+The start is, for example the open cycle's start, a closed cycle's end, or a calendar boundary the rollover crossed after an earlier exit. The rollover deposits only when it crosses into a later period and
+nothing moves the period start backwards, so a calendar month is funded at most
+once by construction. The cost is that a customer who cancels a cycle begun
+this month waits for the 1st. Re-entering a cycle that is still open reports
+that cycle's end as `billing_period_end`, the end its starts are judged
+against, so a calendar allowance carried in expires there. The start rules live
+in `billing::plan_start`, which both backends call under the account lock.
+
+Rollback: a server older than this release reads `billing_cycle` as an unknown
+period and refuses the row, so once any account has a billing-cycle schedule, do
+not roll back. Existing calendar accounts are untouched by migrations 0032 and
+0033.
+
 ## Per-identity provisioner ownership (GH-187)
 
 Review of the capacity-class grant found that provenance (#39) recorded only
@@ -8019,7 +8174,8 @@ Ownership is enforced in the store. Every provisioner write takes a
 `ProvisionerScope`, the caller's name and whether the manifest makes it the
 owner of unattributed accounts, and refuses `NotOwned` inside its own
 serialization point; key issuance and revocation, which operators and
-provisioners had shared, gained provisioner operations for it. The first
+provisioners had shared, gained provisioner operations for it, as did
+billing-period starts (#186) when the two changes met. The first
 version decided ownership only in a check each of nine handlers had to call,
 the lowest rung of the enforcement ladder. The handlers keep that check, built
 from the same `ProvisionerScope::reaches`, because it refuses before the store

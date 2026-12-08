@@ -18,11 +18,15 @@ use crate::units::CostUnits;
 
 /// How often an allowance is replenished.
 ///
-/// One variant today. The enum exists rather than a bare "monthly" flag
-/// because the calendar arithmetic differs per period in ways a duration
-/// cannot express — months are not a fixed number of seconds — so a later
-/// weekly or annual period is a variant here rather than a second field
-/// somewhere else.
+/// The enum exists rather than a bare "monthly" flag because the calendar
+/// arithmetic differs per period in ways a duration cannot express — months
+/// are not a fixed number of seconds — so a later weekly or annual period is a
+/// variant here rather than a second field somewhere else.
+///
+/// [`Period::BillingCycle`] has no calendar at all: its periods are started
+/// one at a time by an external billing system (#186), so
+/// [`start_of`](Period::start_of) and [`end_after`](Period::end_after) answer
+/// `None` for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -34,6 +38,16 @@ pub enum Period {
     /// replicas in different regions could each believe they were first to
     /// roll. One instant, one boundary, everywhere.
     UtcCalendarMonth,
+    /// Periods that begin only when a caller starts one, each with its own
+    /// end (#186): a subscription renews on the customer's own date, and an
+    /// upgrade starts a new cycle mid-month.
+    ///
+    /// Starting a period expires the unspent allowance and deposits the
+    /// schedule's allowance, exactly as a calendar boundary does. A rollover
+    /// pass never deposits for this period: it only expires the allowance of
+    /// a period whose end has passed with no successor, so a subscription
+    /// that stops renewing stops funding the account.
+    BillingCycle,
 }
 
 impl Period {
@@ -45,7 +59,7 @@ impl Period {
     /// be rolled — silently, and only visibly as an account whose allowance
     /// stopped arriving — so `every_period_is_swept` matches exhaustively over
     /// the enum to make the omission a compile error instead.
-    pub const ALL: &'static [Period] = &[Period::UtcCalendarMonth];
+    pub const ALL: &'static [Period] = &[Period::UtcCalendarMonth, Period::BillingCycle];
 
     /// The stored name of this period, for backends that persist a schedule.
     ///
@@ -59,24 +73,29 @@ impl Period {
     pub const fn as_str(self) -> &'static str {
         match self {
             Period::UtcCalendarMonth => "utc_calendar_month",
+            Period::BillingCycle => "billing_cycle",
         }
     }
 
-    /// The first instant of the period containing `now`.
+    /// The first instant of the calendar period containing `now`, or `None`
+    /// for a period with no calendar ([`Period::BillingCycle`]).
     ///
     /// This is the value the ledger stamps and compares against, so it is the
     /// definition of "which period is this": two instants belong to the same
     /// period exactly when this returns the same answer for both.
     #[must_use]
-    pub fn start_of(self, now: Timestamp) -> Timestamp {
+    pub fn start_of(self, now: Timestamp) -> Option<Timestamp> {
         match self {
             Period::UtcCalendarMonth => {
                 let zoned = now.to_zoned(jiff::tz::TimeZone::UTC);
-                date(zoned.year(), zoned.month(), 1)
-                    .to_zoned(jiff::tz::TimeZone::UTC)
-                    .expect("the first of a month is a valid civil date in UTC")
-                    .timestamp()
+                Some(
+                    date(zoned.year(), zoned.month(), 1)
+                        .to_zoned(jiff::tz::TimeZone::UTC)
+                        .expect("the first of a month is a valid civil date in UTC")
+                        .timestamp(),
+                )
             }
+            Period::BillingCycle => None,
         }
     }
 
@@ -89,17 +108,20 @@ impl Period {
     /// Month arithmetic is `jiff`'s problem rather than ours — 31 January plus
     /// one month, February in a leap year, and December's wrap into the next
     /// year are exactly the cases a hand-rolled version gets wrong.
+    ///
+    /// `None` for [`Period::BillingCycle`], whose end is stored with each
+    /// period rather than computed.
     #[must_use]
-    pub fn end_after(self, now: Timestamp) -> Timestamp {
+    pub fn end_after(self, now: Timestamp) -> Option<Timestamp> {
         match self {
-            Period::UtcCalendarMonth => {
-                let start = self.start_of(now);
+            Period::UtcCalendarMonth => self.start_of(now).map(|start| {
                 start
                     .to_zoned(jiff::tz::TimeZone::UTC)
                     .checked_add(1.month())
                     .expect("one month past a month start is representable")
                     .timestamp()
-            }
+            }),
+            Period::BillingCycle => None,
         }
     }
 }
@@ -191,8 +213,10 @@ pub struct BudgetView {
     #[cfg_attr(feature = "serde", serde(rename = "balance_at_publish"))]
     pub balance: CostUnits,
     /// When the current period's allowance stops being spendable, for an
-    /// account that has a [`BudgetSchedule`]. `None` means no schedule — the
-    /// balance does not expire — and is not the same as "unknown".
+    /// account that has a [`BudgetSchedule`]. `None` means no schedule, or a
+    /// [`Period::BillingCycle`] with no period open (#186): either way the
+    /// balance does not expire until something changes. It is not the same as
+    /// "unknown".
     pub period_end: Option<Timestamp>,
     /// Everything the ledger had consumed or lost when this was observed:
     /// recorded usage, settlement loss and expired allowance. It places the
@@ -212,7 +236,8 @@ pub struct BudgetView {
 pub struct BalanceExhaustion {
     /// When the current period ends, after which a new allowance may fund
     /// the account and this evidence no longer holds. `None` for an account
-    /// without a schedule, whose exhaustion lasts until a deposit.
+    /// without a schedule, or a billing cycle with no period open (#186),
+    /// whose exhaustion lasts until a deposit or a billing-period start.
     #[cfg_attr(feature = "serde", serde(deserialize_with = "required_period_end"))]
     pub period_end: Option<Timestamp>,
 }
@@ -232,7 +257,8 @@ pub struct BalanceShortfall {
     /// An upper bound, never a balance to display.
     pub remaining: CostUnits,
     /// When the current period ends, bounding how long this evidence holds;
-    /// `None` for an account without a schedule.
+    /// `None` for an account without a schedule, or a billing cycle with no
+    /// period open (#186).
     #[cfg_attr(feature = "serde", serde(deserialize_with = "required_period_end"))]
     pub period_end: Option<Timestamp>,
 }
@@ -407,11 +433,11 @@ mod tests {
         let period = Period::UtcCalendarMonth;
         assert_eq!(
             period.start_of(at("2026-03-17T09:41:12Z")),
-            at("2026-03-01T00:00:00Z")
+            Some(at("2026-03-01T00:00:00Z"))
         );
         assert_eq!(
             period.start_of(at("2026-03-01T00:00:00Z")),
-            at("2026-03-01T00:00:00Z"),
+            Some(at("2026-03-01T00:00:00Z")),
             "an instant exactly at a boundary belongs to the period it opens"
         );
     }
@@ -434,7 +460,7 @@ mod tests {
         ] {
             assert_eq!(
                 period.end_after(at(now)),
-                at(expected),
+                Some(at(expected)),
                 "period containing {now} must end at {expected}"
             );
         }
@@ -453,6 +479,15 @@ mod tests {
         assert_eq!(period.end_after(at("2026-05-31T23:59:59Z")), next);
     }
 
+    /// A billing cycle's periods are started by a caller and carry their own
+    /// end, so the calendar answers nothing for it (#186).
+    #[test]
+    fn a_billing_cycle_has_no_calendar() {
+        let now = at("2026-03-17T09:41:12Z");
+        assert_eq!(Period::BillingCycle.start_of(now), None);
+        assert_eq!(Period::BillingCycle.end_after(now), None);
+    }
+
     /// A new period variant must join `ALL`, or nothing would ever roll it.
     /// The match is exhaustive on purpose: adding a variant stops this
     /// compiling, and the fix is one line in the list above.
@@ -460,10 +495,10 @@ mod tests {
     fn every_period_is_swept() {
         for period in Period::ALL {
             match period {
-                Period::UtcCalendarMonth => {}
+                Period::UtcCalendarMonth | Period::BillingCycle => {}
             }
         }
-        assert_eq!(Period::ALL.len(), 1, "every variant is listed exactly once");
+        assert_eq!(Period::ALL.len(), 2, "every variant is listed exactly once");
     }
 
     /// The names a backend writes into a row. Pinned, because changing one
@@ -472,6 +507,7 @@ mod tests {
     #[test]
     fn stored_names_are_stable() {
         assert_eq!(Period::UtcCalendarMonth.as_str(), "utc_calendar_month");
+        assert_eq!(Period::BillingCycle.as_str(), "billing_cycle");
         assert_eq!(Rollover::None.as_str(), "none");
     }
 

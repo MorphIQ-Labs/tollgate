@@ -104,6 +104,7 @@ A provisioner's argument and account limits are listed under
 | POST | /v1/admin/accounts | operator, provisioner |
 | GET | /v1/admin/accounts/{account} | operator, provisioner |
 | PUT | /v1/admin/accounts/{account}/budget | operator, provisioner |
+| POST | /v1/admin/accounts/{account}/budget/periods | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/deposit | operator |
 | GET | /v1/admin/accounts/{account}/usage/{request_id} | operator |
 | POST | /v1/admin/accounts/{account}/usage/{request_id}/credit | operator |
@@ -361,6 +362,7 @@ written to the audit log with the actor, the role and the action.
 | `POST …/status` | `Active` | `Suspended`, `Closed` |
 | `POST …/capacity-class` | a class its identity's `allowed_capacity_classes` lists; `BestEffort` alone by default | any other class |
 | `PUT …/budget` | an allowance up to its `max_budget_allowance`, or `null` | a larger allowance |
+| `POST …/budget/periods` | a period whose schedule's allowance is at most its `max_budget_allowance`; a cycle funds at most its highest such allowance | a larger allowance, compared under the deposit's lock |
 | `PUT …/keys/{key}/snapshot` | a `Strict` snapshot with a store-allocated generation | `Elastic`, which extends unfunded credit |
 | `POST …/deposit`, `…/usage/{request_id}`, `…/credit`, `…/restore-forfeited`, `/snapshots/{principal}` | nothing | every call |
 
@@ -423,7 +425,7 @@ consistent backend snapshot as of `as_of`.
  "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
  "capacity_class_held": false, "budget_held": false, "key_policy_held": false,
  "created_by": null, "budget": null, "period_start": "…",
- "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
+ "billing_period_end": null, "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
  "expired_allowance": 0, "settlement_loss": 0, "deposited": 1000,
  "overage_recorded": 0, "restored": 0, "overage_forgiven": 0}
 ```
@@ -438,6 +440,11 @@ them, which reads as `false`. `created_by` is the provisioner identity that crea
 account (#187), or `null` for an operator's account and for a provisioner's
 account created before creators were recorded; a server that predates it omits
 it.
+
+`billing_period_end` is set only for a `BillingCycle` schedule (#186): when its
+allowance expires if no new cycle starts, either the open cycle's `ends_at` or
+the end of the calendar period carried into the cycle. It is `null` otherwise,
+and a server that predates it omits it.
 
 `restored` is the third funding term and `overage_forgiven` is overage no
 longer owed ([reading an account](ACCOUNT_ADMINISTRATION.md#reading-an-account)).
@@ -472,6 +479,88 @@ its ceiling, `403 account-not-provisioned` or `403 account-not-owned`, and
 `403 operator-hold` for a schedule other than the one an operator set. An absent `budget` field or an
 unknown field is `422 invalid-json`. An allowance outside the backend's unit
 domain is `422 units-out-of-range` and leaves the schedule unchanged.
+
+`"period": "BillingCycle"` (#186) follows an external billing system instead of
+the calendar. Setting it deposits nothing; each period starts with
+[`POST …/budget/periods`](#post-v1adminaccountsaccountbudgetperiods), and the
+rollover never deposits for it. Moving into a billing cycle keeps a calendar
+allowance until that calendar period's end unless a billing period starts
+first. Re-entering a cycle that is still open uses that cycle's end instead, so
+a carried allowance expires there. Moving out expires the allowance at once and
+deposits nothing. A provisioner may not move out of an open cycle an operator's
+start opened or amended (`403 operator-hold`); the allowance its own starts
+funded is its to expire. A calendar target is funded by the rollover at the first
+boundary after the account's `period_start`: on its next pass if it lies in an
+earlier month, otherwise at the next boundary. The start is, for example the open cycle's start, a closed cycle's end, or a calendar boundary the rollover crossed after an earlier exit. A cycle's funding bound survives
+the exit.
+
+### `POST /v1/admin/accounts/{account}/budget/periods`
+
+Start one period of a `BillingCycle` account's allowance (#186), for example
+when the billing system reports a paid invoice. The allowance is the account's
+schedule's, so a plan change sets the schedule first and then starts the period
+that pays for it. **A billing cycle funds at most its highest allowance**,
+however many starts it receives:
+
+- **When no cycle is open** (none yet, or the last one's end has passed), a
+  start opens a new cycle. The unspent allowance expires, top-ups are kept, and
+  the schedule's allowance is deposited in its place, never beside it. The
+  cycle starts at the server's time, or one microsecond after the previous
+  period's start if that is later.
+- **While a cycle is open**, a start amends it. It deposits only the increase
+  of the schedule's allowance over the cycle's highest so far, nothing for an
+  equal or lower one, and keeps or extends the cycle's end. Nothing expires.
+  This is what an upgrade or a resubscription within the cycle sends. An end
+  more than 45 days after the cycle began re-anchors the cycle at the server's
+  time, as an upgrade that resets the billing date does; the account's
+  `period_start` does not move. A cycle records at most 64 starts.
+
+Request `StartBillingPeriodRequest`:
+
+```json
+{"period_id": "in_1QXa2b", "ends_at": "2027-01-06T00:00:00Z"}
+```
+
+- `period_id` is 1 to 128 visible ASCII bytes and is the idempotency key for
+  the account's lifetime. Repeating a started id with the same `ends_at`
+  answers `already_started` and moves nothing.
+- `ends_at` is when the cycle's allowance expires if no new cycle starts. A new
+  cycle's end is after its start, within 45 days of it and, after a first
+  cycle, at least 27 days after the previous cycle's end, so cycles are
+  monthly and short cycles cannot refill an account. The spacing is between
+  ends, so a renewal processed late still starts. A subscription that stops
+  renewing stops funding the account within weeks.
+  When it passes, the rollover expires the allowance and deposits nothing.
+- A cycle's end never moves earlier: an `ends_at` before the open cycle's (the
+  account's `billing_period_end`), or no later than an ended cycle's, is a late
+  event and is refused. An end 27 days or more past the open cycle's is the
+  next cycle arriving early and is refused while the cycle is open; a retry
+  succeeds once the cycle has ended and `ends_at` is within 45 days of the
+  retry. An amendment more than 45 days after both the cycle's start and the
+  server's time is refused; a retry nearer that end re-anchors the cycle.
+
+`200` with `StartBillingPeriodResponse`:
+
+```json
+{"outcome": "started", "period": {"period_id": "in_1QXa2b", "started_at": "2026-12-06T10:00:00Z",
+ "ends_at": "2027-01-06T00:00:00Z", "allowance": 500}, "expired": 120}
+```
+
+`expired` is the unspent allowance the previous period lost. An amendment
+answers `{"outcome": "amended", "period": {…}, "deposited": 400}`. Its `period`
+is the cycle after it: the cycle's `started_at` (the start's own time when it
+re-anchored the cycle), its new `ends_at`, and its highest `allowance`. A repeat answers `{"outcome": "already_started", "period":
+{…}}` with the start as first recorded.
+
+Errors: `404 unknown-account`; `409 not-billing-cycle` when the schedule is not
+`BillingCycle`; `409 billing-period-conflict` for a started id with a different
+`ends_at`; `409 billing-period-superseded` for a late event; `409
+billing-cycle-open` when the next cycle arrives before the open one has ended;
+`409 billing-cycle-full` when the open cycle has recorded 64 starts; `422
+invalid-period-end`; `422 units-out-of-range`. For a provisioner, `403
+scope-forbidden` when the schedule's allowance is above its ceiling, and `403
+account-not-provisioned` or `403 account-not-owned`, which the store also
+decides under the start's own lock. A refusal moves nothing.
 
 ### `POST /v1/admin/accounts/{account}/deposit`
 

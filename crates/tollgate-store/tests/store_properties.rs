@@ -23,6 +23,8 @@ use tollgate_store::{
     LeaseAllocator, MemoryStore, SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
 };
 
+#[path = "support/billing_walk.rs"]
+mod billing_walk;
 #[path = "support/operator_holds.rs"]
 mod operator_holds;
 
@@ -42,6 +44,23 @@ proptest! {
             .block_on(async {
                 let store = MemoryStore::new(GrantPolicy::default()).unwrap();
                 operator_holds::walk(&*store, &walk).await;
+            });
+    }
+
+    /// Whatever starts, schedule changes, rollovers and delays operators and
+    /// a provisioner send, both accounts read as the model says, and each
+    /// cycle funds exactly its highest allowance with its end never moving
+    /// earlier and new cycles spaced 27 days apart (#186).
+    #[test]
+    fn billing_cycles_hold_their_funding_rules_over_any_sequence_of_writes(
+        walk in billing_walk::walk_strategy(),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+                billing_walk::walk(&*store, &walk).await;
             });
     }
 }
@@ -266,6 +285,7 @@ proptest! {
                             &*store,
                             account,
                             Some(BudgetSchedule::monthly(CostUnits(units))),
+                            jiff::Timestamp::UNIX_EPOCH,
                         )
                         .await
                         .unwrap();
@@ -283,7 +303,7 @@ proptest! {
                             expired += allowance;
                             allowance = u128::from(units);
                         }
-                        month = Period::UtcCalendarMonth.end_after(month);
+                        month = Period::UtcCalendarMonth.end_after(month).expect("a calendar month ends");
                     }
                 }
 
@@ -368,6 +388,7 @@ proptest! {
                 &*store,
                 account,
                 Some(BudgetSchedule::monthly(CostUnits(100))),
+                jiff::Timestamp::UNIX_EPOCH,
             )
             .await
             .unwrap();
@@ -448,7 +469,7 @@ proptest! {
                         store.reclaim_expired(later).await.unwrap();
                     }
                     Walk::Rollover => {
-                        month = Period::UtcCalendarMonth.end_after(month);
+                        month = Period::UtcCalendarMonth.end_after(month).expect("a calendar month ends");
                         AdminStore::roll_due_periods(
                             &*store,
                             month,
@@ -554,6 +575,7 @@ async fn walked_store(account: AccountId) -> Arc<MemoryStore> {
         &*store,
         account,
         Some(BudgetSchedule::monthly(CostUnits(100))),
+        jiff::Timestamp::UNIX_EPOCH,
     )
     .await
     .unwrap();
@@ -736,7 +758,7 @@ proptest! {
                         }
                     }
                     Reporting::Rollover => {
-                        month = Period::UtcCalendarMonth.end_after(month);
+                        month = Period::UtcCalendarMonth.end_after(month).expect("a calendar month ends");
                         for store in [&reported, &credited] {
                             AdminStore::roll_due_periods(
                                 &**store,
@@ -863,7 +885,7 @@ proptest! {
                         store.reclaim_expired(later).await.unwrap();
                     }
                     Forfeiting::Rollover => {
-                        month = Period::UtcCalendarMonth.end_after(month);
+                        month = Period::UtcCalendarMonth.end_after(month).expect("a calendar month ends");
                         AdminStore::roll_due_periods(
                             &*store,
                             month,

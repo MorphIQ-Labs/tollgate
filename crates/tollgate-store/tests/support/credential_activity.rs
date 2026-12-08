@@ -1166,17 +1166,23 @@ pub async fn a_principal_route_snapshot_is_bound_to_its_credentials_account(stor
     );
 }
 
-/// Every provisioner store operation checks the caller's scope inside its own
-/// serialization point (#187): another identity's account is refused
+/// Every provisioner store operation, a billing-period start included (#186),
+/// checks the caller's scope inside its own serialization point (#187):
+/// another identity's account is refused
 /// `NotOwned`, even for an identity that owns unattributed accounts, and an
 /// operator's account `NotProvisioned`; nothing moves. The creating identity's
 /// issuance and revocation succeed, and a key of another account is unknown.
 pub async fn provisioner_operations_refuse_accounts_outside_their_scope(store: &impl Backend) {
     use tollgate_store::{
-        AdminAuthority, BudgetError, KeyError, KeySnapshotError, ProvisionerIdentity,
-        ProvisionerScope, SetStatusError,
+        AdminAuthority, BillingPeriodError, BillingPeriodId, BillingPeriodStart, BudgetError,
+        KeyError, KeySnapshotError, ProvisionerIdentity, ProvisionerScope, SetStatusError,
     };
     let schedule = tollgate_core::BudgetSchedule::monthly(CostUnits(10));
+    let billing_start = || BillingPeriodStart {
+        period_id: BillingPeriodId::new("in_scope").unwrap(),
+        ends_at: t(1 + 30 * 86_400),
+        allowance_ceiling: None,
+    };
     AdminStore::create_provisioned_account(
         store,
         AccountId(9),
@@ -1233,6 +1239,7 @@ pub async fn provisioner_operations_refuse_accounts_outside_their_scope(store: &
                 store,
                 AccountId(9),
                 Some(schedule),
+                jiff::Timestamp::UNIX_EPOCH,
                 &scope
             )
             .await
@@ -1274,6 +1281,13 @@ pub async fn provisioner_operations_refuse_accounts_outside_their_scope(store: &
                 .unwrap_err(),
             KeyError::NotOwned
         );
+        assert_eq!(
+            store
+                .start_provisioned_billing_period(AccountId(9), billing_start(), t(1), &scope)
+                .await
+                .unwrap_err(),
+            BillingPeriodError::NotOwned
+        );
     }
     assert_eq!(
         AdminStore::account_view(store, AccountId(9))
@@ -1286,6 +1300,13 @@ pub async fn provisioner_operations_refuse_accounts_outside_their_scope(store: &
     assert_eq!(before.status_set_by, AdminAuthority::Provisioner);
 
     // An operator's account, and a key of another account.
+    assert_eq!(
+        store
+            .start_provisioned_billing_period(AccountId(1), billing_start(), t(1), &signup_scope())
+            .await
+            .unwrap_err(),
+        BillingPeriodError::NotProvisioned
+    );
     assert_eq!(
         store
             .issue_provisioned_key(record(11, 1), limit, t(1), &signup_scope())

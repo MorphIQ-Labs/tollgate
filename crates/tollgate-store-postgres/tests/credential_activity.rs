@@ -1,3 +1,5 @@
+#[path = "../../tollgate-store/tests/support/billing_walk.rs"]
+mod billing_walk;
 #[path = "../../tollgate-store/tests/support/operator_holds.rs"]
 mod operator_holds;
 #[path = "../../tollgate-store/tests/support/credential_activity.rs"]
@@ -629,6 +631,23 @@ proptest::proptest! {
                 let _guard = DB_LOCK.lock().await;
                 let Some(store) = store().await else { return };
                 operator_holds::walk(&*store, &walk).await;
+            });
+    }
+
+    /// The billing walk `MemoryStore` is held to, against the same model
+    /// (#186).
+    #[test]
+    fn billing_cycles_hold_their_funding_rules_over_any_sequence_of_writes(
+        walk in billing_walk::walk_strategy(),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _guard = DB_LOCK.lock().await;
+                let Some(store) = store().await else { return };
+                billing_walk::walk(&*store, &walk).await;
             });
     }
 

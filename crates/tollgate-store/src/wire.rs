@@ -504,6 +504,7 @@ mod tests {
             created_by: None,
             budget: None,
             period_start: Timestamp::UNIX_EPOCH,
+            billing_period_end: None,
             balance: CostUnits(1),
             outstanding_lease_grants: CostUnits(2),
             settled_usage: CostUnits(3),
@@ -553,6 +554,21 @@ mod tests {
         wire.as_object_mut().unwrap().remove("created_by");
         let older: AccountResponse = serde_json::from_value(wire).unwrap();
         assert_eq!(older.created_by, None);
+    }
+
+    /// A billing period's end round-trips, and a response from a server
+    /// predating it reads as none open (#186).
+    #[test]
+    fn an_account_response_without_a_billing_period_end_reads_as_none_open() {
+        let mut response = account_response();
+        let end = Timestamp::from_second(1_800_000_000).unwrap();
+        response.billing_period_end = Some(end);
+        let mut wire = serde_json::to_value(&response).unwrap();
+        let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.billing_period_end, Some(end));
+        wire.as_object_mut().unwrap().remove("billing_period_end");
+        let older: AccountResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.billing_period_end, None);
     }
 
     /// #186: the three holds travel, and a response from a server that
@@ -766,6 +782,14 @@ pub struct AccountResponse {
     /// First instant of the period currently in force. Meaningful only
     /// alongside `budget`.
     pub period_start: jiff::Timestamp,
+    /// For a `BillingCycle` schedule (#186), when its allowance expires if no
+    /// later billing period starts: the open period's `ends_at`, or the end of
+    /// the calendar period the account carried into the cycle. `None` for a
+    /// calendar schedule and for a billing cycle with no period open, and
+    /// absent from a server predating it. A start whose `ends_at` is earlier
+    /// than an open billing period's is refused as superseded.
+    #[serde(default)]
+    pub billing_period_end: Option<jiff::Timestamp>,
     /// Still spendable. **Not** a bill, and not what has been used.
     pub balance: tollgate_core::CostUnits,
     /// Out on leases that have not settled: committed capacity, not yet spend,
@@ -1037,6 +1061,32 @@ pub struct SetBudgetResponse {
     /// The schedule now in force, which is the one requested.
     pub current: Option<tollgate_core::BudgetSchedule>,
 }
+
+/// Start one period of a billing-cycle account's allowance (#186).
+///
+/// The allowance is the account's schedule's, so a plan change sets the
+/// schedule first and then starts the period that pays for it. `period_id`
+/// is the idempotency key for the account's lifetime: a repeat with the same
+/// `ends_at` answers `already_started` and moves nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartBillingPeriodRequest {
+    /// The caller's identifier for the period, such as an invoice id.
+    pub period_id: crate::BillingPeriodId,
+    /// When the period's allowance expires if no later period starts.
+    pub ends_at: jiff::Timestamp,
+}
+
+/// What a billing-period start did, tagged by `outcome`:
+/// - `started`: it opened a cycle; `period` is the new cycle and `expired`
+///   the unspent allowance the previous period lost.
+/// - `amended`: it amended the open cycle, as every start does while one is
+///   open; `period` is the cycle afterwards (its `started_at` is the start's
+///   own time when the end re-anchored it) and `deposited` the increase of
+///   the schedule's allowance over the cycle's, zero for none.
+/// - `already_started`: the id was started before with the same end;
+///   `period` is as first recorded, and nothing moved.
+pub type StartBillingPeriodResponse = crate::BillingPeriodOutcome;
 
 /// Issue one credential for an account (GL-121).
 ///

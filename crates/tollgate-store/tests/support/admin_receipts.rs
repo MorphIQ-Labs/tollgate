@@ -42,7 +42,11 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
         let store = Arc::clone(&store);
         tasks.spawn(async move {
             store
-                .set_budget_schedule(ACCOUNT, Some(schedule(allowance)))
+                .set_budget_schedule(
+                    ACCOUNT,
+                    Some(schedule(allowance)),
+                    jiff::Timestamp::UNIX_EPOCH,
+                )
                 .await
                 .unwrap()
         });
@@ -72,7 +76,10 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
         }
     );
     assert_eq!(view.conservation.balance, CostUnits(1000));
-    let cleared = store.set_budget_schedule(ACCOUNT, None).await.unwrap();
+    let cleared = store
+        .set_budget_schedule(ACCOUNT, None, jiff::Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
     assert_eq!(cleared.before, previous);
     assert_eq!(
         cleared.after,
@@ -81,7 +88,10 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
             held: true,
         }
     );
-    let repeated = store.set_budget_schedule(ACCOUNT, None).await.unwrap();
+    let repeated = store
+        .set_budget_schedule(ACCOUNT, None, jiff::Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
     assert_eq!(repeated.before, cleared.after);
     assert_eq!(repeated.after, cleared.after);
 }

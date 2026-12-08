@@ -106,14 +106,24 @@ Use separate instance, operator and provisioner identities. Roles are disjoint:
 
 **Give an internet-facing account service a `provisioner`, never an
 `operator`.** A provisioner creates only unfunded, suspended, best-effort
-accounts; activates them; sets budgets up to its `max_budget_allowance`; sets
-the capacity classes its entry lists; and manages credentials and strict key
+accounts; activates them; sets budgets up to its `max_budget_allowance`; starts
+billing periods whose allowance is within that ceiling (#186); sets the
+capacity classes its entry lists; and manages credentials and strict key
 snapshots — all on accounts this identity created (#187). It cannot deposit,
 credit a charge, suspend, close, grant a class its entry does not list
 (`Assured` by default), publish a principal snapshot, reach an account an
 operator or another provisioner identity created, or lift a status an operator
-set. Compromising it therefore cannot fund an account or undo an abuse
-suspension. Keep `operator` for people and trusted tooling.
+set. It funds an account only through billing cycles, bounded in time as well
+as amount: a cycle funds at most the highest allowance started in it, never
+above the ceiling, and a new cycle begins only once the previous one has ended
+and ends at least 27 days after it. A calendar plan it sets is funded by the
+rollover, once per month; leaving a cycle deposits nothing, and it may not
+leave an open cycle an operator's start funded, since leaving expires the
+cycle's allowance. Compromising the
+provisioner therefore funds an account at most one ceiling per cycle and one
+calendar allowance per month, whatever ids, end dates or plan changes it
+sends. Each funding receipt records the deposit. It cannot
+undo an abuse suspension. Keep `operator` for people and trusted tooling.
 
 `max_budget_allowance` and a nonempty `allowed_policy_templates` list are
 required on every `provisioner` bearer, certificate or Google subject entry.
