@@ -817,8 +817,9 @@ where
     async fn activate_provisioned(
         &self,
         account: AccountId,
+        scope: &tollgate_store::ProvisionerScope,
     ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
-        AdminStore::activate_provisioned(&*self.inner, account).await
+        AdminStore::activate_provisioned(&*self.inner, account, scope).await
     }
 
     async fn set_capacity_class(
@@ -830,6 +831,15 @@ where
             Some(hook) => hook(Arc::clone(&self.inner), (account, class)).await,
             None => AdminStore::set_capacity_class(&*self.inner, account, class).await,
         }
+    }
+
+    async fn set_provisioned_capacity_class(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+        scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
+        AdminStore::set_provisioned_capacity_class(&*self.inner, account, class, scope).await
     }
 
     async fn set_account_limits(
@@ -862,6 +872,30 @@ where
         tollgate_store::BillingPeriodError,
     > {
         AdminStore::start_billing_period(&*self.inner, account, start, now).await
+    }
+
+    async fn start_provisioned_billing_period(
+        &self,
+        account: AccountId,
+        start: tollgate_store::BillingPeriodStart,
+        now: Timestamp,
+        scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<
+        AdminReceipt<tollgate_store::BillingPeriodOutcome>,
+        tollgate_store::BillingPeriodError,
+    > {
+        AdminStore::start_provisioned_billing_period(&*self.inner, account, start, now, scope).await
+    }
+
+    async fn set_provisioned_budget_schedule(
+        &self,
+        account: AccountId,
+        schedule: Option<BudgetSchedule>,
+        now: Timestamp,
+        scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, BudgetError> {
+        AdminStore::set_provisioned_budget_schedule(&*self.inner, account, schedule, now, scope)
+            .await
     }
 
     async fn roll_due_periods(
@@ -1021,6 +1055,46 @@ where
         key: KeyId,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
         KeyDirectory::remove_key_snapshot(&*self.inner, account, key).await
+    }
+
+    async fn publish_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        snapshot: PublishableSnapshot,
+        scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        KeyDirectory::publish_provisioned_key_snapshot(&*self.inner, account, key, snapshot, scope)
+            .await
+    }
+
+    async fn remove_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        KeyDirectory::remove_provisioned_key_snapshot(&*self.inner, account, key, scope).await
+    }
+
+    async fn issue_provisioned_key(
+        &self,
+        record: KeyRecord,
+        max_active: NonZeroUsize,
+        now: Timestamp,
+        scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, KeyError> {
+        KeyDirectory::issue_provisioned_key(&*self.inner, record, max_active, now, scope).await
+    }
+
+    async fn revoke_provisioned_key(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        now: Timestamp,
+        scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<Revocation>, KeyError> {
+        KeyDirectory::revoke_provisioned_key(&*self.inner, account, key, now, scope).await
     }
 
     async fn active_keys(&self, now: Timestamp) -> Result<ActiveKeys, StoreError> {
@@ -1233,6 +1307,7 @@ impl AdminStore for RejectingStore {
     async fn activate_provisioned(
         &self,
         _account: AccountId,
+        _scope: &tollgate_store::ProvisionerScope,
     ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
         unreachable!("{}: AdminStore::activate_provisioned", self.reason)
     }
@@ -1243,6 +1318,18 @@ impl AdminStore for RejectingStore {
         _class: CapacityClass,
     ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
         unreachable!("{}: AdminStore::set_capacity_class", self.reason)
+    }
+
+    async fn set_provisioned_capacity_class(
+        &self,
+        _account: AccountId,
+        _class: CapacityClass,
+        _scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
+        unreachable!(
+            "{}: AdminStore::set_provisioned_capacity_class",
+            self.reason
+        )
     }
 
     async fn set_account_limits(
@@ -1272,6 +1359,35 @@ impl AdminStore for RejectingStore {
         tollgate_store::BillingPeriodError,
     > {
         unreachable!("{}: AdminStore::start_billing_period", self.reason)
+    }
+
+    async fn start_provisioned_billing_period(
+        &self,
+        _account: AccountId,
+        _start: tollgate_store::BillingPeriodStart,
+        _now: Timestamp,
+        _scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<
+        AdminReceipt<tollgate_store::BillingPeriodOutcome>,
+        tollgate_store::BillingPeriodError,
+    > {
+        unreachable!(
+            "{}: AdminStore::start_provisioned_billing_period",
+            self.reason
+        )
+    }
+
+    async fn set_provisioned_budget_schedule(
+        &self,
+        _account: AccountId,
+        _schedule: Option<BudgetSchedule>,
+        _now: Timestamp,
+        _scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, BudgetError> {
+        unreachable!(
+            "{}: AdminStore::set_provisioned_budget_schedule",
+            self.reason
+        )
     }
 
     async fn roll_due_periods(
@@ -1389,6 +1505,51 @@ impl KeyDirectory for RejectingStore {
         _key: KeyId,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
         unreachable!("{}: KeyDirectory::remove_key_snapshot", self.reason)
+    }
+
+    async fn publish_provisioned_key_snapshot(
+        &self,
+        _account: AccountId,
+        _key: KeyId,
+        _snapshot: PublishableSnapshot,
+        _scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        unreachable!(
+            "{}: KeyDirectory::publish_provisioned_key_snapshot",
+            self.reason
+        )
+    }
+
+    async fn remove_provisioned_key_snapshot(
+        &self,
+        _account: AccountId,
+        _key: KeyId,
+        _scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        unreachable!(
+            "{}: KeyDirectory::remove_provisioned_key_snapshot",
+            self.reason
+        )
+    }
+
+    async fn issue_provisioned_key(
+        &self,
+        _record: KeyRecord,
+        _max_active: NonZeroUsize,
+        _now: Timestamp,
+        _scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, KeyError> {
+        unreachable!("{}: KeyDirectory::issue_provisioned_key", self.reason)
+    }
+
+    async fn revoke_provisioned_key(
+        &self,
+        _account: AccountId,
+        _key: KeyId,
+        _now: Timestamp,
+        _scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<Revocation>, KeyError> {
+        unreachable!("{}: KeyDirectory::revoke_provisioned_key", self.reason)
     }
 
     async fn active_keys(&self, _now: Timestamp) -> Result<ActiveKeys, StoreError> {

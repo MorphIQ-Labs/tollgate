@@ -498,6 +498,9 @@ mod tests {
             capacity_class: tollgate_core::CapacityClass::BestEffort,
             origin: crate::AdminAuthority::Operator,
             status_set_by: crate::AdminAuthority::Operator,
+            capacity_class_held: false,
+            budget_held: false,
+            key_policy_held: false,
             created_by: None,
             budget: None,
             period_start: Timestamp::UNIX_EPOCH,
@@ -566,6 +569,31 @@ mod tests {
         wire.as_object_mut().unwrap().remove("billing_period_end");
         let older: AccountResponse = serde_json::from_value(wire).unwrap();
         assert_eq!(older.billing_period_end, None);
+    }
+
+    /// #186: the three holds travel, and a response from a server that
+    /// predates them reads as holding nothing, which is what such a server
+    /// enforces.
+    #[test]
+    fn an_account_response_without_holds_reads_as_unheld() {
+        let mut response = account_response();
+        response.capacity_class_held = true;
+        response.budget_held = true;
+        response.key_policy_held = true;
+        let mut wire = serde_json::to_value(&response).unwrap();
+        let fields = ["capacity_class_held", "budget_held", "key_policy_held"];
+        for field in fields {
+            assert_eq!(wire[field], true, "{field}");
+        }
+        let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert!(parsed.capacity_class_held && parsed.budget_held && parsed.key_policy_held);
+
+        let object = wire.as_object_mut().unwrap();
+        for field in fields {
+            object.remove(field);
+        }
+        let older: AccountResponse = serde_json::from_value(wire).unwrap();
+        assert!(!older.capacity_class_held && !older.budget_held && !older.key_policy_held);
     }
 
     fn event(seq: u128) -> UsageEvent {
@@ -729,6 +757,20 @@ pub struct AccountResponse {
     /// a hold a provisioner cannot lift (#39). Defaults as `origin` does.
     #[serde(default = "operator_authority")]
     pub status_set_by: crate::AdminAuthority,
+    /// Whether an operator has set the capacity class, holding it against a
+    /// provisioner (#186). `false` when absent, as every account on a server
+    /// predating the holds is.
+    #[serde(default)]
+    pub capacity_class_held: bool,
+    /// Whether an operator has set the budget, holding it (#186). Defaults
+    /// as `capacity_class_held` does.
+    #[serde(default)]
+    pub budget_held: bool,
+    /// Whether an operator has written any of the account's credential
+    /// policies, holding them all (#186). Defaults as `capacity_class_held`
+    /// does.
+    #[serde(default)]
+    pub key_policy_held: bool,
     /// The provisioner identity that created the account (#187), or `None`
     /// for an operator's account and for a provisioner's account created
     /// before creators were recorded. Absent from a server predating it.
@@ -1035,9 +1077,15 @@ pub struct StartBillingPeriodRequest {
     pub ends_at: jiff::Timestamp,
 }
 
-/// What a billing-period start did: `started` with the period and the
-/// allowance the previous period lost, or `already_started` with the period as
-/// first recorded.
+/// What a billing-period start did, tagged by `outcome`:
+/// - `started`: it opened a cycle; `period` is the new cycle and `expired`
+///   the unspent allowance the previous period lost.
+/// - `amended`: it amended the open cycle, as every start does while one is
+///   open; `period` is the cycle afterwards (its `started_at` is the start's
+///   own time when the end re-anchored it) and `deposited` the increase of
+///   the schedule's allowance over the cycle's, zero for none.
+/// - `already_started`: the id was started before with the same end;
+///   `period` is as first recorded, and nothing moved.
 pub type StartBillingPeriodResponse = crate::BillingPeriodOutcome;
 
 /// Issue one credential for an account (GL-121).

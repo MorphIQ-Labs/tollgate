@@ -98,10 +98,12 @@ This Lean package contains exact models for critical contracts:
   top-ups, a cycle funds exactly its highest authorized allowance and stays
   within the ceiling, a new cycle ends at least the minimum after the last
   while an amendment never reaches that far, an open cycle's start adds only
-  the increase and never
-  moves its end earlier, an ended cycle is replaced by the next, starts are
-  idempotent per id, and a lapse expires the allowance and deposits nothing.
-  Leaving a cycle for a calendar plan is tested on both backends, not modelled.
+  the increase and never moves its end earlier, an end past the cycle's bound
+  re-anchors it at the start and still adds only the increase, an ended cycle
+  is replaced by the next, starts are idempotent per id, and a lapse expires
+  the allowance and deposits nothing. Leaving a cycle for a calendar plan, the
+  per-cycle start limit and the operator-funded cycle a provisioner may not
+  leave are tested on both backends, not modelled.
   It also
   proves that billing overage without funding it, or discarding an allowance
   without recording its expiry, breaks the equation by exactly the omitted
@@ -163,7 +165,12 @@ This Lean package contains exact models for critical contracts:
   Watch-channel closure, task cancellation, HTTP delivery and finite counters
   remain separate implementation obligations.
 - `ControlPlane` models disjoint role evidence, route role-set admission, the
-  provisioner's account provenance and operator hold (#39), per-identity
+  provisioner's account provenance and operator hold (#39), the operator holds
+  on capacity class and budget schedule (one model, under which every
+  provisioner write to a value an operator set is refused or changes nothing)
+  and on an account's credential policies (held for the whole account, so a
+  credential issued after the hold is held too, with an operator publication
+  at or below the stored generation recording nothing) (#186), per-identity
   ownership, in which a provisioned account is reachable by the identity that
   created it or, when it has no recorded creator, by the manifest's single owner,
   so no account has two provisioner owners (#187), whole-template policy

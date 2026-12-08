@@ -8,25 +8,28 @@
 -- before this migration has no billing period, so every existing row is NULL
 -- and every existing calendar schedule rolls exactly as before.
 --
--- `billing_cycle_start_us`, `billing_cycle_end_us` and `billing_cycle_allowance`
--- are the account's current billing cycle: its start, latest end and highest
--- authorized allowance, written with each start and read under the account row
--- lock to decide the next, so no start reads the history. NULL together until
--- the account's first start; they outlive leaving the cycle, so its bound does.
+-- `billing_cycle_start_us`, `billing_cycle_end_us`, `billing_cycle_allowance`,
+-- `billing_cycle_starts` and `billing_cycle_operator_funded` are the account's
+-- current billing cycle: its start (or re-anchor), latest end, highest
+-- authorized allowance, how many starts it has recorded (at most 64,
+-- `MAX_STARTS_PER_CYCLE`, which bounds the start table per cycle) and whether
+-- an operator's start funded it (while open, a provisioner may not leave it).
+-- Written with each start and read under the account row lock to decide the
+-- next, so no start reads the history. NULL together until the account's
+-- first start; they outlive leaving the cycle, so its bound does.
 --
 -- `tollgate_billing_periods` records every accepted start, by the caller's id.
 -- The primary key is what makes a start idempotent: a period an account has
 -- started never starts again, whatever the caller retries. Starts that amend
--- an open cycle share its `started_at_us`; the latest start time, its latest
--- end and its highest allowance are the current cycle, which bounds what a
--- cycle funds. The id is 1 to 128 visible ASCII bytes, as `BillingPeriodId`
+-- an open cycle share its `started_at_us`, unless one re-anchors it at its own
+-- start time. The id is 1 to 128 visible ASCII bytes, as `BillingPeriodId`
 -- validates; instants are microseconds, the precision `period_start_us`
 -- already uses.
 --
 -- Locks: adding nullable columns with CHECK constraints takes ACCESS
 -- EXCLUSIVE on `tollgate_accounts` briefly and validates the constraints with
 -- one scan, during which account writes wait. The new table is empty. The
--- expiry sweep's index is built CONCURRENTLY by 0032.
+-- expiry sweep's index is built CONCURRENTLY by 0033.
 --
 -- Compatibility: a server older than this release reads `'billing_cycle'` as
 -- an unrecognized period and refuses the row, so once any account has a
@@ -41,9 +44,15 @@ ALTER TABLE tollgate_accounts
     ADD COLUMN billing_cycle_start_us BIGINT,
     ADD COLUMN billing_cycle_end_us BIGINT,
     ADD COLUMN billing_cycle_allowance BIGINT,
+    ADD COLUMN billing_cycle_starts INTEGER,
+    ADD COLUMN billing_cycle_operator_funded BOOLEAN,
     ADD CONSTRAINT tollgate_accounts_billing_cycle_whole
         CHECK ((billing_cycle_start_us IS NULL) = (billing_cycle_end_us IS NULL)
-           AND (billing_cycle_start_us IS NULL) = (billing_cycle_allowance IS NULL)),
+           AND (billing_cycle_start_us IS NULL) = (billing_cycle_allowance IS NULL)
+           AND (billing_cycle_start_us IS NULL) = (billing_cycle_starts IS NULL)
+           AND (billing_cycle_start_us IS NULL) = (billing_cycle_operator_funded IS NULL)),
+    ADD CONSTRAINT tollgate_accounts_billing_cycle_starts_bounded
+        CHECK (billing_cycle_starts IS NULL OR billing_cycle_starts BETWEEN 1 AND 64),
     ADD CONSTRAINT tollgate_accounts_billing_cycle_ends_after_it_starts
         CHECK (billing_cycle_end_us IS NULL OR billing_cycle_end_us > billing_cycle_start_us),
     ADD CONSTRAINT tollgate_accounts_billing_cycle_allowance_nonneg

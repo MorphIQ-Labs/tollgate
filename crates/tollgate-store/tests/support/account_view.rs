@@ -175,13 +175,17 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
         .expect("schedule set");
     assert_eq!(
         introduced.before,
-        AdminState::Budget { schedule: None },
-        "there was no schedule before"
+        AdminState::Budget {
+            schedule: None,
+            held: false,
+        },
+        "there was no schedule before, and no operator had set one"
     );
     assert_eq!(
         introduced.after,
         AdminState::Budget {
-            schedule: Some(monthly(500))
+            schedule: Some(monthly(500)),
+            held: true,
         }
     );
 
@@ -192,7 +196,8 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
     assert_eq!(
         replaced.before,
         AdminState::Budget {
-            schedule: Some(monthly(500))
+            schedule: Some(monthly(500)),
+            held: true,
         },
         "the receipt names the allowance this call displaced"
     );
@@ -212,7 +217,10 @@ pub async fn setting_a_schedule_reports_what_it_replaced(store: &impl Backend) {
         .expect("schedule cleared");
     assert_eq!(
         cleared.after,
-        AdminState::Budget { schedule: None },
+        AdminState::Budget {
+            schedule: None,
+            held: true,
+        },
         "clearing is a state, not an absence of one"
     );
 }

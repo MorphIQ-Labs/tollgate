@@ -82,6 +82,64 @@ impl<'de> serde::Deserialize<'de> for ProvisionerIdentity {
     }
 }
 
+/// What one provisioner identity may administer (#187): its own name, which
+/// the accounts it creates record, whether the security manifest makes it the
+/// owner of accounts with no recorded creator, and the capacity classes it may
+/// set (#186).
+///
+/// Every provisioner store operation takes one and checks it inside its own
+/// serialization point, so an account another identity created is out of
+/// reach whichever caller asks, not only through handlers that remember to
+/// check first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionerScope {
+    identity: ProvisionerIdentity,
+    owns_unattributed: bool,
+    capacity_classes: Vec<CapacityClass>,
+}
+
+impl ProvisionerScope {
+    /// The scope of `identity`, owning unattributed accounts if
+    /// `owns_unattributed` says so, and granted `BestEffort` alone, as a
+    /// manifest entry that lists no classes is.
+    #[must_use]
+    pub fn new(identity: ProvisionerIdentity, owns_unattributed: bool) -> Self {
+        Self {
+            identity,
+            owns_unattributed,
+            capacity_classes: vec![CapacityClass::BestEffort],
+        }
+    }
+
+    /// The same scope, granted exactly `classes` (#186).
+    #[must_use]
+    pub fn granting_capacity_classes(
+        mut self,
+        classes: impl IntoIterator<Item = CapacityClass>,
+    ) -> Self {
+        self.capacity_classes = classes.into_iter().collect();
+        self
+    }
+
+    /// Whether it may set `class` on an account it reaches (#186).
+    #[must_use]
+    pub fn grants(&self, class: CapacityClass) -> bool {
+        self.capacity_classes.contains(&class)
+    }
+
+    /// Whether it may administer a provisioner's account recorded as created
+    /// by `created_by`: one it created, or, with no recorded creator, one the
+    /// manifest makes it the owner of. Provenance, that a provisioner created
+    /// the account at all, is checked separately.
+    #[must_use]
+    pub fn reaches(&self, created_by: Option<&ProvisionerIdentity>) -> bool {
+        match created_by {
+            Some(creator) => *creator == self.identity,
+            None => self.owns_unattributed,
+        }
+    }
+}
+
 /// A [`ProvisionerIdentity`] outside the identity alphabet or length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidProvisionerIdentity;
@@ -179,6 +237,9 @@ pub enum AdminState {
     CapacityClass {
         /// The class the ledger holds.
         capacity_class: CapacityClass,
+        /// Whether an operator has set the class, which holds it against a
+        /// provisioner (#186).
+        held: bool,
     },
     /// An account's limits and their revision around a change of them.
     AccountLimits {
@@ -213,6 +274,9 @@ pub enum AdminState {
     Budget {
         /// The schedule in force, or `None` when the account has none.
         schedule: Option<tollgate_core::BudgetSchedule>,
+        /// Whether an operator has set the schedule, which holds it against a
+        /// provisioner (#186).
+        held: bool,
     },
     /// An account's period and allowance around a billing-period start
     /// (#186). Equal when the period had already started. The period's own
@@ -239,6 +303,9 @@ pub enum AdminState {
     BudgetPeriod {
         /// The schedule in force, or `None` when the account has none.
         schedule: Option<tollgate_core::BudgetSchedule>,
+        /// Whether an operator has set the schedule (#186), as in
+        /// [`Budget`](Self::Budget).
+        held: bool,
         /// The first instant of the period in force.
         period_start: jiff::Timestamp,
         /// When the allowance expires without a new billing period, or

@@ -375,8 +375,17 @@ creators were recorded has no `created_by`, and only the identity the security
 manifest marks `owns_unattributed_accounts` reaches it; every other provisioner
 gets `403 account-not-owned`. Activation additionally answers
 `403 operator-hold` when an operator set the account's current status: an
-operator's suspension holds until an operator lifts it. The account's
-`origin`, `created_by` and `status_set_by` report these facts.
+operator's suspension holds until an operator lifts it. The same kind of hold
+covers what else an operator can set on a provisioned account (#186): once an
+operator has set the class or the schedule, a provisioner asking for a
+different one gets `403 operator-hold`, and once an operator has published or
+withdrawn any of the account's credential policies, every provisioner
+publication, and every withdrawal of a live policy, on any of its credentials
+gets it. Repeating the operator's class (when the identity's grant lists it) or
+schedule, or withdrawing an already withdrawn policy, succeeds and changes
+nothing. Issuing and revoking credentials are never held. The account's
+`origin`, `created_by`, `status_set_by`, `capacity_class_held`, `budget_held`
+and `key_policy_held` report these facts.
 
 A provisioner's snapshot must match one complete operator-approved template
 from its identity's `allowed_policy_templates` in the security manifest:
@@ -414,6 +423,7 @@ consistent backend snapshot as of `as_of`.
 ```json
 {"account_id": "…", "as_of": "…", "status": "Active",
  "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
+ "capacity_class_held": false, "budget_held": false, "key_policy_held": false,
  "created_by": null, "budget": null, "period_start": "…",
  "billing_period_end": null, "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
  "expired_allowance": 0, "settlement_loss": 0, "deposited": 1000,
@@ -422,8 +432,11 @@ consistent backend snapshot as of `as_of`.
 
 `origin` is the authority that created the account, `Operator` or
 `Provisioner`, and never changes. `status_set_by` is the authority that set
-the current status. A client reading a server that predates them sees
-`Operator` for both. `created_by` is the provisioner identity that created the
+the current status; a client reading a server that predates it sees
+`Operator`. `capacity_class_held`, `budget_held` and `key_policy_held` say
+whether an operator has set the class, the schedule or any credential policy,
+which holds it against a provisioner (#186); a server that predates them omits
+them, which reads as `false`. `created_by` is the provisioner identity that created the
 account (#187), or `null` for an operator's account and for a provisioner's
 account created before creators were recorded; a server that predates it omits
 it.
@@ -457,8 +470,13 @@ in force; equal values mean the call changed nothing.
 {"previous": null, "current": {"allowance": 500, "period": "UtcCalendarMonth", "rollover": "None"}}
 ```
 
+An operator's schedule, a repeat included, is recorded as an operator hold: a
+provisioner may repeat it, which changes nothing, but not change or clear it
+(#186).
+
 Errors: `404 unknown-account`; for a provisioner, `403 scope-forbidden` above
-its ceiling and `403 account-not-provisioned` or `403 account-not-owned`. An absent `budget` field or an
+its ceiling, `403 account-not-provisioned` or `403 account-not-owned`, and
+`403 operator-hold` for a schedule other than the one an operator set. An absent `budget` field or an
 unknown field is `422 invalid-json`. An allowance outside the backend's unit
 domain is `422 units-out-of-range` and leaves the schedule unchanged.
 
@@ -469,7 +487,9 @@ rollover never deposits for it. Moving into a billing cycle keeps a calendar
 allowance until that calendar period's end unless a billing period starts
 first. Re-entering a cycle that is still open uses that cycle's end instead, so
 a carried allowance expires there. Moving out expires the allowance at once and
-deposits nothing. A calendar target is funded by the rollover at the first
+deposits nothing. A provisioner may not move out of an open cycle an operator's
+start opened or amended (`403 operator-hold`); the allowance its own starts
+funded is its to expire. A calendar target is funded by the rollover at the first
 boundary after the account's `period_start`: on its next pass if it lies in an
 earlier month, otherwise at the next boundary. The start is, for example the open cycle's start, a closed cycle's end, or a calendar boundary the rollover crossed after an earlier exit. A cycle's funding bound survives
 the exit.
@@ -490,7 +510,10 @@ however many starts it receives:
 - **While a cycle is open**, a start amends it. It deposits only the increase
   of the schedule's allowance over the cycle's highest so far, nothing for an
   equal or lower one, and keeps or extends the cycle's end. Nothing expires.
-  This is what an upgrade or a resubscription within the cycle sends.
+  This is what an upgrade or a resubscription within the cycle sends. An end
+  more than 45 days after the cycle began re-anchors the cycle at the server's
+  time, as an upgrade that resets the billing date does; the account's
+  `period_start` does not move. A cycle records at most 64 starts.
 
 Request `StartBillingPeriodRequest`:
 
@@ -513,8 +536,8 @@ Request `StartBillingPeriodRequest`:
   event and is refused. An end 27 days or more past the open cycle's is the
   next cycle arriving early and is refused while the cycle is open; a retry
   succeeds once the cycle has ended and `ends_at` is within 45 days of the
-  retry. An amendment cannot reach more than 45 days after the cycle began; that
-  is refused for good.
+  retry. An amendment more than 45 days after both the cycle's start and the
+  server's time is refused; a retry nearer that end re-anchors the cycle.
 
 `200` with `StartBillingPeriodResponse`:
 
@@ -525,17 +548,19 @@ Request `StartBillingPeriodRequest`:
 
 `expired` is the unspent allowance the previous period lost. An amendment
 answers `{"outcome": "amended", "period": {…}, "deposited": 400}`. Its `period`
-is the cycle after it: the cycle's `started_at`, its new `ends_at`, and its
-highest `allowance`. A repeat answers `{"outcome": "already_started", "period":
+is the cycle after it: the cycle's `started_at` (the start's own time when it
+re-anchored the cycle), its new `ends_at`, and its highest `allowance`. A repeat answers `{"outcome": "already_started", "period":
 {…}}` with the start as first recorded.
 
 Errors: `404 unknown-account`; `409 not-billing-cycle` when the schedule is not
 `BillingCycle`; `409 billing-period-conflict` for a started id with a different
 `ends_at`; `409 billing-period-superseded` for a late event; `409
 billing-cycle-open` when the next cycle arrives before the open one has ended;
-`422 invalid-period-end`; `422 units-out-of-range`. For a provisioner, `403
+`409 billing-cycle-full` when the open cycle has recorded 64 starts; `422
+invalid-period-end`; `422 units-out-of-range`. For a provisioner, `403
 scope-forbidden` when the schedule's allowance is above its ceiling, and `403
-account-not-provisioned` or `403 account-not-owned`. A refusal moves nothing.
+account-not-provisioned` or `403 account-not-owned`, which the store also
+decides under the start's own lock. A refusal moves nothing.
 
 ### `POST /v1/admin/accounts/{account}/deposit`
 
@@ -666,9 +691,16 @@ Set the account's execution-capacity class and republish its live snapshots.
 Request `SetCapacityClassRequest`: `{"capacity_class": "BestEffort"}` —
 `Assured` or `BestEffort`. `200` with `SetStatusResponse`, as for status.
 
+An operator's class, a repeat included, is recorded as an operator hold: a
+provisioner whose grant lists that class may repeat it, which changes nothing,
+but not change it (#186). A class the grant does not list is refused
+`403 scope-forbidden` before the hold is consulted, even when it is the one the
+account holds.
+
 Errors: `404 unknown-account`, `409 account-closed`; for a provisioner,
-`403 scope-forbidden` for a class its identity does not list and
-`403 account-not-provisioned` or `403 account-not-owned`.
+`403 scope-forbidden` for a class its identity does not list,
+`403 account-not-provisioned` or `403 account-not-owned`, and
+`403 operator-hold` for a class other than the one an operator set.
 
 ## Credential administration
 
@@ -789,6 +821,11 @@ cannot exhaust the counter and obstruct operator suspension, closure or
 capacity-class changes. Exhaustion of the stored counter returns `503 storage`
 without a publication; the generation never wraps or resets.
 
+An operator's publication that writes holds every credential policy of the
+account against the provisioner (#186), those of credentials issued later
+included. One at or below the stored generation writes nothing, the hold
+included.
+
 Errors: `404 unknown-credential`, `409 credential-retired`,
 `422 invalid-credential-binding`, `422 invalid-snapshot-limits`, for an operator
 `422 generation-out-of-range` for a generation outside the backend's domain
@@ -797,15 +834,23 @@ Errors: `404 unknown-credential`, `409 credential-retired`,
 `409 snapshot-account-limits-mismatch`; for a
 provisioner, `403 scope-forbidden` for a snapshot outside its approved templates
 (including `Elastic` enforcement),
-`404 unknown-account` and `403 account-not-provisioned` or `403 account-not-owned`.
+`404 unknown-account`, `403 account-not-provisioned` or `403 account-not-owned`,
+and `403 operator-hold` once an operator has written any of the account's
+credential policies.
 
 ### `DELETE /v1/admin/accounts/{account}/keys/{key}/snapshot`
 
 Roles `operator` and `provisioner`. Withdraw the snapshot bound to one
 credential, revoked or not. `204` with no body.
 
-Errors: `404 unknown-credential`; for a provisioner, `404 unknown-account` and
-`403 account-not-provisioned` or `403 account-not-owned`.
+An operator's withdrawal, a repeat included, holds every credential policy of
+the account, as its publication does (#186). Withdrawing a credential that
+never had a policy records nothing.
+
+Errors: `404 unknown-credential`; for a provisioner, `404 unknown-account`,
+`403 account-not-provisioned` or `403 account-not-owned`, and
+`403 operator-hold` for a live policy of a held account; withdrawing an already
+withdrawn policy answers `204` and changes nothing.
 
 ## Principal snapshots
 
@@ -819,18 +864,26 @@ Role `operator` only. Publish a principal's snapshot, generation-monotonically.
 Request `PublishSnapshotRequest`. `204` with no body.
 
 Errors: `422 invalid-snapshot-limits`, `422 invalid-credential-binding` when the
-snapshot names a `key_id` that does not bind this principal and account,
+snapshot names a `key_id` that does not bind this principal and account, or
+names an account other than that of the credential stating the principal,
 `422 generation-out-of-range` for a generation outside the backend's domain,
 `409 snapshot-status-mismatch`, `409 snapshot-capacity-class-mismatch`,
 `409 snapshot-account-limits-mismatch`, and
 `404 unknown-account` when the snapshot names an account that has not been
 created.
 
+When a credential states the principal, the snapshot must name that
+credential's account, whether or not it states `key_id`, or it answers
+`422 invalid-credential-binding`. A publication that writes then holds the
+account's credential policies against its provisioner (#186).
+
 ### `DELETE /v1/admin/snapshots/{principal}`
 
 Role `operator`. Withdraw a principal's snapshot, replacing it with a tombstone
 at the same generation, which instances observe as `410 revoked-principal`.
 `204` with no body. A principal with no live snapshot is left unchanged and
-also answers `204`.
+also answers `204`. Withdrawing a snapshot, or a tombstone again, holds the
+credential policies of the account whose credential states the principal, if
+any, as the credential's route does (#186).
 
 Errors: only the common ones.

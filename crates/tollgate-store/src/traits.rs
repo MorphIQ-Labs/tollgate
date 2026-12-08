@@ -1191,6 +1191,17 @@ pub enum BudgetError {
     /// The allowance is outside the backend's unit domain. The schedule is
     /// unchanged, and the unchanged request can never succeed.
     UnitsOutOfRange,
+    /// A provisioner addressed an account an operator created. Only
+    /// [`AdminStore::set_provisioned_budget_schedule`] returns it.
+    NotProvisioned,
+    /// A provisioner addressed an account outside its scope (#187). Only
+    /// [`AdminStore::set_provisioned_budget_schedule`] returns it.
+    NotOwned,
+    /// An operator set the account's current schedule, and a provisioner may
+    /// not change it. Only [`AdminStore::set_provisioned_budget_schedule`]
+    /// returns it, so an allowance an operator set is not reverted by the next
+    /// plan sync.
+    OperatorHold,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -1201,6 +1212,11 @@ impl std::fmt::Display for BudgetError {
             BudgetError::UnknownAccount => f.write_str("no such account"),
             BudgetError::UnitsOutOfRange => {
                 f.write_str("budget allowance is outside the backend's unit domain")
+            }
+            BudgetError::NotProvisioned => f.write_str("account was not created by a provisioner"),
+            BudgetError::NotOwned => f.write_str(NOT_OWNED),
+            BudgetError::OperatorHold => {
+                f.write_str("an operator set this value, and only an operator may change it")
             }
             BudgetError::Storage(e) => write!(f, "{e}"),
         }
@@ -1231,12 +1247,23 @@ pub enum SetStatusError {
     /// status and leaves it never. The refusal changes nothing — not the
     /// ledger, not one snapshot, not one generation.
     AccountClosed,
-    /// A provisioner addressed an account an operator created. Only
-    /// [`AdminStore::activate_provisioned`] returns it (#39).
+    /// A provisioner addressed an account an operator created. Only the
+    /// provisioner's operations return it (#39).
     NotProvisioned,
-    /// An operator set the account's current status, and a provisioner may
-    /// not undo it. Only [`AdminStore::activate_provisioned`] returns it, so an
-    /// abuse suspension cannot be reversed by retrying signup (#39).
+    /// A provisioner addressed another provisioner identity's account, or one
+    /// with no recorded creator that its scope does not own (#187). Only the
+    /// provisioner's operations return it.
+    NotOwned,
+    /// A provisioner asked for a capacity class its scope does not grant
+    /// (#186). Only [`AdminStore::set_provisioned_capacity_class`] returns it,
+    /// before looking at the account, a repeat of the current class included.
+    ClassNotGranted,
+    /// An operator set the value a provisioner asked to change, and a
+    /// provisioner may not undo it. Only the provisioner's status and class
+    /// operations, [`AdminStore::activate_provisioned`] and
+    /// [`AdminStore::set_provisioned_capacity_class`], return it, so an abuse
+    /// suspension cannot be reversed by retrying signup (#39) and a class an
+    /// operator set is not reverted by the next plan sync (#186).
     OperatorHold,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
@@ -1250,7 +1277,13 @@ impl std::fmt::Display for SetStatusError {
             SetStatusError::NotProvisioned => {
                 f.write_str("account was not created by a provisioner")
             }
-            SetStatusError::OperatorHold => f.write_str("an operator set this account's status"),
+            SetStatusError::NotOwned => f.write_str(NOT_OWNED),
+            SetStatusError::ClassNotGranted => {
+                f.write_str("capacity class not granted to this provisioner")
+            }
+            SetStatusError::OperatorHold => {
+                f.write_str("an operator set this value, and only an operator may change it")
+            }
             SetStatusError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -1314,9 +1347,11 @@ impl From<StoreError> for SetLimitsError {
 /// [`AdminStore::set_account_status`] exists to abolish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishSnapshotError {
-    /// The stated credential is missing or belongs to another principal/account.
+    /// The stated credential is missing or belongs to another principal/account,
+    /// or, stating none, the snapshot names an account other than that of the
+    /// credential stating its principal (#186).
     CredentialMismatch {
-        /// The credential the snapshot states.
+        /// The credential the snapshot states, or the one stating its principal.
         key_id: KeyId,
     },
     /// The ledger holds no such account, so nothing says what status or class
@@ -1445,6 +1480,18 @@ pub struct AccountView {
     pub created_by: Option<crate::ProvisionerIdentity>,
     /// Which authority set the current `status`.
     pub status_set_by: crate::AdminAuthority,
+    /// Whether an operator has set the account's capacity class, which holds
+    /// it against a provisioner (#186). Set by every operator class write and
+    /// never cleared.
+    pub capacity_class_held: bool,
+    /// Whether an operator has set the account's budget schedule, which holds
+    /// it against a provisioner (#186). Set like `capacity_class_held`.
+    pub budget_held: bool,
+    /// Whether an operator has written any of the account's credential
+    /// policies, publishing one or withdrawing one, which holds every one of
+    /// them against a provisioner, including those of credentials issued
+    /// later (#186). Set like `capacity_class_held`.
+    pub key_policy_held: bool,
     /// The periodic allowance, if this account has one. `None` is "no
     /// schedule, the balance does not expire" — not "unknown".
     pub schedule: Option<BudgetSchedule>,
@@ -1558,6 +1605,9 @@ pub trait AdminStore: Send + Sync {
     /// Rules, checked in this order inside that serialization point:
     /// - A missing account is [`SetStatusError::UnknownAccount`].
     /// - An account an operator created is [`SetStatusError::NotProvisioned`].
+    /// - An account outside `scope` is [`SetStatusError::NotOwned`] (#187):
+    ///   ownership is checked here, in the owning component, and not only by
+    ///   a caller that remembers to.
     /// - A closed account is [`SetStatusError::AccountClosed`].
     /// - An account an operator suspended is [`SetStatusError::OperatorHold`]:
     ///   the check reads the status author in the same transaction as the
@@ -1572,6 +1622,7 @@ pub trait AdminStore: Send + Sync {
     async fn activate_provisioned(
         &self,
         account: AccountId,
+        scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError>;
 
     /// Set an existing account's execution-capacity class, in one
@@ -1599,6 +1650,10 @@ pub trait AdminStore: Send + Sync {
     ///   starts an already-funded request, so quota, leases, and outstanding
     ///   usage are untouched — an account reclassified mid-flight keeps every
     ///   charge it has already committed.
+    /// - Every call, a repeat included, sets the account's
+    ///   `capacity_class_held`, so the class an operator sets holds against
+    ///   [`set_provisioned_capacity_class`](Self::set_provisioned_capacity_class)
+    ///   (#186).
     ///
     /// Reuses [`SetStatusError`] rather than declaring a near-identical twin:
     /// the two refusals are the same two conditions about the same ledger row,
@@ -1607,6 +1662,37 @@ pub trait AdminStore: Send + Sync {
         &self,
         account: AccountId,
         class: CapacityClass,
+    ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError>;
+
+    /// Set a capacity class on behalf of a provisioner (#186), under the same
+    /// serialization point and with the same republication as
+    /// [`set_capacity_class`](Self::set_capacity_class). Which classes the
+    /// provisioner may ask for is its identity's grant, checked by the caller;
+    /// whether it may change this account's is decided here.
+    ///
+    /// Rules, checked in this order inside that serialization point:
+    /// - A class `scope` does not grant is [`SetStatusError::ClassNotGranted`]
+    ///   (#186), before the account is read: the grant is the identity's, not
+    ///   the account's, so it is enforced here too, not only by the handler.
+    /// - A missing account is [`SetStatusError::UnknownAccount`].
+    /// - An account an operator created is [`SetStatusError::NotProvisioned`].
+    /// - An account outside `scope` is [`SetStatusError::NotOwned`] (#187):
+    ///   ownership is checked here, in the owning component, and not only by
+    ///   a caller that remembers to.
+    /// - A closed account is [`SetStatusError::AccountClosed`].
+    /// - The class it already holds is an idempotent no-op, so a plan sync
+    ///   repeating what an operator set succeeds and changes nothing.
+    /// - Any other class on an account whose class is held is
+    ///   [`SetStatusError::OperatorHold`]: the flag is read in the same
+    ///   transaction as the write, so a concurrent operator change either
+    ///   lands first and holds, or lands second and wins.
+    ///
+    /// A provisioner's write never sets or clears the hold.
+    async fn set_provisioned_capacity_class(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+        scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError>;
 
     /// Give an account a periodic allowance, or take it away.
@@ -1658,11 +1744,44 @@ pub trait AdminStore: Send + Sync {
     /// whether a schedule was introduced, replaced, or was already what the
     /// caller asked for (GL-121). A repeat returns equal before/after states,
     /// which is how the convention expresses an idempotent no-op.
+    ///
+    /// Every call, a repeat included, sets the account's `budget_held`, so the
+    /// schedule an operator sets holds against
+    /// [`set_provisioned_budget_schedule`](Self::set_provisioned_budget_schedule)
+    /// (#186).
     async fn set_budget_schedule(
         &self,
         account: AccountId,
         schedule: Option<BudgetSchedule>,
         now: Timestamp,
+    ) -> Result<crate::AdminReceipt<()>, BudgetError>;
+
+    /// Set or clear a budget schedule on behalf of a provisioner (#186),
+    /// under the same serialization point as
+    /// [`set_budget_schedule`](Self::set_budget_schedule). The allowance
+    /// ceiling is the provisioner identity's grant, checked by the caller;
+    /// whether it may change this account's schedule is decided here.
+    ///
+    /// An allowance outside the backend's unit domain is
+    /// [`BudgetError::UnitsOutOfRange`], as for an operator. Otherwise, in
+    /// this order inside that serialization point:
+    /// - A missing account is [`BudgetError::UnknownAccount`].
+    /// - An account an operator created is [`BudgetError::NotProvisioned`].
+    /// - An account outside `scope` is [`BudgetError::NotOwned`] (#187).
+    /// - The schedule it already holds is an idempotent no-op, so a plan sync
+    ///   repeating what an operator set succeeds.
+    /// - Any other schedule, clearing one included, on an account whose
+    ///   schedule is held is [`BudgetError::OperatorHold`].
+    ///
+    /// A provisioner's write never sets or clears the hold. Otherwise it
+    /// moves the account's period as `set_budget_schedule` does: leaving a
+    /// billing cycle expires the cycle's allowance at `now` (#186).
+    async fn set_provisioned_budget_schedule(
+        &self,
+        account: AccountId,
+        schedule: Option<BudgetSchedule>,
+        now: Timestamp,
+        scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<()>, BudgetError>;
 
     /// Cross the period boundary for up to `limit` accounts that are past it:
@@ -1759,6 +1878,25 @@ pub trait AdminStore: Send + Sync {
         start: crate::BillingPeriodStart,
         now: Timestamp,
     ) -> Result<crate::AdminReceipt<crate::BillingPeriodOutcome>, crate::BillingPeriodError>;
+
+    /// Start a billing period on behalf of a provisioner (#186), under the
+    /// same lock or transaction as
+    /// [`start_billing_period`](Self::start_billing_period). Before anything
+    /// else is read, a missing account is
+    /// [`UnknownAccount`](crate::BillingPeriodError::UnknownAccount), an
+    /// account an operator created is
+    /// [`NotProvisioned`](crate::BillingPeriodError::NotProvisioned), and one
+    /// outside `scope` is [`NotOwned`](crate::BillingPeriodError::NotOwned)
+    /// (#187); a repeated id is answered only after these. The ceiling is
+    /// the start's `allowance_ceiling`, as for an operator. A provisioner's
+    /// start never marks the cycle operator-funded.
+    async fn start_provisioned_billing_period(
+        &self,
+        account: AccountId,
+        start: crate::BillingPeriodStart,
+        now: Timestamp,
+        scope: &crate::ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<crate::BillingPeriodOutcome>, crate::BillingPeriodError>;
     /// Publish a principal's compiled snapshot.
     ///
     /// Refused with [`PublishSnapshotError::StatusMismatch`] when the
@@ -1773,6 +1911,12 @@ pub trait AdminStore: Send + Sync {
     /// refused with [`PublishSnapshotError::AccountLimitsMismatch`]. The
     /// stored snapshot carries the account's limits revision, whatever the
     /// submitted one said.
+    ///
+    /// When a credential states `principal`, the snapshot must name its
+    /// account, whether or not it states the `key_id`, or it is refused with
+    /// [`PublishSnapshotError::CredentialMismatch`] naming that credential
+    /// (#186). A publication of such a policy that writes sets the account's
+    /// `key_policy_held`; one for a principal with no credential sets nothing.
     async fn publish_snapshot(
         &self,
         principal: Principal,
@@ -1799,6 +1943,11 @@ pub trait AdminStore: Send + Sync {
     ///
     /// A principal with no snapshot, or one already tombstoned, is left unchanged
     /// and the receipt's states are equal.
+    ///
+    /// Withdrawing a snapshot or tombstone sets `key_policy_held` on the
+    /// account of the credential that states `principal`, if any, as the key
+    /// route does (#186), whatever account a policy published before that
+    /// binding was enforced names; withdrawing nothing sets nothing.
     async fn remove_snapshot(
         &self,
         principal: Principal,
@@ -2301,9 +2450,20 @@ pub enum KeyError {
     /// reader could verify it: a defect in whatever minted it. Nothing is
     /// stored.
     PrincipalMismatch,
+    /// A provisioner addressed a credential of an account an operator
+    /// created (#39). Only the provisioner's operations,
+    /// [`KeyDirectory::issue_provisioned_key`] and
+    /// [`KeyDirectory::revoke_provisioned_key`], return it.
+    NotProvisioned,
+    /// A provisioner addressed a credential of an account outside its scope
+    /// (#187). Only the provisioner's operations return it.
+    NotOwned,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
+
+/// What every store `NotOwned` refusal says (#187).
+const NOT_OWNED: &str = "account is not administered by this provisioner identity";
 
 impl std::fmt::Display for KeyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2317,6 +2477,8 @@ impl std::fmt::Display for KeyError {
             KeyError::ActiveKeyLimit { limit } => {
                 write!(f, "account already holds {limit} live credentials")
             }
+            KeyError::NotProvisioned => f.write_str("account was not created by a provisioner"),
+            KeyError::NotOwned => f.write_str(NOT_OWNED),
             KeyError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -2340,6 +2502,19 @@ pub enum KeySnapshotError {
     },
     /// Publication refused as [`AdminStore::publish_snapshot`] would refuse it.
     Publish(PublishSnapshotError),
+    /// A provisioner addressed a credential of an account an operator
+    /// created. Only the provisioner's operations,
+    /// [`KeyDirectory::publish_provisioned_key_snapshot`] and
+    /// [`KeyDirectory::remove_provisioned_key_snapshot`], return it.
+    NotProvisioned,
+    /// A provisioner addressed a credential of an account outside its scope
+    /// (#187). Only the provisioner's operations return it.
+    NotOwned,
+    /// An operator has written one of the account's credential policies,
+    /// which holds every one of them, and a provisioner may not publish or
+    /// withdraw a live one (#186). Only the provisioner's operations return
+    /// it.
+    OperatorHold,
     /// A backend failure unrelated to domain rules; see [`StoreError`].
     Storage(StoreError),
 }
@@ -2352,6 +2527,13 @@ impl std::fmt::Display for KeySnapshotError {
                 write!(f, "credential {key_id} is revoked")
             }
             KeySnapshotError::Publish(e) => write!(f, "{e}"),
+            KeySnapshotError::NotProvisioned => {
+                f.write_str("account was not created by a provisioner")
+            }
+            KeySnapshotError::NotOwned => f.write_str(NOT_OWNED),
+            KeySnapshotError::OperatorHold => {
+                f.write_str("an operator set this value, and only an operator may change it")
+            }
             KeySnapshotError::Storage(e) => write!(f, "{e}"),
         }
     }
@@ -2628,6 +2810,33 @@ pub trait KeyDirectory: crate::KeySource {
         now: Timestamp,
     ) -> Result<crate::AdminReceipt<Revocation>, KeyError>;
 
+    /// [`insert_key_within_audited`](Self::insert_key_within_audited) on
+    /// behalf of a provisioner (#39, #187): the same bound and the same
+    /// serialization point, with the account's provenance and creator checked
+    /// inside it. An operator's account is [`KeyError::NotProvisioned`]; one
+    /// outside `scope` is [`KeyError::NotOwned`].
+    async fn issue_provisioned_key(
+        &self,
+        record: KeyRecord,
+        max_active: NonZeroUsize,
+        now: Timestamp,
+        scope: &crate::ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<()>, KeyError>;
+
+    /// Revoke `account`'s credential `key` on behalf of a provisioner (#39,
+    /// #187), as [`revoke_key_audited`](Self::revoke_key_audited) does. A key
+    /// of another account is [`KeyError::UnknownKey`], disclosing nothing. An
+    /// operator's account is [`KeyError::NotProvisioned`]; one outside
+    /// `scope` is [`KeyError::NotOwned`]. Revocation is never held: it only
+    /// removes access (#186).
+    async fn revoke_provisioned_key(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        now: Timestamp,
+        scope: &crate::ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<Revocation>, KeyError>;
+
     /// Publish `snapshot` for the principal of `account`'s credential `key`,
     /// resolved inside the store (GL-143).
     ///
@@ -2640,6 +2849,10 @@ pub trait KeyDirectory: crate::KeySource {
     /// `snapshot` must state `key_id == Some(key)`; anything else is
     /// [`PublishSnapshotError::CredentialMismatch`]. Every other rule is
     /// [`AdminStore::publish_snapshot`]'s, including the generation no-op.
+    ///
+    /// A publication that writes sets the account's `key_policy_held`, which
+    /// holds every one of its credential policies against the provisioner's
+    /// operations (#186). One that does not write sets nothing.
     async fn publish_key_snapshot(
         &self,
         account: AccountId,
@@ -2653,10 +2866,16 @@ pub trait KeyDirectory: crate::KeySource {
     /// validation, publication and receipt capture are one atomic operation.
     /// Overflow fails without changing the snapshot or emitting a push.
     ///
-    /// Provisioner HTTP publication must use this operation so an untrusted
-    /// caller cannot exhaust generations with an arbitrary jump. Repeats are
-    /// new publications, ordered by the store. All credential and ledger
-    /// checks from [`Self::publish_key_snapshot`] still apply.
+    /// Repeats are new publications, ordered by the store. All credential and
+    /// ledger checks from [`Self::publish_key_snapshot`] still apply, and it
+    /// holds the account's credential policies as that does.
+    ///
+    /// **Not a provisioner's operation** (#186): a publication through it is
+    /// an operator's, which holds the account's credential policies against
+    /// every provisioner write, and it checks no ownership. Publish for a
+    /// provisioner through
+    /// [`publish_provisioned_key_snapshot`](Self::publish_provisioned_key_snapshot),
+    /// which allocates the same way.
     async fn publish_key_snapshot_next(
         &self,
         account: AccountId,
@@ -2664,14 +2883,60 @@ pub trait KeyDirectory: crate::KeySource {
         snapshot: PublishableSnapshot,
     ) -> Result<crate::AdminReceipt<()>, KeySnapshotError>;
 
+    /// Publish key policy on behalf of a provisioner (#39, #186), with a
+    /// store-allocated generation as
+    /// [`publish_key_snapshot_next`](Self::publish_key_snapshot_next) does, so
+    /// an untrusted caller cannot exhaust generations with an arbitrary jump.
+    /// Which policies the provisioner may publish is its identity's grant,
+    /// checked by the caller; whether it may publish on this account is
+    /// decided here, inside the same atomic step as the write.
+    ///
+    /// - An account an operator created is [`KeySnapshotError::NotProvisioned`].
+    /// - An account outside `scope` is [`KeySnapshotError::NotOwned`] (#187).
+    /// - An account whose credential policies are held is
+    ///   [`KeySnapshotError::OperatorHold`], for every credential, one issued
+    ///   after the hold included. Decided before the ledger comparisons and
+    ///   before the generation is allocated.
+    ///
+    /// Every other rule is `publish_key_snapshot_next`'s.
+    async fn publish_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        snapshot: PublishableSnapshot,
+        scope: &crate::ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<()>, KeySnapshotError>;
+
     /// Withdraw the snapshot of `account`'s credential `key`, tombstoning it
     /// as [`AdminStore::remove_snapshot`] does. Allowed for a revoked
     /// credential: revocation does not withdraw its snapshot, and withdrawal
     /// is the safe direction.
+    ///
+    /// Sets the account's `key_policy_held` whenever a snapshot or tombstone
+    /// exists, a repeat included, so a withdrawal an operator makes holds the
+    /// account's credential policies (#186). Withdrawing a credential that
+    /// never had a policy sets nothing.
     async fn remove_key_snapshot(
         &self,
         account: AccountId,
         key: KeyId,
+    ) -> Result<crate::AdminReceipt<()>, KeySnapshotError>;
+
+    /// Withdraw a credential's snapshot on behalf of a provisioner (#186).
+    ///
+    /// - An account an operator created is [`KeySnapshotError::NotProvisioned`].
+    /// - An account outside `scope` is [`KeySnapshotError::NotOwned`] (#187).
+    /// - A live snapshot of an account whose credential policies are held is
+    ///   [`KeySnapshotError::OperatorHold`].
+    /// - An already withdrawn snapshot, or none, is a no-op.
+    ///
+    /// Otherwise as [`remove_key_snapshot`](Self::remove_key_snapshot); it
+    /// never sets the hold.
+    async fn remove_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        scope: &crate::ProvisionerScope,
     ) -> Result<crate::AdminReceipt<()>, KeySnapshotError>;
 }
 

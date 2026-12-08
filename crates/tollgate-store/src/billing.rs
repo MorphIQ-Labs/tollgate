@@ -49,6 +49,19 @@ pub const MIN_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(27 * 2
 /// The longest [`BillingPeriodId`], in bytes.
 pub const MAX_BILLING_PERIOD_ID_LEN: usize = 128;
 
+/// The most starts one billing cycle records, the one that opened it
+/// included (#186). Every start is kept for the account's lifetime, because
+/// its id is the idempotency key, so this is what bounds that record: with
+/// cycle ends at least [`MIN_BILLING_PERIOD`] apart, an account records at
+/// most this many starts per 27 days.
+///
+/// A legitimate cycle records its opening and one start per plan change the
+/// customer makes in it. Sixty-four admits a plan change every half day of a
+/// 31-day month; a billing system sending more is looping, and an operator can
+/// still deposit for its customer. A start past it is
+/// [`BillingPeriodError::CycleFull`], retryable once the cycle has ended.
+pub const MAX_STARTS_PER_CYCLE: u32 = 64;
+
 /// The caller's identifier for one billing period, such as an invoice id.
 ///
 /// It is the idempotency key of a start: a period an account has already
@@ -125,7 +138,8 @@ pub struct BillingPeriodStart {
 ///
 /// Every start belongs to a cycle (#186). A start that opens a cycle begins
 /// it; a start while the cycle is open amends it, so it shares the cycle's
-/// `started_at`.
+/// `started_at`, unless its end re-anchors the cycle at the start's own time
+/// ([`plan_start`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
 pub struct BillingPeriod {
@@ -133,7 +147,8 @@ pub struct BillingPeriod {
     pub period_id: BillingPeriodId,
     /// The cycle's start: for the start that opened it, the call's `now`, or
     /// one microsecond after the previous period's start if that is later, so
-    /// every cycle starts strictly after the period it replaces.
+    /// every cycle starts strictly after the period it replaces; for one that
+    /// re-anchored it, that start's `now`.
     pub started_at: Timestamp,
     /// The cycle's end after this start: when its allowance expires if no new
     /// cycle starts.
@@ -147,12 +162,76 @@ pub struct BillingPeriod {
 /// cycle start, its latest end and its highest authorized allowance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BillingCycle {
-    /// When the cycle began.
+    /// When the cycle began, or was last re-anchored ([`plan_start`]).
     pub started_at: Timestamp,
     /// When it ends, unless amended later.
     pub ends_at: Timestamp,
     /// The most it has funded.
     pub allowance: CostUnits,
+    /// How many starts the cycle has recorded, the one that opened it
+    /// included; at most [`MAX_STARTS_PER_CYCLE`].
+    pub starts: u32,
+    /// Whether an operator's start opened or amended the cycle. While such a
+    /// cycle is open, a provisioner may not leave it, since leaving expires
+    /// what the operator funded (#186).
+    pub operator_funded: bool,
+}
+
+impl BillingCycle {
+    /// Whether the cycle is open: before its end by the caller's clock, and
+    /// not already passed by the ledger's period start, which a rollover that
+    /// closed it moves to its end. The caller's `now` is read before the
+    /// account lock, so the ledger decides too.
+    #[must_use]
+    pub fn open_at(&self, now: Timestamp, period_start: Timestamp) -> bool {
+        now < self.ends_at && period_start < self.ends_at
+    }
+
+    /// Whether a provisioner leaving this cycle at `now` would expire what an
+    /// operator funded (#186): an operator's start opened or amended it, and
+    /// it is still open.
+    #[must_use]
+    pub fn holds_against_leaving(&self, now: Timestamp, period_start: Timestamp) -> bool {
+        self.operator_funded && self.open_at(now, period_start)
+    }
+
+    /// The cycle after `plan` is applied to `self`, the account's current
+    /// cycle, for a start whose schedule allowance is `allowance` and whose
+    /// end is `ends_at`, by an operator when `by_operator`.
+    #[must_use]
+    pub fn after(
+        current: Option<BillingCycle>,
+        plan: StartPlan,
+        allowance: CostUnits,
+        ends_at: Timestamp,
+        by_operator: bool,
+    ) -> BillingCycle {
+        match (plan, current) {
+            (
+                StartPlan::Amend {
+                    started_at,
+                    allowance,
+                    ..
+                },
+                Some(cycle),
+            ) => BillingCycle {
+                started_at,
+                ends_at,
+                allowance,
+                starts: cycle.starts.saturating_add(1),
+                operator_funded: cycle.operator_funded || by_operator,
+            },
+            (StartPlan::Amend { started_at, .. } | StartPlan::NewCycle { started_at }, _) => {
+                BillingCycle {
+                    started_at,
+                    ends_at,
+                    allowance,
+                    starts: 1,
+                    operator_funded: by_operator,
+                }
+            }
+        }
+    }
 }
 
 /// What an accepted start does to the ledger (#186).
@@ -166,9 +245,9 @@ pub enum StartPlan {
     },
     /// Amend the open cycle: deposit `deposit`, the increase of the
     /// schedule's allowance over the cycle's, and record the new end and
-    /// allowance. The period start does not move.
+    /// allowance. The ledger's period start does not move.
     Amend {
-        /// The cycle's start.
+        /// The cycle's start: unchanged, or `now` when the end re-anchors it.
         started_at: Timestamp,
         /// Units to deposit, zero when the schedule is not above the cycle.
         deposit: CostUnits,
@@ -186,21 +265,25 @@ pub enum StartPlan {
 /// closed it), every start belongs to it: one ending earlier is a late event for
 /// an earlier cycle and is refused; one ending [`MIN_BILLING_PERIOD`] or more
 /// past the cycle's end is the next cycle arriving early, refused while the
-/// cycle is open;
-/// one ending more than [`MAX_BILLING_PERIOD`] after the cycle began can never
-/// start and is refused for good; and any other funds only the increase over the
-/// cycle's allowance and keeps or extends the end. Once the cycle has ended, a
-/// start ending no later than it is a late event and is refused. So a cycle funds at most its highest authorized
-/// allowance, however many starts it receives, and moving an end later never
-/// brings the next full allowance sooner. Once the cycle has ended, a start
-/// opens a new one with the full allowance, ending within
-/// [`MAX_BILLING_PERIOD`] of its start and at least [`MIN_BILLING_PERIOD`] after
-/// the previous cycle's end.
+/// cycle is open; one past the cycle's [`MAX_STARTS_PER_CYCLE`] is refused
+/// until it ends; and any other funds only the increase over the cycle's
+/// allowance and keeps or extends the end. An end more than
+/// [`MAX_BILLING_PERIOD`] after the cycle began re-anchors it: the cycle starts
+/// again at `now`, as a plan change that resets the customer's billing date
+/// does, and only an end more than [`MAX_BILLING_PERIOD`] after `now` is
+/// refused. Re-anchoring moves neither the ledger's period start nor the
+/// allowance, so leases continue. Once the cycle has ended, a start ending no
+/// later than it is a late event and is refused. So a cycle funds at most its
+/// highest authorized allowance, however many starts it receives, and moving
+/// an end later never brings the next full allowance sooner. Once the cycle
+/// has ended, a start opens a new one with the full allowance, ending within
+/// [`MAX_BILLING_PERIOD`] of its start and at least [`MIN_BILLING_PERIOD`]
+/// after the previous cycle's end.
 ///
 /// # Errors
-/// [`BillingPeriodError::Superseded`], [`BillingPeriodError::CycleOpen`] or
-/// [`BillingPeriodError::EndOutOfRange`]; a start past the representable range
-/// is a storage error.
+/// [`BillingPeriodError::Superseded`], [`BillingPeriodError::CycleOpen`],
+/// [`BillingPeriodError::CycleFull`] or [`BillingPeriodError::EndOutOfRange`];
+/// a start past the representable range is a storage error.
 pub fn plan_start(
     cycle: Option<BillingCycle>,
     allowance: CostUnits,
@@ -208,10 +291,7 @@ pub fn plan_start(
     now: Timestamp,
     period_start: Timestamp,
 ) -> Result<StartPlan, BillingPeriodError> {
-    // A cycle is open until its end, and not once the rollover has closed it:
-    // the caller's `now` is read before the account lock, so the ledger's
-    // period start, which a close moves to the cycle's end, decides too.
-    let open = cycle.filter(|cycle| now < cycle.ends_at && period_start < cycle.ends_at);
+    let open = cycle.filter(|cycle| cycle.open_at(now, period_start));
     if let Some(cycle) = open {
         if ends_at < cycle.ends_at {
             return Err(BillingPeriodError::Superseded {
@@ -225,15 +305,31 @@ pub fn plan_start(
                 open_until: cycle.ends_at,
             });
         }
-        // An amendment the cycle cannot reach, which no retry can start.
-        let latest = cycle.started_at.checked_add(MAX_BILLING_PERIOD).ok();
-        if latest.is_none_or(|latest| ends_at > latest) {
-            return Err(BillingPeriodError::EndOutOfRange {
-                started_at: cycle.started_at,
+        if cycle.starts >= MAX_STARTS_PER_CYCLE {
+            return Err(BillingPeriodError::CycleFull {
+                open_until: cycle.ends_at,
             });
         }
+        // An end past the cycle's bound re-anchors it: a plan change that
+        // resets the customer's billing date starts the cycle again now,
+        // funding only the increase, as any amendment does. Only an end more
+        // than the bound from now is refused, and a retry nearer it succeeds.
+        let reach = |started_at: Timestamp| {
+            started_at
+                .checked_add(MAX_BILLING_PERIOD)
+                .is_ok_and(|latest| ends_at <= latest)
+        };
+        let started_at = if reach(cycle.started_at) {
+            cycle.started_at
+        } else {
+            let anchor = whole_micros(now)?;
+            if !reach(anchor) {
+                return Err(BillingPeriodError::EndOutOfRange { started_at: anchor });
+            }
+            anchor
+        };
         return Ok(StartPlan::Amend {
-            started_at: cycle.started_at,
+            started_at,
             deposit: allowance
                 .checked_sub(cycle.allowance)
                 .unwrap_or(CostUnits::ZERO),
@@ -286,6 +382,10 @@ pub enum BillingPeriodOutcome {
 pub enum BillingPeriodError {
     /// No such account.
     UnknownAccount,
+    /// A provisioner's start on an account an operator created (#39).
+    NotProvisioned,
+    /// A provisioner's start on an account outside its scope (#187).
+    NotOwned,
     /// The account's schedule is not a billing cycle. Its periods follow a
     /// calendar, or it has no allowance at all.
     NotBillingCycle,
@@ -311,12 +411,18 @@ pub enum BillingPeriodError {
         /// When the open cycle ends.
         open_until: Timestamp,
     },
+    /// The open cycle has recorded [`MAX_STARTS_PER_CYCLE`] starts. A retry
+    /// succeeds once it has ended.
+    CycleFull {
+        /// When the open cycle ends.
+        open_until: Timestamp,
+    },
     /// A new cycle's `ends_at` is not after its start, more than
     /// [`MAX_BILLING_PERIOD`] after it, or less than [`MIN_BILLING_PERIOD`]
     /// after the previous cycle's end; or an amendment's is more than
-    /// [`MAX_BILLING_PERIOD`] after the open cycle began. Only an end more than
-    /// [`MAX_BILLING_PERIOD`] after a new cycle's start can succeed later, once
-    /// that end is near enough; no other retry does.
+    /// [`MAX_BILLING_PERIOD`] after both the open cycle's start and `now`.
+    /// An end too far from the start can succeed later, once that end is
+    /// near enough; no other retry does.
     EndOutOfRange {
         /// The start the period would have had.
         started_at: Timestamp,
@@ -338,6 +444,12 @@ impl std::fmt::Display for BillingPeriodError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BillingPeriodError::UnknownAccount => f.write_str("no such account"),
+            BillingPeriodError::NotProvisioned => {
+                f.write_str("account was not created by a provisioner")
+            }
+            BillingPeriodError::NotOwned => {
+                f.write_str("account was created by another provisioner identity")
+            }
             BillingPeriodError::NotBillingCycle => {
                 f.write_str("the account's budget schedule is not a billing cycle")
             }
@@ -351,6 +463,10 @@ impl std::fmt::Display for BillingPeriodError {
             BillingPeriodError::CycleOpen { open_until } => write!(
                 f,
                 "the billing cycle open until {open_until} has not ended; start the next one after it ends"
+            ),
+            BillingPeriodError::CycleFull { open_until } => write!(
+                f,
+                "the billing cycle open until {open_until} has recorded {MAX_STARTS_PER_CYCLE} starts; start the next one after it ends"
             ),
             BillingPeriodError::EndOutOfRange { .. } => write!(
                 f,
@@ -464,7 +580,7 @@ pub fn end_on_entry(
     period_start: Timestamp,
 ) -> Option<Timestamp> {
     cycle
-        .filter(|cycle| now < cycle.ends_at && period_start < cycle.ends_at)
+        .filter(|cycle| cycle.open_at(now, period_start))
         .map(|cycle| cycle.ends_at)
         .or(carried_end)
 }
@@ -529,13 +645,16 @@ mod tests {
         }
     }
 
-    /// An open cycle reaches exactly 45 days from its start and no further.
+    /// An open cycle reaches exactly 45 days from its start; an end past
+    /// that re-anchors it at the start's own time, funding only the increase.
     #[test]
-    fn an_open_cycle_extends_to_its_bound_and_no_further() {
+    fn an_open_cycle_extends_to_its_bound_then_re_anchors() {
         let cycle = BillingCycle {
             started_at: at("2026-12-06T00:00:00Z"),
             ends_at: at("2027-01-06T00:00:00Z"),
             allowance: CostUnits(500),
+            starts: 1,
+            operator_funded: false,
         };
         let now = at("2026-12-20T00:00:00Z");
         let bound = at("2027-01-20T00:00:00Z");
@@ -555,10 +674,12 @@ mod tests {
                 now,
                 cycle.started_at
             ),
-            Err(BillingPeriodError::EndOutOfRange {
-                started_at: cycle.started_at
+            Ok(StartPlan::Amend {
+                started_at: now,
+                deposit: CostUnits(200),
+                allowance: CostUnits(700),
             }),
-            "an amendment past the cycle's bound, which no retry reaches"
+            "an end past the cycle's bound re-anchors it at now"
         );
         assert_eq!(
             plan_start(
@@ -585,6 +706,8 @@ mod tests {
             started_at: at("2026-12-06T00:00:00Z"),
             ends_at: at("2027-01-06T00:00:00Z"),
             allowance: CostUnits(500),
+            starts: 1,
+            operator_funded: false,
         };
         let carried = Some(at("2027-01-01T00:00:00Z"));
         let before = at("2027-01-05T23:59:59Z");
@@ -611,8 +734,9 @@ mod tests {
         );
     }
 
-    /// Within an open cycle, only the next cycle arriving early is retryable;
-    /// an amendment past the cycle's bound is refused for good; a cycle the
+    /// Within an open cycle, the next cycle arriving early is refused until
+    /// it ends; an end past the cycle's bound re-anchors it if it is within
+    /// the bound of now, and is otherwise out of range; a cycle the
     /// rollover has closed is not open, whatever the caller's clock; and a late
     /// event for an ended cycle is superseded, not an invalid end.
     #[test]
@@ -621,6 +745,8 @@ mod tests {
             started_at: at("2026-11-20T00:00:00Z"),
             ends_at: at("2026-12-20T00:00:00Z"),
             allowance: CostUnits(500),
+            starts: 1,
+            operator_funded: false,
         };
         let now = at("2026-12-10T00:00:00Z");
         let plan = |ends: &str, now, period_start| {
@@ -635,10 +761,18 @@ mod tests {
         );
         assert_eq!(
             plan("2027-01-10T00:00:00Z", now, cycle.started_at),
-            Err(BillingPeriodError::EndOutOfRange {
-                started_at: cycle.started_at
+            Ok(StartPlan::Amend {
+                started_at: now,
+                deposit: CostUnits::ZERO,
+                allowance: CostUnits(500),
             }),
-            "past the cycle's bound, which no retry reaches"
+            "past the cycle's bound but within 45 days of now: a re-anchor"
+        );
+        let early = at("2026-11-21T00:00:00Z");
+        assert_eq!(
+            plan("2027-01-10T00:00:00Z", early, cycle.started_at),
+            Err(BillingPeriodError::EndOutOfRange { started_at: early }),
+            "past both bounds; a retry nearer the end re-anchors"
         );
         assert_eq!(
             plan(
@@ -661,6 +795,117 @@ mod tests {
                 open_until: cycle.ends_at
             }),
             "a late event for the ended cycle"
+        );
+    }
+
+    /// A cycle records at most `MAX_STARTS_PER_CYCLE` starts; the next is
+    /// refused until it ends, and a cycle that has ended opens afresh.
+    #[test]
+    fn an_open_cycle_records_a_bounded_number_of_starts() {
+        let full = BillingCycle {
+            started_at: at("2026-11-20T00:00:00Z"),
+            ends_at: at("2026-12-20T00:00:00Z"),
+            allowance: CostUnits(500),
+            starts: MAX_STARTS_PER_CYCLE,
+            operator_funded: false,
+        };
+        let now = at("2026-12-10T00:00:00Z");
+        assert_eq!(
+            plan_start(
+                Some(full),
+                CostUnits(500),
+                full.ends_at,
+                now,
+                full.started_at
+            ),
+            Err(BillingPeriodError::CycleFull {
+                open_until: full.ends_at
+            })
+        );
+        let below = BillingCycle {
+            starts: MAX_STARTS_PER_CYCLE - 1,
+            ..full
+        };
+        let plan = plan_start(
+            Some(below),
+            CostUnits(500),
+            full.ends_at,
+            now,
+            full.started_at,
+        );
+        assert!(matches!(plan, Ok(StartPlan::Amend { .. })));
+        let next = BillingCycle::after(
+            Some(below),
+            plan.unwrap(),
+            CostUnits(500),
+            full.ends_at,
+            false,
+        );
+        assert_eq!(next.starts, MAX_STARTS_PER_CYCLE);
+        let renewal = at("2027-01-20T00:00:00Z");
+        let after_end = at("2026-12-21T00:00:00Z");
+        let opened = plan_start(
+            Some(full),
+            CostUnits(500),
+            renewal,
+            after_end,
+            full.started_at,
+        );
+        assert!(matches!(opened, Ok(StartPlan::NewCycle { .. })));
+        let fresh =
+            BillingCycle::after(Some(full), opened.unwrap(), CostUnits(500), renewal, false);
+        assert_eq!((fresh.starts, fresh.operator_funded), (1, false));
+    }
+
+    /// An operator's start marks the cycle it opens or amends, a
+    /// provisioner's never clears the mark, and a new cycle starts unmarked.
+    /// The mark holds against leaving only while the cycle is open.
+    #[test]
+    fn an_operator_start_marks_its_cycle_until_it_ends() {
+        let now = at("2026-12-10T00:00:00Z");
+        let ends = at("2027-01-10T00:00:00Z");
+        let opened = BillingCycle::after(
+            None,
+            StartPlan::NewCycle { started_at: now },
+            CostUnits(500),
+            ends,
+            true,
+        );
+        assert!(opened.operator_funded);
+        let amend = StartPlan::Amend {
+            started_at: now,
+            deposit: CostUnits::ZERO,
+            allowance: CostUnits(500),
+        };
+        let amended = BillingCycle::after(Some(opened), amend, CostUnits(500), ends, false);
+        assert!(amended.operator_funded && amended.starts == 2);
+        let marked = BillingCycle::after(
+            Some(BillingCycle {
+                operator_funded: false,
+                ..opened
+            }),
+            amend,
+            CostUnits(500),
+            ends,
+            true,
+        );
+        assert!(marked.operator_funded);
+        let renewed = BillingCycle::after(
+            Some(amended),
+            StartPlan::NewCycle { started_at: ends },
+            CostUnits(500),
+            at("2027-02-10T00:00:00Z"),
+            false,
+        );
+        assert!(!renewed.operator_funded);
+        assert!(amended.holds_against_leaving(now, now));
+        assert!(
+            !amended.holds_against_leaving(ends, now),
+            "ended by the clock"
+        );
+        assert!(
+            !amended.holds_against_leaving(now, ends),
+            "closed by the rollover"
         );
     }
 }

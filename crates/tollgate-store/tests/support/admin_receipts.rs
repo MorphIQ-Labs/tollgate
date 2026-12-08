@@ -55,7 +55,11 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
     while let Some(result) = tasks.join_next().await {
         receipts.push(result.unwrap());
     }
-    let mut previous = AdminState::Budget { schedule: None };
+    // No operator had set the schedule before the first of these writes.
+    let mut previous = AdminState::Budget {
+        schedule: None,
+        held: false,
+    };
     while !receipts.is_empty() {
         let next = receipts
             .iter()
@@ -67,7 +71,8 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
     assert_eq!(
         previous,
         AdminState::Budget {
-            schedule: view.schedule
+            schedule: view.schedule,
+            held: true,
         }
     );
     assert_eq!(view.conservation.balance, CostUnits(1000));
@@ -76,7 +81,13 @@ pub async fn budget_receipts_form_a_serial_history<S: AdminStore + Send + Sync +
         .await
         .unwrap();
     assert_eq!(cleared.before, previous);
-    assert_eq!(cleared.after, AdminState::Budget { schedule: None });
+    assert_eq!(
+        cleared.after,
+        AdminState::Budget {
+            schedule: None,
+            held: true,
+        }
+    );
     let repeated = store
         .set_budget_schedule(ACCOUNT, None, jiff::Timestamp::UNIX_EPOCH)
         .await

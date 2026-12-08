@@ -61,7 +61,11 @@ budget and credentials exist.
 **2. Set the capacity class**, if the account does not already have the
 plan's class. A provisioner may set any class its identity's
 `allowed_capacity_classes` lists, `BestEffort` alone by default (#186), and
-gets `403 scope-forbidden` for any other.
+gets `403 scope-forbidden` for any other. Once an operator sets an account's
+class, a provisioner may only repeat it, and only if its grant lists that
+class; an unlisted one is `403 scope-forbidden` first, whatever the account
+holds. Any other class is refused with `403 operator-hold`, and the class is
+the operator's to manage from then on.
 `POST /v1/admin/accounts/{account}/capacity-class` with
 `{"capacity_class": "BestEffort"}`. Idempotent; the response reports how many
 live snapshots the change republished.
@@ -78,6 +82,13 @@ The response reports both states, so a repeat is visibly a no-op:
 ```json
 { "previous": null, "current": { "allowance": 500, … } }
 ```
+
+Once an operator sets an account's schedule, a provisioner may only repeat it:
+any other schedule, or clearing it, is refused with `403 operator-hold`, and the
+schedule is the operator's to manage from then on (#186). Credential policy is
+held for the whole account: once an operator publishes or withdraws any of its
+credentials' policies, a provisioner can write none of them, a new
+credential's included. It can still issue and revoke credentials.
 
 An account's lifetime funding (`deposited + overage_recorded + restored`) is bounded: at
 most `u64::MAX`, and on PostgreSQL each of the three counters is also at most
@@ -134,7 +145,11 @@ account.
 - **Upgrade:** set the new schedule, then start the period the upgrade invoice
   pays for. It adds the difference between the plans and keeps the renewal
   date, as a billing system's proration does; an `ends_at` may stay or move
-  later, but never earlier.
+  later, but never earlier. An upgrade that resets the billing date, so its
+  period ends more than 45 days after the cycle began, re-anchors the cycle at
+  the upgrade: it still adds only the difference, nothing expires, and the
+  next renewal must end at least 27 days after the new date. Only an `ends_at`
+  more than 45 days from the upgrade itself is refused.
 - **Downgrade:** set the smaller schedule. The current cycle keeps what it has,
   and the next renewal deposits the smaller allowance.
 - **Cancel immediately:** set a calendar schedule, such as a free plan's
@@ -147,9 +162,10 @@ account.
   end: the subscription then simply does not renew.
 - **Resubscribe within the cycle:** the cycle's bound survives a cancellation,
   so a new subscription before the old cycle ends adds only an increase over
-  that cycle's allowance, and its end extends the cycle up to 45 days from the
-  cycle's start. A new subscription ending later than that is refused with
-  `422 invalid-period-end`, and no retry starts it. One ending before the old
+  that cycle's allowance, and its end extends the cycle, re-anchoring it at the
+  new subscription when that end is more than 45 days from the cycle's start.
+  One ending 27 days or more after the old cycle is the next cycle and answers
+  `409 billing-cycle-open` until the old one ends. One ending before the old
   cycle does, such as a first period aligned to the 1st, is refused as
   `409 billing-period-superseded`, and its renewal can be refused too while it
   ends less than 27 days after the old cycle. In both cases an operator can
@@ -160,7 +176,14 @@ account.
   `GET /v1/admin/accounts/{account}` reports the cycle's `billing_period_end`.
 
 A provisioner may start periods only on its own accounts, and only while the
-schedule's allowance is within its `max_budget_allowance`.
+schedule's allowance is within its `max_budget_allowance`. It may cancel
+immediately only from a cycle its own starts funded: while a cycle an
+operator's start opened or amended is open, the provisioner's cancellation
+answers `403 operator-hold`, because it would expire what the operator funded.
+
+A cycle records at most 64 starts. A billing system sending more, such as a
+looping webhook with fresh ids, answers `409 billing-cycle-full` until the
+cycle ends; an operator can deposit meanwhile.
 
 **4. Activate.** `POST /v1/admin/accounts/{account}/status` with
 `{"status": "Active"}`. Idempotent. `Closed` is terminal: no transition leaves
@@ -334,6 +357,7 @@ generation and whether it is withdrawn, and never a principal.
 ```json
 { "account_id": "…", "as_of": "…", "status": "Active",
   "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
+  "capacity_class_held": false, "budget_held": false, "key_policy_held": false,
   "created_by": null, "budget": { … }, "period_start": "…",
   "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
   "expired_allowance": 0, "settlement_loss": 0,
@@ -343,6 +367,9 @@ generation and whether it is withdrawn, and never a principal.
 
 `origin` names the authority that created the account and `status_set_by` the
 one that set its current status, each `Operator` or `Provisioner`.
+`capacity_class_held`, `budget_held` and `key_policy_held` say whether an
+operator has set the class, the schedule or any credential policy, holding it
+against a provisioner (#186).
 `created_by` names the provisioner identity that created it, or is `null`
 (#187). They are what a provisioner's scope and an operator hold are decided
 from.

@@ -7895,29 +7895,117 @@ operators withdraw or replace those explicitly when removing an entitlement.
 
 A self-service account service that sells assured capacity had to ask an
 operator to promote each paying account, because a provisioner could set only
-`BestEffort`. Giving the service an operator credential instead would widen its
-reach to every account and every operator route.
+`BestEffort`, and an operator credential would widen its reach to every account
+and route. `ProvisionerLimits` now owns the classes an identity may set; a
+manifest entry's `allowed_capacity_classes` replaces the default of `BestEffort`
+alone, and must include it, so an identity can always undo its own grant when a
+subscription ends. The handler checks the grant first, on the audited
+`403 scope-forbidden` path, a repeat of the account's current class included:
+comparing an unlisted repeat with the class the handler read would race the
+provisioner's own concurrent change, which the store would then apply as a
+real one, and a plan sync never asks for a class its identity does not list.
 
-`ProvisionerLimits` now owns the capacity classes an identity may set, and a
-manifest entry's optional `allowed_capacity_classes` replaces the default of
-`BestEffort` alone. The handler checks the requested class against the
-identity's set before the provenance read and the store call, on the existing
-audited `403 scope-forbidden` path; provenance still confines the grant to
-accounts a provisioner created. No store, schema or wire change is needed: the
-route, its DTO and the store's republishing are unchanged, and a key snapshot
-still has to carry the ledger's class.
+**What an operator sets holds.** The grant first shipped without a hold, on the
+argument that the service selling a plan owns the class that follows from it.
+Review showed the cost: an operator who moved an account to `BestEffort`, in a
+capacity incident or a dispute, saw the next plan sync put it back. Suspension
+is too blunt a substitute, since it stops the account serving when the decision
+was only about capacity. The same pattern, a provisioner-writable value with no
+record of an operator's decision, appeared for the budget an operator lowers
+and for credential policy an operator publishes or withdraws, so the three are
+held alike: a flag per value on the account, set by every operator write of it
+and never cleared, read under the account row lock or mutex that orders the
+write. A provisioner may repeat a held class or schedule, which changes
+nothing, so a plan sync that agrees is not an error. There is no release, as
+for status since #39; the operator can still set the value at any time.
 
-A set must include `BestEffort`. Every provisioned account is created with it,
-and an identity able to promote but not demote could not undo its own grant when
-a subscription ends. Class has no operator hold, unlike status: the service
-that sells the plan owns the class that follows from it, and an operator who
-must stop a provisioned account suspends it, which the activation guard already
-protects. The check is a membership test over at most two classes on an
-administrative request, with no request-path cost.
+Credential policy is held per account, not per credential. A per-credential
+hold was tried first and could be walked around: revocation and issuance are a
+provisioner's, rightly, since a customer retiring a leaked key must not depend
+on who issued it, so a provisioner could revoke the held credential, issue
+another and publish its template there. With the hold on the account, any
+operator write of any of its credential policies makes all of them, those of
+credentials issued later included, the operator's; issuance and revocation stay
+unheld. An operator's withdrawal is a write, because a withdrawal followed by a
+template publication would otherwise walk around the publication hold; one of
+a policy that never existed records nothing. Store republication of an
+account's facts writes no flag.
 
-Absent the key, behaviour is unchanged, so upgrading grants nothing. The
-manifest rejects unknown fields, so a server older than this change refuses a
-manifest that uses the key: upgrade every server before adding it.
+The flags are booleans with a `FALSE` default rather than author columns. A
+default is then correct for every row a server predating the migration
+inserts, which records no hold, and a data-only restore keeps what it replays;
+author columns needed insert triggers to give older servers' rows the right
+author, and the first version of those triggers overwrote stated authors,
+which a restore would have turned into lost holds. Existing rows hold only what
+the database can tell an operator set: a provisioner's `Assured` class, since a
+provisioner could not set it before this change, and a provisioner's account
+with a credential whose policy is `Elastic`, names another account or states no
+`key_id`, since a provisioner publishes only `Strict`, only for its
+credential's account, and only through the credential's route, which refuses a
+snapshot not stating it. An
+operator's earlier demotion, schedule or `Strict` policy reads as unheld until
+re-issued; a policy is re-issued at a generation above the stored one, because
+an operator publication at or below it is the generation no-op and writes
+nothing, flag included. Both backends decide the key-policy hold before the
+ledger comparisons and before generation allocation, so a provisioner's
+snapshot that is also wrong is refused for the hold in each. `ControlPlane.lean`
+proves the holds, with the generation no-op modelled, and that a held account
+refuses every credential's publication.
+
+Absent the manifest key, a provisioner's classes are `BestEffort` alone, so
+upgrading grants nothing new. An earlier server refuses a manifest that uses the
+key fatally at startup but keeps its live configuration on a reload, so give
+each new server the key as it replaces an earlier one, the order
+`docs/CONTROL_PLANE_SECURITY.md` gives for GH-187's keys too.
+
+**The orderings are witnessed by racing them.** The holds first shipped with
+sequential tests only, and `cargo-mutants` edits no SQL, so removing a
+provisioner's row lock failed nothing. Racing real writes also showed that the
+principal-route withdrawal chose what to hold from a read taken before it
+locked anything: a provisioner publishing over a tombstone in between had its
+policy withdrawn with no hold, and could publish it again. Both withdrawal
+routes now lock the account first and decide from the removal's own
+predecessor. Tests that block a snapshot row place each interleaving, and
+witness mutants remove each ordering, because a sequential suite cannot tell a
+locked read from an unlocked one.
+
+**A policy's account is its credential's.** Review then found the principal
+routes holding the account the snapshot *names*, which a principal-route
+snapshot without a `key_id` could choose freely, while a provisioner's
+publication is checked against the account of the credential behind the
+principal. An operator who published a credential's principal under another
+account, or withdrew such a policy, left the credential's account unheld, and
+the withdrawal's unlocked read of the named account could also be moved by a
+publication committing in between. Both stores now refuse a principal-route
+snapshot naming another account than its credential's, as they already did
+when it stated the `key_id`, so the two routes address one account, and a
+withdrawal holds the credential's account, which never changes, so reading it
+needs no lock. Holding the credential's account while still accepting the
+mismatch was tried first: it needed two account locks in account order, and,
+for a policy published before its credential existed, a hold at issuance and a
+per-principal advisory lock. Both were removed as defending what cannot
+happen, since over HTTP the server mints every credential and no client
+chooses a principal. An embedder that inserts a credential with a digest it
+chose, for a principal an operator is withdrawing at that moment, can leave
+the new credential's account unheld on PostgreSQL, where `MemoryStore`'s single
+mutex would hold it; that is the cost of not locking every principal-route
+write against issuance.
+
+The class grant moved into the store for the reason ownership did: an embedder
+calling `set_provisioned_capacity_class` directly could otherwise grant any
+class. `ProvisionerScope` carries the identity's classes, and the handler keeps
+its own check so a refused request is audited before the store is asked.
+
+Each review round had found an ordering or a route the tests did not
+generate, so two tests now look for the next one instead of placing it. The
+generated walk includes principal-route publications under any account and
+credential rotation. A concurrent test runs seeded random operator and
+provisioner writes on PostgreSQL and chains each policy's receipts, read
+inside each write's transaction, into the order the database applied them; no
+provisioner write may follow an operator's. It samples interleavings rather
+than placing them, so it is a net under the race tests, not a witness:
+removing a provisioner's row lock failed it in every one of five runs, but no
+run is guaranteed to.
 
 ## Billing-cycle periods (GH-186)
 
@@ -7970,7 +8058,7 @@ system anchoring periods at local midnight still renews across a daylight-saving
 change, which shortens a 28-day February by an hour in UTC. Weekly plans are
 out of scope. The rollover pass closes an ended period
 with no successor, expiring its allowance and depositing nothing, from a partial
-index of open billing periods (migration 0032, built concurrently). Leaving a
+index of open billing periods (migration 0033, built concurrently). Leaving a
 billing cycle expires its allowance at once, which is what an immediate
 cancellation means, and deposits nothing.
 
@@ -7989,20 +8077,55 @@ caller-supplied end made it worse. A start is now decided against the account's
 current cycle, derived from its recorded starts: the latest cycle start, its
 latest end and its highest allowance. While the cycle is open, every start
 amends it. It deposits only the increase of the schedule over the cycle's
-highest allowance, and it may keep or extend the end, up to 45 days from the
-cycle's start, but never shorten it. So a new id, a later end, an upgrade, a
+highest allowance, and it may keep or extend the end, re-anchoring the cycle
+when the end is more than 45 days from its start, but never shorten it. So a new id, a later end, an upgrade, a
 downgrade or a resubscription adds at most the difference between plans, and
 moving the end later only delays the next full allowance. A new cycle, and with
 it a full allowance, begins only once the previous one has ended; an earlier
 renewal answers `409 billing-cycle-open`, and the billing system retries.
 
 This matches a subscription billing system's usual upgrade, which prorates
-within the current period and keeps the renewal date. An upgrade that resets
-the renewal date is accepted as an extension of the open cycle while the new
-end stays within 45 days of the cycle's start. The bound survives leaving the
-cycle, because otherwise leaving and re-entering would open fresh cycles. A
-refunded customer who resubscribes within the same cycle therefore gains only
-an increase, and an operator can deposit the difference.
+within the current period and keeps the renewal date. The bound survives
+leaving the cycle, because otherwise leaving and re-entering would open fresh
+cycles. A refunded customer who resubscribes within the same cycle therefore
+gains only an increase, and an operator can deposit the difference.
+
+**An upgrade that resets the billing date re-anchors the open cycle.** At
+first such an upgrade was an amendment only while its new end stayed within 45
+days of the cycle's start. Review showed that refused every anchor-resetting
+upgrade sent after about the middle of a cycle, permanently: too late to amend,
+too early to renew, so the customer paid for the upgrade and the account was
+defunded when the old cycle ended. Now an end past the cycle's bound restarts
+the cycle at the start's own time, with the same funding rule as any
+amendment: only the increase is deposited, nothing expires, and the ledger's
+period start stays, so leases continue. The cycle's end still moves only
+later and stays short of the next cycle's earliest end, so the funding-over-time
+argument is unchanged, and the next renewal is spaced from the new end. Only
+an end more than 45 days from the start itself is refused, and a retry nearer
+it succeeds. `Conservation.lean` models the anchor
+(`a_reset_billing_date_re_anchors_the_open_cycle`).
+
+**A cycle records at most 64 starts.** Every start is kept for the account's
+lifetime, because its id is the idempotency key, and while a cycle is open any
+new id was accepted, even one that funded nothing. Review found that left the
+record unbounded under a looping or compromised integration. A cycle's starts
+are its opening and one per plan change in it, so 64 admits a change every
+half day of a long month; a start past it answers `409 billing-cycle-full`
+until the cycle ends. With cycle ends 27 days apart, that bounds the record to
+64 rows per 27 days per account. Refusing a zero-effect amendment instead was
+rejected, because it would make an id's outcome depend on the schedule at
+retry time.
+
+**A provisioner may not leave an open cycle an operator funded.** Leaving a
+cycle expires its allowance, so after the per-identity holds (GH-187) review
+found a provisioner could still defund an account whose open cycle an operator
+had started. A schedule an operator sets is already held, but an operator may
+also start a period on a provisioner's schedule, for example to renew by hand.
+The cycle now records whether an operator's start opened or amended it, and a
+provisioner leaving it while it is open is `operator-hold`. Making an
+operator's start hold the schedule permanently was rejected: one manual renewal
+would take the plan out of the provisioner's hands for good. The mark ends with
+the cycle, when the operator's funding expires anyway.
 
 **Leaving a cycle deposits nothing.** An earlier version deposited a calendar
 allowance on leaving, so that a cancelled subscription started its free plan at
@@ -8024,83 +8147,65 @@ in `billing::plan_start`, which both backends call under the account lock.
 
 Rollback: a server older than this release reads `billing_cycle` as an unknown
 period and refuses the row, so once any account has a billing-cycle schedule, do
-not roll back. Existing calendar accounts are untouched by migrations 0031 and
-0032.
+not roll back. Existing calendar accounts are untouched by migrations 0032 and
+0033.
 
 ## Per-identity provisioner ownership (GH-187)
 
 Review of the capacity-class grant found that provenance (#39) recorded only
-the *kind* of creator. Every provisioner identity therefore reached every
-provisioner-created account, so an identity trusted with `Assured` could
-promote or demote accounts another provisioner made, and any provisioner could
-change another's budgets or credentials.
+the *kind* of creator, so every provisioner identity reached every
+provisioner-created account: an identity trusted with `Assured` could reclassify
+another provisioner's accounts. Each provisioned account now records its
+creating identity in `created_by`, written once and never changed.
 
-Each provisioned account now records its creating identity in `created_by`,
-written once by `create_provisioned_account` and never changed. One check,
-`AdminIdentity::reaches`, decides every account-scoped provisioner route,
-including the account read and activation, which previously relied on the
-store's provenance check alone. A separate read is sound because the fact
-cannot change, which is the argument `origin` already rests on; the operator
-hold stays inside the store transaction, because status can change.
+Ownership is enforced in the store. Every provisioner write takes a
+`ProvisionerScope`, the caller's name and whether the manifest makes it the
+owner of unattributed accounts, and refuses `NotOwned` inside its own
+serialization point; key issuance and revocation, which operators and
+provisioners had shared, gained provisioner operations for it, as did
+billing-period starts (#186) when the two changes met. The first
+version decided ownership only in a check each of nine handlers had to call,
+the lowest rung of the enforcement ladder. The handlers keep that check, built
+from the same `ProvisionerScope::reaches`, because it refuses before the store
+is asked, so a refused issuance mints no secret, and is audited as `refused`.
+Reads are the handlers' alone: they change nothing, and the account read decides
+on the very view it returns. A provisioner check that finds no account leaves a
+`failed` audit event, restoring the trace activation of an unknown account left
+before the check existed.
 
 Accounts provisioned before this change have no recorded creator, and the
-identity name is not in the database, so no migration can attribute them.
-Refusing them to every provisioner would strand existing self-service
-customers, and sharing them with every provisioner would keep the defect for
-them. The manifest instead names at most one identity,
-`owns_unattributed_accounts`, as their owner: an operator's explicit decision,
-off by default, and single so the no-two-owners property holds
-(`no_account_has_two_provisioner_owners`).
+database cannot attribute them. Refusing them to every provisioner would strand
+existing customers and sharing them would keep the defect, so the manifest names
+at most one identity, `owns_unattributed_accounts`, as their owner: an
+operator's decision, off by default, single so no account has two provisioner
+owners (`no_account_has_two_provisioner_owners`). The owner inherits every
+unattributed account, including those an earlier server creates during the
+rollout, so isolation between identities covers recorded creators. The rules
+that make a name one authority (equal limits under every entry, no other role
+sharing it, one owner) are checked where every policy is installed, and by the
+loader after every entry has resolved its role and over every identity it
+configures, Google subjects waiting for signing keys included, so a conflict is
+refused on the reload that introduces it. A manifest with provisioners but no
+owner installs with a `warn`, since a new deployment has nothing to own.
 
-The identity's audit name is the ownership key, so renaming it orphans its
-accounts. A separate stable owner key would avoid that, at the cost of a second
-identifier in the manifest; it is not added until a deployment needs renaming.
-`created_by` travels on `AccountResponse` and defaults to absent, so a client of
-an older server reads it as unattributed. Upgrading needs care: until a
-manifest marks the existing account service as the owner of unattributed
-accounts, that service loses its reach to the accounts it already created.
+The identity's name is the ownership key, so renaming it orphans its accounts; a
+separate owner key is not added until a deployment needs renaming. Every
+identity name is validated by `ProvisionerIdentity`'s rule, so a provisioner's
+is a recordable creator by construction. Ownership governs who may act on an
+account, not who may learn that it exists: account identifiers are the caller's
+choice and creating an existing one answers `409 account-exists`, so a provisioner
+addressing another identity's account is told `account-not-owned` rather than
+`404`, which keeps a renamed identity diagnosable.
 
-The single-owner rule is checked where every policy is installed, so a policy
-an embedder builds in code is held to it as well as a manifest; the loader's
-own check remains as an earlier, clearer diagnostic. The same check makes a
-provisioner name mean one authority: entries sharing the name must carry equal
-limits, and no other role may use it. Before, schemes were compared only when
-one token verified under both, so a bearer and a certificate entry for one
-identity could share its accounts while granting different classes or
-ownership. A manifest with provisioners but no owner of unattributed accounts
-installs with a `warn` rather than failing. A new deployment legitimately has
-no such accounts, and refusing it would force an operator to grant ownership of
-nothing. The warning is logged at startup and when a replacement newly drops the
-owner, not on every installation: each Google key refresh changes the
-manifest digest and reinstalls an otherwise unchanged policy.
-
-The owner inherits every unattributed account, including those other
-identities created before #187 and those an earlier server creates during the
-rollout. The store has no way to distinguish them. Isolation between identities
-therefore covers recorded creators, and the security guide tells a deployment
-with several identities to choose the owner deliberately. An earlier server
-refuses the new manifest keys, but only fatally at startup: a reload keeps the
-live configuration. A server can therefore take the owner key with its new
-binary, so the common single-identity upgrade does not cut the account service
-off from its earlier accounts.
-
-`created_by` has no reassignment route. `check_account` relies on the field
-never changing, and a reassignment would need the ownership check moved into
-every provisioner operation's store transaction. That cost is deferred to #188
-until a deployment needs it.
+`created_by` has no reassignment route. The store's ownership check would make
+one safe to add, but no deployment has needed it, so it is deferred to #188.
 
 A server from an earlier release keeps serving after a new one applies
-migration 0030, and it checks provenance alone. No schema change can make it
-enforce ownership: the database does not know the caller's identity, and making
-earlier servers fail outright would break the rolling upgrade itself. The
-window is therefore closed by rollout order rather than code. With one
-provisioner identity it exposes nothing, since every provisioner-created
-account is that identity's. With several, operators withdraw all but one from
-the running servers' manifests before the first new server starts and restore
-them after the last earlier server stops. The mixed-version end-to-end harness
-replaces one server at a time and runs only locally, so it cannot witness two
-releases serving at once; the order is documented in
-`docs/CONTROL_PLANE_SECURITY.md` instead.
+migration 0030 and checks provenance alone; no schema change can make it enforce
+ownership, since the database does not know the caller. The window is closed by
+rollout order: with one provisioner identity it exposes nothing, and with
+several, operators keep only one in the running servers' manifests until the
+last earlier server stops (`docs/CONTROL_PLANE_SECURITY.md`).
 
 ## Account key listing preserves owner absence (GH-41)
 

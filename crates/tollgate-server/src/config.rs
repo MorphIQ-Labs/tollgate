@@ -65,9 +65,9 @@ struct BearerFile {
     /// absent, and refused on every other role (#186).
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
     /// Whether this provisioner administers accounts whose creator was never
-    /// recorded (#187). At most one identity; refused on every other role.
-    #[serde(default)]
-    owns_unattributed_accounts: bool,
+    /// recorded (#187). At most one identity; refused on every other role,
+    /// whatever its value.
+    owns_unattributed_accounts: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,9 +83,9 @@ struct CertificateFile {
     /// absent, and refused on every other role (#186).
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
     /// Whether this provisioner administers accounts whose creator was never
-    /// recorded (#187). At most one identity; refused on every other role.
-    #[serde(default)]
-    owns_unattributed_accounts: bool,
+    /// recorded (#187). At most one identity; refused on every other role,
+    /// whatever its value.
+    owns_unattributed_accounts: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,9 +107,9 @@ struct GoogleSubject {
     /// absent, and refused on every other role (#186).
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
     /// Whether this provisioner administers accounts whose creator was never
-    /// recorded (#187). At most one identity; refused on every other role.
-    #[serde(default)]
-    owns_unattributed_accounts: bool,
+    /// recorded (#187). At most one identity; refused on every other role,
+    /// whatever its value.
+    owns_unattributed_accounts: Option<bool>,
 }
 
 /// Loader state retains Google keys for at most one hour after a successful
@@ -298,33 +298,6 @@ impl SecurityLoader {
         for template in manifest.policy_templates.values() {
             template.validate()?;
         }
-        // One owner, so no account has two provisioner owners (#187). The same
-        // identity may appear under several credential schemes.
-        let owners: std::collections::BTreeSet<&str> = manifest
-            .bearers
-            .iter()
-            .filter(|entry| entry.owns_unattributed_accounts)
-            .map(|entry| entry.identity.as_str())
-            .chain(
-                manifest
-                    .certificates
-                    .iter()
-                    .filter(|entry| entry.owns_unattributed_accounts)
-                    .map(|entry| entry.identity.as_str()),
-            )
-            .chain(manifest.google.iter().flat_map(|google| {
-                google
-                    .subjects
-                    .iter()
-                    .filter(|entry| entry.owns_unattributed_accounts)
-                    .map(|entry| entry.identity.as_str())
-            }))
-            .collect();
-        if owners.len() > 1 {
-            return Err(SecurityError(
-                "at most one provisioner identity may own unattributed accounts",
-            ));
-        }
         let directory = self.path.parent().unwrap_or(Path::new("."));
         let mut digest = Sha256::new();
         record_digest(&mut digest, bytes.as_slice());
@@ -490,11 +463,21 @@ impl SecurityLoader {
                     return Err(SecurityError("Google signing keys unavailable"));
                 }
                 // No Google token has ever verified under this generation or
-                // an earlier one, so leaving the identities out grants nothing
-                // and withdraws nothing.
-                None => google_pending = true,
+                // an earlier one, so leaving the identities out of
+                // authentication grants nothing and withdraws nothing. They
+                // stay in the policy as pending, so the name and ownership
+                // rules see the whole manifest rather than the part that can
+                // authenticate today (#187).
+                None => {
+                    google_pending = true;
+                    policy = policy.with_pending(mapped)?;
+                }
             }
         }
+        // After every entry is resolved, so an entry's own error, such as a
+        // provisioner flag on an operator, is reported as itself rather than
+        // as the cross-entry rule it would also break.
+        crate::security::validate_identities(&policy)?;
         let digest = digest.finalize().into();
         if self.digest == Some(digest) {
             return Ok(None);
@@ -526,11 +509,11 @@ fn identity(
     max_budget_allowance: Option<CostUnits>,
     allowed_policy_templates: Option<Vec<String>>,
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
-    owns_unattributed_accounts: bool,
+    owns_unattributed_accounts: Option<bool>,
     templates: &BTreeMap<String, ProvisionerPolicyTemplate>,
 ) -> Result<ControlIdentity, SecurityError> {
     if role != Role::Provisioner
-        && (allowed_capacity_classes.is_some() || owns_unattributed_accounts)
+        && (allowed_capacity_classes.is_some() || owns_unattributed_accounts.is_some())
     {
         return Err(SecurityError(
             "provisioner limits apply only to a provisioner identity",
@@ -551,7 +534,7 @@ fn identity(
             if let Some(classes) = allowed_capacity_classes {
                 limits = limits.with_capacity_classes(classes)?;
             }
-            if owns_unattributed_accounts {
+            if owns_unattributed_accounts == Some(true) {
                 limits = limits.owning_unattributed_accounts();
             }
             ControlIdentity::provisioner(name, limits)
@@ -902,6 +885,11 @@ mod tests {
                 serde_json::json!({"subject": "1", "identity": "ops", "role": "operator", "owns_unattributed_accounts": true}),
                 false,
             ),
+            // Refused on another role whatever its value, as its sibling key is.
+            (
+                serde_json::json!({"subject": "1", "identity": "ops", "role": "operator", "owns_unattributed_accounts": false}),
+                false,
+            ),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("security.json");
@@ -928,7 +916,7 @@ mod tests {
             Some(CostUnits(1000)),
             Some(vec!["standard".into()]),
             None,
-            false,
+            None,
             &BTreeMap::from([("standard".into(), template())]),
         )
         .unwrap();
@@ -942,7 +930,7 @@ mod tests {
             Some(CostUnits(1000)),
             Some(vec!["standard".into()]),
             Some(vec![CapacityClass::BestEffort, CapacityClass::Assured]),
-            true,
+            Some(true),
             &BTreeMap::from([("standard".into(), template())]),
         )
         .unwrap()
@@ -958,18 +946,121 @@ mod tests {
             "no identity owns unattributed accounts unless the manifest says so"
         );
         for role in [Role::Instance, Role::Operator] {
-            let other = identity(
-                "ops".into(),
-                role,
-                None,
-                None,
-                None,
-                false,
-                &BTreeMap::new(),
-            )
-            .unwrap();
+            let other =
+                identity("ops".into(), role, None, None, None, None, &BTreeMap::new()).unwrap();
             assert_eq!(other.provisioner_limits(), None);
         }
+    }
+
+    /// Google subjects waiting for signing keys are held to the name and
+    /// ownership rules with every mapped identity, and count as owners (#187):
+    /// a reload that adds one is refused for a conflict now rather than once
+    /// keys arrive, and an owner among them is not reported missing.
+    #[tokio::test(start_paused = true)]
+    async fn pending_google_subjects_meet_the_ownership_rules_before_keys_arrive() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("security.json");
+        std::fs::write(directory.path().join("token"), format!("{:064}", 7)).unwrap();
+        let provisioner = |ceiling: u64, owns: bool| {
+            serde_json::json!({
+                "identity": "signup",
+                "role": "provisioner",
+                "max_budget_allowance": ceiling,
+                "allowed_policy_templates": ["standard"],
+                "owns_unattributed_accounts": owns,
+            })
+        };
+        let write = |google: Option<serde_json::Value>| {
+            let mut bearer = provisioner(1000, false);
+            bearer["token_file"] = serde_json::json!("token");
+            let mut manifest = serde_json::json!({
+                "policy_templates": {"standard": template()},
+                "bearers": [bearer],
+            });
+            if let Some(subject) = google {
+                manifest["google"] = serde_json::json!({
+                    "audience": "https://control.example.test",
+                    "subjects": [subject],
+                });
+            }
+            std::fs::write(&path, manifest.to_string()).unwrap();
+        };
+        let now = Timestamp::from_second(1_700_000_100).unwrap();
+        write(None);
+        let mut loader = SecurityLoader::new(path.clone());
+        let first = loader.load(now).await.unwrap().unwrap();
+        assert!(
+            crate::security::leaves_unattributed_unowned(&first.policy),
+            "the fixture starts without an owner"
+        );
+        let _security = loader.start(first).unwrap();
+
+        let outage = || async { Err(SecurityError("fixture outage")) };
+        let subject = |identity: &str, ceiling: u64, owns: bool| {
+            let mut subject = provisioner(ceiling, owns);
+            subject["identity"] = serde_json::json!(identity);
+            subject["subject"] = serde_json::json!("1");
+            subject
+        };
+        for (google, refusal) in [
+            (
+                subject("signup", 2000, false),
+                "entries naming one provisioner identity must grant it the same limits",
+            ),
+            (
+                serde_json::json!({"subject": "1", "identity": "signup", "role": "operator"}),
+                "a provisioner identity's name cannot also name another role",
+            ),
+        ] {
+            write(Some(google.clone()));
+            tokio::time::advance(Duration::from_secs(300)).await;
+            let error = loader
+                .load_with_keys(now, outage)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a pending conflict must be refused: {google}"));
+            assert_eq!(error.0, refusal, "{google}");
+        }
+        // A subject listed twice is refused while pending, as it is once keys
+        // arrive, not only then.
+        write(Some(subject("billing", 1000, false)));
+        let mut twice: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let repeated = twice["google"]["subjects"][0].clone();
+        twice["google"]["subjects"]
+            .as_array_mut()
+            .unwrap()
+            .push(repeated);
+        std::fs::write(&path, twice.to_string()).unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(
+            loader.load_with_keys(now, outage).await.err().unwrap().0,
+            "duplicate bearer principal"
+        );
+        // With the bearer now also an owner, a second, pending owner is refused.
+        write(Some(subject("billing", 1000, true)));
+        let mut owners: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        owners["bearers"][0]["owns_unattributed_accounts"] = serde_json::json!(true);
+        std::fs::write(&path, owners.to_string()).unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(
+            loader.load_with_keys(now, outage).await.err().unwrap().0,
+            "at most one provisioner identity may own unattributed accounts"
+        );
+
+        write(Some(subject("billing", 1000, true)));
+        tokio::time::advance(Duration::from_secs(300)).await;
+        let pending = loader
+            .load_with_keys(now, outage)
+            .await
+            .unwrap()
+            .expect("the manifest changed");
+        assert_eq!(pending.policy.scheme_count(), 1, "the subject is pending");
+        assert!(
+            !crate::security::leaves_unattributed_unowned(&pending.policy),
+            "a pending owner is an owner"
+        );
     }
 
     /// An empty subject would map whatever hashes to it, so it is refused by

@@ -179,6 +179,179 @@ theorem activation_only_activates (a t : Account) (activated : activate a = .ok 
   cases origin <;> cases status <;> cases setBy <;>
     simp [activate] at activated <;> subst activated <;> exact ⟨rfl, rfl⟩
 
+/-! Operator holds on an account value (#186): its capacity class and its
+budget schedule, one model for both. The value carries a flag that every
+operator write of it sets and nothing clears. A provisioner may repeat a held
+value, which changes nothing, but not change it. A closed account refuses a
+class change; a schedule has no closed state, which is `closed = false`. Each
+transition is atomic, as the backends' row lock or mutex makes it, witnessed by
+the mirrored store tests. -/
+structure Held (α : Type) where
+  origin : Authority
+  closed : Bool
+  value : α
+  held : Bool
+  deriving DecidableEq, Repr
+
+/-- An operator's write of the value, a repeat included. -/
+def operatorSet {α : Type} (a : Held α) (target : α) : Except Refusal (Held α) :=
+  if a.closed then .error .closed
+  else .ok { a with value := target, held := true }
+
+/-- A provisioner's write of the value, one its grant allows. -/
+def provisionerSet {α : Type} [DecidableEq α] (a : Held α) (target : α) :
+    Except Refusal (Held α) :=
+  if a.origin ≠ .provisioner then .error .notProvisioned
+  else if a.closed then .error .closed
+  else if a.value = target then .ok a
+  else if a.held then .error .operatorHold
+  else .ok { a with value := target }
+
+theorem a_provisioner_changes_an_unheld_value {α : Type} [DecidableEq α] (v t : α)
+    (differs : v ≠ t) :
+    provisionerSet ⟨.provisioner, false, v, false⟩ t = .ok ⟨.provisioner, false, t, false⟩ := by
+  simp [provisionerSet, differs]
+
+theorem an_operators_account_value_is_out_of_reach {α : Type} [DecidableEq α]
+    (closed : Bool) (v t : α) (held : Bool) :
+    provisionerSet ⟨.operator, closed, v, held⟩ t = .error .notProvisioned := by
+  simp [provisionerSet]
+
+theorem a_closed_accounts_value_is_terminal {α : Type} [DecidableEq α]
+    (origin : Authority) (v t : α) (held : Bool) :
+    operatorSet ⟨origin, true, v, held⟩ t = .error .closed ∧
+    provisionerSet ⟨.provisioner, true, v, held⟩ t = .error .closed := by
+  simp [operatorSet, provisionerSet]
+
+theorem an_operator_write_sets_and_holds {α : Type} (origin : Authority) (v t : α)
+    (held : Bool) :
+    operatorSet ⟨origin, false, v, held⟩ t = .ok ⟨origin, false, t, true⟩ := by
+  simp [operatorSet]
+
+theorem repeating_a_value_changes_nothing {α : Type} [DecidableEq α] (v : α) (held : Bool) :
+    provisionerSet ⟨.provisioner, false, v, held⟩ v = .ok ⟨.provisioner, false, v, held⟩ := by
+  simp [provisionerSet]
+
+theorem a_held_value_refuses_a_change {α : Type} [DecidableEq α] (v t : α)
+    (differs : v ≠ t) :
+    provisionerSet ⟨.provisioner, false, v, true⟩ t = .error .operatorHold := by
+  simp [provisionerSet, differs]
+
+/-- Once an operator writes an account's class or schedule, every provisioner
+write of it is refused or changes nothing. A refused or unchanged write leaves
+the state it found, so no sequence of them moves the value either. -/
+theorem an_operator_value_holds {α : Type} [DecidableEq α] (a t : Held α) (v target : α)
+    (set : operatorSet a v = .ok t) :
+    provisionerSet t target = .ok t ∨ ∃ r, provisionerSet t target = .error r := by
+  obtain ⟨origin, closed, value, held⟩ := a
+  cases closed <;> simp [operatorSet] at set
+  subst set
+  by_cases same : v = target
+  · subst same; cases origin <;> simp [provisionerSet]
+  · cases origin <;> simp [provisionerSet, same]
+
+/-! Key-policy authority (#186). The hold is the account's, not one
+credential's: a flag every operator write of any of the account's credential
+policies sets and nothing clears, so revoking a held credential and issuing
+another does not escape it. A credential's policy is absent, live or
+withdrawn, at a generation. An operator's publication states its generation
+and writes, holding the account, only above the stored one; its withdrawal of
+a policy that exists, again included, holds the account, and one of a policy
+that never existed records nothing. A provisioner's publication is allocated
+the stored generation plus one. The account is the credential's: the store
+refuses a policy naming any other, so it is the one a provisioner's write is
+checked against. Issuance and revocation are never held and are not
+transitions here; nor is store republication of the account's facts, which
+writes no flag, or generation exhaustion, the store's refusal. -/
+inductive Record | absent | live | withdrawn
+  deriving DecidableEq, Repr
+
+structure Credential where
+  record : Record
+  generation : Nat
+  deriving DecidableEq, Repr
+
+structure PolicyAccount where
+  origin : Authority
+  held : Bool
+  deriving DecidableEq, Repr
+
+/-- An operator's publication at `stated` for one credential. -/
+def operatorPublish (a : PolicyAccount) (c : Credential) (stated : Nat) :
+    PolicyAccount × Credential :=
+  if c.generation < stated then ({ a with held := true }, ⟨.live, stated⟩) else (a, c)
+
+/-- An operator's withdrawal of one credential's policy. -/
+def operatorWithdraw (a : PolicyAccount) (c : Credential) : PolicyAccount × Credential :=
+  match c.record with
+  | .absent => (a, c)
+  | .live | .withdrawn => ({ a with held := true }, { c with record := .withdrawn })
+
+/-- A provisioner's publication of an approved policy for one credential. -/
+def provisionerPublish (a : PolicyAccount) (c : Credential) : Except Refusal Credential :=
+  if a.origin ≠ .provisioner then .error .notProvisioned
+  else if a.held then .error .operatorHold
+  else .ok ⟨.live, c.generation + 1⟩
+
+/-- A provisioner's withdrawal of one credential's policy. -/
+def provisionerWithdraw (a : PolicyAccount) (c : Credential) : Except Refusal Credential :=
+  if a.origin ≠ .provisioner then .error .notProvisioned
+  else if c.record = .live ∧ a.held then .error .operatorHold
+  else if c.record = .live then .ok { c with record := .withdrawn }
+  else .ok c
+
+theorem a_provisioner_manages_an_unheld_accounts_policies (c : Credential) (g : Nat) :
+    provisionerPublish ⟨.provisioner, false⟩ c = .ok ⟨.live, c.generation + 1⟩ ∧
+    provisionerWithdraw ⟨.provisioner, false⟩ ⟨.live, g⟩ = .ok ⟨.withdrawn, g⟩ := by
+  simp [provisionerPublish, provisionerWithdraw]
+
+theorem an_operators_account_policy_is_out_of_reach (held : Bool) (c : Credential) :
+    provisionerPublish ⟨.operator, held⟩ c = .error .notProvisioned ∧
+    provisionerWithdraw ⟨.operator, held⟩ c = .error .notProvisioned := by
+  simp [provisionerPublish, provisionerWithdraw]
+
+theorem withdrawing_nothing_or_again_changes_nothing (held : Bool) (g : Nat) :
+    provisionerWithdraw ⟨.provisioner, held⟩ ⟨.absent, g⟩ = .ok ⟨.absent, g⟩ ∧
+    provisionerWithdraw ⟨.provisioner, held⟩ ⟨.withdrawn, g⟩ = .ok ⟨.withdrawn, g⟩ := by
+  simp [provisionerWithdraw]
+
+theorem an_operator_publication_above_the_stored_generation_writes
+    (a : PolicyAccount) (c : Credential) (stated : Nat) (above : c.generation < stated) :
+    operatorPublish a c stated = ({ a with held := true }, ⟨.live, stated⟩) := by
+  simp [operatorPublish, above]
+
+/-- An operator publication at or below the stored generation records
+nothing, the hold included: re-issuing a policy needs a generation above it. -/
+theorem a_stale_operator_publication_records_nothing
+    (a : PolicyAccount) (c : Credential) (stated : Nat) (stale : stated ≤ c.generation) :
+    operatorPublish a c stated = (a, c) := by
+  simp [operatorPublish, Nat.not_lt.mpr stale]
+
+theorem withdrawing_nothing_records_nothing (a : PolicyAccount) (g : Nat) :
+    operatorWithdraw a ⟨.absent, g⟩ = (a, ⟨.absent, g⟩) := by
+  rfl
+
+/-- A held account refuses every provisioner publication, on any credential,
+one issued after the hold included, and every withdrawal of a live policy;
+withdrawing anything else is a no-op. -/
+theorem a_held_account_holds_every_credential (origin : Authority) (c : Credential) :
+    (∃ r, provisionerPublish ⟨origin, true⟩ c = .error r) ∧
+    (provisionerWithdraw ⟨origin, true⟩ c = .ok c ∨
+      ∃ r, provisionerWithdraw ⟨origin, true⟩ c = .error r) := by
+  obtain ⟨record, g⟩ := c
+  cases origin <;> cases record <;> simp [provisionerPublish, provisionerWithdraw]
+
+/-- Every operator write of a credential policy that writes leaves the account
+held, so `a_held_account_holds_every_credential` applies to all its
+credentials from then on. -/
+theorem an_operator_policy_write_holds_the_account (a : PolicyAccount) (c : Credential)
+    (stated : Nat) (above : c.generation < stated) (exists_ : c.record ≠ .absent) :
+    (operatorPublish a c stated).1.held = true ∧ (operatorWithdraw a c).1.held = true := by
+  obtain ⟨record, g⟩ := c
+  cases record
+  · exact absurd rfl exists_
+  all_goals simp [operatorPublish, operatorWithdraw, above]
+
 /-! Per-identity ownership (#187). A provisioned account records the identity
 that created it, written once like `origin`; one created before the record
 existed has none. Identities are modelled by number. `ownsUnattributed` is the

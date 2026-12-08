@@ -416,6 +416,13 @@ impl From<tollgate_store::KeyError> for ApiError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "issuer-misconfigured")
             }
             KeyError::Storage(inner) => return inner.clone().into(),
+            // 403 like every provisioner scope refusal (#39, #187).
+            KeyError::NotProvisioned => {
+                return ApiError::refused_scope("account-not-provisioned", e.to_string());
+            }
+            KeyError::NotOwned => {
+                return ApiError::refused_scope("account-not-owned", e.to_string());
+            }
         };
         ApiError {
             status,
@@ -439,6 +446,17 @@ impl From<tollgate_store::KeySnapshotError> for ApiError {
             KeySnapshotError::Retired { .. } => (StatusCode::CONFLICT, "credential-retired"),
             KeySnapshotError::Publish(inner) => return inner.clone().into(),
             KeySnapshotError::Storage(inner) => return inner.clone().into(),
+            // 403 like the status and class refusals: outside the
+            // provisioner's scope, and retrying cannot help (#39, #186).
+            KeySnapshotError::NotProvisioned => {
+                return ApiError::refused_scope("account-not-provisioned", e.to_string());
+            }
+            KeySnapshotError::NotOwned => {
+                return ApiError::refused_scope("account-not-owned", e.to_string());
+            }
+            KeySnapshotError::OperatorHold => {
+                return ApiError::refused_scope("operator-hold", e.to_string());
+            }
         };
         ApiError {
             status,
@@ -465,6 +483,15 @@ impl From<tollgate_store::BudgetError> for ApiError {
             tollgate_store::BudgetError::UnitsOutOfRange => {
                 ApiError::out_of_range("units-out-of-range", e.to_string())
             }
+            tollgate_store::BudgetError::NotProvisioned => {
+                ApiError::refused_scope("account-not-provisioned", e.to_string())
+            }
+            tollgate_store::BudgetError::NotOwned => {
+                ApiError::refused_scope("account-not-owned", e.to_string())
+            }
+            tollgate_store::BudgetError::OperatorHold => {
+                ApiError::refused_scope("operator-hold", e.to_string())
+            }
             tollgate_store::BudgetError::Storage(inner) => inner.into(),
         }
     }
@@ -479,6 +506,11 @@ impl From<tollgate_store::BillingPeriodError> for ApiError {
             E::Conflict { .. } => (StatusCode::CONFLICT, "billing-period-conflict"),
             E::Superseded { .. } => (StatusCode::CONFLICT, "billing-period-superseded"),
             E::CycleOpen { .. } => (StatusCode::CONFLICT, "billing-cycle-open"),
+            E::CycleFull { .. } => (StatusCode::CONFLICT, "billing-cycle-full"),
+            E::NotProvisioned => {
+                return Self::refused_scope("account-not-provisioned", e.to_string());
+            }
+            E::NotOwned => return Self::refused_scope("account-not-owned", e.to_string()),
             E::EndOutOfRange { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "invalid-period-end"),
             // The store compares the ceiling with the schedule under the
             // deposit's own lock; to the caller it is the same refusal the
@@ -524,6 +556,10 @@ impl From<SetStatusError> for ApiError {
             // cannot help. An operator can act where a provisioner cannot (#39).
             SetStatusError::NotProvisioned => {
                 ApiError::refused_scope("account-not-provisioned", e.to_string())
+            }
+            SetStatusError::NotOwned => ApiError::refused_scope("account-not-owned", e.to_string()),
+            SetStatusError::ClassNotGranted => {
+                ApiError::refused_scope("scope-forbidden", e.to_string())
             }
             SetStatusError::OperatorHold => ApiError::refused_scope("operator-hold", e.to_string()),
             SetStatusError::Storage(inner) => ApiError::from(inner),
