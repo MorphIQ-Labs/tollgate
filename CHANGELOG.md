@@ -8,6 +8,17 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.37.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.36.2...v0.37.0) - 2026-12-08
+
+### Added
+
+- *(control)* [**breaking**] billing-cycle allowance periods a provisioner can start (#189)
+- *(control)* [**breaking**] scope provisioners to their own accounts, grant listed classes, and hold operator settings (#187)
+
+### Fixed
+
+- *(deps)* bump serde_json to 1.0.157 for RUSTSEC-2026-0649 and -0650 (#190)
+
 ## [0.36.2](https://github.com/MorphIQ-Labs/tollgate/compare/v0.36.1...v0.36.2) - 2026-12-04
 
 ### Upgrading
