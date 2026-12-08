@@ -14,6 +14,9 @@ use tollgate_server::security::{
 pub const INSTANCE: &str = "fixture-instance-credential-98-only";
 pub const OPERATOR: &str = "fixture-operator-credential-98-only";
 pub const PROVISIONER: &str = "fixture-provisioner-credential-39-only";
+/// A provisioner the manifest also lets set `Assured` (#186), and the owner of
+/// accounts with no recorded creator (#187).
+pub const ASSURED_PROVISIONER: &str = "fixture-assured-provisioner-credential-186-only";
 /// The fixture provisioner's budget ceiling.
 pub const PROVISIONER_MAX_BUDGET: u64 = 1_000;
 
@@ -33,6 +36,7 @@ pub fn policy() -> SecurityPolicy {
         INSTANCE.as_bytes(),
         OPERATOR.as_bytes(),
         PROVISIONER.as_bytes(),
+        ASSURED_PROVISIONER.as_bytes(),
     ]);
     let identities = [
         (
@@ -52,6 +56,27 @@ pub fn policy() -> SecurityPolicy {
                     vec![provisioner_template()],
                 )
                 .unwrap(),
+            )
+            .unwrap(),
+        ),
+        (
+            verifier
+                .verify(ASSURED_PROVISIONER.as_bytes())
+                .unwrap()
+                .principal,
+            ControlIdentity::provisioner(
+                "test-assured-provisioner",
+                ProvisionerLimits::new(
+                    tollgate_core::CostUnits(PROVISIONER_MAX_BUDGET),
+                    vec![provisioner_template()],
+                )
+                .unwrap()
+                .with_capacity_classes([
+                    tollgate_core::CapacityClass::BestEffort,
+                    tollgate_core::CapacityClass::Assured,
+                ])
+                .unwrap()
+                .owning_unattributed_accounts(),
             )
             .unwrap(),
         ),

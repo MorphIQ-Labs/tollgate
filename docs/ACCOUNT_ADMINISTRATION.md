@@ -23,9 +23,11 @@ refused. TLS is required outside loopback.
 
 A self-service signup service should hold a **provisioner**, not an operator.
 It can run this whole sequence except deposits, and nothing else: it cannot
-fund an account, credit a charge, suspend or close one, grant `Assured`, set a budget above its
+fund an account, credit a charge, suspend or close one, grant a capacity class
+its identity does not list (`Assured` by default), set a budget above its
 `max_budget_allowance`, publish an `Elastic` snapshot, or touch an account an
-operator created. An operator's suspension holds against it — a customer cannot
+operator created, one recorded as another provisioner identity's, or one with no
+recorded creator unless the manifest makes it their owner. An operator's suspension holds against it — a customer cannot
 undo an abuse suspension by retrying signup. The
 [provisioner scope](HTTP_API.md#the-provisioner-scope) lists every limit;
 each refusal is `403` and is audited.
@@ -50,13 +52,19 @@ retry answer, not a failure: the account is there and creation is never
 destructive. An operator's creation assigns `CapacityClass::Assured`; step 2
 changes it if the plan calls for something else. A provisioner must send
 exactly this body — zero balance, `Suspended` — and its account is created
-`BestEffort`, so step 2 is already done.
+`BestEffort`, so step 2 is needed only for a plan with another class.
 
 Create suspended and activate in step 4, so an account cannot lease before its
 budget and credentials exist.
 
-**2. Set the capacity class**, if not `Assured`. A provisioner may only set
-`BestEffort`.
+**2. Set the capacity class**, if the account does not already have the
+plan's class. A provisioner may set any class its identity's
+`allowed_capacity_classes` lists, `BestEffort` alone by default (#186), and
+gets `403 scope-forbidden` for any other. Once an operator sets an account's
+class, a provisioner may only repeat it, and only if its grant lists that
+class; an unlisted one is `403 scope-forbidden` first, whatever the account
+holds. Any other class is refused with `403 operator-hold`, and the class is
+the operator's to manage from then on.
 `POST /v1/admin/accounts/{account}/capacity-class` with
 `{"capacity_class": "BestEffort"}`. Idempotent; the response reports how many
 live snapshots the change republished.
@@ -73,6 +81,13 @@ The response reports both states, so a repeat is visibly a no-op:
 ```json
 { "previous": null, "current": { "allowance": 500, … } }
 ```
+
+Once an operator sets an account's schedule, a provisioner may only repeat it:
+any other schedule, or clearing it, is refused with `403 operator-hold`, and the
+schedule is the operator's to manage from then on (#186). Credential policy is
+held for the whole account: once an operator publishes or withdraws any of its
+credentials' policies, a provisioner can write none of them, a new
+credential's included. It can still issue and revoke credentials.
 
 An account's lifetime funding (`deposited + overage_recorded + restored`) is bounded: at
 most `u64::MAX`, and on PostgreSQL each of the three counters is also at most
@@ -273,7 +288,8 @@ generation and whether it is withdrawn, and never a principal.
 ```json
 { "account_id": "…", "as_of": "…", "status": "Active",
   "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
-  "budget": { … }, "period_start": "…",
+  "capacity_class_held": false, "budget_held": false, "key_policy_held": false,
+  "created_by": null, "budget": { … }, "period_start": "…",
   "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
   "expired_allowance": 0, "settlement_loss": 0,
   "deposited": 1000, "overage_recorded": 0,
@@ -281,8 +297,13 @@ generation and whether it is withdrawn, and never a principal.
 ```
 
 `origin` names the authority that created the account and `status_set_by` the
-one that set its current status, each `Operator` or `Provisioner`. They are
-what a provisioner's scope and an operator hold are decided from.
+one that set its current status, each `Operator` or `Provisioner`.
+`capacity_class_held`, `budget_held` and `key_policy_held` say whether an
+operator has set the class, the schedule or any credential policy, holding it
+against a provisioner (#186).
+`created_by` names the provisioner identity that created it, or is `null`
+(#187). They are what a provisioner's scope and an operator hold are decided
+from.
 
 Authoritative as of `as_of`, from one consistent backend snapshot, so the
 figures agree with each other. It is **not a live feed**: an admission

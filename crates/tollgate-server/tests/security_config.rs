@@ -883,3 +883,384 @@ async fn the_reloader_rotates_tls_and_keeps_the_previous_material_when_refused()
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// One identity owns accounts with no recorded creator, so no account has two
+/// provisioner owners (#187). The same identity under two schemes is one owner.
+#[tokio::test]
+async fn at_most_one_provisioner_identity_owns_unattributed_accounts() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("security.json");
+    std::fs::write(directory.path().join("token"), common::PROVISIONER).unwrap();
+    std::fs::write(
+        directory.path().join("client.pem"),
+        common::certificates().client,
+    )
+    .unwrap();
+    let entry = |identity: &str, owns: bool| {
+        json!({
+            "identity": identity,
+            "role": "provisioner",
+            "max_budget_allowance": 1000,
+            "allowed_policy_templates": ["standard"],
+            "owns_unattributed_accounts": owns,
+        })
+    };
+    for (bearer, certificate, loads) in [
+        (entry("signup", true), entry("billing", false), true),
+        (entry("signup", true), entry("billing", true), false),
+        (entry("signup", true), entry("signup", true), true),
+        (entry("signup", false), entry("billing", false), true),
+    ] {
+        let mut bearer = bearer;
+        bearer["token_file"] = json!("token");
+        let mut certificate = certificate;
+        certificate["certificate"] = json!("client.pem");
+        let manifest = json!({
+            "policy_templates": {"standard": common::provisioner_template()},
+            "bearers": [bearer],
+            "certificates": [certificate],
+        });
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        assert_eq!(
+            SecurityLoader::new(&path)
+                .load(SystemClock.now())
+                .await
+                .is_ok(),
+            loads,
+            "{manifest}"
+        );
+    }
+}
+
+/// A misplaced ownership flag is reported as itself (#187). The single-owner
+/// rule runs after every entry has resolved its role, so an operator entry
+/// carrying the flag beside the real owner is refused for being an operator
+/// with provisioner limits, not for being a second owner it never was.
+#[tokio::test]
+async fn a_misplaced_ownership_flag_is_reported_as_misplaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("security.json");
+    std::fs::write(directory.path().join("token"), common::PROVISIONER).unwrap();
+    std::fs::write(
+        directory.path().join("client.pem"),
+        common::certificates().client,
+    )
+    .unwrap();
+    let manifest = json!({
+        "policy_templates": {"standard": common::provisioner_template()},
+        "bearers": [{
+            "token_file": "token",
+            "identity": "signup",
+            "role": "provisioner",
+            "max_budget_allowance": 1000,
+            "allowed_policy_templates": ["standard"],
+            "owns_unattributed_accounts": true,
+        }],
+        "certificates": [{
+            "certificate": "client.pem",
+            "identity": "ops",
+            "role": "operator",
+            "owns_unattributed_accounts": true,
+        }],
+    });
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    let error = SecurityLoader::new(&path)
+        .load(SystemClock.now())
+        .await
+        .err()
+        .expect("an operator cannot own unattributed accounts");
+    assert_eq!(
+        error.to_string(),
+        "provisioner limits apply only to a provisioner identity"
+    );
+}
+
+/// `allowed_capacity_classes` reaches a provisioner through every credential
+/// scheme, and no other role (#186). Google subjects are covered beside the
+/// loader's own tests. A list without `BestEffort` is refused only once the
+/// list reaches the provisioner's limits, so a path that dropped the key would
+/// load that entry and fail here.
+#[tokio::test]
+async fn capacity_classes_reach_provisioners_through_bearers_and_certificates() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("security.json");
+    std::fs::write(directory.path().join("token"), common::PROVISIONER).unwrap();
+    std::fs::write(
+        directory.path().join("client.pem"),
+        common::certificates().client,
+    )
+    .unwrap();
+    for (source, credential) in [
+        ("bearers", json!({"token_file": "token"})),
+        ("certificates", json!({"certificate": "client.pem"})),
+    ] {
+        let manifest_with = |entry: serde_json::Value| {
+            let mut manifest =
+                json!({"policy_templates": {"standard": common::provisioner_template()}});
+            manifest[source] = json!([entry]);
+            manifest
+        };
+        let mut entry = credential.clone();
+        entry["identity"] = json!("signup");
+        entry["role"] = json!("provisioner");
+        entry["max_budget_allowance"] = json!(1000);
+        entry["allowed_policy_templates"] = json!(["standard"]);
+        for (classes, loads) in [
+            (json!(["BestEffort", "Assured"]), true),
+            (json!(["Assured"]), false),
+        ] {
+            entry["allowed_capacity_classes"] = classes.clone();
+            let manifest = manifest_with(entry.clone());
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            assert_eq!(
+                SecurityLoader::new(&path)
+                    .load(SystemClock.now())
+                    .await
+                    .is_ok(),
+                loads,
+                "{source} {classes}"
+            );
+        }
+        for role in ["operator", "instance"] {
+            let mut misplaced = credential.clone();
+            misplaced["identity"] = json!("ops");
+            misplaced["role"] = json!(role);
+            misplaced["allowed_capacity_classes"] = json!(["BestEffort"]);
+            let manifest = manifest_with(misplaced);
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            assert!(
+                SecurityLoader::new(&path)
+                    .load(SystemClock.now())
+                    .await
+                    .is_err(),
+                "{source} {role}"
+            );
+        }
+    }
+}
+
+/// The single owner of unattributed accounts is enforced where every policy is
+/// installed, not only by the manifest loader, so an embedder that builds a
+/// policy in code cannot give two identities every unattributed account
+/// (#187). A refused replacement keeps the installed generation.
+#[test]
+fn a_programmatic_policy_cannot_name_two_owners_of_unattributed_accounts() {
+    use tollgate_server::security::ProvisionerLimits;
+
+    let owner = |name: &str| {
+        ControlIdentity::provisioner(
+            name,
+            ProvisionerLimits::new(
+                tollgate_core::CostUnits(common::PROVISIONER_MAX_BUDGET),
+                vec![common::provisioner_template()],
+            )
+            .unwrap()
+            .owning_unattributed_accounts(),
+        )
+        .unwrap()
+    };
+    let tokens: [&[u8]; 2] = [
+        b"fixture-first-owner-credential-187-only",
+        b"fixture-second-owner-credential-187-only",
+    ];
+    let scheme = |secret: &[u8], token: &[u8], identity: ControlIdentity| {
+        let verifier = Arc::new(HmacRegistry::new(secret));
+        verifier.install_credentials([token]);
+        let principal = verifier.verify(token).unwrap().principal;
+        (
+            verifier as Arc<dyn CredentialVerifier + Send + Sync>,
+            [(principal, identity)],
+        )
+    };
+
+    // Two owners in one scheme, and one in each of two schemes.
+    let registry = Arc::new(HmacRegistry::new(b"fixture-server-secret-187"));
+    registry.install_credentials(tokens);
+    let verifier: Arc<dyn CredentialVerifier + Send + Sync> = registry.clone();
+    let one_scheme = SecurityPolicy::new()
+        .with_bearer(
+            verifier.clone(),
+            [
+                (
+                    verifier.verify(tokens[0]).unwrap().principal,
+                    owner("first"),
+                ),
+                (
+                    verifier.verify(tokens[1]).unwrap().principal,
+                    owner("second"),
+                ),
+            ],
+        )
+        .unwrap();
+    let (first, first_ids) = scheme(b"fixture-first-secret-187", tokens[0], owner("first"));
+    let (second, second_ids) = scheme(b"fixture-second-secret-187", tokens[1], owner("second"));
+    let two_schemes = || {
+        SecurityPolicy::new()
+            .with_bearer(first.clone(), first_ids.clone())
+            .unwrap()
+            .with_bearer(second.clone(), second_ids.clone())
+            .unwrap()
+    };
+    assert!(ServerSecurity::new(one_scheme, None).is_err());
+    assert!(ServerSecurity::new(two_schemes(), None).is_err());
+
+    // One identity under two schemes is one owner.
+    let (again, again_ids) = scheme(b"fixture-again-secret-187", tokens[1], owner("first"));
+    let shared = SecurityPolicy::new()
+        .with_bearer(first.clone(), first_ids.clone())
+        .unwrap()
+        .with_bearer(again, again_ids)
+        .unwrap();
+    let security = ServerSecurity::new(shared, None).expect("one owner installs");
+
+    assert!(
+        security.replace(two_schemes(), None).is_err(),
+        "a replacement is held to the same rule"
+    );
+    assert!(
+        security.replace(common::policy(), None).is_ok(),
+        "the installed generation was kept and can still be replaced"
+    );
+}
+
+/// A policy whose single HMAC scheme maps one token to each identity given.
+fn one_scheme_policy(identities: Vec<ControlIdentity>) -> SecurityPolicy {
+    let registry = Arc::new(HmacRegistry::new(b"fixture-server-secret-187-names"));
+    let tokens: Vec<Vec<u8>> = (0..identities.len())
+        .map(|index| format!("fixture-name-credential-187-{index}").into_bytes())
+        .collect();
+    registry.install_credentials(tokens.iter().map(Vec::as_slice));
+    let verifier: Arc<dyn CredentialVerifier + Send + Sync> = registry;
+    let mapped: Vec<_> = tokens
+        .iter()
+        .zip(identities)
+        .map(|(token, identity)| (verifier.verify(token).unwrap().principal, identity))
+        .collect();
+    SecurityPolicy::new().with_bearer(verifier, mapped).unwrap()
+}
+
+fn provisioner_limits() -> tollgate_server::security::ProvisionerLimits {
+    tollgate_server::security::ProvisionerLimits::new(
+        tollgate_core::CostUnits(common::PROVISIONER_MAX_BUDGET),
+        vec![common::provisioner_template()],
+    )
+    .unwrap()
+}
+
+/// A provisioner name is what a provisioned account records as its creator
+/// (#187), so every entry carrying it must grant one authority, and no other
+/// role may share it. Checked where every policy is installed.
+#[test]
+fn one_provisioner_name_grants_one_authority() {
+    let provisioner = |limits| ControlIdentity::provisioner("signup", limits).unwrap();
+    let assured = provisioner_limits()
+        .with_capacity_classes([
+            tollgate_core::CapacityClass::BestEffort,
+            tollgate_core::CapacityClass::Assured,
+        ])
+        .unwrap();
+    for (label, other) in [
+        (
+            "ownership",
+            provisioner(provisioner_limits().owning_unattributed_accounts()),
+        ),
+        ("capacity classes", provisioner(assured)),
+        (
+            "another role",
+            ControlIdentity::new("signup", Role::Operator).unwrap(),
+        ),
+    ] {
+        let policy = one_scheme_policy(vec![provisioner(provisioner_limits()), other]);
+        assert!(
+            ServerSecurity::new(policy, None).is_err(),
+            "one name with differing {label} must not install"
+        );
+    }
+    let agreeing = one_scheme_policy(vec![
+        provisioner(provisioner_limits()),
+        provisioner(provisioner_limits()),
+    ]);
+    let security = ServerSecurity::new(agreeing, None).expect("agreeing entries install");
+    let differing = one_scheme_policy(vec![
+        provisioner(provisioner_limits()),
+        provisioner(provisioner_limits().owning_unattributed_accounts()),
+    ]);
+    assert!(
+        security.replace(differing, None).is_err(),
+        "a replacement is held to the same rule"
+    );
+    // Other roles may still share a name with each other, as before #187.
+    let shared = one_scheme_policy(vec![
+        ControlIdentity::new("ops", Role::Operator).unwrap(),
+        ControlIdentity::new("ops", Role::Instance).unwrap(),
+    ]);
+    assert!(ServerSecurity::new(shared, None).is_ok());
+}
+
+/// An upgrade with an unchanged manifest leaves accounts provisioned before
+/// #187 reachable by no provisioner. Installing such a policy says so loudly,
+/// once: at startup, and on a replacement that newly leaves them unowned.
+/// Reinstalling it, as every Google key refresh does, a refused replacement,
+/// naming an owner, or having no provisioner says nothing.
+#[test]
+fn a_policy_without_an_owner_of_unattributed_accounts_warns() {
+    fn warnings<T>(install: impl FnOnce() -> T) -> (T, usize) {
+        let capture = common::EventCapture::default();
+        let result = {
+            let _guard = capture.on_this_thread();
+            install()
+        };
+        let count = capture
+            .events()
+            .iter()
+            .filter(|event| {
+                event.level == tracing::Level::WARN
+                    && event.fields.get("reason").map(String::as_str)
+                        == Some("unattributed-accounts-unowned")
+            })
+            .count();
+        (result, count)
+    }
+    let provisioner = |name, limits| ControlIdentity::provisioner(name, limits).unwrap();
+    let unowned = || one_scheme_policy(vec![provisioner("signup", provisioner_limits())]);
+    let owned = || {
+        one_scheme_policy(vec![
+            provisioner(
+                "signup",
+                provisioner_limits().owning_unattributed_accounts(),
+            ),
+            provisioner("other", provisioner_limits()),
+        ])
+    };
+    let operators =
+        || one_scheme_policy(vec![ControlIdentity::new("ops", Role::Operator).unwrap()]);
+
+    let (security, count) = warnings(|| ServerSecurity::new(unowned(), None).unwrap());
+    assert_eq!(count, 1, "startup with no owner warns");
+    let (_, count) = warnings(|| security.replace(unowned(), None).unwrap());
+    assert_eq!(
+        count, 0,
+        "reinstalling an unowned policy does not repeat it"
+    );
+
+    let (security, count) = warnings(|| ServerSecurity::new(owned(), None).unwrap());
+    assert_eq!(count, 0, "a named owner is silent");
+    let conflicting = one_scheme_policy(vec![
+        provisioner("signup", provisioner_limits()),
+        provisioner(
+            "signup",
+            provisioner_limits().owning_unattributed_accounts(),
+        ),
+    ]);
+    let (refused, count) = warnings(|| security.replace(conflicting, None));
+    assert!(refused.is_err());
+    assert_eq!(
+        count, 0,
+        "a refused replacement installs nothing to warn about"
+    );
+    let (_, count) = warnings(|| security.replace(unowned(), None).unwrap());
+    assert_eq!(count, 1, "dropping the owner on reload warns");
+
+    let (_, count) = warnings(|| ServerSecurity::new(operators(), None).unwrap());
+    assert_eq!(count, 0, "no provisioner, nothing to own");
+}

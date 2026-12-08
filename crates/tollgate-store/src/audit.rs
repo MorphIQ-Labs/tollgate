@@ -34,6 +34,124 @@ impl AdminAuthority {
     }
 }
 
+/// The provisioner identity that created an account (#187): the control-plane
+/// identity's audit name, which is also the key that confines a provisioner to
+/// the accounts it created.
+///
+/// One to 128 ASCII bytes, each alphanumeric or one of `@ . _ : / -` — the
+/// rule a control-plane identity name already follows. Stable for as long as
+/// its accounts exist: renaming an identity in the security manifest leaves
+/// the accounts it created with the old name, out of the renamed identity's
+/// reach.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize))]
+#[cfg_attr(feature = "wire", serde(transparent))]
+pub struct ProvisionerIdentity(String);
+
+impl ProvisionerIdentity {
+    /// Validate `name`.
+    ///
+    /// # Errors
+    /// Refuses a name that is empty, longer than 128 bytes, or contains a
+    /// byte outside the identity alphabet.
+    pub fn new(name: impl Into<String>) -> Result<Self, InvalidProvisionerIdentity> {
+        let name = name.into();
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"@._:/-".contains(&b))
+        {
+            return Err(InvalidProvisionerIdentity);
+        }
+        Ok(Self(name))
+    }
+
+    /// The identity's name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(feature = "wire")]
+impl<'de> serde::Deserialize<'de> for ProvisionerIdentity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::new(name).map_err(serde::de::Error::custom)
+    }
+}
+
+/// What one provisioner identity may administer (#187): its own name, which
+/// the accounts it creates record, whether the security manifest makes it the
+/// owner of accounts with no recorded creator, and the capacity classes it may
+/// set (#186).
+///
+/// Every provisioner store operation takes one and checks it inside its own
+/// serialization point, so an account another identity created is out of
+/// reach whichever caller asks, not only through handlers that remember to
+/// check first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionerScope {
+    identity: ProvisionerIdentity,
+    owns_unattributed: bool,
+    capacity_classes: Vec<CapacityClass>,
+}
+
+impl ProvisionerScope {
+    /// The scope of `identity`, owning unattributed accounts if
+    /// `owns_unattributed` says so, and granted `BestEffort` alone, as a
+    /// manifest entry that lists no classes is.
+    #[must_use]
+    pub fn new(identity: ProvisionerIdentity, owns_unattributed: bool) -> Self {
+        Self {
+            identity,
+            owns_unattributed,
+            capacity_classes: vec![CapacityClass::BestEffort],
+        }
+    }
+
+    /// The same scope, granted exactly `classes` (#186).
+    #[must_use]
+    pub fn granting_capacity_classes(
+        mut self,
+        classes: impl IntoIterator<Item = CapacityClass>,
+    ) -> Self {
+        self.capacity_classes = classes.into_iter().collect();
+        self
+    }
+
+    /// Whether it may set `class` on an account it reaches (#186).
+    #[must_use]
+    pub fn grants(&self, class: CapacityClass) -> bool {
+        self.capacity_classes.contains(&class)
+    }
+
+    /// Whether it may administer a provisioner's account recorded as created
+    /// by `created_by`: one it created, or, with no recorded creator, one the
+    /// manifest makes it the owner of. Provenance, that a provisioner created
+    /// the account at all, is checked separately.
+    #[must_use]
+    pub fn reaches(&self, created_by: Option<&ProvisionerIdentity>) -> bool {
+        match created_by {
+            Some(creator) => *creator == self.identity,
+            None => self.owns_unattributed,
+        }
+    }
+}
+
+/// A [`ProvisionerIdentity`] outside the identity alphabet or length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidProvisionerIdentity;
+
+impl std::fmt::Display for InvalidProvisionerIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a provisioner identity is 1 to 128 ASCII identifier characters")
+    }
+}
+
+impl std::error::Error for InvalidProvisionerIdentity {}
+
 /// Who a credit was issued by (INVARIANTS.md 44, 48).
 ///
 /// Separate from [`AdminAuthority`] because an instance has no administrative
@@ -119,6 +237,9 @@ pub enum AdminState {
     CapacityClass {
         /// The class the ledger holds.
         capacity_class: CapacityClass,
+        /// Whether an operator has set the class, which holds it against a
+        /// provisioner (#186).
+        held: bool,
     },
     /// An account's limits and their revision around a change of them.
     AccountLimits {
@@ -153,6 +274,9 @@ pub enum AdminState {
     Budget {
         /// The schedule in force, or `None` when the account has none.
         schedule: Option<tollgate_core::BudgetSchedule>,
+        /// Whether an operator has set the schedule, which holds it against a
+        /// provisioner (#186).
+        held: bool,
     },
 }
 
@@ -177,6 +301,33 @@ impl<T> AdminReceipt<T> {
             outcome,
             before,
             after,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The creator name a store records is a control-plane identity name:
+    /// 1 to 128 bytes of ASCII alphanumerics and `@ . _ : / -` (#187). The
+    /// PostgreSQL CHECK in migration 0030 states the same rule.
+    #[test]
+    fn a_provisioner_identity_is_a_control_identity_name() {
+        for name in ["signup", "signup-service", "a@b.c:d/e_f", &"x".repeat(128)] {
+            assert_eq!(ProvisionerIdentity::new(name).unwrap().as_str(), name);
+        }
+        for name in [
+            String::new(),
+            "x".repeat(129),
+            "sign up".into(),
+            "signé".into(),
+            "a\nb".into(),
+        ] {
+            assert_eq!(
+                ProvisionerIdentity::new(name),
+                Err(InvalidProvisionerIdentity)
+            );
         }
     }
 }

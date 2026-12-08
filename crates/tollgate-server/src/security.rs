@@ -12,8 +12,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tollgate_auth::CredentialVerifier;
 use tollgate_core::{
-    AccountId, AccountSnapshot, AccountStatus, CostTable, CostUnits, EnforcementMode, Generation,
-    PermissionBits, PolicyRevision, Principal, PublishableSnapshot, ResolvedLimits,
+    AccountId, AccountSnapshot, AccountStatus, CapacityClass, CostTable, CostUnits,
+    EnforcementMode, Generation, PermissionBits, PolicyRevision, Principal, PublishableSnapshot,
+    ResolvedLimits,
 };
 use tollgate_store::Clock;
 
@@ -33,9 +34,10 @@ pub enum Role {
     Operator,
     /// A self-service account service (#39): creates unfunded, suspended,
     /// best-effort accounts, activates them, sets budgets within its
-    /// ceiling, and manages their credentials, on accounts a provisioner
-    /// created only. It can never fund, suspend, close, grant `Assured`, or
-    /// publish principal snapshots.
+    /// ceiling, sets the capacity classes its identity lists, and manages
+    /// their credentials, on accounts this identity created only (#187). It
+    /// can never fund, suspend, close, grant an unlisted class (`Assured` by
+    /// default, #186), or publish principal snapshots.
     Provisioner,
 }
 
@@ -97,11 +99,15 @@ impl ProvisionerPolicyTemplate {
 /// What a provisioner identity may grant beyond its fixed route scope.
 ///
 /// A budget ceiling and a nonempty approved policy set are mandatory. An
-/// identity without either cannot be constructed (#39, #43).
+/// identity without either cannot be constructed (#39, #43). Its capacity
+/// classes default to `BestEffort` alone, so an identity that states none
+/// grants nothing it could not before #186.
 #[derive(Debug, Clone, Eq)]
 pub struct ProvisionerLimits {
     max_budget_allowance: CostUnits,
     policy_templates: Arc<[ProvisionerPolicyTemplate]>,
+    capacity_classes: Vec<CapacityClass>,
+    owns_unattributed: bool,
 }
 
 // Credential schemes naming one identity must agree on its authority. List
@@ -109,6 +115,15 @@ pub struct ProvisionerLimits {
 impl PartialEq for ProvisionerLimits {
     fn eq(&self, other: &Self) -> bool {
         self.max_budget_allowance == other.max_budget_allowance
+            && self.owns_unattributed == other.owns_unattributed
+            && self
+                .capacity_classes
+                .iter()
+                .all(|class| other.capacity_classes.contains(class))
+            && other
+                .capacity_classes
+                .iter()
+                .all(|class| self.capacity_classes.contains(class))
             && self
                 .policy_templates
                 .iter()
@@ -141,12 +156,62 @@ impl ProvisionerLimits {
         Ok(Self {
             max_budget_allowance,
             policy_templates: policy_templates.into(),
+            capacity_classes: vec![CapacityClass::BestEffort],
+            owns_unattributed: false,
         })
+    }
+
+    /// Let this identity administer provisioned accounts whose creator was
+    /// never recorded: those created before #187. The security manifest
+    /// gives this to at most one identity, so no account has two
+    /// provisioner owners.
+    #[must_use]
+    pub fn owning_unattributed_accounts(mut self) -> Self {
+        self.owns_unattributed = true;
+        self
+    }
+
+    /// Whether this identity administers provisioned accounts with no
+    /// recorded creator.
+    pub fn owns_unattributed_accounts(&self) -> bool {
+        self.owns_unattributed
+    }
+
+    /// Replace the capacity classes this identity may set on its accounts
+    /// (#186). Duplicates do not change the grant.
+    ///
+    /// # Errors
+    /// Refuses a set without `BestEffort`: it is the class the store gives
+    /// every provisioned account, and an identity that could not restore it
+    /// could promote an account it could never demote.
+    pub fn with_capacity_classes(
+        mut self,
+        classes: impl IntoIterator<Item = CapacityClass>,
+    ) -> Result<Self, SecurityError> {
+        let mut allowed = Vec::new();
+        for class in classes {
+            if !allowed.contains(&class) {
+                allowed.push(class);
+            }
+        }
+        if !allowed.contains(&CapacityClass::BestEffort) {
+            return Err(SecurityError(
+                "a provisioner's capacity classes must include BestEffort",
+            ));
+        }
+        self.capacity_classes = allowed;
+        Ok(self)
     }
 
     /// The largest periodic allowance this identity may set, inclusive.
     pub fn max_budget_allowance(&self) -> CostUnits {
         self.max_budget_allowance
+    }
+
+    /// Whether this identity may set `class` on an account it may administer:
+    /// one it created, or an unattributed one it owns (#187).
+    pub fn allows_capacity_class(&self, class: CapacityClass) -> bool {
+        self.capacity_classes.contains(&class)
     }
 
     /// Whether one complete approved template matches this strict snapshot.
@@ -165,7 +230,20 @@ impl ProvisionerLimits {
 enum Grant {
     Instance,
     Operator,
-    Provisioner(ProvisionerLimits),
+    /// The validated creator name its accounts record (#187), alongside the
+    /// limits. Holding it here, built once when the identity is, is what lets
+    /// a request use it without re-validating a name it cannot refuse.
+    Provisioner(tollgate_store::ProvisionerIdentity, ProvisionerLimits),
+}
+
+/// Validate an identity name by the one rule every role's name follows, the
+/// rule a provisioned account's recorded creator follows too (#187). Owning it
+/// in [`tollgate_store::ProvisionerIdentity`] is what makes a provisioner's
+/// name a recordable creator by construction rather than by a test keeping
+/// two copies of the rule in step.
+fn identity_name(name: String) -> Result<tollgate_store::ProvisionerIdentity, SecurityError> {
+    tollgate_store::ProvisionerIdentity::new(name)
+        .map_err(|_| SecurityError("identity must be 1..=128 ASCII identifier characters"))
 }
 
 /// A stable, non-secret audit identity chosen by the deployment.
@@ -202,25 +280,21 @@ impl ControlIdentity {
     /// # Errors
     ///
     /// Returns a [`SecurityError`] for a `name` [`ControlIdentity::new`]
-    /// would refuse.
+    /// would refuse, or one its accounts could not record as their creator
+    /// (#187).
     pub fn provisioner(
         name: impl Into<String>,
         limits: ProvisionerLimits,
     ) -> Result<Self, SecurityError> {
-        Self::with_grant(name.into(), Grant::Provisioner(limits))
+        let creator = identity_name(name.into())?;
+        Ok(Self {
+            name: creator.as_str().to_owned(),
+            grant: Grant::Provisioner(creator, limits),
+        })
     }
 
     fn with_grant(name: String, grant: Grant) -> Result<Self, SecurityError> {
-        if name.is_empty()
-            || name.len() > 128
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"@._:/-".contains(&b))
-        {
-            return Err(SecurityError(
-                "identity must be 1..=128 ASCII identifier characters",
-            ));
-        }
+        let name = identity_name(name)?.as_str().to_owned();
         Ok(Self { name, grant })
     }
 
@@ -234,13 +308,21 @@ impl ControlIdentity {
         match &self.grant {
             Grant::Instance => Role::Instance,
             Grant::Operator => Role::Operator,
-            Grant::Provisioner(_) => Role::Provisioner,
+            Grant::Provisioner(..) => Role::Provisioner,
+        }
+    }
+    /// The name a provisioner's accounts record as their creator (#187);
+    /// `None` for every other role.
+    pub fn provisioner_identity(&self) -> Option<&tollgate_store::ProvisionerIdentity> {
+        match &self.grant {
+            Grant::Provisioner(creator, _) => Some(creator),
+            Grant::Instance | Grant::Operator => None,
         }
     }
     /// The provisioner's limits; `None` for every other role.
     pub fn provisioner_limits(&self) -> Option<ProvisionerLimits> {
         match &self.grant {
-            Grant::Provisioner(limits) => Some(limits.clone()),
+            Grant::Provisioner(_, limits) => Some(limits.clone()),
             Grant::Instance | Grant::Operator => None,
         }
     }
@@ -272,6 +354,26 @@ struct BearerScheme {
 pub struct SecurityPolicy {
     bearers: Vec<BearerScheme>,
     certificates: HashMap<[u8; 32], ControlIdentity>,
+    /// Identities the manifest configures that no credential yet verifies as:
+    /// Google subjects waiting for signing keys. They authenticate nothing, but
+    /// they are held to the same name and ownership rules as every mapped
+    /// identity, and count when deciding whether anyone owns unattributed
+    /// accounts, because they will be mapped without another manifest change
+    /// (#187).
+    pending: Vec<ControlIdentity>,
+}
+
+/// One scheme's principal-to-identity map; a principal named twice is refused.
+fn map_principals(
+    identities: impl IntoIterator<Item = (Principal, ControlIdentity)>,
+) -> Result<HashMap<Principal, ControlIdentity>, SecurityError> {
+    let mut mapped = HashMap::new();
+    for (principal, identity) in identities {
+        if mapped.insert(principal, identity).is_some() {
+            return Err(SecurityError("duplicate bearer principal"));
+        }
+    }
+    Ok(mapped)
 }
 
 impl SecurityPolicy {
@@ -297,12 +399,7 @@ impl SecurityPolicy {
         verifier: Arc<dyn CredentialVerifier + Send + Sync>,
         identities: impl IntoIterator<Item = (Principal, ControlIdentity)>,
     ) -> Result<Self, SecurityError> {
-        let mut mapped = HashMap::new();
-        for (principal, identity) in identities {
-            if mapped.insert(principal, identity).is_some() {
-                return Err(SecurityError("duplicate bearer principal"));
-            }
-        }
+        let mapped = map_principals(identities)?;
         self.bearers.push(BearerScheme {
             verifier,
             identities: mapped,
@@ -320,6 +417,36 @@ impl SecurityPolicy {
             return Err(SecurityError("duplicate client certificate"));
         }
         Ok(self)
+    }
+
+    /// Identities the manifest configures but no credential verifies as yet,
+    /// held to the mapping rule [`with_bearer`](Self::with_bearer) applies,
+    /// so a manifest it would refuse once keys arrive is refused now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SecurityError`] if `identities` names a principal twice.
+    pub(crate) fn with_pending(
+        mut self,
+        identities: impl IntoIterator<Item = (Principal, ControlIdentity)>,
+    ) -> Result<Self, SecurityError> {
+        self.pending
+            .extend(map_principals(identities)?.into_values());
+        Ok(self)
+    }
+
+    /// Every identity the policy configures, mapped or pending, in an order
+    /// that callers must not let reach an output.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "callers keep only sorted maps or order-free answers, so hash order never reaches an output"
+    )]
+    fn identities(&self) -> impl Iterator<Item = &ControlIdentity> {
+        self.bearers
+            .iter()
+            .flat_map(|scheme| scheme.identities.values())
+            .chain(self.certificates.values())
+            .chain(&self.pending)
     }
 
     /// How many bearer schemes the policy consults.
@@ -374,9 +501,13 @@ impl ServerSecurity {
     /// # Errors
     ///
     /// Returns a [`SecurityError`] if `policy` maps client certificates but
-    /// `tls` is absent or has no client CA.
+    /// `tls` is absent or has no client CA, or if more than one provisioner
+    /// identity owns unattributed accounts (#187).
     pub fn new(policy: SecurityPolicy, tls: Option<TlsConfig>) -> Result<Arc<Self>, SecurityError> {
         validate(&policy, tls.as_ref())?;
+        if leaves_unattributed_unowned(&policy) {
+            warn_unattributed_unowned();
+        }
         Ok(Arc::new(Self {
             encrypted: tls.is_some(),
             current: ArcSwap::from_pointee(SecurityBundle { policy, tls }),
@@ -397,7 +528,14 @@ impl ServerSecurity {
                 "changing TLS mode requires a listener restart",
             ));
         }
+        // Warn on the transition only: a Google key refresh reinstalls an
+        // otherwise unchanged policy every few minutes.
+        let newly_unowned = leaves_unattributed_unowned(&policy)
+            && !leaves_unattributed_unowned(&self.current.load().policy);
         self.current.store(Arc::new(SecurityBundle { policy, tls }));
+        if newly_unowned {
+            warn_unattributed_unowned();
+        }
         Ok(())
     }
 
@@ -415,7 +553,78 @@ fn validate(policy: &SecurityPolicy, tls: Option<&TlsConfig>) -> Result<(), Secu
             "certificate identities require TLS with a client CA",
         ));
     }
+    validate_identities(policy)
+}
+
+/// The rules every identity a policy configures is held to, mapped or pending
+/// (#187). The manifest loader applies them to the policy it stages and
+/// installation to the policy it installs, so a policy an embedder builds in
+/// code is held to them too.
+///
+/// An identity's name is what a provisioned account records as its creator,
+/// so a provisioner name names exactly one authority: every entry carrying
+/// it, under any scheme, must agree on its limits, and no other role may
+/// share it. The request-time check that two schemes agree covers only a
+/// token both of them verify. And one identity owns unattributed accounts, so
+/// no account has two provisioner owners.
+pub(crate) fn validate_identities(policy: &SecurityPolicy) -> Result<(), SecurityError> {
+    let mut provisioners = std::collections::BTreeMap::<&str, &ControlIdentity>::new();
+    for identity in policy
+        .identities()
+        .filter(|identity| identity.role() == Role::Provisioner)
+    {
+        if provisioners
+            .insert(identity.name(), identity)
+            .is_some_and(|earlier| earlier != identity)
+        {
+            return Err(SecurityError(
+                "entries naming one provisioner identity must grant it the same limits",
+            ));
+        }
+    }
+    if policy.identities().any(|identity| {
+        identity.role() != Role::Provisioner && provisioners.contains_key(identity.name())
+    }) {
+        return Err(SecurityError(
+            "a provisioner identity's name cannot also name another role",
+        ));
+    }
+    let owners = provisioners
+        .values()
+        .filter(|identity| {
+            identity
+                .provisioner_limits()
+                .is_some_and(|limits| limits.owns_unattributed_accounts())
+        })
+        .count();
+    if owners > 1 {
+        return Err(SecurityError(
+            "at most one provisioner identity may own unattributed accounts",
+        ));
+    }
     Ok(())
+}
+
+/// Whether `policy` configures provisioner identities but makes none the owner
+/// of unattributed accounts, the accounts provisioned before #187 recorded a
+/// creator. No provisioner reaches those, which an upgrade with an unchanged
+/// manifest would otherwise do silently. An owner whose credential is still
+/// pending counts as an owner: it is configured, and keys arriving map it.
+pub(crate) fn leaves_unattributed_unowned(policy: &SecurityPolicy) -> bool {
+    let mut provisioners = policy
+        .identities()
+        .filter_map(ControlIdentity::provisioner_limits)
+        .peekable();
+    provisioners.peek().is_some() && provisioners.all(|limits| !limits.owns_unattributed_accounts())
+}
+
+fn warn_unattributed_unowned() {
+    tracing::warn!(
+        reason = "unattributed-accounts-unowned",
+        "no provisioner identity owns unattributed accounts: provisioner-created \
+         accounts from before per-identity ownership are reachable only by operators; \
+         set owns_unattributed_accounts on the identity that created them"
+    );
 }
 
 #[derive(Clone)]
@@ -527,10 +736,10 @@ pub(crate) async fn authorize(
                 .insert(AdminIdentity::Operator(identity.clone()));
             request.extensions_mut().insert(OperatorIdentity(identity));
         }
-        Grant::Provisioner(limits) => {
+        Grant::Provisioner(creator, limits) => {
             request
                 .extensions_mut()
-                .insert(AdminIdentity::Provisioner(identity, limits));
+                .insert(AdminIdentity::Provisioner(identity, creator, limits));
         }
     }
     Ok(next.run(request).await)
@@ -548,7 +757,13 @@ pub(crate) struct OperatorIdentity(pub ControlIdentity);
 #[derive(Clone)]
 pub(crate) enum AdminIdentity {
     Operator(ControlIdentity),
-    Provisioner(ControlIdentity, ProvisionerLimits),
+    /// The identity, the creator name its accounts record (#187), and its
+    /// limits.
+    Provisioner(
+        ControlIdentity,
+        tollgate_store::ProvisionerIdentity,
+        ProvisionerLimits,
+    ),
 }
 
 macro_rules! identity_extractor {
@@ -668,7 +883,9 @@ impl OperatorIdentity {
 impl AdminIdentity {
     pub(crate) fn identity(&self) -> &ControlIdentity {
         match self {
-            AdminIdentity::Operator(identity) | AdminIdentity::Provisioner(identity, _) => identity,
+            AdminIdentity::Operator(identity) | AdminIdentity::Provisioner(identity, ..) => {
+                identity
+            }
         }
     }
 
@@ -697,18 +914,95 @@ impl AdminIdentity {
         let identity = self.identity();
         tracing::warn!(target: "tollgate::audit", actor = identity.name(),
             role = identity.role().as_str(), action, resource = %target, at = %clock.now(),
-            outcome = "refused", code, reason = title, "administrative operation refused for its scope");
+            outcome = "refused", code, reason = title,
+            "administrative operation refused for its scope");
         ApiError::refused_scope(code, title)
     }
 
-    /// A provisioner may act only on an account a provisioner created (#39);
-    /// an operator passes unconditionally.
+    /// A provisioner's account check that ended without reaching the scope
+    /// decision: the account does not exist, or the store could not read it.
+    /// It is one `failed` audit event with no `started`, because no operation
+    /// began, so probing account identifiers is as visible as being refused
+    /// for them. An operator's reads are not audited, so its errors pass
+    /// through unrecorded.
+    pub(crate) fn unresolved(
+        &self,
+        action: &'static str,
+        target: impl std::fmt::Display,
+        clock: &dyn Clock,
+        error: ApiError,
+    ) -> ApiError {
+        let identity = self.identity();
+        if identity.role() == Role::Provisioner {
+            tracing::warn!(target: "tollgate::audit", actor = identity.name(),
+                role = identity.role().as_str(), action, resource = %target, at = %clock.now(),
+                outcome = "failed", code = error.code, status = error.status.as_u16(),
+                "administrative operation failed before it started");
+        }
+        error
+    }
+
+    /// Whether this identity may administer `view`'s account, and the refusal
+    /// code and title if not. An operator reaches every account. A provisioner
+    /// reaches an account a provisioner created (#39) and, of those, only one
+    /// this identity created, or one with no recorded creator if the manifest
+    /// makes this identity their owner (#187).
+    pub(crate) fn reaches(
+        &self,
+        view: &tollgate_store::AccountView,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let Some(scope) = self.scope() else {
+            return Ok(());
+        };
+        if view.origin != tollgate_store::AdminAuthority::Provisioner {
+            return Err((
+                "account-not-provisioned",
+                "account was not created by a provisioner",
+            ));
+        }
+        // The rule the store applies inside each provisioner operation, so the
+        // earlier, audited refusal here and the store's cannot disagree.
+        if scope.reaches(view.created_by.as_ref()) {
+            return Ok(());
+        }
+        Err((
+            "account-not-owned",
+            if view.created_by.is_some() {
+                "account was created by another provisioner identity"
+            } else {
+                "account has no recorded creator and this identity does not own such accounts"
+            },
+        ))
+    }
+
+    /// What a provisioner may administer, as every provisioner store
+    /// operation checks it (#187); `None` for an operator.
+    pub(crate) fn scope(&self) -> Option<tollgate_store::ProvisionerScope> {
+        match self {
+            AdminIdentity::Operator(_) => None,
+            AdminIdentity::Provisioner(_, creator, limits) => Some(
+                tollgate_store::ProvisionerScope::new(
+                    creator.clone(),
+                    limits.owns_unattributed_accounts(),
+                )
+                .granting_capacity_classes(limits.capacity_classes.iter().copied()),
+            ),
+        }
+    }
+
+    /// A provisioner may act only on an account it may administer
+    /// ([`reaches`](Self::reaches)); an operator passes unconditionally.
     ///
     /// A read separate from the operation it guards is sound here, where it
-    /// would not be for status: `origin` is written once at creation and
-    /// never changes, so no write can slip between this check and the
-    /// operation. The mutable fact, who set the status, is checked inside
-    /// the store's own transaction instead.
+    /// would not be for status or capacity class: `origin` and `created_by`
+    /// are written once at creation and never change, so no write can slip
+    /// between this check and the operation. The mutable facts, who set the
+    /// status and who set the class, are checked inside the store's own
+    /// transaction instead.
+    ///
+    /// An unknown account or a failed read is audited as
+    /// [`unresolved`](Self::unresolved), a refusal as `refused`, so every
+    /// way a provisioner's check ends leaves one audit event.
     pub(crate) async fn check_account<S: tollgate_store::AdminStore + ?Sized>(
         &self,
         store: &S,
@@ -720,17 +1014,16 @@ impl AdminIdentity {
         if let AdminIdentity::Operator(_) = self {
             return Ok(());
         }
-        match store.account_view(account).await? {
-            None => Err(tollgate_store::SetStatusError::UnknownAccount.into()),
-            Some(view) if view.origin == tollgate_store::AdminAuthority::Provisioner => Ok(()),
-            Some(_) => Err(self.refuse(
-                action,
-                target,
-                clock,
-                "account-not-provisioned",
-                "account was not created by a provisioner",
-            )),
-        }
+        let view = match store.account_view(account).await {
+            Ok(Some(view)) => view,
+            Ok(None) => {
+                let error = tollgate_store::SetStatusError::UnknownAccount.into();
+                return Err(self.unresolved(action, target, clock, error));
+            }
+            Err(error) => return Err(self.unresolved(action, target, clock, error.into())),
+        };
+        self.reaches(&view)
+            .map_err(|(code, title)| self.refuse(action, target, clock, code, title))
     }
 }
 
@@ -868,6 +1161,49 @@ mod tests {
 mod provisioner_policy_tests {
     use super::*;
 
+    /// Every role names its identity by the one rule a provisioned account's
+    /// creator follows (#187): 1 to 128 ASCII bytes, each alphanumeric or one
+    /// of `@ . _ : / -`, refused at startup otherwise. A provisioner's grant
+    /// holds the validated name, so recording it as a creator cannot fail.
+    #[test]
+    fn every_role_names_its_identity_by_the_creator_rule() {
+        let limits = || ProvisionerLimits::new(CostUnits(1), vec![template(1, 1)]).unwrap();
+        let alphabet = (0_u8..=127)
+            .map(char::from)
+            .filter(|c| c.is_ascii_alphanumeric() || "@._:/-".contains(*c))
+            .collect::<String>();
+        let mut names: Vec<(String, bool)> = (0_u8..=127)
+            .map(|byte| {
+                let c = char::from(byte);
+                (c.to_string(), alphabet.contains(c))
+            })
+            .collect();
+        names.extend([
+            (String::new(), false),
+            ("x".repeat(128), true),
+            ("x".repeat(129), false),
+            ("é".into(), false),
+            (alphabet.clone(), true),
+        ]);
+        for (name, valid) in names {
+            assert_eq!(
+                ControlIdentity::new(name.clone(), Role::Operator).is_ok(),
+                valid,
+                "{name:?}"
+            );
+            assert_eq!(
+                ControlIdentity::provisioner(name.clone(), limits()).is_ok(),
+                valid,
+                "{name:?}"
+            );
+        }
+        let identity = ControlIdentity::provisioner("signup-service", limits()).unwrap();
+        assert_eq!(
+            identity.provisioner_identity().unwrap().as_str(),
+            "signup-service"
+        );
+    }
+
     fn template(cost: u64, permissions: u64) -> ProvisionerPolicyTemplate {
         ProvisionerPolicyTemplate {
             cost_table: Arc::new(CostTable::builder(CostUnits(cost), CostUnits(cost)).build()),
@@ -948,5 +1284,46 @@ mod provisioner_policy_tests {
         let mut invalid = template(1, 1);
         invalid.limits = ResolvedLimits::new(1).with_weighted_rate(0, 1);
         assert!(ProvisionerLimits::new(CostUnits(100), vec![invalid]).is_err());
+    }
+
+    #[test]
+    fn provisioner_capacity_classes_default_to_best_effort_and_must_keep_it() {
+        let base = ProvisionerLimits::new(CostUnits(100), vec![template(1, 1)]).unwrap();
+        assert!(base.allows_capacity_class(CapacityClass::BestEffort));
+        assert!(
+            !base.allows_capacity_class(CapacityClass::Assured),
+            "an identity that lists no classes grants nothing new (#186)"
+        );
+        let assured = base
+            .clone()
+            .with_capacity_classes([CapacityClass::Assured, CapacityClass::BestEffort])
+            .unwrap();
+        assert!(assured.allows_capacity_class(CapacityClass::Assured));
+        assert!(assured.allows_capacity_class(CapacityClass::BestEffort));
+        assert_ne!(base, assured, "the class grant is part of the authority");
+        assert_eq!(
+            assured,
+            base.clone()
+                .with_capacity_classes([
+                    CapacityClass::BestEffort,
+                    CapacityClass::Assured,
+                    CapacityClass::Assured,
+                ])
+                .unwrap(),
+            "ordering and duplicates do not change the grant"
+        );
+        assert_eq!(
+            base.clone()
+                .with_capacity_classes([CapacityClass::BestEffort])
+                .unwrap(),
+            base
+        );
+        assert!(
+            base.clone()
+                .with_capacity_classes([CapacityClass::Assured])
+                .is_err(),
+            "an identity must be able to restore the class it creates accounts with"
+        );
+        assert!(base.with_capacity_classes([]).is_err());
     }
 }

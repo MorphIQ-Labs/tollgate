@@ -498,6 +498,10 @@ mod tests {
             capacity_class: tollgate_core::CapacityClass::BestEffort,
             origin: crate::AdminAuthority::Operator,
             status_set_by: crate::AdminAuthority::Operator,
+            capacity_class_held: false,
+            budget_held: false,
+            key_policy_held: false,
+            created_by: None,
             budget: None,
             period_start: Timestamp::UNIX_EPOCH,
             balance: CostUnits(1),
@@ -529,6 +533,51 @@ mod tests {
         let older: AccountResponse = serde_json::from_value(wire).unwrap();
         assert_eq!(older.restored, CostUnits::ZERO);
         assert_eq!(older.overage_forgiven, CostUnits::ZERO);
+    }
+
+    /// #187: the creator travels, a response from a server that predates it
+    /// reads as unattributed, and a name outside the identity alphabet is
+    /// refused rather than trusted.
+    #[test]
+    fn an_account_response_without_a_creator_reads_as_unattributed() {
+        let mut response = account_response();
+        response.created_by = Some(crate::ProvisionerIdentity::new("signup-service").unwrap());
+        let mut wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["created_by"], "signup-service");
+        let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.created_by, response.created_by);
+
+        wire["created_by"] = serde_json::json!("not an identity");
+        assert!(serde_json::from_value::<AccountResponse>(wire.clone()).is_err());
+
+        wire.as_object_mut().unwrap().remove("created_by");
+        let older: AccountResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.created_by, None);
+    }
+
+    /// #186: the three holds travel, and a response from a server that
+    /// predates them reads as holding nothing, which is what such a server
+    /// enforces.
+    #[test]
+    fn an_account_response_without_holds_reads_as_unheld() {
+        let mut response = account_response();
+        response.capacity_class_held = true;
+        response.budget_held = true;
+        response.key_policy_held = true;
+        let mut wire = serde_json::to_value(&response).unwrap();
+        let fields = ["capacity_class_held", "budget_held", "key_policy_held"];
+        for field in fields {
+            assert_eq!(wire[field], true, "{field}");
+        }
+        let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert!(parsed.capacity_class_held && parsed.budget_held && parsed.key_policy_held);
+
+        let object = wire.as_object_mut().unwrap();
+        for field in fields {
+            object.remove(field);
+        }
+        let older: AccountResponse = serde_json::from_value(wire).unwrap();
+        assert!(!older.capacity_class_held && !older.budget_held && !older.key_policy_held);
     }
 
     fn event(seq: u128) -> UsageEvent {
@@ -673,7 +722,7 @@ mod tests {
 /// All unit counts are `CostUnits` — whole units, never fractional and never a
 /// currency; converting to money is the application's job, with its own
 /// prices.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountResponse {
     /// The account read.
     pub account_id: tollgate_core::AccountId,
@@ -692,6 +741,25 @@ pub struct AccountResponse {
     /// a hold a provisioner cannot lift (#39). Defaults as `origin` does.
     #[serde(default = "operator_authority")]
     pub status_set_by: crate::AdminAuthority,
+    /// Whether an operator has set the capacity class, holding it against a
+    /// provisioner (#186). `false` when absent, as every account on a server
+    /// predating the holds is.
+    #[serde(default)]
+    pub capacity_class_held: bool,
+    /// Whether an operator has set the budget, holding it (#186). Defaults
+    /// as `capacity_class_held` does.
+    #[serde(default)]
+    pub budget_held: bool,
+    /// Whether an operator has written any of the account's credential
+    /// policies, holding them all (#186). Defaults as `capacity_class_held`
+    /// does.
+    #[serde(default)]
+    pub key_policy_held: bool,
+    /// The provisioner identity that created the account (#187), or `None`
+    /// for an operator's account and for a provisioner's account created
+    /// before creators were recorded. Absent from a server predating it.
+    #[serde(default)]
+    pub created_by: Option<crate::ProvisionerIdentity>,
     /// The periodic allowance, or `None` for "no schedule; the balance does
     /// not expire". Not the same as an allowance of zero.
     pub budget: Option<tollgate_core::BudgetSchedule>,

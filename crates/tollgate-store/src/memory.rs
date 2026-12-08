@@ -39,8 +39,8 @@
 
 use crate::{
     AccountKeyPage, AccountView, ActiveKeys, AdminAuthority, AdminReceipt, AdminState,
-    CreditAmounts, CreditError, CreditNote, CreditOutcome, LeaseCredits, RecordedCharge,
-    UsageCredit,
+    CreditAmounts, CreditError, CreditNote, CreditOutcome, LeaseCredits, ProvisionerIdentity,
+    ProvisionerScope, RecordedCharge, UsageCredit,
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -263,9 +263,22 @@ struct AccountRecord {
     /// Mirrors `tollgate_accounts.origin`: which authority created the
     /// account. Written once, never changed (#39).
     origin: AdminAuthority,
+    /// Mirrors `tollgate_accounts.created_by`: the provisioner identity that
+    /// created the account, if one did. Written once, never changed (#187).
+    created_by: Option<ProvisionerIdentity>,
     /// Mirrors `tollgate_accounts.status_set_by`: which authority wrote
     /// `status` last, the fact an operator hold is read from (#39).
     status_set_by: AdminAuthority,
+    /// Mirrors `tollgate_accounts.capacity_class_held`: whether an operator
+    /// has set the class, which holds it against a provisioner (#186). Set by
+    /// every operator class write, never cleared.
+    capacity_class_held: bool,
+    /// Mirrors `tollgate_accounts.budget_held`, for the schedule (#186).
+    budget_held: bool,
+    /// Mirrors `tollgate_accounts.key_policy_held`: whether an operator has
+    /// written any of the account's credential policies, which holds every
+    /// one against a provisioner (#186).
+    key_policy_held: bool,
     next_fence: u64,
     /// Usage accepted into the billing ledger.
     usage_recorded: CostUnits,
@@ -812,9 +825,12 @@ impl MemoryStore {
         key: KeyId,
         snapshot: PublishableSnapshot,
         allocate_generation: bool,
+        scope: Option<&ProvisionerScope>,
     ) -> Result<crate::AdminReceipt<()>, KeySnapshotError> {
-        // One guard across resolution, the retirement check and publication,
-        // so a revocation cannot land between them.
+        let author = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
+        // One guard across resolution, the retirement check, the hold and
+        // publication, so neither a revocation nor an operator's write can
+        // land between them.
         let (principal, published, before, after) = {
             let mut inner = self.lock();
             let stored = account_key(&inner, account, key)?;
@@ -825,20 +841,15 @@ impl MemoryStore {
             if snapshot.key_id != Some(key) {
                 return Err(PublishSnapshotError::CredentialMismatch { key_id: key }.into());
             }
+            if let Some(scope) = scope {
+                provisioner_reaches(&inner, account, scope)?;
+            }
             let before = snapshot_audit(inner.snapshots.get(&principal));
-            let snapshot = if allocate_generation {
-                let previous = inner
-                    .snapshots
-                    .get(&principal)
-                    .map_or(0, |s| s.generation().0);
-                let next = previous
-                    .checked_add(1)
-                    .ok_or_else(|| StoreError("snapshot generation overflow".into()))?;
-                snapshot.restamped(snapshot.status, Generation(next))
-            } else {
-                snapshot
+            let Authored::Written(published) =
+                publish_locked_as(&mut inner, principal, snapshot, author, allocate_generation)?
+            else {
+                return Err(KeySnapshotError::OperatorHold);
             };
-            let published = publish_locked(&mut inner, principal, snapshot)?;
             let after = snapshot_audit(inner.snapshots.get(&principal));
             (principal, published, before, after)
         };
@@ -849,6 +860,118 @@ impl MemoryStore {
             });
         }
         Ok(AdminReceipt::new((), before, after))
+    }
+
+    /// Revocation for either caller: unbound for an operator, or bound to an
+    /// account and checked against a provisioner's scope under the same guard
+    /// as the write (#39, #187).
+    fn revoke_key_as(
+        &self,
+        key_id: KeyId,
+        now: Timestamp,
+        provisioner: Option<(AccountId, &ProvisionerScope)>,
+    ) -> Result<crate::AdminReceipt<Revocation>, KeyError> {
+        let mut inner = self.lock();
+        let Some(stored) = inner.keys.get(&key_id) else {
+            return Err(KeyError::UnknownKey);
+        };
+        let account_id = stored.record.account_id;
+        if let Some((account, scope)) = provisioner {
+            // Another account's key discloses nothing, as revocation by path
+            // answers for it.
+            if account != account_id {
+                return Err(KeyError::UnknownKey);
+            }
+            let record = inner
+                .accounts
+                .get(&account)
+                .ok_or(KeyError::UnknownAccount)?;
+            if record.origin != AdminAuthority::Provisioner {
+                return Err(KeyError::NotProvisioned);
+            }
+            if !scope.reaches(record.created_by.as_ref()) {
+                return Err(KeyError::NotOwned);
+            }
+        }
+        let stored = inner
+            .keys
+            .get(&key_id)
+            .expect("found under this same guard");
+        let before = AdminState::Credential {
+            account_id,
+            key_id,
+            revoked: stored.revoked_at.is_some(),
+        };
+        if stored.revoked_at.is_some() {
+            return Ok(crate::AdminReceipt::new(
+                Revocation::AlreadyRetired,
+                before,
+                before,
+            ));
+        }
+        let revision = next_credential_revision(inner.credential_revision)?;
+        inner
+            .keys
+            .get_mut(&key_id)
+            .expect("key exists under the same guard")
+            .revoked_at = Some(now);
+        inner.unrevoked_keys.remove(&key_id);
+        inner.credential_revision = revision;
+        Ok(crate::AdminReceipt::new(
+            Revocation::Retired,
+            before,
+            AdminState::Credential {
+                account_id,
+                key_id,
+                revoked: true,
+            },
+        ))
+    }
+
+    /// Withdraw a credential's snapshot for either authority, the hold read
+    /// under the same guard as the write (#186).
+    fn remove_key_snapshot_as(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        scope: Option<&ProvisionerScope>,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        let (principal, receipt) = {
+            let mut inner = self.lock();
+            let principal = account_key(&inner, account, key)?.record.principal;
+            let live = matches!(
+                inner.snapshots.get(&principal),
+                Some(SnapshotRecord::Present(_))
+            );
+            match scope {
+                // A held account's live policy is the operator's to withdraw;
+                // withdrawing a withdrawn one again is a no-op whoever asks.
+                Some(scope) => {
+                    provisioner_reaches(&inner, account, scope)?;
+                    if live
+                        && inner
+                            .accounts
+                            .get(&account)
+                            .is_some_and(|a| a.key_policy_held)
+                    {
+                        return Err(KeySnapshotError::OperatorHold);
+                    }
+                }
+                // An operator's withdrawal of a policy that exists, again
+                // included, holds the account's credential policies; one of a
+                // policy that never existed records nothing (#186).
+                None => {
+                    if inner.snapshots.contains_key(&principal)
+                        && let Some(record) = inner.accounts.get_mut(&account)
+                    {
+                        record.key_policy_held = true;
+                    }
+                }
+            }
+            (principal, remove_locked(&mut inner, principal))
+        };
+        self.announce_removal(principal, &receipt);
+        Ok(receipt)
     }
 
     /// Create an empty store that sizes grants with `policy`.
@@ -883,6 +1006,22 @@ impl MemoryStore {
         let ttl = ttl.min(self.policy.max_ttl);
         now.checked_add(ttl)
             .map_err(|e| AllocateError::Storage(StoreError(format!("ttl overflow: {e}"))))
+    }
+
+    /// Erase an account's recorded creator, as an account a provisioner
+    /// created before creators were recorded has none (#187). No API writes
+    /// such a record now; tests of ownership plant one.
+    ///
+    /// # Panics
+    ///
+    /// When no account is stored under `account`.
+    #[cfg(feature = "test-support")]
+    pub fn forget_account_creator(&self, account: AccountId) {
+        self.lock()
+            .accounts
+            .get_mut(&account)
+            .expect("the account to forget the creator of is stored")
+            .created_by = None;
     }
 
     /// Rewrite a stored credential's principal, as damage to a durable row
@@ -947,7 +1086,7 @@ impl MemoryStore {
     /// balance, ledger totals, fencing sequence, and leases) is left
     /// untouched and the caller told (review finding GL-7).
     pub fn try_create_account(&self, config: AccountConfig) -> Result<(), CreateAccountError> {
-        self.create_account_audited(config, AdminAuthority::Operator)
+        self.create_account_audited(config, AdminAuthority::Operator, None)
             .map(|receipt| receipt.outcome)
     }
 
@@ -955,6 +1094,7 @@ impl MemoryStore {
         &self,
         config: AccountConfig,
         origin: AdminAuthority,
+        created_by: Option<ProvisionerIdentity>,
     ) -> Result<AdminReceipt<()>, CreateAccountError> {
         let mut inner = self.lock();
         if inner.accounts.contains_key(&config.account_id) {
@@ -980,7 +1120,11 @@ impl MemoryStore {
                 limits: None,
                 limits_revision: 0,
                 origin,
+                created_by,
                 status_set_by: origin,
+                capacity_class_held: false,
+                budget_held: false,
+                key_policy_held: false,
                 next_fence: 1,
                 usage_recorded: CostUnits::ZERO,
                 settlement_loss: CostUnits::ZERO,
@@ -999,6 +1143,142 @@ impl MemoryStore {
         ))
     }
 
+    /// The one budget-schedule write, for either authority (#186). The hold is
+    /// read under the same guard as the write, so a racing operator change is
+    /// ordered, never lost.
+    fn set_budget_as(
+        &self,
+        account: AccountId,
+        schedule: Option<BudgetSchedule>,
+        scope: Option<&ProvisionerScope>,
+    ) -> Result<AdminReceipt<()>, BudgetError> {
+        let authority = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
+        let mut inner = self.lock();
+        let record = inner
+            .accounts
+            .get_mut(&account)
+            .ok_or(BudgetError::UnknownAccount)?;
+        if authority == AdminAuthority::Provisioner && record.origin != AdminAuthority::Provisioner
+        {
+            return Err(BudgetError::NotProvisioned);
+        }
+        if scope.is_some_and(|scope| !scope.reaches(record.created_by.as_ref())) {
+            return Err(BudgetError::NotOwned);
+        }
+        // A provisioner may repeat a held schedule, which changes nothing,
+        // but not change or clear it.
+        if authority == AdminAuthority::Provisioner
+            && record.budget_held
+            && record.schedule != schedule
+        {
+            return Err(BudgetError::OperatorHold);
+        }
+        // Read before write, under the one guard, so the receipt reports what
+        // this call replaced rather than what a later reader happens to find.
+        let before = AdminState::Budget {
+            schedule: record.schedule,
+            held: record.budget_held,
+        };
+        let held = record.budget_held || authority == AdminAuthority::Operator;
+        record.schedule = schedule;
+        record.budget_held = held;
+        Ok(AdminReceipt::new(
+            (),
+            before,
+            AdminState::Budget { schedule, held },
+        ))
+    }
+
+    /// The one capacity-class transition, for either authority (#186).
+    /// Structurally identical to [`set_status_as`](Self::set_status_as),
+    /// deliberately: one lock across both records, refusals before anything
+    /// moves, the whole snapshot plan computed before the ledger is touched,
+    /// and the operator hold read under the same guard as the write. What
+    /// differs is one field, and that difference lives in `Restamp` rather
+    /// than in a second copy of the republication.
+    fn set_class_as(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+        scope: Option<&ProvisionerScope>,
+    ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
+        let authority = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
+        // The grant is the identity's, so it is decided before the account
+        // is read, a repeat of the current class included (#186).
+        if scope.is_some_and(|scope| !scope.grants(class)) {
+            return Err(SetStatusError::ClassNotGranted);
+        }
+        let (republished, before, held) = {
+            let mut inner = self.lock();
+            let record = inner
+                .accounts
+                .get(&account)
+                .ok_or(SetStatusError::UnknownAccount)?;
+            if authority == AdminAuthority::Provisioner
+                && record.origin != AdminAuthority::Provisioner
+            {
+                return Err(SetStatusError::NotProvisioned);
+            }
+            if scope.is_some_and(|scope| !scope.reaches(record.created_by.as_ref())) {
+                return Err(SetStatusError::NotOwned);
+            }
+            // A closed account is terminal. Reclassifying one is meaningless,
+            // and refusing costs nothing that a caller wanted.
+            if record.status == AccountStatus::Closed {
+                return Err(SetStatusError::AccountClosed);
+            }
+            // A provisioner may repeat a held class, which changes nothing,
+            // but not change it.
+            if authority == AdminAuthority::Provisioner
+                && record.capacity_class_held
+                && record.capacity_class != class
+            {
+                return Err(SetStatusError::OperatorHold);
+            }
+            let held = record.capacity_class_held || authority == AdminAuthority::Operator;
+            let before = AdminState::CapacityClass {
+                capacity_class: record.capacity_class,
+                held: record.capacity_class_held,
+            };
+            let planned = plan_republish(&inner, account, Restamp::CapacityClass(class))?;
+            let record = inner
+                .accounts
+                .get_mut(&account)
+                .expect("the account was found under this same guard");
+            record.capacity_class = class;
+            record.capacity_class_held = held;
+            (apply_republish(&mut inner, planned), before, held)
+        };
+        if pushes_exceed_capacity(republished.len()) {
+            tracing::warn!(
+                %account,
+                principals = republished.len(),
+                capacity = PUSH_CHANNEL_CAPACITY,
+                "capacity class change emitted more pushes than the channel holds; \
+                 subscribers will resync"
+            );
+        }
+        let planned_pushes = republished;
+        let republished = planned_pushes.len();
+        for (principal, snapshot) in planned_pushes {
+            self.push_to_subscribers(SnapshotPush {
+                principal,
+                resolution: SnapshotResolution::Present(snapshot),
+            });
+        }
+        Ok(AdminReceipt::new(
+            StatusChange {
+                republished,
+                unreadable: 0,
+            },
+            before,
+            AdminState::CapacityClass {
+                capacity_class: class,
+                held,
+            },
+        ))
+    }
+
     /// The one status transition, for either authority (#39). Operator
     /// writes and provisioner activations share the lock, the refusal phase
     /// and the republication, so the hold is checked at the same point the
@@ -1007,8 +1287,9 @@ impl MemoryStore {
         &self,
         account: AccountId,
         status: AccountStatus,
-        authority: AdminAuthority,
+        scope: Option<&ProvisionerScope>,
     ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
+        let authority = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
         // One lock for both records. The inherent `publish_snapshot` takes the
         // lock itself, so it cannot be reused here: the whole point is that no
         // observer sees the ledger moved and the snapshots not.
@@ -1023,6 +1304,9 @@ impl MemoryStore {
                 && record.origin != AdminAuthority::Provisioner
             {
                 return Err(SetStatusError::NotProvisioned);
+            }
+            if scope.is_some_and(|scope| !scope.reaches(record.created_by.as_ref())) {
+                return Err(SetStatusError::NotOwned);
             }
             if record.status == AccountStatus::Closed && status != AccountStatus::Closed {
                 return Err(SetStatusError::AccountClosed);
@@ -1263,7 +1547,8 @@ impl MemoryStore {
     ) -> Result<(), PublishSnapshotError> {
         let published = {
             let mut inner = self.lock();
-            publish_locked(&mut inner, principal, snapshot)?
+            publish_locked(&mut inner, principal, snapshot, AdminAuthority::Operator)?
+                .operators()?
         };
         if let Some(snapshot) = published {
             self.push_to_subscribers(SnapshotPush {
@@ -1300,7 +1585,11 @@ impl MemoryStore {
     }
 
     fn remove_snapshot_audited(&self, principal: Principal) -> AdminReceipt<()> {
-        let receipt = remove_locked(&mut self.lock(), principal);
+        let receipt = {
+            let mut inner = self.lock();
+            hold_withdrawn_policy(&mut inner, principal);
+            remove_locked(&mut inner, principal)
+        };
         self.announce_removal(principal, &receipt);
         receipt
     }
@@ -1819,17 +2108,67 @@ impl LeaseAllocator for MemoryStore {
 /// Generation-monotonic: a replayed or reordered publish carrying an older or
 /// equal generation is a no-op, and returns `None` because there is nothing to
 /// announce.
+/// A snapshot write's outcome for its author (#186): written (`None` when the
+/// generation made it a no-op), or refused because a provisioner asked to
+/// replace a record an operator wrote.
+enum Authored<T> {
+    Written(T),
+    Held,
+}
+
+impl<T> Authored<T> {
+    /// An operator's write is never held. A `Held` here means the hold logic
+    /// refused its own caller, which is reported rather than unwrapped.
+    fn operators(self) -> Result<T, StoreError> {
+        match self {
+            Authored::Written(value) => Ok(value),
+            Authored::Held => Err(StoreError(
+                "an operator's snapshot write was refused by the operator hold".into(),
+            )),
+        }
+    }
+}
+
 fn publish_locked(
     inner: &mut Inner,
     principal: Principal,
     snapshot: PublishableSnapshot,
-) -> Result<Option<PublishableSnapshot>, PublishSnapshotError> {
+    author: AdminAuthority,
+) -> Result<Authored<Option<PublishableSnapshot>>, PublishSnapshotError> {
+    publish_locked_as(inner, principal, snapshot, author, false)
+}
+
+/// [`publish_locked`], allocating the generation when `allocate_generation`
+/// says so: the stored snapshot or tombstone's plus one, else 1. Allocation
+/// follows every refusal, the hold and the ledger comparisons included, which
+/// is where `PostgresStore` allocates, so the two answer the same refusal
+/// first (#186).
+fn publish_locked_as(
+    inner: &mut Inner,
+    principal: Principal,
+    snapshot: PublishableSnapshot,
+    author: AdminAuthority,
+    allocate_generation: bool,
+) -> Result<Authored<Option<PublishableSnapshot>>, PublishSnapshotError> {
     if let Some(key_id) = snapshot.key_id
         && !inner.keys.get(&key_id).is_some_and(|stored| {
             stored.record.principal == principal && stored.record.account_id == snapshot.account_id
         })
     {
         return Err(PublishSnapshotError::CredentialMismatch { key_id });
+    }
+    // Stating no credential, a snapshot must still name the account of the
+    // one stating its principal, so a policy's account is always its
+    // credential's, the one a provisioner's write is checked against (#186).
+    if snapshot.key_id.is_none()
+        && let Some(stored) = credentials_of(inner, principal)
+            .next()
+            .and_then(|key| inner.keys.get(&key))
+        && stored.record.account_id != snapshot.account_id
+    {
+        return Err(PublishSnapshotError::CredentialMismatch {
+            key_id: stored.record.key_id,
+        });
     }
     // A snapshot published ahead of its account could state anything, and
     // creating the account later would leave it contradicting the ledger.
@@ -1840,6 +2179,12 @@ fn publish_locked(
             .ok_or(PublishSnapshotError::UnknownAccount {
                 account_id: snapshot.account_id,
             })?;
+    // The hold before the ledger comparisons, where `PostgresStore` reads it:
+    // a provisioner writing a held account's credential policy is refused for
+    // that, whatever else is wrong with its snapshot (#186).
+    if author == AdminAuthority::Provisioner && record.key_policy_held {
+        return Ok(Authored::Held);
+    }
     if record.status != snapshot.status {
         return Err(PublishSnapshotError::StatusMismatch {
             ledger: record.status,
@@ -1861,10 +2206,22 @@ fn publish_locked(
         Some(_) => record.limits_revision,
         None => 1,
     };
+    let snapshot = if allocate_generation {
+        let previous = inner
+            .snapshots
+            .get(&principal)
+            .map_or(0, |s| s.generation().0);
+        let next = previous
+            .checked_add(1)
+            .ok_or_else(|| StoreError("snapshot generation overflow".into()))?;
+        snapshot.restamped(snapshot.status, Generation(next))
+    } else {
+        snapshot
+    };
     if let Some(existing) = inner.snapshots.get(&principal)
         && existing.generation() >= snapshot.generation
     {
-        return Ok(None);
+        return Ok(Authored::Written(None));
     }
     // The store stamps the budget view; a publisher cannot supply one (GL-97).
     // Done here rather than at each caller so the two publication entry points
@@ -1883,10 +2240,15 @@ fn publish_locked(
         record.limits = Some(submitted);
         record.limits_revision = revision;
     }
+    // An operator's holds the credential policies of the account behind the
+    // principal, if it has a credential (#186).
+    if author == AdminAuthority::Operator {
+        hold_principal_account(inner, principal);
+    }
     inner
         .snapshots
         .insert(principal, SnapshotRecord::Present(snapshot.clone()));
-    Ok(Some(snapshot))
+    Ok(Authored::Written(Some(snapshot)))
 }
 
 /// Tombstone a live snapshot, keeping its generation as the watermark, and
@@ -1900,6 +2262,54 @@ fn remove_locked(inner: &mut Inner, principal: Principal) -> AdminReceipt<()> {
             .insert(principal, SnapshotRecord::Revoked(generation));
     }
     AdminReceipt::new((), before, snapshot_audit(inner.snapshots.get(&principal)))
+}
+
+/// Whether `scope` may administer `account`'s credentials: a provisioner
+/// created the account (#39), and this identity, or the owner of unattributed
+/// accounts, is its recorded creator (#187).
+fn provisioner_reaches(
+    inner: &Inner,
+    account: AccountId,
+    scope: &ProvisionerScope,
+) -> Result<(), KeySnapshotError> {
+    let record = inner
+        .accounts
+        .get(&account)
+        .ok_or(KeySnapshotError::UnknownCredential)?;
+    if record.origin != AdminAuthority::Provisioner {
+        return Err(KeySnapshotError::NotProvisioned);
+    }
+    if !scope.reaches(record.created_by.as_ref()) {
+        return Err(KeySnapshotError::NotOwned);
+    }
+    Ok(())
+}
+
+/// An operator withdrawing `principal`'s policy through the principal route,
+/// a withdrawn one again included, holds the credential policies of the
+/// account behind the principal, as the key route does (#186), whatever
+/// account a policy written before the binding was enforced names.
+/// Withdrawing a policy that never existed records nothing.
+fn hold_withdrawn_policy(inner: &mut Inner, principal: Principal) {
+    if inner.snapshots.contains_key(&principal) {
+        hold_principal_account(inner, principal);
+    }
+}
+
+/// Hold the credential policies of the account whose credential states
+/// `principal` (#186). That is the account a provisioner's key-route write is
+/// checked against, and it never changes: a credential is never deleted, and
+/// no two state one principal. A principal with no credential has no policy a
+/// provisioner can write, so nothing is held: the server mints every
+/// credential, so none is issued later for a principal an operator chose.
+fn hold_principal_account(inner: &mut Inner, principal: Principal) {
+    let account = credentials_of(inner, principal)
+        .next()
+        .and_then(|key| inner.keys.get(&key))
+        .map(|stored| stored.record.account_id);
+    if let Some(record) = account.and_then(|account| inner.accounts.get_mut(&account)) {
+        record.key_policy_held = true;
+    }
 }
 
 /// Resolve `account`'s credential `key` to its stored record under the
@@ -2073,12 +2483,13 @@ impl AdminStore for MemoryStore {
         &self,
         config: AccountConfig,
     ) -> Result<crate::AdminReceipt<()>, CreateAccountError> {
-        self.create_account_audited(config, AdminAuthority::Operator)
+        self.create_account_audited(config, AdminAuthority::Operator, None)
     }
 
     async fn create_provisioned_account(
         &self,
         account: AccountId,
+        creator: ProvisionerIdentity,
     ) -> Result<crate::AdminReceipt<()>, CreateAccountError> {
         self.create_account_audited(
             AccountConfig {
@@ -2088,6 +2499,7 @@ impl AdminStore for MemoryStore {
                 capacity_class: CapacityClass::BestEffort,
             },
             AdminAuthority::Provisioner,
+            Some(creator),
         )
     }
 
@@ -2104,22 +2516,16 @@ impl AdminStore for MemoryStore {
         account: AccountId,
         schedule: Option<BudgetSchedule>,
     ) -> Result<crate::AdminReceipt<()>, BudgetError> {
-        let mut inner = self.lock();
-        let record = inner
-            .accounts
-            .get_mut(&account)
-            .ok_or(BudgetError::UnknownAccount)?;
-        // Read before write, under the one guard, so the receipt reports what
-        // this call replaced rather than what a later reader happens to find.
-        let before = AdminState::Budget {
-            schedule: record.schedule,
-        };
-        record.schedule = schedule;
-        Ok(crate::AdminReceipt::new(
-            (),
-            before,
-            AdminState::Budget { schedule },
-        ))
+        self.set_budget_as(account, schedule, None)
+    }
+
+    async fn set_provisioned_budget_schedule(
+        &self,
+        account: AccountId,
+        schedule: Option<BudgetSchedule>,
+        scope: &ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<()>, BudgetError> {
+        self.set_budget_as(account, schedule, Some(scope))
     }
 
     async fn roll_due_periods(
@@ -2138,14 +2544,15 @@ impl AdminStore for MemoryStore {
         account: AccountId,
         status: AccountStatus,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError> {
-        self.set_status_as(account, status, AdminAuthority::Operator)
+        self.set_status_as(account, status, None)
     }
 
     async fn activate_provisioned(
         &self,
         account: AccountId,
+        scope: &ProvisionerScope,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError> {
-        self.set_status_as(account, AccountStatus::Active, AdminAuthority::Provisioner)
+        self.set_status_as(account, AccountStatus::Active, Some(scope))
     }
 
     async fn set_account_limits(
@@ -2209,60 +2616,16 @@ impl AdminStore for MemoryStore {
         account: AccountId,
         class: CapacityClass,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError> {
-        // Structurally identical to `set_account_status`, deliberately: one
-        // lock across both records, refusals before anything moves, the whole
-        // snapshot plan computed before the ledger is touched. What differs is
-        // one field, and that difference lives in `Restamp` rather than in a
-        // second copy of this procedure.
-        let (republished, before) = {
-            let mut inner = self.lock();
-            let record = inner
-                .accounts
-                .get(&account)
-                .ok_or(SetStatusError::UnknownAccount)?;
-            // A closed account is terminal. Reclassifying one is meaningless,
-            // and refusing costs nothing that a caller wanted.
-            if record.status == AccountStatus::Closed {
-                return Err(SetStatusError::AccountClosed);
-            }
-            let before = AdminState::CapacityClass {
-                capacity_class: record.capacity_class,
-            };
-            let planned = plan_republish(&inner, account, Restamp::CapacityClass(class))?;
-            inner
-                .accounts
-                .get_mut(&account)
-                .expect("the account was found under this same guard")
-                .capacity_class = class;
-            (apply_republish(&mut inner, planned), before)
-        };
-        if pushes_exceed_capacity(republished.len()) {
-            tracing::warn!(
-                %account,
-                principals = republished.len(),
-                capacity = PUSH_CHANNEL_CAPACITY,
-                "capacity class change emitted more pushes than the channel holds; \
-                 subscribers will resync"
-            );
-        }
-        let planned_pushes = republished;
-        let republished = planned_pushes.len();
-        for (principal, snapshot) in planned_pushes {
-            self.push_to_subscribers(SnapshotPush {
-                principal,
-                resolution: SnapshotResolution::Present(snapshot),
-            });
-        }
-        Ok(AdminReceipt::new(
-            StatusChange {
-                republished,
-                unreadable: 0,
-            },
-            before,
-            AdminState::CapacityClass {
-                capacity_class: class,
-            },
-        ))
+        self.set_class_as(account, class, None)
+    }
+
+    async fn set_provisioned_capacity_class(
+        &self,
+        account: AccountId,
+        class: CapacityClass,
+        scope: &ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<StatusChange>, SetStatusError> {
+        self.set_class_as(account, class, Some(scope))
     }
 
     async fn publish_snapshot(
@@ -2284,7 +2647,9 @@ impl AdminStore for MemoryStore {
         let (published, before, after) = {
             let mut inner = self.lock();
             let before = snapshot_audit(inner.snapshots.get(&principal));
-            let published = publish_locked(&mut inner, principal, snapshot)?;
+            let published =
+                publish_locked(&mut inner, principal, snapshot, AdminAuthority::Operator)?
+                    .operators()?;
             (
                 published,
                 before,
@@ -2450,7 +2815,11 @@ impl AdminStore for MemoryStore {
             status: record.status,
             capacity_class: record.capacity_class,
             origin: record.origin,
+            created_by: record.created_by.clone(),
             status_set_by: record.status_set_by,
+            capacity_class_held: record.capacity_class_held,
+            budget_held: record.budget_held,
+            key_policy_held: record.key_policy_held,
             schedule: record.schedule,
             period_start: record.period_start,
             conservation: Conservation {
@@ -2837,7 +3206,7 @@ impl KeyDirectory for MemoryStore {
         key: KeyId,
         snapshot: PublishableSnapshot,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        self.publish_key_snapshot_with_generation(account, key, snapshot, false)
+        self.publish_key_snapshot_with_generation(account, key, snapshot, false, None)
     }
 
     async fn publish_key_snapshot_next(
@@ -2846,7 +3215,17 @@ impl KeyDirectory for MemoryStore {
         key: KeyId,
         snapshot: PublishableSnapshot,
     ) -> Result<AdminReceipt<()>, KeySnapshotError> {
-        self.publish_key_snapshot_with_generation(account, key, snapshot, true)
+        self.publish_key_snapshot_with_generation(account, key, snapshot, true, None)
+    }
+
+    async fn publish_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        snapshot: PublishableSnapshot,
+        scope: &ProvisionerScope,
+    ) -> Result<AdminReceipt<()>, KeySnapshotError> {
+        self.publish_key_snapshot_with_generation(account, key, snapshot, true, Some(scope))
     }
 
     async fn remove_key_snapshot(
@@ -2854,13 +3233,16 @@ impl KeyDirectory for MemoryStore {
         account: AccountId,
         key: KeyId,
     ) -> Result<crate::AdminReceipt<()>, KeySnapshotError> {
-        let (principal, receipt) = {
-            let mut inner = self.lock();
-            let principal = account_key(&inner, account, key)?.record.principal;
-            (principal, remove_locked(&mut inner, principal))
-        };
-        self.announce_removal(principal, &receipt);
-        Ok(receipt)
+        self.remove_key_snapshot_as(account, key, None)
+    }
+
+    async fn remove_provisioned_key_snapshot(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        scope: &ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<()>, KeySnapshotError> {
+        self.remove_key_snapshot_as(account, key, Some(scope))
     }
 
     async fn revoke_key_audited(
@@ -2868,40 +3250,27 @@ impl KeyDirectory for MemoryStore {
         key_id: KeyId,
         now: Timestamp,
     ) -> Result<crate::AdminReceipt<Revocation>, KeyError> {
-        let mut inner = self.lock();
-        let Some(stored) = inner.keys.get(&key_id) else {
-            return Err(KeyError::UnknownKey);
-        };
-        let account_id = stored.record.account_id;
-        let before = AdminState::Credential {
-            account_id,
-            key_id,
-            revoked: stored.revoked_at.is_some(),
-        };
-        if stored.revoked_at.is_some() {
-            return Ok(crate::AdminReceipt::new(
-                Revocation::AlreadyRetired,
-                before,
-                before,
-            ));
-        }
-        let revision = next_credential_revision(inner.credential_revision)?;
-        inner
-            .keys
-            .get_mut(&key_id)
-            .expect("key exists under the same guard")
-            .revoked_at = Some(now);
-        inner.unrevoked_keys.remove(&key_id);
-        inner.credential_revision = revision;
-        Ok(crate::AdminReceipt::new(
-            Revocation::Retired,
-            before,
-            AdminState::Credential {
-                account_id,
-                key_id,
-                revoked: true,
-            },
-        ))
+        self.revoke_key_as(key_id, now, None)
+    }
+
+    async fn revoke_provisioned_key(
+        &self,
+        account: AccountId,
+        key: KeyId,
+        now: Timestamp,
+        scope: &ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<Revocation>, KeyError> {
+        self.revoke_key_as(key, now, Some((account, scope)))
+    }
+
+    async fn issue_provisioned_key(
+        &self,
+        record: KeyRecord,
+        max_active: NonZeroUsize,
+        now: Timestamp,
+        scope: &ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<()>, KeyError> {
+        self.insert_key_within_as(record, max_active, now, Some(scope))
     }
 
     async fn active_keys(&self, now: Timestamp) -> Result<ActiveKeys, StoreError> {
@@ -2987,6 +3356,20 @@ impl KeyDirectory for MemoryStore {
         max_active: NonZeroUsize,
         now: Timestamp,
     ) -> Result<crate::AdminReceipt<()>, KeyError> {
+        self.insert_key_within_as(record, max_active, now, None)
+    }
+}
+
+impl MemoryStore {
+    /// Bounded issuance for either caller, a provisioner's scope checked under
+    /// the same guard as the count and the write (#39, #187).
+    fn insert_key_within_as(
+        &self,
+        record: KeyRecord,
+        max_active: NonZeroUsize,
+        now: Timestamp,
+        scope: Option<&ProvisionerScope>,
+    ) -> Result<crate::AdminReceipt<()>, KeyError> {
         // A record that could never verify is refused before the ledger is
         // asked anything, as `PostgresStore` refuses it (INVARIANTS.md 34).
         require_verifiable(&record)?;
@@ -3000,8 +3383,16 @@ impl KeyDirectory for MemoryStore {
         // `ActiveKeyLimit` would tell it to retire a credential when what
         // actually happened is that its first call worked. `AlreadyExists` is
         // both the true answer and the one that makes the retry safe (GL-121).
-        if !inner.accounts.contains_key(&record.account_id) {
+        let Some(account) = inner.accounts.get(&record.account_id) else {
             return Err(KeyError::UnknownAccount);
+        };
+        if let Some(scope) = scope {
+            if account.origin != AdminAuthority::Provisioner {
+                return Err(KeyError::NotProvisioned);
+            }
+            if !scope.reaches(account.created_by.as_ref()) {
+                return Err(KeyError::NotOwned);
+            }
         }
         if inner.keys.contains_key(&record.key_id)
             || credentials_of(&inner, record.principal).next().is_some()

@@ -891,7 +891,7 @@ async fn create_account<S: Backend>(
                 )
                 .await?;
         }
-        AdminIdentity::Provisioner(..) => {
+        AdminIdentity::Provisioner(_, creator, _) => {
             if request.initial_balance != CostUnits::ZERO {
                 return Err(admin.refuse(
                     "create_account",
@@ -915,7 +915,9 @@ async fn create_account<S: Backend>(
                     "create_account",
                     account,
                     clock,
-                    state.store.create_provisioned_account(account),
+                    state
+                        .store
+                        .create_provisioned_account(account, creator.clone()),
                 )
                 .await?;
         }
@@ -1058,8 +1060,8 @@ async fn set_status<S: Backend>(
     // 200 with the blast radius, not 204: the ledger half is one row, but the
     // snapshot half is however many credentials the account has, and an
     // operator has no other way to learn which (GL-51).
-    let change = match &admin {
-        AdminIdentity::Operator(_) => {
+    let change = match admin.scope() {
+        None => {
             admin
                 .run(
                     "set_account_status",
@@ -1070,9 +1072,11 @@ async fn set_status<S: Backend>(
                 .await?
         }
         // Activation only, and through the store operation that checks the
-        // account's provenance and the operator hold inside the same
-        // transaction as the write (#39).
-        AdminIdentity::Provisioner(..) => {
+        // account's provenance, its creator and the operator hold inside the
+        // same transaction as the write (#39, #187). The creator is also
+        // checked here first, as on every other route, so a refusal is
+        // audited before the store is asked.
+        Some(scope) => {
             if request.status != AccountStatus::Active {
                 return Err(admin.refuse(
                     "set_account_status",
@@ -1083,11 +1087,14 @@ async fn set_status<S: Backend>(
                 ));
             }
             admin
+                .check_account(&*state.store, account, "set_account_status", account, clock)
+                .await?;
+            admin
                 .run(
                     "set_account_status",
                     account,
                     clock,
-                    state.store.activate_provisioned(account),
+                    state.store.activate_provisioned(account, &scope),
                 )
                 .await?
         }
@@ -1114,23 +1121,17 @@ async fn account<S: Backend>(
     ApiPath(account): ApiPath<AccountId>,
 ) -> Result<Json<AccountResponse>, ApiError> {
     let as_of = state.clock.now();
-    let view = state
-        .store
-        .account_view(account)
-        .await?
-        .ok_or_else(|| ApiError::not_found("unknown-account", "no such account"))?;
+    let clock = state.clock.as_ref();
+    let found = match state.store.account_view(account).await {
+        Ok(Some(view)) => Ok(view),
+        Ok(None) => Err(ApiError::not_found("unknown-account", "no such account")),
+        Err(error) => Err(ApiError::from(error)),
+    };
+    let view = found.map_err(|error| admin.unresolved("account_view", account, clock, error))?;
     // The view itself is the provenance evidence, so a provisioner's scope
     // check needs no second read here.
-    if matches!(admin, AdminIdentity::Provisioner(..))
-        && view.origin != tollgate_store::AdminAuthority::Provisioner
-    {
-        return Err(admin.refuse(
-            "account_view",
-            account,
-            state.clock.as_ref(),
-            "account-not-provisioned",
-            "account was not created by a provisioner",
-        ));
+    if let Err((code, title)) = admin.reaches(&view) {
+        return Err(admin.refuse("account_view", account, clock, code, title));
     }
     let funding = view.conservation;
     Ok(Json(AccountResponse {
@@ -1139,7 +1140,11 @@ async fn account<S: Backend>(
         status: view.status,
         capacity_class: view.capacity_class,
         origin: view.origin,
+        created_by: view.created_by.clone(),
         status_set_by: view.status_set_by,
+        capacity_class_held: view.capacity_class_held,
+        budget_held: view.budget_held,
+        key_policy_held: view.key_policy_held,
         budget: view.schedule,
         period_start: view.period_start,
         balance: funding.balance,
@@ -1168,9 +1173,10 @@ async fn set_budget<S: Backend>(
 ) -> Result<Json<SetBudgetResponse>, ApiError> {
     let clock = state.clock.as_ref();
     // A periodic allowance funds admission, so a provisioner's is bounded by
-    // its identity's ceiling (#39). Clearing a schedule funds nothing and is
-    // always allowed.
-    if let AdminIdentity::Provisioner(_, limits) = &admin
+    // its identity's ceiling (#39). Clearing a schedule funds nothing, so it
+    // skips the ceiling, but not the operator hold: the store refuses a
+    // provisioner clearing a schedule an operator set (#186).
+    if let AdminIdentity::Provisioner(_, _, limits) = &admin
         && request
             .budget
             .is_some_and(|budget| budget.allowance > limits.max_budget_allowance())
@@ -1203,17 +1209,27 @@ async fn set_budget<S: Backend>(
             account,
             state.clock.as_ref(),
             async {
-                state
-                    .store
-                    .set_budget_schedule(account, request.budget)
-                    .await
-                    .map(|receipt| {
-                        let replaced = match receipt.before {
-                            AdminState::Budget { schedule } => schedule,
-                            _ => None,
-                        };
-                        tollgate_store::AdminReceipt::new(replaced, receipt.before, receipt.after)
-                    })
+                // A provisioner's write reads the schedule's author inside
+                // the store's transaction, so one an operator set holds
+                // against its plan sync (#186).
+                let written = if let Some(scope) = admin.scope() {
+                    state
+                        .store
+                        .set_provisioned_budget_schedule(account, request.budget, &scope)
+                        .await
+                } else {
+                    state
+                        .store
+                        .set_budget_schedule(account, request.budget)
+                        .await
+                };
+                written.map(|receipt| {
+                    let replaced = match receipt.before {
+                        AdminState::Budget { schedule, .. } => schedule,
+                        _ => None,
+                    };
+                    tollgate_store::AdminReceipt::new(replaced, receipt.before, receipt.after)
+                })
             },
         )
         .await?;
@@ -1300,10 +1316,23 @@ async fn issue_key<S: Backend>(
             format!("{account}/keys/{}", minted.key_id),
             state.clock.as_ref(),
             async {
-                state
-                    .store
-                    .insert_key_within_audited(record, request.max_active_keys, state.clock.now())
-                    .await
+                // A provisioner's issuance checks its scope under the same
+                // account lock as the bound and the write (#187).
+                let now = state.clock.now();
+                match admin.scope() {
+                    Some(scope) => {
+                        state
+                            .store
+                            .issue_provisioned_key(record, request.max_active_keys, now, &scope)
+                            .await
+                    }
+                    None => {
+                        state
+                            .store
+                            .insert_key_within_audited(record, request.max_active_keys, now)
+                            .await
+                    }
+                }
             },
         )
         .await?;
@@ -1413,7 +1442,19 @@ async fn revoke_account_key<S: Backend>(
             "revoke_key",
             format!("{account}/keys/{key}"),
             state.clock.as_ref(),
-            state.store.revoke_key_audited(key, now),
+            async {
+                // A provisioner's revocation checks the key's account and its
+                // scope in the store's own transaction (#187).
+                match admin.scope() {
+                    Some(scope) => {
+                        state
+                            .store
+                            .revoke_provisioned_key(account, key, now, &scope)
+                            .await
+                    }
+                    None => state.store.revoke_key_audited(key, now).await,
+                }
+            },
         )
         .await?;
     Ok(Json(RevokeKeyResponse {
@@ -1439,7 +1480,7 @@ async fn publish_key_snapshot<S: Backend>(
     let target = format!("{account}/keys/{key}/snapshot");
     // Approval belongs to the authenticated identity's security generation.
     // Refuse before even reading account provenance or reaching publication.
-    if let AdminIdentity::Provisioner(_, limits) = &admin
+    if let AdminIdentity::Provisioner(_, _, limits) = &admin
         && !limits.allows_snapshot(&request.snapshot)
     {
         return Err(admin.refuse(
@@ -1470,10 +1511,14 @@ async fn publish_key_snapshot<S: Backend>(
             target,
             state.clock.as_ref(),
             async {
-                if matches!(admin, AdminIdentity::Provisioner(..)) {
+                // A provisioner's publication allocates its generation, so it
+                // cannot exhaust them with a jump, and reads the snapshot's
+                // author in the same step, so a policy or withdrawal an
+                // operator made holds against it (#186).
+                if let Some(scope) = admin.scope() {
                     state
                         .store
-                        .publish_key_snapshot_next(account, key, snapshot)
+                        .publish_provisioned_key_snapshot(account, key, snapshot, &scope)
                         .await
                 } else {
                     state
@@ -1507,12 +1552,18 @@ async fn remove_key_snapshot<S: Backend>(
         )
         .await?;
     admin
-        .run(
-            "remove_key_snapshot",
-            target,
-            state.clock.as_ref(),
-            state.store.remove_key_snapshot(account, key),
-        )
+        .run("remove_key_snapshot", target, state.clock.as_ref(), async {
+            // A provisioner cannot withdraw a policy an operator published,
+            // which would let it publish its own over it next (#186).
+            if let Some(scope) = admin.scope() {
+                state
+                    .store
+                    .remove_provisioned_key_snapshot(account, key, &scope)
+                    .await
+            } else {
+                state.store.remove_key_snapshot(account, key).await
+            }
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1545,16 +1596,17 @@ async fn set_capacity_class<S: Backend>(
     ApiJson(request): ApiJson<SetCapacityClassRequest>,
 ) -> Result<Json<SetStatusResponse>, ApiError> {
     let clock = state.clock.as_ref();
-    // `Assured` is unconditional capacity, an operator's grant (#39).
-    if matches!(admin, AdminIdentity::Provisioner(..))
-        && request.capacity_class != CapacityClass::BestEffort
+    // `Assured` is unconditional capacity: an operator's grant unless the
+    // operator lists it for this provisioner identity (#39, #186).
+    if let AdminIdentity::Provisioner(_, _, limits) = &admin
+        && !limits.allows_capacity_class(request.capacity_class)
     {
         return Err(admin.refuse(
             "set_capacity_class",
             account,
             clock,
             "scope-forbidden",
-            "a provisioner may only set the best-effort class",
+            "capacity class not granted to this provisioner",
         ));
     }
     admin
@@ -1563,16 +1615,38 @@ async fn set_capacity_class<S: Backend>(
     // 200 with the blast radius, for the reason `set_status` returns one: the
     // ledger half is one row and the snapshot half is however many credentials
     // the account has (GL-99).
-    let change = admin
-        .run(
-            "set_capacity_class",
-            account,
-            state.clock.as_ref(),
-            state
-                .store
-                .set_capacity_class(account, request.capacity_class),
-        )
-        .await?;
+    let change = match admin.scope() {
+        None => {
+            admin
+                .run(
+                    "set_capacity_class",
+                    account,
+                    clock,
+                    state
+                        .store
+                        .set_capacity_class(account, request.capacity_class),
+                )
+                .await?
+        }
+        // Through the store operation that reads the account's creator and
+        // the class author inside the same transaction as the write, so a
+        // class an operator set holds against this identity's plan sync
+        // (#186, #187).
+        Some(scope) => {
+            admin
+                .run(
+                    "set_capacity_class",
+                    account,
+                    clock,
+                    state.store.set_provisioned_capacity_class(
+                        account,
+                        request.capacity_class,
+                        &scope,
+                    ),
+                )
+                .await?
+        }
+    };
     Ok(Json(SetStatusResponse {
         republished: change.republished,
         unreadable: change.unreadable,

@@ -106,11 +106,13 @@ Use separate instance, operator and provisioner identities. Roles are disjoint:
 
 **Give an internet-facing account service a `provisioner`, never an
 `operator`.** A provisioner creates only unfunded, suspended, best-effort
-accounts; activates them; sets budgets up to its `max_budget_allowance`; and
-manages credentials and strict key snapshots — all on accounts a provisioner
-created. It cannot deposit, credit a charge, suspend, close, grant `Assured`, publish a
-principal snapshot, reach an account an operator created, or lift a status an
-operator set. Compromising it therefore cannot fund an account or undo an abuse
+accounts; activates them; sets budgets up to its `max_budget_allowance`; sets
+the capacity classes its entry lists; and manages credentials and strict key
+snapshots — all on accounts this identity created (#187). It cannot deposit,
+credit a charge, suspend, close, grant a class its entry does not list
+(`Assured` by default), publish a principal snapshot, reach an account an
+operator or another provisioner identity created, or lift a status an operator
+set. Compromising it therefore cannot fund an account or undo an abuse
 suspension. Keep `operator` for people and trusted tooling.
 
 `max_budget_allowance` and a nonempty `allowed_policy_templates` list are
@@ -118,6 +120,138 @@ required on every `provisioner` bearer, certificate or Google subject entry.
 Both fields are refused on other roles. Names resolve in the manifest's
 `policy_templates` map; a missing name, missing/empty allowlist or invalid
 template rejects startup. Failed reloads retain the last valid generation.
+
+`allowed_capacity_classes` is optional on a `provisioner` entry and refused on
+other roles. Absent, it is `["BestEffort"]`. A service that sells assured
+capacity lists `["BestEffort", "Assured"]`; a list without `BestEffort` rejects
+startup, because every provisioned account is created `BestEffort` and its
+service must be able to return it there.
+
+**What an operator sets on a provisioned account holds** (#186). Every
+operator write of one of these values, a repeat included, holds it against the
+provisioner, and nothing releases the hold, by design: an operator can still set
+a held value at any time, so the account is never stuck, only out of the
+provisioner's hands. The account read reports each:
+
+| Value | Reported as | Once held, a provisioner may |
+|---|---|---|
+| status | `status_set_by: Operator` | not activate it |
+| capacity class | `capacity_class_held` | repeat the operator's class, not change it |
+| budget schedule | `budget_held` | repeat the operator's schedule, not change or clear it |
+| credential policies | `key_policy_held` | not publish or withdraw any of the account's policies, a new credential's included |
+
+Anything else is refused `403 operator-hold`, found inside the store's own
+transaction and audited as a `failed` event, so a plan sync that agrees with
+the operator is not an error but one that disagrees is visible. A class the
+identity's grant does not list is `403 scope-forbidden` first, even as a
+repeat; a plan sync only asks for classes its identity lists. Credential policy
+is held for the whole account because a provisioner may still revoke and issue
+credentials: a customer retiring a leaked key must not depend on who issued it,
+and a hold on one credential would end with it. A policy belongs to the account
+of the credential behind its principal: a principal-route snapshot naming any
+other account is refused `422 invalid-credential-binding`. An operator
+withdrawing a policy that never existed holds nothing.
+
+Upgrading holds what the database can tell an operator set: a provisioner's
+account at `Assured` (a provisioner could not promote before this release) and
+one with a credential whose policy is `Elastic`, names another account, or
+states no `key_id` (a provisioner publishes only `Strict`, for its credential's
+own account, through the credential's route, which states it). Anything
+else an operator set on a provisioned account before the upgrade, or through a
+server from an earlier release during it, reads as unheld. Find it from the
+audit log's `confirmed` events with role `operator` and action
+`set_capacity_class`, `set_budget_schedule`, `publish_key_snapshot`,
+`remove_key_snapshot`, `publish_snapshot` or `remove_snapshot`, and re-issue it
+as an operator — before listing `Assured` for the owning identity, in the
+class's case. Sending the same class or schedule again sets its hold.
+Re-publishing a policy sets it only at a generation above the credential's
+stored one: an operator publication at or below it writes nothing. Withdrawing
+a withdrawn policy again, through either route, sets the account's hold.
+Confirm each re-issue on the account read.
+
+The last two actions name a principal, not an account. The hold lands on the
+account of the principal's credential, which a policy published before this
+release may not name, so re-issue through the credential's route,
+`/v1/admin/accounts/{account}/keys/{key}/snapshot`. On PostgreSQL this finds
+that account and credential, and the account the policy names, a withdrawn
+policy included:
+
+```sql
+SELECT encode(k.account_id, 'hex') AS account, encode(k.key_id, 'hex') AS key,
+       encode(s.account_id, 'hex') AS named_account
+FROM tollgate_snapshots AS s
+LEFT JOIN tollgate_credential_keys AS k USING (principal)
+WHERE s.principal = decode('<principal from the event>', 'hex');
+```
+
+A row with no `account` has no credential, so nothing to re-issue. A row whose
+`named_account` differs is refused if re-published as it is: re-publish it
+under `account`.
+
+Each provisioned account records the identity that created it, and only that
+identity administers it (#187). The identity name is therefore the ownership
+key: renaming an entry's `identity` leaves its accounts out of the renamed
+identity's reach, so keep it stable.
+
+Ownership decides who may *act on* an account, not who may learn that it
+exists. Account identifiers are chosen by the caller and are not secret:
+creating an existing one answers `409 account-exists` whoever owns it. So a
+provisioner that addresses an account it does not reach is told why —
+`account-not-provisioned` for an operator's, `account-not-owned` for another
+identity's or an unattributed one — which is what makes a renamed `identity`
+diagnosable. Each such answer, and each unknown account a
+provisioner names, leaves an audit event, so probing identifiers is visible
+(see [Administrative audit](#administrative-audit)).
+
+Accounts provisioned before creators were recorded have none, and the database
+cannot tell which identity made them. `owns_unattributed_accounts: true` on one
+`provisioner` entry makes that identity the owner of **every** such account,
+whichever identity created it. The key is refused on other roles, and a
+manifest naming two different identities rejects startup. Without an owner, no
+provisioner reaches those accounts; only operators do. A server whose manifest
+has provisioners but no owner logs a `warn` with
+`reason = unattributed-accounts-unowned` when it starts and whenever a reload
+newly removes the owner. A deployment with no accounts from before #187 can
+silence it by naming its account service the owner, which grants nothing
+there.
+
+Every entry naming one provisioner identity, under any credential scheme, must
+carry the same limits, and no other role may use its name; startup and reload
+refuse a manifest that breaks either rule. Both rules and the single owner are
+checked over every entry the manifest configures, including Google subjects
+still waiting for signing keys, which count as the owner if they carry the
+flag. No route reassigns an account's
+creator yet (#188).
+
+**Per-identity isolation holds only once every server runs this release.** A
+server from an earlier release keeps running after a new one applies migration
+0030. It checks only that *a* provisioner created an account, so through it any
+provisioner identity reaches every provisioner-created account, including one a
+new server attributed to another identity. It also creates accounts without a
+creator, so they become unattributed and pass to the owner.
+
+An earlier server refuses a manifest that carries either new key. At startup
+that is fatal. On a reload, it logs a warning every five seconds and keeps its
+live configuration. So give each new server a manifest with the keys as it
+replaces an earlier one. If servers share one manifest file, add the keys when
+the first new server starts, and restart no earlier server until all are
+replaced. Adding the owner only after the upgrade would cut the account service
+off from its earlier accounts on every new server in the meantime. Roll out in
+this order:
+
+- **One provisioner identity**, the common case: name it
+  `owns_unattributed_accounts: true` in the manifest each new server starts
+  with. The mixed-version window exposes nothing, because every
+  provisioner-created account is that identity's own.
+- **Several provisioner identities:** decide which one will own the
+  unattributed accounts. It inherits every account created before #187 and
+  every account an earlier server creates during the window, whichever
+  identity created them. The others lose their earlier accounts to it and to
+  operators. Before the first new server starts, reload every running server
+  with a manifest that keeps only that identity, or stop the other account
+  services. Then replace every server, with that identity named the owner, and
+  confirm no server from an earlier release is still serving. Only then
+  restore the other entries.
 
 A provisioner's key snapshot must match one complete approved template's
 `cost_table`, `limits`, `permissions` and `policy_revision`. Revision defaults
@@ -536,9 +670,12 @@ separate read that could describe somebody else's concurrent write.
 
 Receipts identify changed fields: creation balance/status/class/origin,
 deposited and top-up totals, status and the authority that set it, capacity
-class, an account's restored and forgiven counters around a
+class and budget schedule each with whether an operator holds it, an account's
+restored and forgiven counters around a
 [credit](USAGE_CREDITS.md), or snapshot generation plus revocation state. The resource identifies the account or principal, and a credit's names the request too. Snapshot receipts name
 the immutable publication generation; they do not copy its full policy graph.
+An operator's key-snapshot write also holds the account's credential policies,
+which the account read reports.
 No-op operations report equal states. `failed` carries a stable code/status;
 `cancelled_unknown` marks an interrupted operation. Neither invents a before/after
 pair or asserts that a storage error ruled out a commit. Unmatched `started`
@@ -551,10 +688,18 @@ refused by the router: its action is the method and route template
 (`POST /v1/admin/accounts/{account}/deposit`) and its code `scope-forbidden`. A
 provisioner refused for an argument or an account is refused by the handler:
 its action is the operation name (`create_account`) and its code
-`scope-forbidden` or `account-not-provisioned`, with a `reason`. An operator
-hold is found inside the store transaction, so it is a `failed` event with code
-`operator-hold`. Alert on `refused` events from a provisioner: a signup
-service that asks for a deposit is not behaving like one.
+`scope-forbidden`, `account-not-provisioned` or `account-not-owned`, with a
+`reason`. The store makes the same ownership check inside every provisioner
+write, so a write that reached it for an account outside the caller's scope
+would be refused there instead, as a `failed` event with code
+`account-not-owned`; in a correctly wired server the handler refuses first. A provisioner naming an account that does not exist, or one the store
+cannot read, is not refused for its scope but still leaves one event and no
+`started`: outcome `failed`, with the `code` and `status` it was answered with
+(`unknown-account`, `404`). An operator
+hold, on any value in the table above, is found inside the store transaction,
+so it is a `failed` event with code `operator-hold`. Alert on `refused` events from a provisioner, and on its
+`unknown-account` failures: a signup service that asks for a deposit, or for
+accounts that do not exist, is not behaving like one.
 
 The binary keeps audit events enabled even with `RUST_LOG=error`; library
 embedders must install a subscriber that retains this target. Route these events

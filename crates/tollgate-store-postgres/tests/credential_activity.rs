@@ -1,3 +1,5 @@
+#[path = "../../tollgate-store/tests/support/operator_holds.rs"]
+mod operator_holds;
 #[path = "../../tollgate-store/tests/support/credential_activity.rs"]
 mod scenarios;
 use tollgate_store::{GrantPolicy, KeyDirectory, UsageSink};
@@ -565,4 +567,121 @@ async fn store_allocated_publication_preserves_binding_retirement_and_ledger_che
     scenarios::setup(&*store).await;
     scenarios::store_allocated_publication_preserves_binding_retirement_and_ledger_checks(&*store)
         .await;
+}
+
+#[tokio::test]
+async fn provisioned_key_snapshots_honour_provenance_and_operator_holds() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::provisioned_key_snapshots_honour_provenance_and_operator_holds(&*store).await;
+}
+
+#[tokio::test]
+async fn an_operator_withdrawing_again_holds_the_account() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::an_operator_withdrawing_again_holds_the_account(&*store).await;
+}
+
+#[tokio::test]
+async fn a_principal_route_snapshot_is_bound_to_its_credentials_account() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::a_principal_route_snapshot_is_bound_to_its_credentials_account(&*store).await;
+}
+
+#[tokio::test]
+async fn provisioner_operations_refuse_accounts_outside_their_scope() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::provisioner_operations_refuse_accounts_outside_their_scope(&*store).await;
+}
+
+#[tokio::test]
+async fn a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store().await else { return };
+    scenarios::setup(&*store).await;
+    scenarios::a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold(
+        &*store,
+        i64::MAX as u64,
+    )
+    .await;
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+    /// The walk `MemoryStore` is held to, against the same model (#186, #187).
+    #[test]
+    fn operator_holds_and_ownership_survive_any_sequence_of_writes(
+        walk in operator_holds::walk_strategy(),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _guard = DB_LOCK.lock().await;
+                let Some(store) = store().await else { return };
+                operator_holds::walk(&*store, &walk).await;
+            });
+    }
+
+    /// Migration 0030's `CHECK` and `ProvisionerIdentity` accept the same
+    /// creator names (#187): a name one took and the other refused would be an
+    /// account that cannot be created, or a row that cannot be read.
+    #[test]
+    fn the_schema_accepts_exactly_the_creator_names_the_type_does(
+        names in proptest::collection::vec(creator_name(), 32),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _guard = DB_LOCK.lock().await;
+                let Some(store) = store().await else { return };
+                let account = tollgate_core::AccountId(1);
+                tollgate_store::AdminStore::create_provisioned_account(
+                    &*store,
+                    account,
+                    tollgate_store::ProvisionerIdentity::new("signup-service").unwrap(),
+                )
+                .await
+                .unwrap();
+                let pool = tollgate_store_postgres::test_support::pool(&store);
+                for name in names {
+                    let stored = sqlx::query(
+                        "UPDATE tollgate_accounts SET created_by = $2 WHERE account_id = $1",
+                    )
+                    .bind(account.0.to_be_bytes().to_vec())
+                    .bind(&name)
+                    .execute(&pool)
+                    .await
+                    .is_ok();
+                    assert_eq!(
+                        stored,
+                        tollgate_store::ProvisionerIdentity::new(name.clone()).is_ok(),
+                        "{name:?}"
+                    );
+                }
+            });
+    }
+}
+
+/// Names around the rule's edges: its alphabet, characters just outside it,
+/// and lengths either side of the bound.
+fn creator_name() -> impl proptest::strategy::Strategy<Value = String> {
+    use proptest::prelude::*;
+    prop_oneof![
+        "[A-Za-z0-9@._:/-]{0,4}",
+        "[a-z0-9@._:/ \\\\\n\t\0_+*é\u{661}-]{1,4}",
+        (126_usize..131).prop_map(|length| "a".repeat(length)),
+        any::<char>().prop_map(String::from),
+    ]
 }

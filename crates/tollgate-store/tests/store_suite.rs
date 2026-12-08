@@ -4469,13 +4469,16 @@ async fn admin_receipts_identify_the_state_each_operation_replaced() {
     assert_eq!(
         class.before,
         AdminState::CapacityClass {
-            capacity_class: CapacityClass::Assured
-        }
+            capacity_class: CapacityClass::Assured,
+            held: false,
+        },
+        "creation is not an operator class write"
     );
     assert_eq!(
         class.after,
         AdminState::CapacityClass {
-            capacity_class: CapacityClass::BestEffort
+            capacity_class: CapacityClass::BestEffort,
+            held: true,
         }
     );
     let unknown = AdminStore::remove_snapshot(&*store, Principal(99))
@@ -5474,7 +5477,7 @@ async fn exhaustion_evidence_names_the_stored_period_and_rollover_restores_fundi
 async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
     let store = store_with_balance(GrantPolicy::default(), 1_000).await;
     let provisioned = AccountId(39);
-    let receipt = AdminStore::create_provisioned_account(&*store, provisioned)
+    let receipt = AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
     assert_eq!(receipt.before, AdminState::Absent);
@@ -5494,17 +5497,30 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
     assert_eq!(view.status, AccountStatus::Suspended);
     assert_eq!(view.capacity_class, CapacityClass::BestEffort);
     assert_eq!(view.origin, AdminAuthority::Provisioner);
+    assert_eq!(
+        view.created_by,
+        Some(signup()),
+        "the creator is recorded (#187)"
+    );
     assert_eq!(view.status_set_by, AdminAuthority::Provisioner);
+    assert!(
+        !view.capacity_class_held,
+        "its creator set its class (#186)"
+    );
+    assert!(
+        !view.budget_held,
+        "its creator set its (absent) schedule (#186)"
+    );
     assert_eq!(view.conservation.deposited, CostUnits::ZERO);
     assert_eq!(view.conservation.balance, CostUnits::ZERO);
     assert_eq!(
-        AdminStore::create_provisioned_account(&*store, provisioned)
+        AdminStore::create_provisioned_account(&*store, provisioned, signup())
             .await
             .unwrap_err(),
         CreateAccountError::AlreadyExists
     );
     assert_eq!(
-        AdminStore::create_provisioned_account(&*store, ACCOUNT)
+        AdminStore::create_provisioned_account(&*store, ACCOUNT, signup())
             .await
             .unwrap_err(),
         CreateAccountError::AlreadyExists,
@@ -5515,7 +5531,12 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
         .unwrap()
         .unwrap();
     assert_eq!(operator.origin, AdminAuthority::Operator);
+    assert_eq!(
+        operator.created_by, None,
+        "an operator's account has no creator identity"
+    );
     assert_eq!(operator.status_set_by, AdminAuthority::Operator);
+    assert!(!operator.capacity_class_held);
 }
 
 /// Activation for a provisioner reads provenance and the status author in the
@@ -5524,7 +5545,7 @@ async fn a_provisioned_account_is_born_unfunded_suspended_and_best_effort() {
 async fn provisioned_activation_honours_provenance_and_operator_holds() {
     let store = store_with_balance(GrantPolicy::default(), 1_000).await;
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, AccountId(999))
+        AdminStore::activate_provisioned(&*store, AccountId(999), &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::UnknownAccount
@@ -5533,7 +5554,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
         .await
         .unwrap();
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, ACCOUNT)
+        AdminStore::activate_provisioned(&*store, ACCOUNT, &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::NotProvisioned,
@@ -5549,10 +5570,10 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
     );
 
     let provisioned = AccountId(39);
-    AdminStore::create_provisioned_account(&*store, provisioned)
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
-    let activated = AdminStore::activate_provisioned(&*store, provisioned)
+    let activated = AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
         .await
         .unwrap();
     assert_eq!(
@@ -5569,7 +5590,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
             set_by: AdminAuthority::Provisioner,
         }
     );
-    let repeated = AdminStore::activate_provisioned(&*store, provisioned)
+    let repeated = AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
         .await
         .unwrap();
     assert_eq!(repeated.before, repeated.after);
@@ -5586,7 +5607,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
         }
     );
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, provisioned)
+        AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::OperatorHold
@@ -5603,7 +5624,7 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
     AdminStore::set_account_status(&*store, provisioned, AccountStatus::Active)
         .await
         .unwrap();
-    let noop = AdminStore::activate_provisioned(&*store, provisioned)
+    let noop = AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
         .await
         .unwrap();
     assert_eq!(noop.before, noop.after);
@@ -5620,11 +5641,356 @@ async fn provisioned_activation_honours_provenance_and_operator_holds() {
         .await
         .unwrap();
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, provisioned)
+        AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::AccountClosed
     );
+}
+
+/// A provisioner's class change reads provenance and the class author in the
+/// same serialization point as the write (#186): once an operator sets a
+/// provisioned account's class, no provisioner changes it.
+#[tokio::test]
+async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
+    let store = store_with_balance(GrantPolicy::default(), 1_000).await;
+    assert_eq!(
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            AccountId(999),
+            CapacityClass::Assured,
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
+        SetStatusError::UnknownAccount
+    );
+    assert_eq!(
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            ACCOUNT,
+            CapacityClass::BestEffort,
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
+        SetStatusError::NotProvisioned,
+        "an operator's account is out of a provisioner's reach"
+    );
+
+    let provisioned = AccountId(186);
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
+        .await
+        .unwrap();
+    // A class the identity is not granted is refused before the account is
+    // read, a repeat of its current class included (#186).
+    for (class, granted) in [
+        (CapacityClass::Assured, CapacityClass::BestEffort),
+        (CapacityClass::BestEffort, CapacityClass::Assured),
+    ] {
+        assert_eq!(
+            AdminStore::set_provisioned_capacity_class(
+                &*store,
+                provisioned,
+                class,
+                &tollgate_store::ProvisionerScope::new(signup(), false)
+                    .granting_capacity_classes([granted]),
+            )
+            .await
+            .unwrap_err(),
+            SetStatusError::ClassNotGranted,
+            "{class:?}"
+        );
+    }
+    assert_eq!(
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            AccountId(999),
+            CapacityClass::Assured,
+            &tollgate_store::ProvisionerScope::new(signup(), false),
+        )
+        .await
+        .unwrap_err(),
+        SetStatusError::ClassNotGranted,
+        "the grant is decided before the account is looked up"
+    );
+    let promoted = AdminStore::set_provisioned_capacity_class(
+        &*store,
+        provisioned,
+        CapacityClass::Assured,
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        promoted.before,
+        AdminState::CapacityClass {
+            capacity_class: CapacityClass::BestEffort,
+            held: false,
+        }
+    );
+    assert_eq!(
+        promoted.after,
+        AdminState::CapacityClass {
+            capacity_class: CapacityClass::Assured,
+            held: false,
+        }
+    );
+    let repeated = AdminStore::set_provisioned_capacity_class(
+        &*store,
+        provisioned,
+        CapacityClass::Assured,
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeated.before, repeated.after);
+
+    // An operator's class holds, in both directions.
+    for (operator, provisioner) in [
+        (CapacityClass::BestEffort, CapacityClass::Assured),
+        (CapacityClass::Assured, CapacityClass::BestEffort),
+    ] {
+        let set = AdminStore::set_capacity_class(&*store, provisioned, operator)
+            .await
+            .unwrap();
+        assert_eq!(
+            set.after,
+            AdminState::CapacityClass {
+                capacity_class: operator,
+                held: true,
+            }
+        );
+        assert_eq!(
+            AdminStore::set_provisioned_capacity_class(
+                &*store,
+                provisioned,
+                provisioner,
+                &signup_scope()
+            )
+            .await
+            .unwrap_err(),
+            SetStatusError::OperatorHold,
+            "{operator:?} holds against {provisioner:?}"
+        );
+        let held = AdminStore::account_view(&*store, provisioned)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.capacity_class, operator);
+        assert!(held.capacity_class_held);
+        // A provisioner repeating the operator's class succeeds and changes
+        // nothing, not even the author: a plan sync is not refused for
+        // agreeing.
+        let agreed = AdminStore::set_provisioned_capacity_class(
+            &*store,
+            provisioned,
+            operator,
+            &signup_scope(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(agreed.before, agreed.after);
+        assert_eq!(
+            agreed.after,
+            AdminState::CapacityClass {
+                capacity_class: operator,
+                held: true,
+            }
+        );
+    }
+
+    // Closed is terminal whoever asks.
+    AdminStore::set_account_status(&*store, provisioned, AccountStatus::Closed)
+        .await
+        .unwrap();
+    assert_eq!(
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            provisioned,
+            CapacityClass::Assured,
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
+        SetStatusError::AccountClosed
+    );
+}
+
+/// A provisioner's budget write reads provenance and the schedule's author in
+/// the same serialization point as the write (#186): once an operator sets a
+/// provisioned account's schedule, no provisioner changes or clears it.
+#[tokio::test]
+async fn provisioned_budget_honours_provenance_and_operator_holds() {
+    let store = store_with_balance(GrantPolicy::default(), 1_000).await;
+    assert_eq!(
+        AdminStore::set_provisioned_budget_schedule(
+            &*store,
+            AccountId(999),
+            Some(monthly(5)),
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
+        BudgetError::UnknownAccount
+    );
+    assert_eq!(
+        AdminStore::set_provisioned_budget_schedule(
+            &*store,
+            ACCOUNT,
+            Some(monthly(5)),
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
+        BudgetError::NotProvisioned,
+        "an operator's account is out of a provisioner's reach"
+    );
+
+    let provisioned = AccountId(1861);
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
+        .await
+        .unwrap();
+    let set = AdminStore::set_provisioned_budget_schedule(
+        &*store,
+        provisioned,
+        Some(monthly(500)),
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        set.before,
+        AdminState::Budget {
+            schedule: None,
+            held: false,
+        }
+    );
+    assert_eq!(
+        set.after,
+        AdminState::Budget {
+            schedule: Some(monthly(500)),
+            held: false,
+        }
+    );
+
+    // An operator's schedule holds against a change and against clearing it,
+    // and a provisioner repeating it succeeds and changes nothing.
+    AdminStore::set_budget_schedule(&*store, provisioned, Some(monthly(100)))
+        .await
+        .unwrap();
+    for refused in [Some(monthly(500)), None] {
+        assert_eq!(
+            AdminStore::set_provisioned_budget_schedule(
+                &*store,
+                provisioned,
+                refused,
+                &signup_scope()
+            )
+            .await
+            .unwrap_err(),
+            BudgetError::OperatorHold,
+            "{refused:?}"
+        );
+    }
+    let agreed = AdminStore::set_provisioned_budget_schedule(
+        &*store,
+        provisioned,
+        Some(monthly(100)),
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(agreed.before, agreed.after);
+    assert_eq!(
+        agreed.after,
+        AdminState::Budget {
+            schedule: Some(monthly(100)),
+            held: true,
+        }
+    );
+    let view = AdminStore::account_view(&*store, provisioned)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.schedule, Some(monthly(100)));
+    assert!(view.budget_held);
+
+    // An operator confirming a provisioner's schedule takes it over too.
+    let confirmed = AccountId(1862);
+    AdminStore::create_provisioned_account(&*store, confirmed, signup())
+        .await
+        .unwrap();
+    AdminStore::set_provisioned_budget_schedule(
+        &*store,
+        confirmed,
+        Some(monthly(300)),
+        &signup_scope(),
+    )
+    .await
+    .unwrap();
+    let receipt = AdminStore::set_budget_schedule(&*store, confirmed, Some(monthly(300)))
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.after,
+        AdminState::Budget {
+            schedule: Some(monthly(300)),
+            held: true,
+        }
+    );
+    assert_eq!(
+        AdminStore::set_provisioned_budget_schedule(&*store, confirmed, None, &signup_scope())
+            .await
+            .unwrap_err(),
+        BudgetError::OperatorHold
+    );
+}
+
+/// An operator repeating the class an account already holds takes authorship
+/// of it (#186): confirming a class is setting it, so it holds as firmly as a
+/// change would.
+#[tokio::test]
+async fn repeating_an_operator_class_establishes_a_hold() {
+    let store = store_with_balance(GrantPolicy::default(), 1_000).await;
+    let provisioned = AccountId(1860);
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
+        .await
+        .unwrap();
+    let receipt = AdminStore::set_capacity_class(&*store, provisioned, CapacityClass::BestEffort)
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.before,
+        AdminState::CapacityClass {
+            capacity_class: CapacityClass::BestEffort,
+            held: false,
+        }
+    );
+    assert_eq!(
+        receipt.after,
+        AdminState::CapacityClass {
+            capacity_class: CapacityClass::BestEffort,
+            held: true,
+        }
+    );
+    assert_eq!(
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            provisioned,
+            CapacityClass::Assured,
+            &signup_scope()
+        )
+        .await
+        .unwrap_err(),
+        SetStatusError::OperatorHold
+    );
+    let view = AdminStore::account_view(&*store, provisioned)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.capacity_class, CapacityClass::BestEffort);
+    assert!(view.capacity_class_held);
 }
 
 #[tokio::test]
@@ -5668,7 +6034,7 @@ async fn deposits_accept_the_unit_ceiling_and_refuse_overflow() {
 async fn repeating_operator_suspension_establishes_a_hold() {
     let store = store_with_balance(GrantPolicy::default(), 1_000).await;
     let provisioned = AccountId(390);
-    AdminStore::create_provisioned_account(&*store, provisioned)
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
     // The status is already Suspended. The operator must still take authorship,
@@ -5691,7 +6057,7 @@ async fn repeating_operator_suspension_establishes_a_hold() {
         }
     );
     assert_eq!(
-        AdminStore::activate_provisioned(&*store, provisioned)
+        AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
             .await
             .unwrap_err(),
         SetStatusError::OperatorHold
@@ -7478,4 +7844,65 @@ async fn a_sweep_restores_the_oldest_first_within_its_limit() {
         credited_ledger(&store).await.settlement_loss,
         CostUnits::ZERO
     );
+}
+
+/// The creator is written once and never changed (#187), which is what lets the
+/// server check it with a read separate from the write it guards. Every write
+/// to the account row leaves it as created.
+#[tokio::test]
+async fn an_accounts_creator_never_changes() {
+    let store = store_with_balance(GrantPolicy::default(), 1_000).await;
+    let provisioned = AccountId(187);
+    AdminStore::create_provisioned_account(&*store, provisioned, signup())
+        .await
+        .unwrap();
+    let creator = |view: Option<tollgate_store::AccountView>| view.unwrap().created_by;
+    let read = || AdminStore::account_view(&*store, provisioned);
+    assert_eq!(creator(read().await.unwrap()), Some(signup()));
+    AdminStore::activate_provisioned(&*store, provisioned, &signup_scope())
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "activation");
+    AdminStore::set_capacity_class(&*store, provisioned, CapacityClass::Assured)
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "class");
+    AdminStore::set_budget_schedule(
+        &*store,
+        provisioned,
+        Some(BudgetSchedule::monthly(CostUnits(5))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "budget");
+    AdminStore::deposit(&*store, provisioned, CostUnits(7))
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "deposit");
+    AdminStore::roll_due_periods(&*store, t(1_800_000_000), NonZeroUsize::new(8).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "rollover");
+    AdminStore::set_account_status(&*store, provisioned, AccountStatus::Closed)
+        .await
+        .unwrap();
+    assert_eq!(creator(read().await.unwrap()), Some(signup()), "closure");
+    assert_eq!(
+        creator(AdminStore::account_view(&*store, ACCOUNT).await.unwrap()),
+        None,
+        "an operator's account never gains one"
+    );
+}
+
+/// The provisioner identity the provenance scenarios create accounts as (#187).
+fn signup() -> tollgate_store::ProvisionerIdentity {
+    tollgate_store::ProvisionerIdentity::new("signup-service").unwrap()
+}
+
+/// The scope `signup()` acts with: its own accounts, no unattributed ones.
+/// `signup-service`'s own accounts, no unattributed ones, granted both
+/// classes, as a manifest listing `Assured` for it does (#186).
+fn signup_scope() -> tollgate_store::ProvisionerScope {
+    tollgate_store::ProvisionerScope::new(signup(), false)
+        .granting_capacity_classes([CapacityClass::BestEffort, CapacityClass::Assured])
 }

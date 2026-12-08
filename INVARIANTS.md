@@ -3466,15 +3466,19 @@ suites, each at its backend's highest storable total),
     `an_observed_slot_read_answers_without_claiming_an_affinity`, and
     `a_runtime_report_carries_the_effective_shard_layout`.
 
-41. **A provisioner can neither fund, close, grant `Assured`, exceed its budget
-    ceiling, extend credit, reach an operator's account, nor undo an operator's
-    status, exhaust snapshot generations through caller-selected jumps, or
-    publish unapproved policy.**
+41. **A provisioner can neither fund, close, grant a capacity class its identity
+    does not list, exceed its budget ceiling, extend credit, reach an operator's
+    account or one recorded as another provisioner identity's, nor undo an
+    operator's status, capacity class, budget schedule or key policy, exhaust
+    snapshot generations through caller-selected jumps, or publish unapproved
+    policy.**
     A `provisioner` identity (#39) reaches every admin route except
     deposit, the usage and credit routes (42) and principal-snapshot
     publication. On those it reaches, it may
     create only an unfunded, suspended, best-effort account; move status only to
-    `Active`; set only `BestEffort`; set an allowance no larger than its
+    `Active`; set only a capacity class its identity's
+    `allowed_capacity_classes` lists (`BestEffort` alone unless the operator
+    lists more, #186); set an allowance no larger than its
     identity's `max_budget_allowance`; and publish only `Strict` key snapshots
     matching one whole policy template approved for that identity.
     Key-snapshot generations are store-allocated: first publication is 1,
@@ -3483,8 +3487,10 @@ suites, each at its backend's highest storable total),
     changes nothing. This removes arbitrary jumps that could block the
     operator's status or capacity-class republishing.
     Every account-scoped route requires the account's `origin` to be
-    `Provisioner`, and activation refuses an account whose current status an
-    operator set. Every scope refusal is `403` and audited; none moves the store.
+    `Provisioner` and its recorded creator to be the calling identity (#187),
+    activation refuses an account whose current status an operator set, and a
+    class, budget or key-policy write refuses a value an operator set (#186).
+    Every scope refusal is `403` and audited; none moves the store.
 
     Enforcement, top of the ladder first. *Unrepresentable:* a provisioner
     `ControlIdentity` cannot be built without `ProvisionerLimits`, nor any other
@@ -3533,7 +3539,172 @@ suites, each at its backend's highest storable total),
     `an_operator_suspension_holds_against_provisioner_activation`, and
     `a_refused_role_is_audited_with_its_actor_role_and_action`. Configuration:
     `a_provisioner_entry_requires_its_ceiling_and_no_other_role_takes_one` and
-    `a_google_provisioner_subject_requires_its_ceiling`.
+    `a_google_provisioner_subject_requires_its_ceiling_and_bounds_its_classes`.
+
+    **Capacity classes (#186).** `ProvisionerLimits` owns the classes an
+    identity may set, `BestEffort` alone by default; a manifest entry's
+    `allowed_capacity_classes` replaces that set, must include `BestEffort`,
+    and is refused on any other role. *Component-owned:* the identity's
+    `ProvisionerScope` carries those classes, and
+    `set_provisioned_capacity_class` refuses an unlisted one with
+    `ClassNotGranted` before reading the account, in both backends, a repeat
+    of the account's current class included; the handler also refuses it
+    before any store call, so the refusal is audited without the store being
+    asked, and both answer `403 scope-forbidden`. Tests:
+    `provisioner_capacity_classes_default_to_best_effort_and_must_keep_it`,
+    `a_listed_capacity_class_is_granted_only_to_its_identity`, the
+    `Assured` refusal in
+    `a_provisioner_is_refused_and_audited_before_the_store_moves`, and,
+    mirrored, the `ClassNotGranted` refusals in
+    `provisioned_capacity_class_honours_provenance_and_operator_holds`.
+
+    **Operator holds (#186).** An account carries three flags, each set by
+    every operator write of its value, a repeat included, and never cleared:
+    `capacity_class_held`, `budget_held` and `key_policy_held`. No route
+    releases one, by design: an operator can still set a held value at any
+    time, so an account is never stuck, only out of the provisioner's hands.
+    *Component-owned:* the store reads each under the account row lock or
+    mutex that orders the write, so a racing operator write either lands first
+    and holds or lands second and wins. An operator's withdrawal takes the
+    account row before it looks at the policy, so what it holds is decided by
+    what it withdrew, and in the lock order every publication follows.
+    `set_provisioned_capacity_class` and
+    `set_provisioned_budget_schedule` refuse a provisioner any value other
+    than the held one with `operator-hold`; repeating it changes nothing.
+    `key_policy_held` is the account's, not a credential's: any operator
+    publication that writes, or withdrawal of an existing policy, sets it, and
+    then `publish_provisioned_key_snapshot` refuses every publication on the
+    account, a credential issued later included, and
+    `remove_provisioned_key_snapshot` every withdrawal of a live policy.
+    For a provisioner, withdrawing a withdrawn policy is a no-op; an operator
+    doing so, through either route, sets the flag. A policy's account is its
+    credential's, the one a provisioner's write is checked against: both
+    backends refuse a principal-route snapshot naming another account with
+    `CredentialMismatch`, stated `key_id` or not, and a withdrawal holds the
+    credential's account whatever account an older policy names. A principal
+    with no credential holds nothing; over HTTP the server mints every
+    credential, so none is issued later for a principal an operator chose.
+    Not held otherwise: issuance and
+    revocation, which change no policy, and an operator's withdrawal of a
+    policy that never existed, which records nothing. The hold is decided
+    before the ledger comparisons and before generation allocation in both
+    backends, so a snapshot that is also wrong is refused for the hold.
+    Migration 0031 adds the flags with a `FALSE` default, the right reading
+    for every row a server predating it writes, and holds what only an
+    operator can have set: a provisioner's `Assured` class, and a
+    provisioner's account with a credential whose policy is `Elastic`, names
+    another account, or states no `key_id`, which only an operator's
+    principal route writes. Exact-model proof in
+    `ControlPlane.lean`, assuming each transition is atomic:
+    `an_operator_value_holds`, `an_operator_write_sets_and_holds`,
+    `repeating_a_value_changes_nothing`, `a_held_value_refuses_a_change`,
+    `a_provisioner_changes_an_unheld_value`,
+    `an_operators_account_value_is_out_of_reach` and
+    `a_closed_accounts_value_is_terminal` for class and schedule;
+    `a_held_account_holds_every_credential`,
+    `an_operator_policy_write_holds_the_account`,
+    `a_stale_operator_publication_records_nothing`,
+    `an_operator_publication_above_the_stored_generation_writes`,
+    `withdrawing_nothing_records_nothing`,
+    `withdrawing_nothing_or_again_changes_nothing`,
+    `a_provisioner_manages_an_unheld_accounts_policies` and
+    `an_operators_account_policy_is_out_of_reach` for key policy. Tests,
+    mirrored in both backends:
+    `provisioned_capacity_class_honours_provenance_and_operator_holds`,
+    `repeating_an_operator_class_establishes_a_hold`,
+    `provisioned_budget_honours_provenance_and_operator_holds`,
+    `provisioned_key_snapshots_honour_provenance_and_operator_holds` (revoking
+    and reissuing does not escape the hold) and
+    `a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold`;
+    PostgreSQL, `existing_holds_are_attributed_and_older_writers_hold_nothing`,
+    `accounts_predating_provenance_belong_to_operators`, and, for the lock an
+    operator publication takes so setting the flag cannot deadlock two of
+    them, `concurrent_operator_policy_writes_on_an_unheld_account_both_succeed`
+    and `publications_that_set_no_hold_share_the_account_row`; HTTP,
+    `an_operator_capacity_class_holds_against_the_provisioner` and
+    `an_operators_budget_and_key_policy_hold_against_the_provisioner`; wire,
+    `an_account_response_without_holds_reads_as_unheld`. A repeated
+    withdrawal, mirrored: `an_operator_withdrawing_again_holds_the_account`.
+    The credential's account, mirrored:
+    `a_principal_route_snapshot_is_bound_to_its_credentials_account`;
+    PostgreSQL, for a policy written before the binding,
+    `a_principal_route_withdrawal_holds_the_credentials_account`.
+    Over generated sequences of operator and provisioner writes, both backends
+    against one model, principal-route publications under any account and
+    credential rotation included:
+    `operator_holds_and_ownership_survive_any_sequence_of_writes`. Over
+    sampled interleavings of concurrent operator and provisioner writes on
+    PostgreSQL, each policy's receipts chaining into one serial history with
+    no provisioner write after an operator's, and every flag set exactly when
+    an operator wrote:
+    `concurrent_operator_and_provisioner_writes_keep_every_hold`. PostgreSQL
+    orderings, each racing a real operator write:
+    `a_provisioner_publication_waits_for_an_operators_and_reads_its_hold`,
+    `a_provisioner_withdrawal_waits_for_an_operators_publication_and_reads_its_hold`,
+    `a_provisioner_class_change_waits_for_an_operators_and_reads_its_hold`,
+    `a_provisioner_activation_waits_for_an_operators_suspension_and_reads_it`,
+    `an_operator_withdrawal_overlapping_a_provisioner_publication_holds` and
+    `operator_withdrawals_lock_the_account_before_the_policy`; the budget's is
+    `queued_budget_updates_report_the_locked_predecessor` and
+    `concurrent_budget_receipts_form_one_serial_history`. The
+    `postgres-hold-*` and `memory-hold-*` witness mutants remove the
+    enforcement `cargo-mutants` cannot edit.
+
+    **Per-identity ownership (#187).** `create_provisioned_account` records
+    the creating identity's name as `created_by`, written once, like `origin`;
+    the PostgreSQL schema allows it only on a provisioner's account and only in
+    the identity alphabet, and every identity name is validated by that one
+    rule (`ProvisionerIdentity`), so a provisioner's is a recordable creator by
+    construction. A provisioner reaches an account whose `created_by` names it,
+    or one with no recorded creator only if the manifest marks it
+    `owns_unattributed_accounts`; another identity's is `403
+    account-not-owned`. Every policy installation (`ServerSecurity::new` and
+    `replace`) and the manifest loader, over every identity it configures
+    including Google subjects still waiting for signing keys, refuse two
+    owners of unattributed accounts, a provisioner name carrying different
+    limits under two entries, and a provisioner name shared with another role,
+    so one name is one authority with at most one owner; an installation with
+    provisioners but no owner logs `warn` with
+    `reason = unattributed-accounts-unowned`. The owner reaches every
+    unattributed account, so isolation between identities covers recorded
+    creators only. No route reassigns `created_by` (#188). *Component-owned:*
+    every provisioner write in the store — `activate_provisioned`,
+    `set_provisioned_capacity_class`, `set_provisioned_budget_schedule`,
+    `publish_provisioned_key_snapshot`, `remove_provisioned_key_snapshot`,
+    `issue_provisioned_key` and `revoke_provisioned_key` — takes the caller's
+    `ProvisionerScope` and refuses `NotOwned` inside its own serialization
+    point. The handlers also check it first, with the same
+    `ProvisionerScope::reaches`, so a refusal is audited as `refused` before
+    the store is asked; `created_by` never changes, so that read cannot race a
+    write. Reads are the handlers' alone, decided on the view they return. A
+    provisioner's account check that finds no account, or cannot read one,
+    leaves one `failed` audit event. The guarantee holds once every server
+    runs this release (`docs/CONTROL_PLANE_SECURITY.md` gives the rollout
+    order). Exact-model proof in `ControlPlane.lean`:
+    `a_provisioner_reaches_what_it_created`,
+    `another_provisioners_account_is_out_of_reach`,
+    `an_operators_account_is_out_of_every_provisioners_reach`,
+    `an_unattributed_account_needs_the_manifest_grant`,
+    `the_manifests_owner_reaches_unattributed_accounts` and
+    `no_account_has_two_provisioner_owners`. Tests:
+    `a_provisioner_cannot_reach_another_provisioners_account`,
+    `an_unattributed_account_belongs_to_the_identity_the_manifest_names`,
+    `the_store_refuses_another_identitys_account_whatever_the_handler_read`,
+    `provisioner_operations_refuse_accounts_outside_their_scope` (both
+    backends), `at_most_one_provisioner_identity_owns_unattributed_accounts`,
+    `a_programmatic_policy_cannot_name_two_owners_of_unattributed_accounts`,
+    `one_provisioner_name_grants_one_authority`,
+    `pending_google_subjects_meet_the_ownership_rules_before_keys_arrive`,
+    `a_misplaced_ownership_flag_is_reported_as_misplaced`,
+    `a_policy_without_an_owner_of_unattributed_accounts_warns`,
+    `a_provisioned_account_is_born_unfunded_suspended_and_best_effort` and
+    `an_accounts_creator_never_changes` (both backends),
+    `accounts_predating_creators_are_unattributed`,
+    `every_role_names_its_identity_by_the_creator_rule`,
+    `a_provisioner_identity_is_a_control_identity_name`,
+    `the_schema_accepts_exactly_the_creator_names_the_type_does`,
+    `a_provisioners_unresolved_account_check_is_audited` and
+    `an_account_response_without_a_creator_reads_as_unattributed`.
 
     **Policy approval (#43).** `ProvisionerLimits` owns a nonempty, validated
     set of operator-approved templates. A manifest's per-identity
@@ -3562,7 +3733,7 @@ suites, each at its backend's highest storable total),
     `template_reload_changes_future_publications_and_bad_reload_preserves_approval`,
     `operators_can_publish_policies_outside_provisioner_templates`,
     `manifest_policy_allowlists_fail_closed_for_bearers_and_certificates`, and
-    `a_google_provisioner_subject_requires_its_ceiling`.
+    `a_google_provisioner_subject_requires_its_ceiling_and_bounds_its_classes`.
 
 42. **Instances starting together all migrate or wait; none is aborted for
     waiting.** One session at a time applies migrations to a database. A startup

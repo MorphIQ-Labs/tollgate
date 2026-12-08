@@ -34,7 +34,10 @@ pub mod traits;
 #[cfg(feature = "wire")]
 pub mod wire;
 
-pub use audit::{AdminAuthority, AdminReceipt, AdminState, CreditAuthority};
+pub use audit::{
+    AdminAuthority, AdminReceipt, AdminState, CreditAuthority, InvalidProvisionerIdentity,
+    ProvisionerIdentity, ProvisionerScope,
+};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use credentials::{
     CredentialRecord, CredentialSet, DEFAULT_KEY_PAGE_LIMIT, KeyPage, KeyPageBuilder, KeySource,

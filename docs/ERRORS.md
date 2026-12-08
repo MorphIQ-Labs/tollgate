@@ -75,7 +75,7 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `revoked-principal` | 410 | the principal's snapshot was withdrawn; `generation` is the tombstone's | only after a republish at a higher generation |
 | `enumeration-unsupported` | 501 | the backend cannot list principals. Not an empty catalogue | no — track a configured principal set |
 | `invalid-snapshot-limits` | 422 | the snapshot's limits cannot be enforced as published | no — fix the snapshot |
-| `invalid-credential-binding` | 422 | the snapshot's `key_id` names a different credential, principal or account than the one being published | no — fix the snapshot |
+| `invalid-credential-binding` | 422 | the snapshot's `key_id` names a different credential, principal or account than the one being published, or the snapshot names an account other than that of the credential stating its principal | no — fix the snapshot |
 | `snapshot-status-mismatch` | 409 | the snapshot's status contradicts the account ledger | no — change status through the status route |
 | `snapshot-capacity-class-mismatch` | 409 | the snapshot's capacity class contradicts the account ledger | no — change it through the capacity-class route |
 | `snapshot-account-limits-mismatch` | 409 | the snapshot's account limits differ from the account's, which change only through the limits route | with the account's limits, or after changing them |
@@ -89,7 +89,8 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `units-out-of-range` | 422 | an opening balance or budget allowance outside the backend's unit domain (`i64::MAX` on PostgreSQL); nothing changes | never |
 | `account-closed` | 409 | the account is `Closed`, which no status or class change leaves | no |
 | `account-not-provisioned` | 403 | a `provisioner` addressed an account an operator created | no — an operator administers it |
-| `operator-hold` | 403 | a `provisioner` tried to activate an account whose current status an operator set | no — only an operator lifts the hold |
+| `account-not-owned` | 403 | a `provisioner` addressed an account another provisioner identity created, or one with no recorded creator when the manifest does not make it their owner (#187) | no — the creating identity, the owner of unattributed accounts, or an operator administers it |
+| `operator-hold` | 403 | a `provisioner` tried to activate an account whose current status an operator set, to change a capacity class or budget schedule an operator set, or to publish or withdraw a credential policy of an account whose credential policies an operator has written (#186) | no — only an operator changes it |
 | `zero-deposit` | 400 | a deposit of zero units | no — deposit a positive amount |
 | `balance-overflow` | 422 | a deposit exceeds the backend's unit domain or would overflow the top-up balance, the lifetime deposited total or the funding total (`deposited + overage_recorded + restored`), or a credit's restored units would overflow that total; nothing changes | never |
 | `usage-not-recorded` | 409 | no usage event with this request ID has been ingested; nothing is remembered | yes, with backoff; an event that was lost or rejected never arrives |

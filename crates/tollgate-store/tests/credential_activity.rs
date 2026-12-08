@@ -255,3 +255,51 @@ async fn store_allocated_publication_preserves_binding_retirement_and_ledger_che
     support::credential_activity::setup(&*store).await;
     support::credential_activity::store_allocated_publication_preserves_binding_retirement_and_ledger_checks(&*store).await;
 }
+
+#[tokio::test]
+async fn provisioned_key_snapshots_honour_provenance_and_operator_holds() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::provisioned_key_snapshots_honour_provenance_and_operator_holds(
+        &*store,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_operator_withdrawing_again_holds_the_account() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::an_operator_withdrawing_again_holds_the_account(&*store).await;
+}
+
+#[tokio::test]
+async fn a_principal_route_snapshot_is_bound_to_its_credentials_account() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::a_principal_route_snapshot_is_bound_to_its_credentials_account(
+        &*store,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn provisioner_operations_refuse_accounts_outside_their_scope() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::provisioner_operations_refuse_accounts_outside_their_scope(
+        &*store,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::a_held_snapshot_at_the_generation_ceiling_refuses_for_the_hold(
+        &*store,
+        u64::MAX,
+    )
+    .await;
+}
