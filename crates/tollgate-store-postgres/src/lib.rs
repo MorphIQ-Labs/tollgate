@@ -585,27 +585,19 @@ impl PostgresStore {
                         return Err(KeySnapshotError::OperatorHold);
                     }
                 }
-                // An operator's withdrawal of a policy that exists, again
-                // included, holds the account's credential policies; one of a
-                // policy that never existed records nothing (#186). Snapshot
-                // rows are never deleted, so their existence needs no lock.
-                None => {
-                    let exists: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM tollgate_snapshots WHERE principal = $1)",
-                    )
-                    .bind(id_bytes(principal.0))
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(storage)?;
-                    if exists {
-                        hold_key_policy(&mut tx, account, self.waits.row).await?;
-                    }
-                }
+                // The account row is taken before the removal looks at the
+                // policy, so no publication can commit between what the
+                // operator withdrew and what it holds.
+                None => lock_account_exclusively(&mut tx, account, self.waits.row).await?,
             }
-            Ok::<_, KeySnapshotError>((
-                principal,
-                remove_in_tx(&mut tx, principal, self.waits.row).await?,
-            ))
+            let receipt = remove_in_tx(&mut tx, principal, self.waits.row).await?;
+            // An operator's withdrawal of a policy that exists, again
+            // included, holds the account's credential policies; one of a
+            // policy that never existed records nothing (#186).
+            if scope.is_none() && receipt.before != AdminState::Absent {
+                hold_key_policy(&mut tx, account, self.waits.row).await?;
+            }
+            Ok::<_, KeySnapshotError>((principal, receipt))
         }
         .await;
         let (principal, receipt) = finish_transaction(tx, result).await?;
@@ -6122,23 +6114,39 @@ impl AdminStore for PostgresStore {
         let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             // Withdrawing a live policy holds its account's credential
-            // policies, as the key route does (#186). The account is read
-            // first, unlocked, so the account row is locked before the
-            // snapshot row, the order every writer takes them in; a tombstone
-            // no longer names one, and withdrawing it changes nothing.
-            let account: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT account_id FROM tollgate_snapshots WHERE principal = $1 AND NOT deleted",
+            // policies, as the key route does (#186). The row names its
+            // account whether or not it is live, so the account row is locked
+            // first, the order every writer takes the two in, and whether
+            // anything live was withdrawn is read from the removal itself.
+            let row: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+                "SELECT account_id FROM tollgate_snapshots WHERE principal = $1",
             )
             .bind(id_bytes(principal.0))
             .fetch_optional(&mut *tx)
             .await
-            .map_err(storage)?
-            .flatten();
+            .map_err(storage)?;
+            // Never published: nothing to withdraw. Looking again could find
+            // a publication that committed since, which no lock here orders.
+            let Some(account) = row else {
+                return Ok(AdminReceipt::new(
+                    (),
+                    AdminState::Absent,
+                    AdminState::Absent,
+                ));
+            };
+            let account = account
+                .map(|bytes| stored_id(&bytes, "snapshot account").map(AccountId))
+                .transpose()?;
             if let Some(account) = account {
-                let account = AccountId(stored_id(&account, "snapshot account")?);
+                lock_account_exclusively(&mut tx, account, self.waits.row).await?;
+            }
+            let receipt = remove_in_tx(&mut tx, principal, self.waits.row).await?;
+            if matches!(receipt.before, AdminState::Snapshot { revoked: false, .. })
+                && let Some(account) = account
+            {
                 hold_key_policy(&mut tx, account, self.waits.row).await?;
             }
-            remove_in_tx(&mut tx, principal, self.waits.row).await
+            Ok::<_, StoreError>(receipt)
         }
         .await;
         let receipt = finish_transaction(tx, result).await?;
@@ -6362,11 +6370,9 @@ impl<T> Authored<T> {
     }
 }
 
-/// Hold `account`'s credential policies (#186): an operator wrote one. Never
-/// cleared, so setting it again is harmless. The row is taken with the
-/// bounded wait every write uses before it is updated, so a held row refuses
-/// the write rather than parking it.
-async fn hold_key_policy(
+/// Take `account`'s row exclusively, with the bounded wait every write uses,
+/// so that no publication for it can commit until this transaction ends.
+async fn lock_account_exclusively(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,
     wait: Duration,
@@ -6379,6 +6385,19 @@ async fn hold_key_policy(
     )
     .await
     .map_err(storage)?;
+    Ok(())
+}
+
+/// Hold `account`'s credential policies (#186): an operator wrote one. Never
+/// cleared, so setting it again is harmless. The row is taken with the
+/// bounded wait every write uses before it is updated, so a held row refuses
+/// the write rather than parking it.
+async fn hold_key_policy(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    wait: Duration,
+) -> Result<(), StoreError> {
+    lock_account_exclusively(tx, account, wait).await?;
     sqlx::query("UPDATE tollgate_accounts SET key_policy_held = TRUE WHERE account_id = $1")
         .bind(id_bytes(account.0))
         .execute(&mut **tx)

@@ -11411,6 +11411,271 @@ async fn publications_that_set_no_hold_share_the_account_row() {
     blocker.rollback().await.unwrap();
 }
 
+/// An operator's write that is already under way when a provisioner asks to
+/// write the same value is ordered first, and the provisioner reads its hold
+/// (#186). A blocker holds `principal`'s snapshot row, so the operator's write
+/// parks there, uncommitted, holding whatever it locked on the way; the
+/// provisioner then queues behind it. Releasing the row lets both finish.
+async fn race_behind_a_snapshot_row<A, B>(
+    pool: &sqlx::PgPool,
+    principal: Principal,
+    first: impl Future<Output = A> + Send + 'static,
+    second: impl Future<Output = B> + Send + 'static,
+) -> (A, B)
+where
+    A: Send + 'static,
+    B: Send + 'static,
+{
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM tollgate_snapshots WHERE principal = $1 FOR UPDATE")
+        .bind(principal.0.to_be_bytes().to_vec())
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let first = tokio::spawn(first);
+    wait_for_blocked_operations(pool, pid, 1).await;
+    let second = tokio::spawn(second);
+    wait_for_blocked_operations(pool, pid, 2).await;
+    blocker.rollback().await.unwrap();
+    (first.await.unwrap(), second.await.unwrap())
+}
+
+/// A provisioned account with one published, unheld credential policy, on a
+/// store whose row waits outlast a deliberately parked write.
+async fn racing_account(account: AccountId) -> Option<(Arc<PostgresStore>, KeyId, sqlx::PgPool)> {
+    let mut store = empty_store(full_grant_policy()).await?;
+    wait_patiently(&mut store);
+    let (key_id, _) = unheld_policy_account(&store, account).await;
+    Some((store, key_id, corruption_pool().await))
+}
+
+async fn view_of(store: &PostgresStore, account: AccountId) -> tollgate_store::AccountView {
+    AdminStore::account_view(store, account)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_provisioner_publication_waits_for_an_operators_and_reads_its_hold() {
+    let _guard = DB_LOCK.lock().await;
+    let account = AccountId(190);
+    let Some((store, key_id, pool)) = racing_account(account).await else {
+        return;
+    };
+    let (operator, provisioner) = (Arc::clone(&store), Arc::clone(&store));
+    let (operator, provisioner) = race_behind_a_snapshot_row(
+        &pool,
+        Principal(key_id.0),
+        async move {
+            operator
+                .publish_key_snapshot(account, key_id, provisioned_policy(account, key_id, 5))
+                .await
+        },
+        async move {
+            provisioner
+                .publish_provisioned_key_snapshot(
+                    account,
+                    key_id,
+                    provisioned_policy(account, key_id, 0),
+                    &signup_scope(),
+                )
+                .await
+        },
+    )
+    .await;
+    operator.unwrap();
+    assert_eq!(
+        provisioner.unwrap_err(),
+        tollgate_store::KeySnapshotError::OperatorHold
+    );
+}
+
+#[tokio::test]
+async fn a_provisioner_withdrawal_waits_for_an_operators_publication_and_reads_its_hold() {
+    let _guard = DB_LOCK.lock().await;
+    let account = AccountId(191);
+    let Some((store, key_id, pool)) = racing_account(account).await else {
+        return;
+    };
+    let (operator, provisioner) = (Arc::clone(&store), Arc::clone(&store));
+    let (operator, provisioner) = race_behind_a_snapshot_row(
+        &pool,
+        Principal(key_id.0),
+        async move {
+            operator
+                .publish_key_snapshot(account, key_id, provisioned_policy(account, key_id, 5))
+                .await
+        },
+        async move {
+            provisioner
+                .remove_provisioned_key_snapshot(account, key_id, &signup_scope())
+                .await
+        },
+    )
+    .await;
+    operator.unwrap();
+    assert_eq!(
+        provisioner.unwrap_err(),
+        tollgate_store::KeySnapshotError::OperatorHold
+    );
+    assert!(matches!(
+        store.snapshot(Principal(key_id.0)).await.unwrap(),
+        SnapshotResolution::Present(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_provisioner_class_change_waits_for_an_operators_and_reads_its_hold() {
+    let _guard = DB_LOCK.lock().await;
+    let account = AccountId(192);
+    let Some((store, key_id, pool)) = racing_account(account).await else {
+        return;
+    };
+    let (operator, provisioner) = (Arc::clone(&store), Arc::clone(&store));
+    let (operator, provisioner) =
+        race_behind_a_snapshot_row(
+            &pool,
+            Principal(key_id.0),
+            async move {
+                AdminStore::set_capacity_class(&*operator, account, CapacityClass::Assured).await
+            },
+            async move {
+                AdminStore::set_provisioned_capacity_class(
+                    &*provisioner,
+                    account,
+                    CapacityClass::BestEffort,
+                    &signup_scope(),
+                )
+                .await
+            },
+        )
+        .await;
+    operator.unwrap();
+    assert_eq!(provisioner.unwrap_err(), SetStatusError::OperatorHold);
+    let view = view_of(&store, account).await;
+    assert_eq!(view.capacity_class, CapacityClass::Assured);
+    assert!(view.capacity_class_held);
+}
+
+#[tokio::test]
+async fn a_provisioner_activation_waits_for_an_operators_suspension_and_reads_it() {
+    let _guard = DB_LOCK.lock().await;
+    let account = AccountId(193);
+    let Some((store, key_id, pool)) = racing_account(account).await else {
+        return;
+    };
+    let (operator, provisioner) = (Arc::clone(&store), Arc::clone(&store));
+    let (operator, provisioner) =
+        race_behind_a_snapshot_row(
+            &pool,
+            Principal(key_id.0),
+            async move {
+                AdminStore::set_account_status(&*operator, account, AccountStatus::Suspended).await
+            },
+            async move {
+                AdminStore::activate_provisioned(&*provisioner, account, &signup_scope()).await
+            },
+        )
+        .await;
+    operator.unwrap();
+    assert_eq!(provisioner.unwrap_err(), SetStatusError::OperatorHold);
+    assert_eq!(
+        view_of(&store, account).await.status,
+        AccountStatus::Suspended
+    );
+}
+
+/// An operator's principal-route withdrawal that overlaps a provisioner
+/// publishing over a tombstone withdraws that publication, and holds (#186):
+/// what it withdrew is decided under the account row, not by a read taken
+/// before the publication committed.
+#[tokio::test]
+async fn an_operator_withdrawal_overlapping_a_provisioner_publication_holds() {
+    let _guard = DB_LOCK.lock().await;
+    let account = AccountId(194);
+    let Some((store, key_id, pool)) = racing_account(account).await else {
+        return;
+    };
+    store
+        .remove_provisioned_key_snapshot(account, key_id, &signup_scope())
+        .await
+        .unwrap();
+    let (operator, provisioner) = (Arc::clone(&store), Arc::clone(&store));
+    let (provisioner, operator) = race_behind_a_snapshot_row(
+        &pool,
+        Principal(key_id.0),
+        async move {
+            provisioner
+                .publish_provisioned_key_snapshot(
+                    account,
+                    key_id,
+                    provisioned_policy(account, key_id, 0),
+                    &signup_scope(),
+                )
+                .await
+        },
+        async move { AdminStore::remove_snapshot(&*operator, Principal(key_id.0)).await },
+    )
+    .await;
+    provisioner.unwrap();
+    operator.unwrap();
+    assert!(matches!(
+        store.snapshot(Principal(key_id.0)).await.unwrap(),
+        SnapshotResolution::Revoked { .. }
+    ));
+    assert!(view_of(&store, account).await.key_policy_held);
+}
+
+/// An operator's withdrawal takes the account row before the snapshot row, on
+/// both routes, as every publication does: taking them the other way round
+/// would deadlock against one. While another connection shares the account,
+/// the withdrawal waits there and the snapshot row stays free.
+#[tokio::test]
+async fn operator_withdrawals_lock_the_account_before_the_policy() {
+    let _guard = DB_LOCK.lock().await;
+    let account = AccountId(195);
+    let Some((store, key_id, pool)) = racing_account(account).await else {
+        return;
+    };
+    for by_principal in [true, false] {
+        let mut blocker = share_account_row(&pool, account).await;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        let operator = Arc::clone(&store);
+        let withdrawal = tokio::spawn(async move {
+            if by_principal {
+                AdminStore::remove_snapshot(&*operator, Principal(key_id.0))
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            } else {
+                operator
+                    .remove_key_snapshot(account, key_id)
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            }
+        });
+        wait_for_blocked_operations(&pool, pid, 1).await;
+        let mut probe = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM tollgate_snapshots WHERE principal = $1 FOR UPDATE NOWAIT")
+            .bind(key_id.0.to_be_bytes().to_vec())
+            .fetch_one(&mut *probe)
+            .await
+            .expect("the waiting withdrawal holds no lock on the snapshot row");
+        probe.rollback().await.unwrap();
+        blocker.rollback().await.unwrap();
+        withdrawal.await.unwrap().unwrap();
+    }
+}
+
 /// A row written without the #39 columns — every account that predates the
 /// migration — reads as an operator's, which grants a provisioner nothing.
 #[tokio::test]

@@ -267,6 +267,13 @@ async fn provisioned_key_snapshots_honour_provenance_and_operator_holds() {
 }
 
 #[tokio::test]
+async fn an_operator_withdrawing_again_holds_the_account() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    support::credential_activity::setup(&*store).await;
+    support::credential_activity::an_operator_withdrawing_again_holds_the_account(&*store).await;
+}
+
+#[tokio::test]
 async fn provisioner_operations_refuse_accounts_outside_their_scope() {
     let store = MemoryStore::new(GrantPolicy::default()).unwrap();
     support::credential_activity::setup(&*store).await;

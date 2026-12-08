@@ -1025,6 +1025,74 @@ fn signup_scope() -> tollgate_store::ProvisionerScope {
     )
 }
 
+/// An operator withdrawing an already withdrawn policy holds the account
+/// through the key route (#186), which is how a withdrawal made before the
+/// hold existed is re-issued. Through the principal route it holds nothing: a
+/// tombstone there names no account in `MemoryStore`.
+pub async fn an_operator_withdrawing_again_holds_the_account(store: &impl Backend) {
+    use tollgate_store::{KeySnapshotError, ProvisionerIdentity};
+    let (account, key_id, principal) = (AccountId(16), KeyId(16), Principal(116));
+    let policy = || {
+        snapshot(Some(key_id), account, 0).reclassified(CapacityClass::BestEffort, Generation(0))
+    };
+    let held = || async {
+        AdminStore::account_view(store, account)
+            .await
+            .unwrap()
+            .unwrap()
+            .key_policy_held
+    };
+    AdminStore::create_provisioned_account(
+        store,
+        account,
+        ProvisionerIdentity::new("signup-service").unwrap(),
+    )
+    .await
+    .unwrap();
+    AdminStore::activate_provisioned(store, account, &signup_scope())
+        .await
+        .unwrap();
+    let mut digest = [0x16; 32];
+    digest[..16].copy_from_slice(&principal.0.to_be_bytes());
+    store
+        .issue_provisioned_key(
+            KeyRecord {
+                key_id,
+                account_id: account,
+                principal,
+                digest,
+                not_after: None,
+            },
+            NonZeroUsize::new(8).unwrap(),
+            t(1),
+            &signup_scope(),
+        )
+        .await
+        .unwrap();
+    store
+        .publish_provisioned_key_snapshot(account, key_id, policy(), &signup_scope())
+        .await
+        .unwrap();
+    store
+        .remove_provisioned_key_snapshot(account, key_id, &signup_scope())
+        .await
+        .unwrap();
+    assert!(!held().await);
+
+    AdminStore::remove_snapshot(store, principal).await.unwrap();
+    assert!(!held().await, "the principal route holds nothing here");
+
+    store.remove_key_snapshot(account, key_id).await.unwrap();
+    assert!(held().await);
+    assert_eq!(
+        store
+            .publish_provisioned_key_snapshot(account, key_id, policy(), &signup_scope())
+            .await
+            .unwrap_err(),
+        KeySnapshotError::OperatorHold
+    );
+}
+
 /// Every provisioner store operation checks the caller's scope inside its own
 /// serialization point (#187): another identity's account is refused
 /// `NotOwned`, even for an identity that owns unattributed accounts, and an

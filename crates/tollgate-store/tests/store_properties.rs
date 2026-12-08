@@ -23,6 +23,29 @@ use tollgate_store::{
     LeaseAllocator, MemoryStore, SetStatusError, SnapshotResolution, SnapshotSource, UsageSink,
 };
 
+#[path = "support/operator_holds.rs"]
+mod operator_holds;
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Whatever operators and provisioners write, in whatever order, a hold is
+    /// never released, a provisioner never changes a held value, and a write
+    /// outside its scope changes nothing (#186, #187).
+    #[test]
+    fn operator_holds_and_ownership_survive_any_sequence_of_writes(
+        walk in operator_holds::walk_strategy(),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+                operator_holds::walk(&*store, &walk).await;
+            });
+    }
+}
+
 const TTL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
 fn snapshot(account: AccountId, status: AccountStatus) -> PublishableSnapshot {

@@ -154,13 +154,26 @@ one with an `Elastic` policy (a provisioner publishes only `Strict`). Anything
 else an operator set on a provisioned account before the upgrade, or through a
 server from an earlier release during it, reads as unheld. Find it from the
 audit log's `confirmed` events with role `operator` and action
-`set_capacity_class`, `set_budget_schedule`, `publish_key_snapshot` or
-`remove_key_snapshot`, and re-issue it as an operator — before listing
-`Assured` for the owning identity, in the class's case. Sending the same class
-or schedule again sets its hold, and withdrawing a policy again sets the
-account's. Re-publishing a policy sets it only at a generation above the
-credential's stored one: an operator publication at or below it writes nothing.
-Confirm each re-issue on the account read.
+`set_capacity_class`, `set_budget_schedule`, `publish_key_snapshot`,
+`remove_key_snapshot`, `publish_snapshot` or `remove_snapshot`, and re-issue it
+as an operator — before listing `Assured` for the owning identity, in the
+class's case. Sending the same class or schedule again sets its hold.
+Re-publishing a policy sets it only at a generation above the credential's
+stored one: an operator publication at or below it writes nothing. Withdrawing
+a withdrawn policy again sets the account's hold through the credential's route
+(`DELETE /v1/admin/accounts/{account}/keys/{key}/snapshot`), not through
+`DELETE /v1/admin/snapshots/{principal}`, which holds only when it withdraws a
+live policy. Confirm each re-issue on the account read.
+
+The last two actions name a principal, not an account. On PostgreSQL this finds
+the account and credential behind one, a withdrawn policy included:
+
+```sql
+SELECT encode(s.account_id, 'hex') AS account, encode(k.key_id, 'hex') AS key
+FROM tollgate_snapshots AS s
+LEFT JOIN tollgate_credential_keys AS k USING (principal)
+WHERE s.principal = decode('<principal from the event>', 'hex');
+```
 
 Each provisioned account records the identity that created it, and only that
 identity administers it (#187). The identity name is therefore the ownership

@@ -3557,7 +3557,9 @@ suites, each at its backend's highest storable total),
     `capacity_class_held`, `budget_held` and `key_policy_held`.
     *Component-owned:* the store reads each under the account row lock or
     mutex that orders the write, so a racing operator write either lands first
-    and holds or lands second and wins. `set_provisioned_capacity_class` and
+    and holds or lands second and wins. An operator's withdrawal takes the
+    account row before it looks at the policy, so what it holds is decided by
+    what it withdrew, and in the lock order every publication follows. `set_provisioned_capacity_class` and
     `set_provisioned_budget_schedule` refuse a provisioner any value other
     than the held one with `operator-hold`; repeating it changes nothing.
     `key_policy_held` is the account's, not a credential's: any operator
@@ -3565,7 +3567,9 @@ suites, each at its backend's highest storable total),
     then `publish_provisioned_key_snapshot` refuses every publication on the
     account, a credential issued later included, and
     `remove_provisioned_key_snapshot` every withdrawal of a live policy.
-    Withdrawing a withdrawn policy is a no-op. Not held: issuance and
+    For a provisioner, withdrawing a withdrawn policy is a no-op; an operator
+    doing so through the credential's route sets the flag, and through the
+    principal route does not. Not held: issuance and
     revocation, which change no policy, and an operator's withdrawal of a
     policy that never existed, which records nothing. The hold is decided
     before the ledger comparisons and before generation allocation in both
@@ -3602,7 +3606,22 @@ suites, each at its backend's highest storable total),
     and `publications_that_set_no_hold_share_the_account_row`; HTTP,
     `an_operator_capacity_class_holds_against_the_provisioner` and
     `an_operators_budget_and_key_policy_hold_against_the_provisioner`; wire,
-    `an_account_response_without_holds_reads_as_unheld`.
+    `an_account_response_without_holds_reads_as_unheld`. A repeated
+    withdrawal, mirrored: `an_operator_withdrawing_again_holds_the_account`.
+    Over generated sequences of operator and provisioner writes, both backends
+    against one model:
+    `operator_holds_and_ownership_survive_any_sequence_of_writes`. PostgreSQL
+    orderings, each racing a real operator write:
+    `a_provisioner_publication_waits_for_an_operators_and_reads_its_hold`,
+    `a_provisioner_withdrawal_waits_for_an_operators_publication_and_reads_its_hold`,
+    `a_provisioner_class_change_waits_for_an_operators_and_reads_its_hold`,
+    `a_provisioner_activation_waits_for_an_operators_suspension_and_reads_it`,
+    `an_operator_withdrawal_overlapping_a_provisioner_publication_holds` and
+    `operator_withdrawals_lock_the_account_before_the_policy`; the budget's is
+    `queued_budget_updates_report_the_locked_predecessor` and
+    `concurrent_budget_receipts_form_one_serial_history`. The
+    `postgres-hold-*` and `memory-hold-*` witness mutants remove the
+    enforcement `cargo-mutants` cannot edit.
 
     **Per-identity ownership (#187).** `create_provisioned_account` records
     the creating identity's name as `created_by`, written once, like `origin`;
@@ -3656,6 +3675,7 @@ suites, each at its backend's highest storable total),
     `accounts_predating_creators_are_unattributed`,
     `every_role_names_its_identity_by_the_creator_rule`,
     `a_provisioner_identity_is_a_control_identity_name`,
+    `the_schema_accepts_exactly_the_creator_names_the_type_does`,
     `a_provisioners_unresolved_account_check_is_audited` and
     `an_account_response_without_a_creator_reads_as_unattributed`.
 

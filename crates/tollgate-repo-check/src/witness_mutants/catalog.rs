@@ -1,8 +1,9 @@
-//! The background mechanisms, each disabled by one edit, with the tests that
-//! must then fail.
+//! The background mechanisms and the store orderings no generated mutant
+//! reaches (row locks and statements in SQL), each disabled by one edit, with
+//! the tests that must then fail.
 //!
-//! A change that adds a background mechanism adds its entry here, and one that
-//! moves an edited site updates the pattern. An edit disables the mechanism and
+//! A change that adds one adds its entry here, and one that moves an edited
+//! site updates the pattern. An edit disables the mechanism and
 //! leaves the code compiling; a witness fails by its own assertion within the
 //! gate's bound.
 
@@ -1727,6 +1728,97 @@ pub const CATALOG: &[Mutant] = &[
         .then_some(credential)",
         witnesses: &[
             axum(Target::Lib, "auth::tests::the_scheme_is_read_in_any_case"),
+        ],
+    },
+    // ---- Operator holds: the orderings and writes cargo-mutants cannot edit ----
+    Mutant {
+        id: "postgres-hold-publication-lock",
+        disables: "ordering a provisioner's publication against an operator's",
+        file: STORE_POSTGRES_LIB,
+        find: r#"publication_ledger_sql!("FOR SHARE")"#,
+        replace: r#"publication_ledger_sql!("")"#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_provisioner_publication_waits_for_an_operators_and_reads_its_hold"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-withdrawal-lock",
+        disables: "ordering a provisioner's withdrawal against an operator's publication",
+        file: STORE_POSTGRES_LIB,
+        find: r#""SELECT key_policy_held FROM tollgate_accounts
+                             WHERE account_id = $1 FOR SHARE","#,
+        replace: r#""SELECT key_policy_held FROM tollgate_accounts
+                             WHERE account_id = $1","#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_provisioner_withdrawal_waits_for_an_operators_publication_and_reads_its_hold"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-class-lock",
+        disables: "ordering a provisioner's class change against an operator's",
+        file: STORE_POSTGRES_LIB,
+        find: r#"capacity_class_held, created_by
+                 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE","#,
+        replace: r#"capacity_class_held, created_by
+                 FROM tollgate_accounts WHERE account_id = $1","#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_provisioner_class_change_waits_for_an_operators_and_reads_its_hold"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-status-lock",
+        disables: "ordering a provisioner's activation against an operator's suspension",
+        file: STORE_POSTGRES_LIB,
+        find: r#"status_set_by, created_by
+                 FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE","#,
+        replace: r#"status_set_by, created_by
+                 FROM tollgate_accounts WHERE account_id = $1","#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "a_provisioner_activation_waits_for_an_operators_suspension_and_reads_it"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-withdrawal-sees-tombstones",
+        disables: "finding the account of a policy being published over a tombstone",
+        file: STORE_POSTGRES_LIB,
+        find: r#""SELECT account_id FROM tollgate_snapshots WHERE principal = $1""#,
+        replace: r#""SELECT account_id FROM tollgate_snapshots WHERE principal = $1 AND NOT deleted""#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "an_operator_withdrawal_overlapping_a_provisioner_publication_holds"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-withdrawal-lock-order",
+        disables: "taking the account row before a principal-route withdrawal",
+        file: STORE_POSTGRES_LIB,
+        find: r#"if let Some(account) = account {
+                lock_account_exclusively("#,
+        replace: r#"if let Some(account) = account.filter(|_| false) {
+                lock_account_exclusively("#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "operator_withdrawals_lock_the_account_before_the_policy"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-repeat-withdrawal",
+        disables: "holding on an operator's repeated withdrawal",
+        file: STORE_POSTGRES_LIB,
+        find: r#"if scope.is_none() && receipt.before != AdminState::Absent {"#,
+        replace: r#"if scope.is_none() && matches!(receipt.before, AdminState::Snapshot { revoked: false, .. }) {"#,
+        witnesses: &[
+            store_postgres(Target::Test("credential_activity"), "an_operator_withdrawing_again_holds_the_account"),
+        ],
+    },
+    Mutant {
+        id: "memory-hold-repeat-withdrawal",
+        disables: "holding on an operator's repeated withdrawal",
+        file: STORE_MEMORY,
+        find: r#"if inner.snapshots.contains_key(&principal)
+                        && let Some(record)"#,
+        replace: r#"if live
+                        && let Some(record)"#,
+        witnesses: &[
+            store(Target::Test("credential_activity"), "an_operator_withdrawing_again_holds_the_account"),
         ],
     },
     // ---- Example service ----

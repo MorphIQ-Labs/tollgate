@@ -7955,6 +7955,17 @@ key fatally at startup but keeps its live configuration on a reload, so give
 each new server the key as it replaces an earlier one, the order
 `docs/CONTROL_PLANE_SECURITY.md` gives for GH-187's keys too.
 
+**The orderings are witnessed by racing them.** The holds first shipped with
+sequential tests only, and `cargo-mutants` edits no SQL, so removing a
+provisioner's row lock failed nothing. Racing real writes also showed that the
+principal-route withdrawal chose what to hold from a read taken before it
+locked anything: a provisioner publishing over a tombstone in between had its
+policy withdrawn with no hold, and could publish it again. Both withdrawal
+routes now lock the account first and decide from the removal's own
+predecessor. Tests that block a snapshot row place each interleaving, and
+witness mutants remove each ordering, because a sequential suite cannot tell a
+locked read from an unlocked one.
+
 ## Per-identity provisioner ownership (GH-187)
 
 Review of the capacity-class grant found that provenance (#39) recorded only
