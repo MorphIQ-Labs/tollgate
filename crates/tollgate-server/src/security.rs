@@ -363,6 +363,19 @@ pub struct SecurityPolicy {
     pending: Vec<ControlIdentity>,
 }
 
+/// One scheme's principal-to-identity map; a principal named twice is refused.
+fn map_principals(
+    identities: impl IntoIterator<Item = (Principal, ControlIdentity)>,
+) -> Result<HashMap<Principal, ControlIdentity>, SecurityError> {
+    let mut mapped = HashMap::new();
+    for (principal, identity) in identities {
+        if mapped.insert(principal, identity).is_some() {
+            return Err(SecurityError("duplicate bearer principal"));
+        }
+    }
+    Ok(mapped)
+}
+
 impl SecurityPolicy {
     /// A policy with no credentials. It denies every protected operation.
     pub fn new() -> Self {
@@ -386,12 +399,7 @@ impl SecurityPolicy {
         verifier: Arc<dyn CredentialVerifier + Send + Sync>,
         identities: impl IntoIterator<Item = (Principal, ControlIdentity)>,
     ) -> Result<Self, SecurityError> {
-        let mut mapped = HashMap::new();
-        for (principal, identity) in identities {
-            if mapped.insert(principal, identity).is_some() {
-                return Err(SecurityError("duplicate bearer principal"));
-            }
-        }
+        let mapped = map_principals(identities)?;
         self.bearers.push(BearerScheme {
             verifier,
             identities: mapped,
@@ -411,13 +419,20 @@ impl SecurityPolicy {
         Ok(self)
     }
 
-    /// Identities the manifest configures but no credential verifies as yet.
+    /// Identities the manifest configures but no credential verifies as yet,
+    /// held to the mapping rule [`with_bearer`](Self::with_bearer) applies,
+    /// so a manifest it would refuse once keys arrive is refused now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SecurityError`] if `identities` names a principal twice.
     pub(crate) fn with_pending(
         mut self,
-        identities: impl IntoIterator<Item = ControlIdentity>,
-    ) -> Self {
-        self.pending.extend(identities);
-        self
+        identities: impl IntoIterator<Item = (Principal, ControlIdentity)>,
+    ) -> Result<Self, SecurityError> {
+        self.pending
+            .extend(map_principals(identities)?.into_values());
+        Ok(self)
     }
 
     /// Every identity the policy configures, mapped or pending, in an order
@@ -965,12 +980,13 @@ impl AdminIdentity {
     pub(crate) fn scope(&self) -> Option<tollgate_store::ProvisionerScope> {
         match self {
             AdminIdentity::Operator(_) => None,
-            AdminIdentity::Provisioner(_, creator, limits) => {
-                Some(tollgate_store::ProvisionerScope::new(
+            AdminIdentity::Provisioner(_, creator, limits) => Some(
+                tollgate_store::ProvisionerScope::new(
                     creator.clone(),
                     limits.owns_unattributed_accounts(),
-                ))
-            }
+                )
+                .granting_capacity_classes(limits.capacity_classes.iter().copied()),
+            ),
         }
     }
 

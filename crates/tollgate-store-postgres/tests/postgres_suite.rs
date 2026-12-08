@@ -10994,6 +10994,38 @@ async fn provisioned_capacity_class_honours_provenance_and_operator_holds() {
     AdminStore::create_provisioned_account(&*store, provisioned, signup())
         .await
         .unwrap();
+    // A class the identity is not granted is refused before the account is
+    // read, a repeat of its current class included (#186).
+    for (class, granted) in [
+        (CapacityClass::Assured, CapacityClass::BestEffort),
+        (CapacityClass::BestEffort, CapacityClass::Assured),
+    ] {
+        assert_eq!(
+            AdminStore::set_provisioned_capacity_class(
+                &*store,
+                provisioned,
+                class,
+                &tollgate_store::ProvisionerScope::new(signup(), false)
+                    .granting_capacity_classes([granted]),
+            )
+            .await
+            .unwrap_err(),
+            SetStatusError::ClassNotGranted,
+            "{class:?}"
+        );
+    }
+    assert_eq!(
+        AdminStore::set_provisioned_capacity_class(
+            &*store,
+            AccountId(999),
+            CapacityClass::Assured,
+            &tollgate_store::ProvisionerScope::new(signup(), false),
+        )
+        .await
+        .unwrap_err(),
+        SetStatusError::ClassNotGranted,
+        "the grant is decided before the account is looked up"
+    );
     let promoted = AdminStore::set_provisioned_capacity_class(
         &*store,
         provisioned,
@@ -15046,8 +15078,11 @@ fn signup() -> tollgate_store::ProvisionerIdentity {
 }
 
 /// The scope `signup()` acts with: its own accounts, no unattributed ones.
+/// `signup-service`'s own accounts, no unattributed ones, granted both
+/// classes, as a manifest listing `Assured` for it does (#186).
 fn signup_scope() -> tollgate_store::ProvisionerScope {
     tollgate_store::ProvisionerScope::new(signup(), false)
+        .granting_capacity_classes([CapacityClass::BestEffort, CapacityClass::Assured])
 }
 
 /// A provisioner's account from before creators were recorded reads as

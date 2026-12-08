@@ -1203,6 +1203,11 @@ impl MemoryStore {
         scope: Option<&ProvisionerScope>,
     ) -> Result<AdminReceipt<StatusChange>, SetStatusError> {
         let authority = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
+        // The grant is the identity's, so it is decided before the account
+        // is read, a repeat of the current class included (#186).
+        if scope.is_some_and(|scope| !scope.grants(class)) {
+            return Err(SetStatusError::ClassNotGranted);
+        }
         let (republished, before, held) = {
             let mut inner = self.lock();
             let record = inner

@@ -23,9 +23,14 @@ use tollgate_store::{
 pub trait Backend: KeyDirectory + AdminStore + SnapshotSource {}
 impl<T: KeyDirectory + AdminStore + SnapshotSource> Backend for T {}
 
-/// The two provisioners. The second owns unattributed accounts, which must
-/// give it no reach over an account with a recorded creator.
-const PROVISIONERS: [(&str, bool); 2] = [("signup-service", false), ("billing-service", true)];
+/// The two provisioners: name, whether it owns unattributed accounts, and
+/// whether it is granted `Assured`. The second owns unattributed accounts,
+/// which must give it no reach over an account with a recorded creator, and
+/// is granted `BestEffort` alone.
+const PROVISIONERS: [(&str, bool, bool); 2] = [
+    ("signup-service", false, true),
+    ("billing-service", true, false),
+];
 /// One account per provisioner, and one an operator created.
 const ACCOUNTS: usize = 3;
 /// Two credentials each: the policy hold is the account's, not a credential's.
@@ -122,6 +127,8 @@ enum Refusal {
     Held,
     /// A principal-route snapshot naming another account than its credential's.
     Binding,
+    /// A capacity class the provisioner is not granted.
+    NotGranted,
 }
 
 macro_rules! refusals {
@@ -138,7 +145,19 @@ macro_rules! refusals {
         }
     )*};
 }
-refusals!(SetStatusError, BudgetError, KeySnapshotError);
+refusals!(BudgetError, KeySnapshotError);
+
+impl From<SetStatusError> for Refusal {
+    fn from(error: SetStatusError) -> Self {
+        match error {
+            SetStatusError::NotProvisioned => Self::NotProvisioned,
+            SetStatusError::NotOwned => Self::NotOwned,
+            SetStatusError::OperatorHold => Self::Held,
+            SetStatusError::ClassNotGranted => Self::NotGranted,
+            other => panic!("the walk makes no such refusal: {other}"),
+        }
+    }
+}
 
 impl From<KeyError> for Refusal {
     fn from(error: KeyError) -> Self {
@@ -167,6 +186,12 @@ fn expected(
     write: Write,
 ) -> Result<(), Refusal> {
     let by_operator = matches!(actor, Actor::Operator);
+    // The grant is the identity's, refused before the account is read.
+    if let (Actor::Provisioner(who), Write::Class(true)) = (actor, write)
+        && !PROVISIONERS[who].2
+    {
+        return Err(Refusal::NotGranted);
+    }
     if let Actor::Provisioner(who) = actor {
         match account.creator {
             None => return Err(Refusal::NotProvisioned),
@@ -368,8 +393,16 @@ async fn apply(
     let scope = match actor {
         Actor::Operator => None,
         Actor::Provisioner(who) => {
-            let (name, owns_unattributed) = PROVISIONERS[who];
-            Some(ProvisionerScope::new(provisioner(name), owns_unattributed))
+            let (name, owns_unattributed, assured) = PROVISIONERS[who];
+            let classes = if assured {
+                vec![CapacityClass::BestEffort, CapacityClass::Assured]
+            } else {
+                vec![CapacityClass::BestEffort]
+            };
+            Some(
+                ProvisionerScope::new(provisioner(name), owns_unattributed)
+                    .granting_capacity_classes(classes),
+            )
         }
     };
     match (write, scope) {

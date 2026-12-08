@@ -3544,17 +3544,25 @@ suites, each at its backend's highest storable total),
     **Capacity classes (#186).** `ProvisionerLimits` owns the classes an
     identity may set, `BestEffort` alone by default; a manifest entry's
     `allowed_capacity_classes` replaces that set, must include `BestEffort`,
-    and is refused on any other role. The handler refuses an unlisted class
-    before any store call with audited `403 scope-forbidden`, a repeat of the
-    account's current class included. Tests:
+    and is refused on any other role. *Component-owned:* the identity's
+    `ProvisionerScope` carries those classes, and
+    `set_provisioned_capacity_class` refuses an unlisted one with
+    `ClassNotGranted` before reading the account, in both backends, a repeat
+    of the account's current class included; the handler also refuses it
+    before any store call, so the refusal is audited without the store being
+    asked, and both answer `403 scope-forbidden`. Tests:
     `provisioner_capacity_classes_default_to_best_effort_and_must_keep_it`,
-    `a_listed_capacity_class_is_granted_only_to_its_identity`, and the
+    `a_listed_capacity_class_is_granted_only_to_its_identity`, the
     `Assured` refusal in
-    `a_provisioner_is_refused_and_audited_before_the_store_moves`.
+    `a_provisioner_is_refused_and_audited_before_the_store_moves`, and,
+    mirrored, the `ClassNotGranted` refusals in
+    `provisioned_capacity_class_honours_provenance_and_operator_holds`.
 
     **Operator holds (#186).** An account carries three flags, each set by
     every operator write of its value, a repeat included, and never cleared:
-    `capacity_class_held`, `budget_held` and `key_policy_held`.
+    `capacity_class_held`, `budget_held` and `key_policy_held`. No route
+    releases one, by design: an operator can still set a held value at any
+    time, so an account is never stuck, only out of the provisioner's hands.
     *Component-owned:* the store reads each under the account row lock or
     mutex that orders the write, so a racing operator write either lands first
     and holds or lands second and wins. An operator's withdrawal takes the
@@ -3584,8 +3592,9 @@ suites, each at its backend's highest storable total),
     Migration 0031 adds the flags with a `FALSE` default, the right reading
     for every row a server predating it writes, and holds what only an
     operator can have set: a provisioner's `Assured` class, and a
-    provisioner's account with a credential whose policy is `Elastic` or
-    names another account. Exact-model proof in
+    provisioner's account with a credential whose policy is `Elastic`, names
+    another account, or states no `key_id`, which only an operator's
+    principal route writes. Exact-model proof in
     `ControlPlane.lean`, assuming each transition is atomic:
     `an_operator_value_holds`, `an_operator_write_sets_and_holds`,
     `repeating_a_value_changes_nothing`, `a_held_value_refuses_a_change`,

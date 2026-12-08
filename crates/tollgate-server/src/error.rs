@@ -525,6 +525,9 @@ impl From<SetStatusError> for ApiError {
                 ApiError::refused_scope("account-not-provisioned", e.to_string())
             }
             SetStatusError::NotOwned => ApiError::refused_scope("account-not-owned", e.to_string()),
+            SetStatusError::ClassNotGranted => {
+                ApiError::refused_scope("scope-forbidden", e.to_string())
+            }
             SetStatusError::OperatorHold => ApiError::refused_scope("operator-hold", e.to_string()),
             SetStatusError::Storage(inner) => ApiError::from(inner),
         }

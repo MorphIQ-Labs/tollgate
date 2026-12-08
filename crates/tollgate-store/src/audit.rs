@@ -83,8 +83,9 @@ impl<'de> serde::Deserialize<'de> for ProvisionerIdentity {
 }
 
 /// What one provisioner identity may administer (#187): its own name, which
-/// the accounts it creates record, and whether the security manifest makes it
-/// the owner of accounts with no recorded creator.
+/// the accounts it creates record, whether the security manifest makes it the
+/// owner of accounts with no recorded creator, and the capacity classes it may
+/// set (#186).
 ///
 /// Every provisioner store operation takes one and checks it inside its own
 /// serialization point, so an account another identity created is out of
@@ -94,17 +95,36 @@ impl<'de> serde::Deserialize<'de> for ProvisionerIdentity {
 pub struct ProvisionerScope {
     identity: ProvisionerIdentity,
     owns_unattributed: bool,
+    capacity_classes: Vec<CapacityClass>,
 }
 
 impl ProvisionerScope {
     /// The scope of `identity`, owning unattributed accounts if
-    /// `owns_unattributed` says so.
+    /// `owns_unattributed` says so, and granted `BestEffort` alone, as a
+    /// manifest entry that lists no classes is.
     #[must_use]
     pub fn new(identity: ProvisionerIdentity, owns_unattributed: bool) -> Self {
         Self {
             identity,
             owns_unattributed,
+            capacity_classes: vec![CapacityClass::BestEffort],
         }
+    }
+
+    /// The same scope, granted exactly `classes` (#186).
+    #[must_use]
+    pub fn granting_capacity_classes(
+        mut self,
+        classes: impl IntoIterator<Item = CapacityClass>,
+    ) -> Self {
+        self.capacity_classes = classes.into_iter().collect();
+        self
+    }
+
+    /// Whether it may set `class` on an account it reaches (#186).
+    #[must_use]
+    pub fn grants(&self, class: CapacityClass) -> bool {
+        self.capacity_classes.contains(&class)
     }
 
     /// Whether it may administer a provisioner's account recorded as created

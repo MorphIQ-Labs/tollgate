@@ -783,6 +783,11 @@ impl PostgresStore {
         scope: Option<&ProvisionerScope>,
     ) -> Result<tollgate_store::AdminReceipt<StatusChange>, SetStatusError> {
         let authority = scope.map_or(AdminAuthority::Operator, |_| AdminAuthority::Provisioner);
+        // The grant is the identity's, so it is decided before the account
+        // is read, a repeat of the current class included (#186).
+        if scope.is_some_and(|scope| !scope.grants(class)) {
+            return Err(SetStatusError::ClassNotGranted);
+        }
         let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             // `FOR UPDATE` for the reason `set_status_as` takes it: the
@@ -6119,7 +6124,9 @@ impl AdminStore for PostgresStore {
             // a policy written before the binding was enforced names. That
             // account never changes, so it is read before the account row is
             // locked, the account row before the snapshot row, the order every
-            // writer takes the two in.
+            // writer takes the two in. A credential an embedder inserts for
+            // this principal meanwhile goes unheld; over HTTP the server mints
+            // every credential, so none is (docs/DESIGN.md, GH-186).
             let holder = principal_holder(&mut tx, principal).await?;
             if let Some((account, _)) = holder {
                 lock_account_exclusively(&mut tx, account, self.waits.row).await?;

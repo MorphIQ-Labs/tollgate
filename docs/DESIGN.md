@@ -7939,8 +7939,10 @@ author, and the first version of those triggers overwrote stated authors,
 which a restore would have turned into lost holds. Existing rows hold only what
 the database can tell an operator set: a provisioner's `Assured` class, since a
 provisioner could not set it before this change, and a provisioner's account
-with a credential whose policy is `Elastic` or names another account, since a
-provisioner publishes only `Strict`, and only for its credential's account. An
+with a credential whose policy is `Elastic`, names another account or states no
+`key_id`, since a provisioner publishes only `Strict`, only for its
+credential's account, and only through the credential's route, which refuses a
+snapshot not stating it. An
 operator's earlier demotion, schedule or `Strict` policy reads as unheld until
 re-issued; a policy is re-issued at a generation above the stored one, because
 an operator publication at or below it is the generation no-op and writes
@@ -7983,7 +7985,16 @@ mismatch was tried first: it needed two account locks in account order, and,
 for a policy published before its credential existed, a hold at issuance and a
 per-principal advisory lock. Both were removed as defending what cannot
 happen, since over HTTP the server mints every credential and no client
-chooses a principal.
+chooses a principal. An embedder that inserts a credential with a digest it
+chose, for a principal an operator is withdrawing at that moment, can leave
+the new credential's account unheld on PostgreSQL, where `MemoryStore`'s single
+mutex would hold it; that is the cost of not locking every principal-route
+write against issuance.
+
+The class grant moved into the store for the reason ownership did: an embedder
+calling `set_provisioned_capacity_class` directly could otherwise grant any
+class. `ProvisionerScope` carries the identity's classes, and the handler keeps
+its own check so a refused request is audited before the store is asked.
 
 Each review round had found an ordering or a route the tests did not
 generate, so two tests now look for the next one instead of placing it. The

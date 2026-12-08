@@ -129,7 +129,9 @@ service must be able to return it there.
 
 **What an operator sets on a provisioned account holds** (#186). Every
 operator write of one of these values, a repeat included, holds it against the
-provisioner, and nothing releases the hold; the account read reports each:
+provisioner, and nothing releases the hold, by design: an operator can still set
+a held value at any time, so the account is never stuck, only out of the
+provisioner's hands. The account read reports each:
 
 | Value | Reported as | Once held, a provisioner may |
 |---|---|---|
@@ -152,8 +154,9 @@ withdrawing a policy that never existed holds nothing.
 
 Upgrading holds what the database can tell an operator set: a provisioner's
 account at `Assured` (a provisioner could not promote before this release) and
-one with a credential whose policy is `Elastic` or names another account (a
-provisioner publishes only `Strict`, for its credential's own account). Anything
+one with a credential whose policy is `Elastic`, names another account, or
+states no `key_id` (a provisioner publishes only `Strict`, for its credential's
+own account, through the credential's route, which states it). Anything
 else an operator set on a provisioned account before the upgrade, or through a
 server from an earlier release during it, reads as unheld. Find it from the
 audit log's `confirmed` events with role `operator` and action

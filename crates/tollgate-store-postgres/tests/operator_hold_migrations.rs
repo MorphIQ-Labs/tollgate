@@ -55,7 +55,15 @@ async fn credential(connection: &mut PgConnection, principal: u128, account: Acc
     .unwrap();
 }
 
-async fn snapshot(connection: &mut PgConnection, principal: u128, account: AccountId, mode: &str) {
+/// A stored policy for `principal`, stating its credential as `key_id` if
+/// `bound`, as the credential's routes always do.
+async fn snapshot(
+    connection: &mut PgConnection,
+    principal: u128,
+    account: AccountId,
+    mode: &str,
+    bound: bool,
+) {
     // The document's mode as the store writes it, not as this test spells it.
     let mode = match mode {
         "Elastic" => serde_json::to_value(tollgate_core::EnforcementMode::Elastic {
@@ -64,7 +72,9 @@ async fn snapshot(connection: &mut PgConnection, principal: u128, account: Accou
         _ => serde_json::to_value(tollgate_core::EnforcementMode::Strict),
     }
     .unwrap();
-    let document = serde_json::json!({"account_id": account.0, "enforcement_mode": mode});
+    let key_id = bound.then_some(principal);
+    let document =
+        serde_json::json!({"account_id": account.0, "key_id": key_id, "enforcement_mode": mode});
     sqlx::query(
         "INSERT INTO tollgate_snapshots (principal, generation, snapshot, deleted)
          VALUES ($1, 1, $2, FALSE)",
@@ -79,8 +89,9 @@ async fn snapshot(connection: &mut PgConnection, principal: u128, account: Accou
 /// Existing rows: nothing is held but what only an operator can have set, a
 /// provisioner's account at `Assured` (a provisioner could set only
 /// `BestEffort` before #186) and one with a credential whose policy is
-/// `Elastic` or names another account (a provisioner publishes only `Strict`,
-/// for its credential's account). A policy with no credential holds nothing:
+/// `Elastic`, names another account or states no `key_id` (a provisioner
+/// publishes only `Strict`, for its credential's account, through its route).
+/// A policy with no credential holds nothing:
 /// no provisioner writes through it. Rows a server predating the migration
 /// inserts afterwards are held by nothing, which is what such a server
 /// enforces.
@@ -114,6 +125,7 @@ async fn existing_holds_are_attributed_and_older_writers_hold_nothing() {
     let strict = AccountId(5);
     let renamed = AccountId(7);
     let uncredentialed = AccountId(8);
+    let unbound = AccountId(9);
     insert(&mut connection, operators, "Operator", "Assured").await;
     insert(&mut connection, promoted, "Provisioner", "Assured").await;
     insert(&mut connection, provisioned, "Provisioner", "BestEffort").await;
@@ -121,14 +133,18 @@ async fn existing_holds_are_attributed_and_older_writers_hold_nothing() {
     insert(&mut connection, strict, "Provisioner", "BestEffort").await;
     insert(&mut connection, renamed, "Provisioner", "BestEffort").await;
     insert(&mut connection, uncredentialed, "Provisioner", "BestEffort").await;
+    insert(&mut connection, unbound, "Provisioner", "BestEffort").await;
     credential(&mut connection, 104, elastic).await;
-    snapshot(&mut connection, 104, elastic, "Elastic").await;
+    snapshot(&mut connection, 104, elastic, "Elastic", true).await;
     credential(&mut connection, 105, strict).await;
-    snapshot(&mut connection, 105, strict, "Strict").await;
+    snapshot(&mut connection, 105, strict, "Strict", true).await;
     // `renamed`'s credential, its policy published under `strict`.
     credential(&mut connection, 107, renamed).await;
-    snapshot(&mut connection, 107, strict, "Strict").await;
-    snapshot(&mut connection, 108, uncredentialed, "Elastic").await;
+    snapshot(&mut connection, 107, strict, "Strict", true).await;
+    snapshot(&mut connection, 108, uncredentialed, "Elastic", false).await;
+    // `unbound`'s credential, its `Strict` policy published by principal.
+    credential(&mut connection, 109, unbound).await;
+    snapshot(&mut connection, 109, unbound, "Strict", false).await;
     catalogue(31).run(&mut connection).await.unwrap();
     let later = AccountId(6);
     insert(&mut connection, later, "Provisioner", "Assured").await;
@@ -141,6 +157,7 @@ async fn existing_holds_are_attributed_and_older_writers_hold_nothing() {
         (strict, false, false, false),
         (renamed, false, false, true),
         (uncredentialed, false, false, false),
+        (unbound, false, false, true),
         (later, false, false, false),
     ] {
         let held: (bool, bool, bool) = sqlx::query_as(

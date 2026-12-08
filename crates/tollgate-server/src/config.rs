@@ -65,9 +65,9 @@ struct BearerFile {
     /// absent, and refused on every other role (#186).
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
     /// Whether this provisioner administers accounts whose creator was never
-    /// recorded (#187). At most one identity; refused on every other role.
-    #[serde(default)]
-    owns_unattributed_accounts: bool,
+    /// recorded (#187). At most one identity; refused on every other role,
+    /// whatever its value.
+    owns_unattributed_accounts: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,9 +83,9 @@ struct CertificateFile {
     /// absent, and refused on every other role (#186).
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
     /// Whether this provisioner administers accounts whose creator was never
-    /// recorded (#187). At most one identity; refused on every other role.
-    #[serde(default)]
-    owns_unattributed_accounts: bool,
+    /// recorded (#187). At most one identity; refused on every other role,
+    /// whatever its value.
+    owns_unattributed_accounts: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,9 +107,9 @@ struct GoogleSubject {
     /// absent, and refused on every other role (#186).
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
     /// Whether this provisioner administers accounts whose creator was never
-    /// recorded (#187). At most one identity; refused on every other role.
-    #[serde(default)]
-    owns_unattributed_accounts: bool,
+    /// recorded (#187). At most one identity; refused on every other role,
+    /// whatever its value.
+    owns_unattributed_accounts: Option<bool>,
 }
 
 /// Loader state retains Google keys for at most one hour after a successful
@@ -470,7 +470,7 @@ impl SecurityLoader {
                 // authenticate today (#187).
                 None => {
                     google_pending = true;
-                    policy = policy.with_pending(mapped.into_iter().map(|(_, identity)| identity));
+                    policy = policy.with_pending(mapped)?;
                 }
             }
         }
@@ -509,11 +509,11 @@ fn identity(
     max_budget_allowance: Option<CostUnits>,
     allowed_policy_templates: Option<Vec<String>>,
     allowed_capacity_classes: Option<Vec<CapacityClass>>,
-    owns_unattributed_accounts: bool,
+    owns_unattributed_accounts: Option<bool>,
     templates: &BTreeMap<String, ProvisionerPolicyTemplate>,
 ) -> Result<ControlIdentity, SecurityError> {
     if role != Role::Provisioner
-        && (allowed_capacity_classes.is_some() || owns_unattributed_accounts)
+        && (allowed_capacity_classes.is_some() || owns_unattributed_accounts.is_some())
     {
         return Err(SecurityError(
             "provisioner limits apply only to a provisioner identity",
@@ -534,7 +534,7 @@ fn identity(
             if let Some(classes) = allowed_capacity_classes {
                 limits = limits.with_capacity_classes(classes)?;
             }
-            if owns_unattributed_accounts {
+            if owns_unattributed_accounts == Some(true) {
                 limits = limits.owning_unattributed_accounts();
             }
             ControlIdentity::provisioner(name, limits)
@@ -885,6 +885,11 @@ mod tests {
                 serde_json::json!({"subject": "1", "identity": "ops", "role": "operator", "owns_unattributed_accounts": true}),
                 false,
             ),
+            // Refused on another role whatever its value, as its sibling key is.
+            (
+                serde_json::json!({"subject": "1", "identity": "ops", "role": "operator", "owns_unattributed_accounts": false}),
+                false,
+            ),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("security.json");
@@ -911,7 +916,7 @@ mod tests {
             Some(CostUnits(1000)),
             Some(vec!["standard".into()]),
             None,
-            false,
+            None,
             &BTreeMap::from([("standard".into(), template())]),
         )
         .unwrap();
@@ -925,7 +930,7 @@ mod tests {
             Some(CostUnits(1000)),
             Some(vec!["standard".into()]),
             Some(vec![CapacityClass::BestEffort, CapacityClass::Assured]),
-            true,
+            Some(true),
             &BTreeMap::from([("standard".into(), template())]),
         )
         .unwrap()
@@ -941,16 +946,8 @@ mod tests {
             "no identity owns unattributed accounts unless the manifest says so"
         );
         for role in [Role::Instance, Role::Operator] {
-            let other = identity(
-                "ops".into(),
-                role,
-                None,
-                None,
-                None,
-                false,
-                &BTreeMap::new(),
-            )
-            .unwrap();
+            let other =
+                identity("ops".into(), role, None, None, None, None, &BTreeMap::new()).unwrap();
             assert_eq!(other.provisioner_limits(), None);
         }
     }
@@ -1024,6 +1021,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("a pending conflict must be refused: {google}"));
             assert_eq!(error.0, refusal, "{google}");
         }
+        // A subject listed twice is refused while pending, as it is once keys
+        // arrive, not only then.
+        write(Some(subject("billing", 1000, false)));
+        let mut twice: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let repeated = twice["google"]["subjects"][0].clone();
+        twice["google"]["subjects"]
+            .as_array_mut()
+            .unwrap()
+            .push(repeated);
+        std::fs::write(&path, twice.to_string()).unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(
+            loader.load_with_keys(now, outage).await.err().unwrap().0,
+            "duplicate bearer principal"
+        );
         // With the bearer now also an owner, a second, pending owner is refused.
         write(Some(subject("billing", 1000, true)));
         let mut owners: serde_json::Value =

@@ -1254,6 +1254,10 @@ pub enum SetStatusError {
     /// with no recorded creator that its scope does not own (#187). Only the
     /// provisioner's operations return it.
     NotOwned,
+    /// A provisioner asked for a capacity class its scope does not grant
+    /// (#186). Only [`AdminStore::set_provisioned_capacity_class`] returns it,
+    /// before looking at the account, a repeat of the current class included.
+    ClassNotGranted,
     /// An operator set the value a provisioner asked to change, and a
     /// provisioner may not undo it. Only the provisioner's status and class
     /// operations, [`AdminStore::activate_provisioned`] and
@@ -1274,6 +1278,9 @@ impl std::fmt::Display for SetStatusError {
                 f.write_str("account was not created by a provisioner")
             }
             SetStatusError::NotOwned => f.write_str(NOT_OWNED),
+            SetStatusError::ClassNotGranted => {
+                f.write_str("capacity class not granted to this provisioner")
+            }
             SetStatusError::OperatorHold => {
                 f.write_str("an operator set this value, and only an operator may change it")
             }
@@ -1660,6 +1667,9 @@ pub trait AdminStore: Send + Sync {
     /// whether it may change this account's is decided here.
     ///
     /// Rules, checked in this order inside that serialization point:
+    /// - A class `scope` does not grant is [`SetStatusError::ClassNotGranted`]
+    ///   (#186), before the account is read: the grant is the identity's, not
+    ///   the account's, so it is enforced here too, not only by the handler.
     /// - A missing account is [`SetStatusError::UnknownAccount`].
     /// - An account an operator created is [`SetStatusError::NotProvisioned`].
     /// - An account outside `scope` is [`SetStatusError::NotOwned`] (#187):

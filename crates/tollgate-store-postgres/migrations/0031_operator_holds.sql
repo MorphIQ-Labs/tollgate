@@ -28,11 +28,14 @@
 -- * a provisioner's account at `Assured`: before #186 a provisioner could set
 --   only `BestEffort`, so an operator promoted it;
 -- * a provisioner's account with a credential whose policy, live or
---   withdrawn, is `Elastic` or names another account: a provisioner may
---   publish only `Strict` policy (#39, #43), and only for its credential's own
---   account. `enforcement_mode` is serde's externally tagged enum in the
---   stored document, `"Strict"` or `{"Elastic": {"overage_cap": n}}`, so the
---   key test below is exact.
+--   withdrawn, is `Elastic`, names another account, or states no `key_id`: a
+--   provisioner may publish only `Strict` policy (#39, #43), only for its
+--   credential's own account, and only through the credential's route, which
+--   refuses a snapshot not stating it; a policy stating none came through an
+--   operator's principal route. `enforcement_mode` is serde's externally
+--   tagged enum in the stored document, `"Strict"` or
+--   `{"Elastic": {"overage_cap": n}}`, so the key test below is exact; an
+--   unstated `key_id` is stored as JSON `null`.
 -- An operator's earlier demotion, schedule or `Strict` policy on a
 -- provisioned account cannot be told apart and reads as unheld. Re-issuing
 -- it as an operator sets the flag; a policy is re-issued at a generation
@@ -79,4 +82,5 @@ UPDATE tollgate_accounts AS a
           JOIN tollgate_snapshots AS s USING (principal)
           WHERE k.account_id = a.account_id
             AND (s.snapshot -> 'enforcement_mode' -> 'Elastic' IS NOT NULL
-                 OR s.account_id IS DISTINCT FROM k.account_id));
+                 OR s.account_id IS DISTINCT FROM k.account_id
+                 OR s.snapshot ->> 'key_id' IS NULL));
