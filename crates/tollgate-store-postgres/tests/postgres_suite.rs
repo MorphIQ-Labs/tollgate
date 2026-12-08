@@ -11710,6 +11710,313 @@ async fn a_principal_route_withdrawal_holds_the_credentials_account() {
     assert!(!view_of(&store, named).await.key_policy_held);
 }
 
+// --- Operator holds under concurrent writers (#186) ---------------------------
+
+/// What one concurrent write did: who wrote, and the policy state its receipt
+/// reports before and after, read inside the write's own transaction.
+#[derive(Debug, Clone)]
+struct PolicyWrite {
+    by_operator: bool,
+    withdrawal: bool,
+    before: AdminState,
+    after: AdminState,
+}
+
+/// What a concurrent write did that the checks need: an operator's class or
+/// budget write, or a policy write that succeeded.
+enum Wrote {
+    OperatorClass(u128),
+    OperatorBudget(u128),
+    Policy(u128, PolicyWrite),
+}
+
+/// A small deterministic generator, so a failing round can be replayed by
+/// its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % bound as u64).unwrap()
+    }
+}
+
+const POLICY_ACCOUNTS: [u128; 3] = [210, 211, 212];
+const CLASS_ACCOUNTS: [u128; 2] = [220, 221];
+const BUDGET_ACCOUNTS: [u128; 2] = [230, 231];
+
+fn operator_schedule() -> Option<BudgetSchedule> {
+    Some(BudgetSchedule::monthly(CostUnits(7)))
+}
+
+/// One random write by an operator or the provisioner, and what it did.
+/// Operators are never refused; the provisioner only for an operator's hold.
+async fn concurrent_write(store: &PostgresStore, rng: &mut Rng) -> Option<Wrote> {
+    // Operators are rare: each operator write holds, so a round led by
+    // operators would refuse the provisioner from its first few writes on.
+    let by_operator = rng.below(8) == 0;
+    match rng.below(4) {
+        0 => {
+            let account = AccountId(CLASS_ACCOUNTS[rng.below(CLASS_ACCOUNTS.len())]);
+            if by_operator {
+                AdminStore::set_capacity_class(store, account, CapacityClass::Assured)
+                    .await
+                    .unwrap();
+                return Some(Wrote::OperatorClass(account.0));
+            } else if let Err(error) = AdminStore::set_provisioned_capacity_class(
+                store,
+                account,
+                CapacityClass::BestEffort,
+                &signup_scope(),
+            )
+            .await
+            {
+                assert_eq!(error, SetStatusError::OperatorHold);
+            }
+            None
+        }
+        1 => {
+            let account = AccountId(BUDGET_ACCOUNTS[rng.below(BUDGET_ACCOUNTS.len())]);
+            if by_operator {
+                AdminStore::set_budget_schedule(store, account, operator_schedule())
+                    .await
+                    .unwrap();
+                return Some(Wrote::OperatorBudget(account.0));
+            } else if let Err(error) = AdminStore::set_provisioned_budget_schedule(
+                store,
+                account,
+                Some(BudgetSchedule::monthly(CostUnits(3))),
+                &signup_scope(),
+            )
+            .await
+            {
+                assert_eq!(error, BudgetError::OperatorHold);
+            }
+            None
+        }
+        _ => {
+            let account = AccountId(POLICY_ACCOUNTS[rng.below(POLICY_ACCOUNTS.len())]);
+            let key_id = KeyId(account.0 * 10);
+            let principal = Principal(key_id.0);
+            let publish = rng.below(2) == 0;
+            let receipt = match (by_operator, publish, rng.below(2) == 0) {
+                (true, true, true) => store
+                    .publish_key_snapshot_next(
+                        account,
+                        key_id,
+                        provisioned_policy(account, key_id, 0),
+                    )
+                    .await
+                    .unwrap(),
+                (true, true, false) => {
+                    // The principal route states its generation; one that
+                    // another write overtook is the generation no-op.
+                    let stored = match store.snapshot(principal).await.unwrap() {
+                        SnapshotResolution::Present(snapshot) => snapshot.generation.0,
+                        SnapshotResolution::Revoked { generation } => generation.0,
+                        SnapshotResolution::Unknown => 0,
+                        SnapshotResolution::Unreadable { .. } => panic!("unreadable policy"),
+                    };
+                    let snapshot = account_snapshot(account, stored + 1, AccountStatus::Active);
+                    let snapshot = publishable(Arc::new(snapshot))
+                        .reclassified(CapacityClass::BestEffort, Generation(stored + 1));
+                    AdminStore::publish_snapshot(store, principal, snapshot)
+                        .await
+                        .unwrap()
+                }
+                (true, false, true) => store.remove_key_snapshot(account, key_id).await.unwrap(),
+                (true, false, false) => {
+                    AdminStore::remove_snapshot(store, principal).await.unwrap()
+                }
+                (false, true, _) => match store
+                    .publish_provisioned_key_snapshot(
+                        account,
+                        key_id,
+                        provisioned_policy(account, key_id, 0),
+                        &signup_scope(),
+                    )
+                    .await
+                {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        assert_eq!(error, KeySnapshotError::OperatorHold);
+                        return None;
+                    }
+                },
+                (false, false, _) => match store
+                    .remove_provisioned_key_snapshot(account, key_id, &signup_scope())
+                    .await
+                {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        assert_eq!(error, KeySnapshotError::OperatorHold);
+                        return None;
+                    }
+                },
+            };
+            Some(Wrote::Policy(
+                account.0,
+                PolicyWrite {
+                    by_operator,
+                    withdrawal: !publish,
+                    before: receipt.before,
+                    after: receipt.after,
+                },
+            ))
+        }
+    }
+}
+
+/// Operators and a provisioner writing the same accounts at once keep every
+/// hold (#186): no interleaving releases one, or lets a provisioner write land
+/// after an operator's. Each of twelve rounds runs eight writers of seeded random writes
+/// against three policy accounts, two class accounts and two budget accounts,
+/// then checks:
+/// - per policy, the writes that changed it, chained by their receipts (each
+///   read inside its own transaction), account for every one of them, so
+///   they were serialized, and none by the provisioner follows an operator's;
+/// - each account is held exactly when an operator wrote its value;
+/// - a held class or schedule is the operator's.
+///
+/// Interleavings are not placed, as the race tests above place them, but
+/// sampled: this is the net under those tests, for orderings nobody listed.
+/// Deadlocks and lock-wait failures surface as errors, which fail it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_operator_and_provisioner_writes_keep_every_hold() {
+    let _guard = DB_LOCK.lock().await;
+    let (mut provisioner_policy_writes, mut operator_policy_writes) = (0, 0);
+    for seed in (1..=12).map(|round| 0x5eed_0000_u64 + round) {
+        let Some(mut store) = empty_store(full_grant_policy()).await else {
+            return;
+        };
+        wait_patiently(&mut store);
+        for account in POLICY_ACCOUNTS
+            .iter()
+            .chain(&CLASS_ACCOUNTS)
+            .chain(&BUDGET_ACCOUNTS)
+        {
+            let account = AccountId(*account);
+            AdminStore::create_provisioned_account(&*store, account, signup())
+                .await
+                .unwrap();
+            AdminStore::activate_provisioned(&*store, account, &signup_scope())
+                .await
+                .unwrap();
+        }
+        for account in POLICY_ACCOUNTS {
+            store
+                .insert_key(KeyRecord {
+                    account_id: AccountId(account),
+                    ..key(account * 10, account * 10, 0xba, None)
+                })
+                .await
+                .unwrap();
+        }
+
+        let writers: Vec<_> = (0..8_u64)
+            .map(|writer| {
+                let store = Arc::clone(&store);
+                tokio::spawn(async move {
+                    let mut rng = Rng(seed.wrapping_mul(31).wrapping_add(writer) | 1);
+                    let mut writes = Vec::new();
+                    for _ in 0..30 {
+                        writes.extend(concurrent_write(&store, &mut rng).await);
+                    }
+                    writes
+                })
+            })
+            .collect();
+        let mut wrote: Vec<Wrote> = Vec::new();
+        for writer in writers {
+            wrote.extend(writer.await.unwrap());
+        }
+        let writes: Vec<(u128, &PolicyWrite)> = wrote
+            .iter()
+            .filter_map(|wrote| match wrote {
+                Wrote::Policy(account, write) => Some((*account, write)),
+                _ => None,
+            })
+            .collect();
+
+        for account in POLICY_ACCOUNTS {
+            let mine: Vec<&PolicyWrite> = writes
+                .iter()
+                .filter(|(of, _)| *of == account)
+                .map(|(_, write)| *write)
+                .collect();
+            // An operator's write holds when it changed the policy, and a
+            // withdrawal also when it found one to withdraw again.
+            let held = mine.iter().any(|write| {
+                write.by_operator
+                    && (write.before != write.after
+                        || write.withdrawal && write.before != AdminState::Absent)
+            });
+            let view = view_of(&store, AccountId(account)).await;
+            assert_eq!(
+                view.key_policy_held, held,
+                "seed {seed:#x}, account {account}"
+            );
+
+            let mut changes: Vec<&PolicyWrite> = mine
+                .into_iter()
+                .filter(|write| write.before != write.after)
+                .collect();
+            let mut state = AdminState::Absent;
+            let mut operator_wrote = false;
+            while !changes.is_empty() {
+                let next = changes
+                    .iter()
+                    .position(|write| write.before == state)
+                    .unwrap_or_else(|| {
+                        panic!("seed {seed:#x}, account {account}: no write follows {state:?}")
+                    });
+                let write = changes.swap_remove(next);
+                assert!(
+                    write.by_operator || !operator_wrote,
+                    "seed {seed:#x}, account {account}: a provisioner write followed an operator's"
+                );
+                operator_wrote |= write.by_operator;
+                provisioner_policy_writes += usize::from(!write.by_operator);
+                operator_policy_writes += usize::from(write.by_operator);
+                state = write.after;
+            }
+        }
+
+        for account in CLASS_ACCOUNTS {
+            let view = view_of(&store, AccountId(account)).await;
+            let held = wrote
+                .iter()
+                .any(|wrote| matches!(wrote, Wrote::OperatorClass(of) if *of == account));
+            assert_eq!(
+                view.capacity_class_held, held,
+                "seed {seed:#x}, account {account}"
+            );
+            if held {
+                assert_eq!(view.capacity_class, CapacityClass::Assured, "{account}");
+            }
+        }
+        for account in BUDGET_ACCOUNTS {
+            let view = view_of(&store, AccountId(account)).await;
+            let held = wrote
+                .iter()
+                .any(|wrote| matches!(wrote, Wrote::OperatorBudget(of) if *of == account));
+            assert_eq!(view.budget_held, held, "seed {seed:#x}, account {account}");
+            if held {
+                assert_eq!(view.schedule, operator_schedule(), "{account}");
+            }
+        }
+    }
+    eprintln!(
+        "policy changes: {provisioner_policy_writes} by the provisioner, {operator_policy_writes} by operators"
+    );
+    assert!(
+        provisioner_policy_writes > 0 && operator_policy_writes > 0,
+        "the rounds raced nothing"
+    );
+}
+
 /// A row written without the #39 columns — every account that predates the
 /// migration — reads as an operator's, which grants a provisioner nothing.
 #[tokio::test]

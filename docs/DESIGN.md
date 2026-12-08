@@ -7985,6 +7985,17 @@ per-principal advisory lock. Both were removed as defending what cannot
 happen, since over HTTP the server mints every credential and no client
 chooses a principal.
 
+Each review round had found an ordering or a route the tests did not
+generate, so two tests now look for the next one instead of placing it. The
+generated walk includes principal-route publications under any account and
+credential rotation. A concurrent test runs seeded random operator and
+provisioner writes on PostgreSQL and chains each policy's receipts, read
+inside each write's transaction, into the order the database applied them; no
+provisioner write may follow an operator's. It samples interleavings rather
+than placing them, so it is a net under the race tests, not a witness:
+removing a provisioner's row lock failed it in every one of five runs, but no
+run is guaranteed to.
+
 ## Per-identity provisioner ownership (GH-187)
 
 Review of the capacity-class grant found that provenance (#39) recorded only

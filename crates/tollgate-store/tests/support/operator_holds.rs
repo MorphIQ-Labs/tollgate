@@ -15,9 +15,9 @@ use tollgate_core::{
     Generation, KeyId, PermissionBits, Principal, PublishableSnapshot, ResolvedLimits,
 };
 use tollgate_store::{
-    AccountConfig, AdminAuthority, AdminStore, BudgetError, KeyDirectory, KeyRecord,
-    KeySnapshotError, ProvisionerIdentity, ProvisionerScope, SetStatusError, SnapshotResolution,
-    SnapshotSource,
+    AccountConfig, AdminAuthority, AdminStore, BudgetError, KeyDirectory, KeyError, KeyRecord,
+    KeySnapshotError, ProvisionerIdentity, ProvisionerScope, PublishSnapshotError, SetStatusError,
+    SnapshotResolution, SnapshotSource,
 };
 
 pub trait Backend: KeyDirectory + AdminStore + SnapshotSource {}
@@ -48,6 +48,15 @@ pub enum Write {
     Withdraw(usize),
     /// Operator only; a provisioner has no principal route.
     WithdrawPrincipal(usize),
+    /// Publish the credential's principal through the principal route, its
+    /// snapshot naming account `under`. Operator only, as above.
+    PublishPrincipal {
+        key: usize,
+        under: usize,
+    },
+    /// Revoke the credential and issue a new one in its place, which has no
+    /// policy. Never held; the account's hold covers the new credential too.
+    Rotate(usize),
 }
 
 /// Walks weighted towards provisioners writing their own accounts, with the
@@ -68,6 +77,8 @@ pub fn walk_strategy() -> impl Strategy<Value = Vec<(Actor, usize, Write)>> {
         3 => (0..KEYS).prop_map(Write::Publish),
         3 => (0..KEYS).prop_map(Write::Withdraw),
         1 => (0..KEYS).prop_map(Write::WithdrawPrincipal),
+        1 => (0..KEYS, 0..ACCOUNTS).prop_map(|(key, under)| Write::PublishPrincipal { key, under }),
+        1 => (0..KEYS).prop_map(Write::Rotate),
     ];
     let step = (actor, 0..ACCOUNTS, proptest::bool::weighted(0.2), write).prop_map(
         |(actor, any_account, strays, write)| {
@@ -100,6 +111,8 @@ struct Account {
     budget_held: bool,
     policy_held: bool,
     policies: [Policy; KEYS],
+    /// How many times each credential has been rotated: its current one.
+    versions: [usize; KEYS],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,6 +120,8 @@ enum Refusal {
     NotProvisioned,
     NotOwned,
     Held,
+    /// A principal-route snapshot naming another account than its credential's.
+    Binding,
 }
 
 macro_rules! refusals {
@@ -125,8 +140,32 @@ macro_rules! refusals {
 }
 refusals!(SetStatusError, BudgetError, KeySnapshotError);
 
-/// What the rule says `write` does to `account`.
-fn expected(account: &mut Account, actor: Actor, write: Write) -> Result<(), Refusal> {
+impl From<KeyError> for Refusal {
+    fn from(error: KeyError) -> Self {
+        match error {
+            KeyError::NotProvisioned => Self::NotProvisioned,
+            KeyError::NotOwned => Self::NotOwned,
+            other => panic!("the walk makes no such refusal: {other}"),
+        }
+    }
+}
+
+impl From<PublishSnapshotError> for Refusal {
+    fn from(error: PublishSnapshotError) -> Self {
+        match error {
+            PublishSnapshotError::CredentialMismatch { .. } => Self::Binding,
+            other => panic!("the walk makes no such refusal: {other}"),
+        }
+    }
+}
+
+/// What the rule says `write` does to `account`, the one at `index`.
+fn expected(
+    account: &mut Account,
+    index: usize,
+    actor: Actor,
+    write: Write,
+) -> Result<(), Refusal> {
     let by_operator = matches!(actor, Actor::Operator);
     if let Actor::Provisioner(who) = actor {
         match account.creator {
@@ -172,6 +211,18 @@ fn expected(account: &mut Account, actor: Actor, write: Write) -> Result<(), Ref
             account.policies[key] = Policy::Live;
             account.policy_held |= by_operator;
         }
+        // A policy's account is its credential's, whichever route names it.
+        Write::PublishPrincipal { key, under } => {
+            if under != index {
+                return Err(Refusal::Binding);
+            }
+            account.policies[key] = Policy::Live;
+            account.policy_held = true;
+        }
+        Write::Rotate(key) => {
+            account.versions[key] += 1;
+            account.policies[key] = Policy::Absent;
+        }
         Write::Withdraw(key) | Write::WithdrawPrincipal(key) => {
             let live = account.policies[key] == Policy::Live;
             refuse_if(account.policy_held && live)?;
@@ -202,20 +253,39 @@ fn account_id(account: usize) -> AccountId {
     AccountId(500 + account as u128)
 }
 
-fn key_id(account: usize, key: usize) -> KeyId {
-    KeyId(500 + (account * KEYS + key) as u128)
+/// The credential in slot `key` of `account`, after `version` rotations.
+fn key_id(account: usize, key: usize, version: usize) -> KeyId {
+    KeyId(500 + ((account * KEYS + key) * 64 + version) as u128)
 }
 
-fn principal(account: usize, key: usize) -> Principal {
-    Principal(key_id(account, key).0)
+fn principal(account: usize, key: usize, version: usize) -> Principal {
+    Principal(key_id(account, key, version).0)
+}
+
+fn record(account: usize, key: usize, version: usize) -> KeyRecord {
+    let principal = principal(account, key, version);
+    let mut digest = [0x5a; 32];
+    digest[..16].copy_from_slice(&principal.0.to_be_bytes());
+    KeyRecord {
+        key_id: key_id(account, key, version),
+        account_id: account_id(account),
+        principal,
+        digest,
+        not_after: None,
+    }
+}
+
+/// When credentials are issued and revoked.
+fn at() -> Timestamp {
+    Timestamp::from_second(1).unwrap()
 }
 
 fn provisioner(name: &str) -> ProvisionerIdentity {
     ProvisionerIdentity::new(name).unwrap()
 }
 
-/// The policy the account's ledger currently admits.
-fn policy(account: AccountId, key: KeyId, model: &Account) -> PublishableSnapshot {
+/// The policy the account's ledger currently admits, bound to `key` if given.
+fn policy(account: AccountId, key: Option<KeyId>, model: &Account) -> PublishableSnapshot {
     let mut snapshot = AccountSnapshot::builder(
         account,
         Generation(0),
@@ -226,7 +296,7 @@ fn policy(account: AccountId, key: KeyId, model: &Account) -> PublishableSnapsho
         Arc::new(CostTable::builder(CostUnits(1), CostUnits(1)).build()),
     )
     .build();
-    snapshot.key_id = Some(key);
+    snapshot.key_id = key;
     PublishableSnapshot::try_new(Arc::new(snapshot))
         .unwrap()
         .reclassified(model.class, Generation(0))
@@ -262,19 +332,11 @@ async fn setup(store: &impl Backend) -> Vec<Account> {
             }
         }
         for key in 0..KEYS {
-            let mut digest = [0x5a; 32];
-            digest[..16].copy_from_slice(&principal(index, key).0.to_be_bytes());
             store
                 .insert_key_within_audited(
-                    KeyRecord {
-                        key_id: key_id(index, key),
-                        account_id: account,
-                        principal: principal(index, key),
-                        digest,
-                        not_after: None,
-                    },
+                    record(index, key, 0),
                     NonZeroUsize::new(KEYS).unwrap(),
-                    Timestamp::from_second(1).unwrap(),
+                    at(),
                 )
                 .await
                 .unwrap();
@@ -289,6 +351,7 @@ async fn setup(store: &impl Backend) -> Vec<Account> {
             budget_held: false,
             policy_held: false,
             policies: [Policy::Absent; KEYS],
+            versions: [0; KEYS],
         });
     }
     accounts
@@ -334,31 +397,75 @@ async fn apply(
             AdminStore::set_provisioned_budget_schedule(store, account, schedule, &scope).await?;
         }
         (Write::Publish(key), None) => {
-            let key = key_id(index, key);
+            let key = key_id(index, key, model.versions[key]);
             store
-                .publish_key_snapshot_next(account, key, policy(account, key, model))
+                .publish_key_snapshot_next(account, key, policy(account, Some(key), model))
                 .await?;
         }
-        (Write::Publish(key), Some(scope)) => {
-            let key = key_id(index, key);
+        (Write::Publish(key) | Write::PublishPrincipal { key, .. }, Some(scope)) => {
+            let key = key_id(index, key, model.versions[key]);
             store
-                .publish_provisioned_key_snapshot(account, key, policy(account, key, model), &scope)
+                .publish_provisioned_key_snapshot(
+                    account,
+                    key,
+                    policy(account, Some(key), model),
+                    &scope,
+                )
                 .await?;
+        }
+        (Write::PublishPrincipal { key, under }, None) => {
+            // The principal route states its generation: one above the stored.
+            let principal = principal(index, key, model.versions[key]);
+            let stored = match store.snapshot(principal).await.unwrap() {
+                SnapshotResolution::Present(snapshot) => snapshot.generation.0,
+                SnapshotResolution::Revoked { generation } => generation.0,
+                SnapshotResolution::Unknown => 0,
+                SnapshotResolution::Unreadable { .. } => panic!("a written policy must read"),
+            };
+            let snapshot = policy(account_id(under), None, model)
+                .reclassified(model.class, Generation(stored + 1));
+            AdminStore::publish_snapshot(store, principal, snapshot).await?;
         }
         (Write::Withdraw(key), None) => {
             store
-                .remove_key_snapshot(account, key_id(index, key))
+                .remove_key_snapshot(account, key_id(index, key, model.versions[key]))
                 .await?;
         }
         (Write::Withdraw(key) | Write::WithdrawPrincipal(key), Some(scope)) => {
             store
-                .remove_provisioned_key_snapshot(account, key_id(index, key), &scope)
+                .remove_provisioned_key_snapshot(
+                    account,
+                    key_id(index, key, model.versions[key]),
+                    &scope,
+                )
                 .await?;
         }
         (Write::WithdrawPrincipal(key), None) => {
-            AdminStore::remove_snapshot(store, principal(index, key))
+            AdminStore::remove_snapshot(store, principal(index, key, model.versions[key]))
                 .await
                 .unwrap();
+        }
+        (Write::Rotate(key), scope) => {
+            let (old, new) = (model.versions[key], model.versions[key] + 1);
+            let max = NonZeroUsize::new(KEYS).unwrap();
+            match scope {
+                None => {
+                    store
+                        .revoke_key_audited(key_id(index, key, old), at())
+                        .await?;
+                    store
+                        .insert_key_within_audited(record(index, key, new), max, at())
+                        .await?;
+                }
+                Some(scope) => {
+                    store
+                        .revoke_provisioned_key(account, key_id(index, key, old), at(), &scope)
+                        .await?;
+                    store
+                        .issue_provisioned_key(record(index, key, new), max, at(), &scope)
+                        .await?;
+                }
+            }
         }
     }
     Ok(())
@@ -392,7 +499,8 @@ async fn assert_reads(store: &impl Backend, accounts: &[Account], step: &str) {
             "account {index} after {step}"
         );
         for (key, expected) in model.policies.into_iter().enumerate() {
-            let policy = match store.snapshot(principal(index, key)).await.unwrap() {
+            let current = principal(index, key, model.versions[key]);
+            let policy = match store.snapshot(current).await.unwrap() {
                 SnapshotResolution::Present(_) => Policy::Live,
                 SnapshotResolution::Revoked { .. } => Policy::Withdrawn,
                 SnapshotResolution::Unknown => Policy::Absent,
@@ -414,11 +522,12 @@ pub async fn walk(store: &impl Backend, walk: &[(Actor, usize, Write)]) {
         // A provisioner's principal-route write is its key-route one.
         let write = match (actor, write) {
             (Actor::Provisioner(_), Write::WithdrawPrincipal(key)) => Write::Withdraw(key),
+            (Actor::Provisioner(_), Write::PublishPrincipal { key, .. }) => Write::Publish(key),
             (_, write) => write,
         };
         let before = accounts[index];
         let mut after = before;
-        let expected = expected(&mut after, actor, write);
+        let expected = expected(&mut after, index, actor, write);
         let step = format!("write {number}: {actor:?} {write:?} on account {index}");
         assert_eq!(
             apply(store, index, &before, actor, write).await,

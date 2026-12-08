@@ -3621,8 +3621,14 @@ suites, each at its backend's highest storable total),
     PostgreSQL, for a policy written before the binding,
     `a_principal_route_withdrawal_holds_the_credentials_account`.
     Over generated sequences of operator and provisioner writes, both backends
-    against one model:
-    `operator_holds_and_ownership_survive_any_sequence_of_writes`. PostgreSQL
+    against one model, principal-route publications under any account and
+    credential rotation included:
+    `operator_holds_and_ownership_survive_any_sequence_of_writes`. Over
+    sampled interleavings of concurrent operator and provisioner writes on
+    PostgreSQL, each policy's receipts chaining into one serial history with
+    no provisioner write after an operator's, and every flag set exactly when
+    an operator wrote:
+    `concurrent_operator_and_provisioner_writes_keep_every_hold`. PostgreSQL
     orderings, each racing a real operator write:
     `a_provisioner_publication_waits_for_an_operators_and_reads_its_hold`,
     `a_provisioner_withdrawal_waits_for_an_operators_publication_and_reads_its_hold`,
