@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "pricing-api"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-admission"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "arc-swap",
  "criterion",
@@ -2696,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-alloc-count"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2704,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-auth"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "arc-swap",
  "criterion",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-axum"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "axum",
  "criterion",
@@ -2744,7 +2744,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-client"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2770,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-core"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "criterion",
  "jiff",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-e2e"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "jiff",
  "rcgen",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-perf-gate"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "jiff",
  "serde",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-repo-check"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "jiff",
  "proc-macro2",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-server"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-store"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "async-trait",
  "jiff",
@@ -2872,7 +2872,7 @@ dependencies = [
 
 [[package]]
 name = "tollgate-store-postgres"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "async-trait",
  "crc",
