@@ -26,6 +26,7 @@ sha2 = { workspace = true }
 subtle = { workspace = true }
 zeroize = { workspace = true }
 rustls = { workspace = true }
+webpki-roots = { workspace = true }
 tokio-rustls = { workspace = true }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }

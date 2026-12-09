@@ -372,7 +372,7 @@ async fn the_binary_issues_from_a_manifest_configured_issuer() {
     let directory = tempfile::tempdir().unwrap();
     let server = start_binary(&issuer_manifest(directory.path(), Some(BINARY_ISSUER)));
     let base = format!("http://{}/v1", server.address);
-    let client = reqwest::Client::new();
+    let client = common::http_client(None).build().unwrap();
     let account = format!("{:032x}", 1);
     let key = format!("{:032x}", 42);
 
@@ -481,7 +481,7 @@ async fn the_binary_without_an_issuer_answers_issuance_unsupported() {
     let directory = tempfile::tempdir().unwrap();
     let server = start_binary(&issuer_manifest(directory.path(), None));
     let base = format!("http://{}/v1", server.address);
-    let client = reqwest::Client::new();
+    let client = common::http_client(None).build().unwrap();
     let account = format!("{:032x}", 1);
     send(
         &client,

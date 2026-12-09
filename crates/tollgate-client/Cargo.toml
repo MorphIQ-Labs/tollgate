@@ -21,6 +21,8 @@ atomic-waker = { workspace = true }
 crossbeam-queue = { workspace = true }
 jiff = { workspace = true }
 reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 arc-swap = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true, optional = true }
@@ -41,13 +43,15 @@ tokio = { workspace = true, features = ["test-util"] }
 # are behavior rather than decoration. Subscribers stay out of the library.
 tracing-subscriber = { workspace = true }
 tollgate-alloc-count = { workspace = true }
+# Self-signed certificates for the TLS handshake tests (#195).
+rcgen = { workspace = true }
 uuid = { workspace = true }
 
 [features]
 # HTTP transport implementing the store traits against a tollgate-server —
 # the "via-server" topology. Off by default: the direct-store topology
 # needs none of it.
-http = ["dep:reqwest", "dep:serde", "dep:serde_json", "tollgate-store/wire"]
+http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:serde", "dep:serde_json", "tollgate-store/wire"]
 
 # Control-plane scaling, reported but not gated: unlike the request-path
 # benches this one is not in testing/perf_thresholds.json, because its

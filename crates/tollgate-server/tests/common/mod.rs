@@ -11,6 +11,29 @@ use tollgate_server::security::{
     ServerSecurity,
 };
 
+/// A reqwest client builder for these tests. The workspace's reqwest has no
+/// built-in crypto provider (#195), so every client is given a configuration
+/// built with aws-lc-rs: trusting `ca_pem`, or nothing, which suits the
+/// plaintext loopback servers most tests start.
+pub fn http_client(ca_pem: Option<&[u8]>) -> reqwest::ClientBuilder {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in ca_pem.into_iter().flat_map(CertificateDer::pem_slice_iter) {
+        roots
+            .add(certificate.expect("a CA certificate"))
+            .expect("a usable CA");
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    reqwest::Client::builder().use_preconfigured_tls(config)
+}
+
 pub const INSTANCE: &str = "fixture-instance-credential-98-only";
 pub const OPERATOR: &str = "fixture-operator-credential-98-only";
 pub const PROVISIONER: &str = "fixture-provisioner-credential-39-only";

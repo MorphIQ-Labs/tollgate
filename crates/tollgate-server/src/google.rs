@@ -148,7 +148,7 @@ pub(crate) async fn fetch_keys(
     endpoint: &str,
 ) -> Result<(Vec<u8>, std::time::Duration), SecurityError> {
     let client = reqwest::Client::builder()
-        .use_rustls_tls()
+        .use_preconfigured_tls(crate::transport::client_tls_config()?)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(2))

@@ -71,17 +71,20 @@ quietly() {
 }
 
 authority() {
-  quietly openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  quietly openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve -nodes \
     -days 2 -subj "/CN=$2" -config "$directory/request.cnf" -extensions authority \
     -keyout "$directory/$1.key" -out "$directory/$1.pem"
 }
 
 authority ca "tollgate test authority"
 authority wrong-ca "tollgate unrelated authority"
-quietly openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+quietly openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve -nodes \
   -subj "/CN=tollgate test database" -config "$directory/request.cnf" \
   -keyout "$directory/server.key" -out "$directory/server.csr"
-quietly openssl x509 -req -in "$directory/server.csr" -days 2 \
+# The digest and the curve encoding are named: LibreSSL (macOS's openssl)
+# signs with SHA-1 and writes explicit curve parameters by default, both of
+# which rustls refuses, while OpenSSL 3 defaults to SHA-256 and named curves.
+quietly openssl x509 -req -sha256 -in "$directory/server.csr" -days 2 \
   -CA "$directory/ca.pem" -CAkey "$directory/ca.key" -set_serial 1 \
   -extfile "$directory/request.cnf" -extensions server -out "$directory/server.pem"
 

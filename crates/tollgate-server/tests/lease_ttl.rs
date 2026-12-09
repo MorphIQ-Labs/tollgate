@@ -244,7 +244,9 @@ async fn invalid_wire_ttls_never_debit_or_settle_a_lease() {
             body.as_object_mut()
                 .unwrap()
                 .extend(ttl.as_object().unwrap().clone());
-            let response = reqwest::Client::new()
+            let response = common::http_client(None)
+                .build()
+                .unwrap()
                 .post(format!("{}/v1/leases/{operation}", server.base))
                 .bearer_auth(common::INSTANCE)
                 .json(&body)

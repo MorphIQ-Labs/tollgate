@@ -7,6 +7,7 @@ use std::time::Duration;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use reqwest::header::HeaderValue;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tollgate_store::StoreError;
 use zeroize::Zeroizing;
 
@@ -119,6 +120,7 @@ impl GoogleIdentity {
             ));
         }
         let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls_config(None, None)?)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
@@ -247,6 +249,71 @@ impl Default for HttpStoreConfig {
     }
 }
 
+/// The rustls configuration every control-plane HTTP client is built with
+/// (#195).
+///
+/// The crypto provider is aws-lc-rs, chosen here rather than read from a
+/// process-wide default, so an embedder's own TLS setup can neither change nor
+/// be changed by it. aws-lc-rs negotiates the hybrid post-quantum key exchange
+/// X25519MLKEM768 with any peer that offers it, and classical groups with any
+/// that does not. Servers are verified against `root_ca_pem` when given, and
+/// otherwise against the Mozilla roots in `webpki-roots`. `identity_pem`, one
+/// PEM holding the client's certificate chain and private key, authenticates
+/// this client to a server that asks. TLS 1.2 and 1.3 only, HTTP/1.1 only: the
+/// clients are built without HTTP/2, and reqwest leaves ALPN to a
+/// preconfigured configuration.
+///
+/// # Errors
+///
+/// [`StoreError`] for CA PEM that is malformed, holds no certificate, or holds
+/// an unusable one, and for an identity PEM without a usable certificate chain
+/// and matching key. The error never contains key material.
+fn tls_config(
+    root_ca_pem: Option<&[u8]>,
+    identity_pem: Option<&[u8]>,
+) -> Result<rustls::ClientConfig, StoreError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    match root_ca_pem {
+        Some(pem) => {
+            let certificates: Vec<_> = CertificateDer::pem_slice_iter(pem)
+                .collect::<Result<_, _>>()
+                .map_err(|_| StoreError("invalid control-plane CA PEM".into()))?;
+            if certificates.is_empty() {
+                return Err(StoreError("control-plane CA PEM is empty".into()));
+            }
+            for certificate in certificates {
+                roots
+                    .add(certificate)
+                    .map_err(|_| StoreError("invalid control-plane CA PEM".into()))?;
+            }
+        }
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| StoreError("no safe TLS protocol version".into()))?
+        .with_root_certificates(roots);
+    let mut config = match identity_pem {
+        Some(pem) => {
+            let invalid = || StoreError("invalid control-plane identity PEM".into());
+            let chain: Vec<_> = CertificateDer::pem_slice_iter(pem)
+                .collect::<Result<_, _>>()
+                .map_err(|_| invalid())?;
+            if chain.is_empty() {
+                return Err(invalid());
+            }
+            let key = PrivateKeyDer::from_pem_slice(pem).map_err(|_| invalid())?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|_| invalid())?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 pub(crate) fn client(
     base: &str,
     config: &HttpStoreConfig,
@@ -292,7 +359,10 @@ pub(crate) fn client(
         }
     }
     let mut builder = reqwest::Client::builder()
-        .use_rustls_tls()
+        .use_preconfigured_tls(tls_config(
+            config.root_ca_pem.as_deref(),
+            config.identity_pem.as_deref().map(|pem| &pem[..]),
+        )?)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(config.connect_timeout)
@@ -303,23 +373,6 @@ pub(crate) fn client(
         builder = builder.resolve(
             "localhost",
             SocketAddr::from(([127, 0, 0, 1], url.port_or_known_default().unwrap_or(80))),
-        );
-    }
-    if let Some(pem) = &config.root_ca_pem {
-        let certificates = reqwest::Certificate::from_pem_bundle(pem)
-            .map_err(|_| StoreError("invalid control-plane CA PEM".into()))?;
-        if certificates.is_empty() {
-            return Err(StoreError("control-plane CA PEM is empty".into()));
-        }
-        builder = builder.tls_built_in_root_certs(false);
-        for certificate in certificates {
-            builder = builder.add_root_certificate(certificate);
-        }
-    }
-    if let Some(pem) = &config.identity_pem {
-        builder = builder.identity(
-            reqwest::Identity::from_pem(pem)
-                .map_err(|_| StoreError("invalid control-plane identity PEM".into()))?,
         );
     }
     Ok((
@@ -334,6 +387,92 @@ pub(crate) fn client(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Complete a TLS handshake in memory between `client` and `server`, and
+    /// return the key-exchange group they agreed.
+    fn handshake(client: rustls::ClientConfig, server: rustls::ServerConfig) -> rustls::NamedGroup {
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+        for _ in 0..16 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            let mut read = &wire[..];
+            while !read.is_empty() {
+                server.read_tls(&mut read).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            let mut wire = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+            let mut read = &wire[..];
+            while !read.is_empty() {
+                client.read_tls(&mut read).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        client.negotiated_key_exchange_group().unwrap().name()
+    }
+
+    /// The control-plane client offers the hybrid post-quantum key exchange
+    /// and gets it from a server that supports it, still connects to one that
+    /// offers only a classical group, and refuses CA and identity PEM it
+    /// cannot use (#195).
+    #[test]
+    fn the_client_negotiates_post_quantum_key_exchange_and_still_reaches_classical_servers() {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let ca = certificate.cert.pem();
+        let server = |provider: rustls::crypto::CryptoProvider| {
+            rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certificate.cert.der().clone()],
+                    PrivateKeyDer::from_pem_slice(
+                        certificate.signing_key.serialize_pem().as_bytes(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        let client = || tls_config(Some(ca.as_bytes()), None).unwrap();
+        let provider = rustls::crypto::aws_lc_rs::default_provider;
+        assert_eq!(
+            handshake(client(), server(provider())),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        let classical = rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..provider()
+        };
+        assert_eq!(
+            handshake(client(), server(classical)),
+            rustls::NamedGroup::X25519
+        );
+
+        let refused =
+            |ca: Option<&[u8]>, identity: Option<&[u8]>| tls_config(ca, identity).unwrap_err().0;
+        assert_eq!(refused(Some(b""), None), "control-plane CA PEM is empty");
+        assert_eq!(
+            refused(None, Some(ca.as_bytes())),
+            "invalid control-plane identity PEM",
+            "a certificate without its key"
+        );
+        let mut identity = ca.clone();
+        identity.push_str(&certificate.signing_key.serialize_pem());
+        assert!(tls_config(None, Some(identity.as_bytes())).is_ok());
+    }
 
     #[test]
     fn client_validation_rejects_each_unsafe_url_component_independently() {

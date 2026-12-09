@@ -400,8 +400,7 @@ async fn mtls_and_bearer_fund_and_settle_over_tls_and_revocation_affects_keepali
         .unwrap();
         assert_eq!(store.balance(AccountId(1)), CostUnits(1000));
     }
-    let probe = reqwest::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(certificates.ca.as_bytes()).unwrap())
+    let probe = common::http_client(Some(certificates.ca.as_bytes()))
         .build()
         .unwrap();
     assert_eq!(

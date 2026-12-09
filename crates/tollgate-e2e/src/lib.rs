@@ -866,7 +866,7 @@ impl ControlPlane {
                     "token_file": "instance.token"}),
                 );
         }
-        let mut client = reqwest::Client::builder();
+        let mut ca = None;
         if transport != Transport::Plaintext {
             let pki = pki::Pki::generate();
             write("ca.pem", &pki.ca);
@@ -885,9 +885,7 @@ impl ControlPlane {
                     "certificate": "instance.pem",
                 }]);
             }
-            client = client.use_rustls_tls().add_root_certificate(
-                reqwest::Certificate::from_pem(pki.ca.as_bytes()).expect("a CA certificate"),
-            );
+            ca = Some(pki.ca.clone());
         }
         write("security.json", &security.to_string());
         let database_link = Link::to(database.address().to_owned()).await;
@@ -897,7 +895,7 @@ impl ControlPlane {
             server: None,
             transport,
             bind: "127.0.0.1:0".to_owned(),
-            client: client.build().expect("an operator client"),
+            client: http_client(ca.as_deref().map(str::as_bytes)),
             directory,
             database_link,
             database,
@@ -1074,7 +1072,7 @@ impl ControlPlane {
         }
         App {
             process: Process::start(name, command).await,
-            client: reqwest::Client::new(),
+            client: http_client(None),
         }
     }
 
@@ -1414,4 +1412,29 @@ impl ControlPlane {
         })
         .await
     }
+}
+
+/// A reqwest client for the scenarios. The workspace's reqwest has no built-in
+/// crypto provider (#195), so every client is given a configuration built with
+/// aws-lc-rs: trusting `ca_pem`, or nothing, which suits a plaintext deployment.
+fn http_client(ca_pem: Option<&[u8]>) -> reqwest::Client {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in ca_pem.into_iter().flat_map(CertificateDer::pem_slice_iter) {
+        roots
+            .add(certificate.expect("a CA certificate"))
+            .expect("a usable CA");
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    reqwest::Client::builder()
+        .use_preconfigured_tls(config)
+        .build()
+        .expect("a scenario client")
 }

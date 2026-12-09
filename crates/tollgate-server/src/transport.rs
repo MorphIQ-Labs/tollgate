@@ -58,7 +58,7 @@ impl TlsConfig {
         let certificates = parse_certificates(certificates)?;
         let private_key = PrivateKeyDer::from_pem_slice(private_key)
             .map_err(|_| SecurityError("invalid TLS private key PEM"))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = client_ca
             .map(|pem| {
                 let mut roots = rustls::RootCertStore::empty();
@@ -145,6 +145,25 @@ impl TlsConfig {
             .map_err(|_| SecurityError("client certificate no longer valid"))?;
         Ok(())
     }
+}
+
+/// The rustls configuration the server's own outbound HTTPS client uses
+/// (#195): aws-lc-rs, chosen explicitly as the listener's is, so no
+/// process-wide default provider is read; the Mozilla roots in
+/// `webpki-roots`; no client certificate; HTTP/1.1 only, since reqwest leaves
+/// ALPN to a preconfigured configuration.
+pub(crate) fn client_tls_config() -> Result<rustls::ClientConfig, SecurityError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| SecurityError("no safe TLS protocol version"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 pub(crate) fn parse_certificates(
@@ -312,6 +331,86 @@ mod tests {
             0xf2, 0x00, 0x15, 0xad,
         ];
         assert_eq!(fingerprint(&CertificateDer::from(&b"abc"[..])), expected);
+    }
+
+    /// Complete a TLS handshake in memory between `client` and `server`, and
+    /// return the key-exchange group they agreed.
+    pub(crate) fn handshake(
+        client: rustls::ClientConfig,
+        server: Arc<rustls::ServerConfig>,
+    ) -> rustls::NamedGroup {
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(server).unwrap();
+        for _ in 0..16 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            let mut read = &wire[..];
+            while !read.is_empty() {
+                server.read_tls(&mut read).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            let mut wire = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+            let mut read = &wire[..];
+            while !read.is_empty() {
+                client.read_tls(&mut read).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        let group = server.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(
+            group,
+            client.negotiated_key_exchange_group().unwrap().name()
+        );
+        group
+    }
+
+    /// The listener negotiates the hybrid post-quantum key exchange with a
+    /// client that offers it, and still serves one that offers only a
+    /// classical group (#195).
+    #[test]
+    fn the_listener_negotiates_post_quantum_key_exchange_and_still_serves_classical_clients() {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tls = TlsConfig::from_pem(
+            certificate.cert.pem().as_bytes(),
+            certificate.signing_key.serialize_pem().as_bytes(),
+            None,
+        )
+        .unwrap();
+        let client = |provider: rustls::crypto::CryptoProvider| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(certificate.cert.der().clone()).unwrap();
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        let provider = rustls::crypto::aws_lc_rs::default_provider;
+        assert_eq!(
+            handshake(client(provider()), Arc::clone(&tls.config)),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        let classical = rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..provider()
+        };
+        assert_eq!(
+            handshake(client(classical), Arc::clone(&tls.config)),
+            rustls::NamedGroup::X25519
+        );
     }
 
     fn security(timeout: Duration, capacity: usize) -> Arc<ServerSecurity> {
