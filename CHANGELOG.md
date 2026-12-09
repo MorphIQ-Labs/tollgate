@@ -8,6 +8,18 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.38.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.37.0...v0.38.0) - 2026-12-09
+
+### Fixed
+
+- *(core)* [**breaking**] refuse rates governor cannot enforce; keep stored ones serving (#199)
+- *(store)* never refuse an upgrade late in a billing cycle (#193)
+- *(deps)* update dependencies; serde 1.0.229 was yanked (#196)
+
+### Other
+
+- *(store)* correct stale billing-cycle doc comments (#192)
+
 ## [0.37.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.36.2...v0.37.0) - 2026-12-08
 
 ### Added

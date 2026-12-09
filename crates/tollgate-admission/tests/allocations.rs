@@ -46,7 +46,8 @@ fn snapshot(account: AccountId, mode: EnforcementMode) -> Arc<AccountSnapshot> {
     snapshot_with_limits(
         account,
         mode,
-        ResolvedLimits::new(4_096).with_weighted_rate(u64::from(u32::MAX), u64::from(u32::MAX)),
+        ResolvedLimits::new(4_096)
+            .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND, u64::from(u32::MAX)),
     )
 }
 
@@ -424,15 +425,16 @@ fn configured_and_disabled_guards_allocate_nothing_after_warmup() {
     black_box(Locality::current());
     let request_rate = engine_with_limits(
         ResolvedLimits::new(4_096)
-            .with_weighted_rate(u64::from(u32::MAX), u64::from(u32::MAX))
+            .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND, u64::from(u32::MAX))
             .with_request_rate(
-                NonZeroU32::new(u32::MAX).unwrap(),
+                NonZeroU32::new(u32::try_from(tollgate_core::MAX_RATE_PER_SECOND).unwrap())
+                    .unwrap(),
                 NonZeroU32::new(u32::MAX).unwrap(),
             ),
     );
     let concurrency = engine_with_limits(
         ResolvedLimits::new(4_096)
-            .with_weighted_rate(u64::from(u32::MAX), u64::from(u32::MAX))
+            .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND, u64::from(u32::MAX))
             .with_concurrency(
                 NonZeroU32::new(u32::MAX).unwrap(),
                 Some(NonZeroU32::new(u32::MAX).unwrap()),

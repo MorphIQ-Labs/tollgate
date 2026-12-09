@@ -92,7 +92,8 @@ fn snapshot() -> Arc<AccountSnapshot> {
             AccountStatus::Active,
             Timestamp::from_second(4_102_444_800).unwrap(),
             PermissionBits::bit(0),
-            ResolvedLimits::new(64).with_weighted_rate(u64::from(u32::MAX), u64::from(u32::MAX)),
+            ResolvedLimits::new(64)
+                .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND, u64::from(u32::MAX)),
             Arc::new(
                 CostTable::builder(CostUnits(50), CostUnits(50))
                     .weight(&PriceOp, CostUnits(1))
@@ -205,6 +206,44 @@ async fn a_served_snapshot_that_does_not_decode_resolves_unreadable() {
         }
         server.abort();
     }
+}
+
+/// A served snapshot whose rate is above the ceiling (#197), as a server that
+/// predates it may serve, is still present: the reader keeps serving it at the
+/// rate governor has always enforced, rather than withdrawing the principal.
+#[tokio::test]
+async fn a_served_snapshot_above_the_rate_ceiling_stays_present() {
+    use axum::routing::get;
+
+    let mut faster = (*snapshot()).clone();
+    faster.limits = ResolvedLimits::new(64)
+        .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND + 1, u64::from(u32::MAX));
+    let served = serde_json::to_string(&faster).unwrap();
+    let app = axum::Router::new().route(
+        &format!("{API_PREFIX}/snapshots/{{principal}}"),
+        get(move || {
+            let served = served.clone();
+            async move { served }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let answer = common::http(format!("http://{address}"))
+        .snapshot(PRINCIPAL)
+        .await
+        .unwrap();
+    let SnapshotResolution::Present(present) = answer else {
+        panic!("expected the snapshot to stay present, got {answer:?}");
+    };
+    assert_eq!(
+        present.limits.weighted_rate().unwrap().units_per_second(),
+        tollgate_core::MAX_RATE_PER_SECOND + 1
+    );
+    server.abort();
 }
 
 /// A row the control plane's store cannot read crosses the wire as itself, and

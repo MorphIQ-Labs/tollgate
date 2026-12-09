@@ -141,7 +141,8 @@ async fn install_admission(principal: Principal) -> (InstanceRuntime, RuntimeHan
             AccountStatus::Active,
             far_future(),
             PermissionBits::bit(0),
-            ResolvedLimits::new(4_096).with_weighted_rate(u64::from(u32::MAX), u64::from(u32::MAX)),
+            ResolvedLimits::new(4_096)
+                .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND, u64::from(u32::MAX)),
             Arc::new(
                 CostTable::builder(CostUnits(50), CostUnits(50))
                     .weight(&PriceOp, CostUnits(1))

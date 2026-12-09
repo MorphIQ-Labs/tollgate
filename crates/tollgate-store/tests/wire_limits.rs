@@ -232,7 +232,8 @@ fn the_snapshot_limit_admits_a_hundred_thousand_class_catalogue() {
             .checked_add(jiff::SignedDuration::from_nanos(999_999_999))
             .unwrap(),
         PermissionBits::ALL,
-        ResolvedLimits::new(1).with_weighted_rate(u64::from(u32::MAX), u64::from(u32::MAX)),
+        ResolvedLimits::new(1)
+            .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND, u64::from(u32::MAX)),
         std::sync::Arc::new(builder.build()),
     )
     .key_id(KeyId(u128::MAX))
