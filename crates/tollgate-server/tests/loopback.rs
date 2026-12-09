@@ -1632,7 +1632,9 @@ async fn deferral_is_answered_only_to_a_caller_that_asks_for_it() {
     events.extend((1..=HELD).map(|n| charge(AccountId(n), n + 1)));
 
     // As an earlier client writes it.
-    let silent = reqwest::Client::new()
+    let silent = common::http_client(None)
+        .build()
+        .unwrap()
         .post(format!("{base}{API_PREFIX}/usage/ingest"))
         .bearer_auth(common::INSTANCE)
         .json(&serde_json::json!({ "events": events }))

@@ -354,7 +354,11 @@ the refusal is written to the audit log. These checks precede path/body
 decoding and store calls. Existing JSON errors and wire
 DTOs retain their meanings.
 
-TLS uses rustls with safe protocol defaults. `TOLLGATE_BIND` defaults to
+TLS uses rustls with safe protocol defaults (TLS 1.2 and 1.3) and the
+aws-lc-rs crypto provider, which negotiates the hybrid post-quantum key
+exchange X25519MLKEM768 with any client that offers it, and classical key
+exchange with one that does not. The control-plane client and the PostgreSQL
+connection use the same provider. `TOLLGATE_BIND` defaults to
 `127.0.0.1:8080`; a non-loopback bound address requires TLS and fails startup
 without it. Network restriction alone does not permit remote plaintext. The
 library `serve` function enforces the same rule. Embedders must use this listener

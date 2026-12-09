@@ -16,6 +16,7 @@ tollgate-store = { path = "../tollgate-store", features = ["wire"] }
 jiff = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }

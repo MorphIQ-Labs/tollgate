@@ -134,7 +134,7 @@ impl ControlledServer {
             server,
             stop: Some(stop),
             base,
-            client: reqwest::Client::builder()
+            client: common::http_client(None)
                 .no_proxy()
                 .timeout(std::time::Duration::from_secs(2))
                 .build()

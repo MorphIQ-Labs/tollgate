@@ -3830,8 +3830,9 @@ Dependencies are shared and locked. rustls/tokio-rustls and reqwest's rustls
 feature provide maintained TLS instead of an ad-hoc protocol. jsonwebtoken uses
 its AWS-LC backend for audited RS256 primitives; choosing the RustCrypto backend
 would make the repository's currently unreachable `rsa` advisory exception
-reachable. TLS explicitly selects ring, avoiding ambiguous process-global
-provider selection when both backends are present. These packages use
+reachable. TLS explicitly selects aws-lc-rs, the same backend, in every
+configuration Tollgate builds, avoiding ambiguous process-global provider
+selection (see "One TLS provider" below, #195). These packages use
 Apache-2.0/MIT or ISC licenses; bundled AWS-LC components also declare BSD-3-Clause
 and MIT-0. AWS-LC introduces native C/CMake build work, but
 no OpenSSL runtime requirement. `rcgen` and `tempfile` are test-only and generate
@@ -9596,6 +9597,38 @@ overflows a column does (GH-125). There is no wire, schema or request-path
 change. A ledger already past the bound could exist only inside a running
 `MemoryStore`, which persists nothing.
 
+## One TLS provider: aws-lc-rs (#195, 2026-12-09)
+
+rustls 0.23.48 deprecated `rustls::crypto::ring::default_provider()`
+because ring has no post-quantum key exchange. Under `-D warnings` that broke
+the server build, so the lockfile held rustls at 0.23.46 until this change.
+Every TLS user now takes aws-lc-rs: the server listener, the server's
+Google-certificate client, the control-plane client (`HttpStore`), the
+PostgreSQL connection (sqlx `tls-rustls-aws-lc-rs`), and the test and
+end-to-end clients. One process still carries one TLS stack, which the GH-100
+choice below required. aws-lc-rs negotiates the hybrid X25519MLKEM768 with
+any peer that offers it and classical groups with any that does not.
+`the_listener_negotiates_post_quantum_key_exchange_and_still_serves_classical_clients`
+and `the_client_negotiates_post_quantum_key_exchange_and_still_reaches_classical_servers`
+witness both directions, so a mixed fleet keeps connecting during a rollout.
+
+reqwest 0.12 is built without a provider (`rustls-tls-manual-roots-no-provider`),
+and every client gets a rustls configuration built with aws-lc-rs through
+`use_preconfigured_tls`. reqwest's own path would otherwise read the
+process-wide default provider, panicking when none is installed, and a library
+installing one would override its embedder's. With the configuration
+preconfigured, reqwest leaves ALPN to it, so each sets `http/1.1`, matching the
+clients' build without HTTP/2. The control-plane client's CA and identity PEM,
+which reqwest used to parse, are now read with rustls' own PEM parser, as the
+listener already reads them, and refuse an empty or unusable CA or an identity
+without a matching key with the same messages as before. reqwest 0.13 was
+rejected: its `rustls` feature replaces the bundled webpki roots with the
+operating system's trust store (`rustls-platform-verifier`), which GH-100
+declined. `rcgen` takes its aws-lc-rs backend. No crate now builds ring.
+aws-lc-rs was already compiled for `jsonwebtoken`, so this adds no package and
+removes ring and its build. TLS stays in the control plane: the request path
+does not change.
+
 ## TLS to PostgreSQL (GH-100, 2026-11-27)
 
 The store was built with no TLS backend: the default `sslmode` connected in
@@ -9604,8 +9637,9 @@ ledger traffic depended entirely on the network. sqlx's
 `tls-rustls-ring-webpki` feature closes that with the URL parameters operators
 already know, and invariant 43 states the result.
 
-**Choices.** rustls with ring is what the control plane and `reqwest` already
-use, so no process has two TLS stacks to patch, and no OpenSSL or platform TLS
+**Choices.** rustls with ring was what the control plane and `reqwest` used
+then (all three moved to aws-lc-rs together in #195), so no process has two TLS
+stacks to patch, and no OpenSSL or platform TLS
 enters. The bundled `webpki-roots` were chosen over native roots: they are
 already in the graph through `reqwest`, while reading the system store would add
 `rustls-native-certs` and its platform dependencies. The feature adds no package
