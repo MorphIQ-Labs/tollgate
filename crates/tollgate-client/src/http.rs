@@ -523,8 +523,21 @@ fn decode_snapshot(principal: Principal, body: &[u8]) -> Result<SnapshotResoluti
     }
 
     let failure = match serde_json::from_slice::<AccountSnapshot>(body) {
-        Ok(snapshot) => match PublishableSnapshot::try_new(Arc::new(snapshot)) {
-            Ok(snapshot) => return Ok(SnapshotResolution::Present(snapshot)),
+        // A stored snapshot is read as stored: one published before the rate
+        // ceiling keeps serving at the rate it was always enforced at, and is
+        // reported (#197).
+        Ok(snapshot) => match PublishableSnapshot::try_from_stored(Arc::new(snapshot)) {
+            Ok(snapshot) => {
+                if let Err(error) = snapshot.limits.account_rate_policy().check_enforceable() {
+                    tracing::warn!(
+                        %principal,
+                        generation = snapshot.generation.0,
+                        %error,
+                        "served snapshot's rate is enforced at the ceiling; republish it within the ceiling"
+                    );
+                }
+                return Ok(SnapshotResolution::Present(snapshot));
+            }
             Err(error) => format!("invalid snapshot from server: {error}"),
         },
         Err(error) => format!("snapshot decode: {error}"),

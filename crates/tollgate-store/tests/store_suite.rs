@@ -7295,6 +7295,51 @@ async fn limits_are_refused_for_an_unknown_or_closed_account() {
     );
 }
 
+/// An enabled rate bucket refilling faster than governor can enforce is
+/// refused when the limits are set, even with no snapshot to carry them, and
+/// the ceiling itself is accepted (#197).
+#[tokio::test]
+async fn limits_faster_than_governor_enforces_are_refused() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let burst = u64::from(u32::MAX);
+    let faster = ResolvedLimits::new(64)
+        .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND + 1, burst)
+        .account_limits();
+    assert_eq!(
+        AdminStore::set_account_limits(&*store, ACCOUNT, faster)
+            .await
+            .unwrap_err(),
+        SetLimitsError::Unenforceable(
+            tollgate_core::SnapshotValidationError::WeightedRateOutsideGovernorDomain {
+                units_per_second: tollgate_core::MAX_RATE_PER_SECOND + 1,
+                burst_units: burst,
+            }
+        )
+    );
+    let requests = std::num::NonZeroU32::new(1_000_000_001).unwrap();
+    let burst_requests = std::num::NonZeroU32::new(10).unwrap();
+    let faster_requests = ResolvedLimits::new(64)
+        .with_request_rate(requests, burst_requests)
+        .account_limits();
+    assert_eq!(
+        AdminStore::set_account_limits(&*store, ACCOUNT, faster_requests)
+            .await
+            .unwrap_err(),
+        SetLimitsError::Unenforceable(
+            tollgate_core::SnapshotValidationError::RequestRateOutsideGovernorDomain {
+                requests_per_second: requests,
+                burst_requests,
+            }
+        )
+    );
+    let ceiling = ResolvedLimits::new(64)
+        .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND, burst)
+        .account_limits();
+    AdminStore::set_account_limits(&*store, ACCOUNT, ceiling)
+        .await
+        .expect("the ceiling itself is enforceable");
+}
+
 // ---------------------------------------------------------------------------
 // Reported failures (#140, INVARIANTS.md 48). Mirrored by name.
 // ---------------------------------------------------------------------------

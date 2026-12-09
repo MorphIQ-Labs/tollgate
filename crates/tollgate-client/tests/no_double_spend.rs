@@ -45,7 +45,8 @@ fn snapshot() -> Arc<AccountSnapshot> {
             AccountStatus::Active,
             t(1_000_000),
             PermissionBits::bit(0),
-            ResolvedLimits::new(64).with_weighted_rate(u64::from(u32::MAX), u64::from(u32::MAX)),
+            ResolvedLimits::new(64)
+                .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND, u64::from(u32::MAX)),
             Arc::new(
                 CostTable::builder(CostUnits(50), CostUnits(50))
                     .weight(&PriceOp, CostUnits(1))

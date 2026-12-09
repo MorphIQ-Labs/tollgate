@@ -28,8 +28,8 @@ use tollgate_admission::{
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, BalanceExhaustion, BalanceShortfall, CostTable,
     CostUnits, EnforcementMode, FencingToken, Generation, KeyId, LeaseGrant, LeaseId, LocalLease,
-    LocalSharding, Locality, OpIndex, PermissionBits, PublishableSnapshot, RequestId,
-    ResolvedLimits, UsageEvent, UsageSlot,
+    LocalSharding, Locality, MAX_RATE_PER_SECOND, OpIndex, PermissionBits, PublishableSnapshot,
+    RequestId, ResolvedLimits, UsageEvent, UsageSlot,
 };
 
 #[derive(Debug)]
@@ -136,35 +136,58 @@ fn far_future() -> Timestamp {
     Timestamp::from_second(4_102_444_800).unwrap() // 2100-01-01
 }
 
+/// The weighted bucket refills at most one unit a nanosecond
+/// (`MAX_RATE_PER_SECOND`), so the fastest rate a fixture can configure is
+/// what bounds how fast it may admit. A quote this small refills 500M
+/// admissions a second, far beyond any row here, so no measurement can drain
+/// the bucket and fail `RateLimited` partway through (#197). It is two units,
+/// not one, so the balance-insufficient row can attest a remainder of one.
+const QUOTE: CostUnits = CostUnits(2);
+
 fn snapshot() -> Arc<AccountSnapshot> {
-    Arc::new(
+    let snapshot = Arc::new(
         AccountSnapshot::builder(
             AccountId(1),
             Generation(1),
             AccountStatus::Active,
             far_future(),
             PermissionBits::bit(0),
-            ResolvedLimits::new(4_096).with_weighted_rate(
-                // Effectively unlimited so the bench measures mechanism cost,
-                // not deny paths.
-                u64::from(u32::MAX),
-                u64::from(u32::MAX),
-            ),
+            // The fastest rate governor enforces, so the bench measures
+            // mechanism cost, not deny paths.
+            ResolvedLimits::new(4_096).with_weighted_rate(MAX_RATE_PER_SECOND, u64::from(u32::MAX)),
             Arc::new(
-                CostTable::builder(CostUnits(50), CostUnits(50))
-                    .weight(&PriceOp, CostUnits(1))
+                CostTable::builder(QUOTE, QUOTE)
+                    .weight(&PriceOp, CostUnits(0))
                     .build(),
             ),
         )
         .build(),
-    )
+    );
+    assert_cannot_drain(&snapshot);
+    snapshot
 }
 
-/// The sustained contention fixture keeps the weighted-token mechanism in
-/// the measured path, but quotes one unit so it cannot consume governor's
-/// maximum bucket faster than its one-nanosecond replenishment quantum on a
-/// fast CI host. The regular single-thread and refusal fixtures retain their
-/// original 114-unit quote, preserving their recorded baseline.
+/// Refuse a fixture whose sustained refill is under one admission per 4ns:
+/// a row faster than that would drain the bucket inside a measurement and
+/// panic mid-run instead of reporting (#197).
+fn assert_cannot_drain(snapshot: &Arc<AccountSnapshot>) {
+    let publishable =
+        PublishableSnapshot::try_new(Arc::clone(snapshot)).expect("a bench fixture is publishable");
+    let quote = publishable
+        .maximum_quote()
+        .expect("the fixture prices an operation");
+    if let Some(rate) = snapshot.limits.weighted_rate() {
+        let per_second = rate.units_per_second().min(MAX_RATE_PER_SECOND) / quote.get().max(1);
+        assert!(
+            per_second >= 250_000_000,
+            "fixture refills {per_second} admissions/s: a fast row would drain it mid-run"
+        );
+    }
+}
+
+/// The sustained contention fixture: the same weighted-token mechanism, at a
+/// one-unit quote, so eight threads together still cannot outrun the
+/// one-nanosecond replenishment quantum.
 fn contention_snapshot() -> Arc<AccountSnapshot> {
     let mut snapshot = (*snapshot()).clone();
     snapshot.cost_table = Arc::new(
@@ -172,7 +195,9 @@ fn contention_snapshot() -> Arc<AccountSnapshot> {
             .weight(&PriceOp, CostUnits(0))
             .build(),
     );
-    Arc::new(snapshot)
+    let snapshot = Arc::new(snapshot);
+    assert_cannot_drain(&snapshot);
+    snapshot
 }
 
 /// The same snapshot under a named account, so a benchmark can put N
@@ -480,13 +505,9 @@ fn admit_and_start_once<G: CapacityGate>(
 /// gate, then the refusal and the shed tally it records. The gate in the
 /// benchmark is saturated, so the refusal is the only thing that varies.
 ///
-/// One item, so a 51-unit quote. A refusal returns in under 100ns, and the
-/// weighted-rate token it takes is never given back, so the quote is what sets
-/// how fast the bucket drains. The fixture's limit is `u32::MAX` units a
-/// second, but governor replenishes on a one-nanosecond quantum, which makes the
-/// sustained rate one unit per nanosecond: the 114 units the other rows quote
-/// would drain this loop's burst in about eleven seconds, inside a measurement,
-/// and the row would fail `RateLimited` on a fast enough host.
+/// A refusal returns in under 100ns, and the weighted-rate token it takes is
+/// never given back, so the fixture's quote is what sets how fast the bucket
+/// drains; `QUOTE` keeps that far below its refill.
 fn shed_once<G: CapacityGate>(
     engine: &AdmissionEngine<ArcSwapSnapshotMap>,
     gate: &G,
@@ -948,7 +969,7 @@ fn bench_full_check(c: &mut Criterion) {
     // state. The request bucket is uncontended; the concurrency gauge uses the
     // same sustained eight-thread harness as the existing contention gates.
     let request_rate = engine_with_limits(ResolvedLimits::new(4_096).with_request_rate(
-        NonZeroU32::new(u32::MAX).unwrap(),
+        NonZeroU32::new(u32::try_from(MAX_RATE_PER_SECOND).unwrap()).unwrap(),
         NonZeroU32::new(u32::MAX).unwrap(),
     ));
     group.bench_function("request_rate_token", |b| {

@@ -74,7 +74,7 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `unknown-principal` | 404 | no snapshot was ever published for this principal; or, with `generation`, the stored one [does not decode](SNAPSHOT_OPERATIONS.md#unreadable-snapshots) | after one is published, above `generation` when it is present |
 | `revoked-principal` | 410 | the principal's snapshot was withdrawn; `generation` is the tombstone's | only after a republish at a higher generation |
 | `enumeration-unsupported` | 501 | the backend cannot list principals. Not an empty catalogue | no — track a configured principal set |
-| `invalid-snapshot-limits` | 422 | the snapshot's limits cannot be enforced as published | no — fix the snapshot |
+| `invalid-snapshot-limits` | 422 | the snapshot's limits cannot be enforced as published, including an enabled rate faster than 1,000,000,000 a second (`MAX_RATE_PER_SECOND`), which setting account limits also refuses | no — fix the snapshot |
 | `invalid-credential-binding` | 422 | the snapshot's `key_id` names a different credential, principal or account than the one being published, or the snapshot names an account other than that of the credential stating its principal | no — fix the snapshot |
 | `snapshot-status-mismatch` | 409 | the snapshot's status contradicts the account ledger | no — change status through the status route |
 | `snapshot-capacity-class-mismatch` | 409 | the snapshot's capacity class contradicts the account ledger | no — change it through the capacity-class route |

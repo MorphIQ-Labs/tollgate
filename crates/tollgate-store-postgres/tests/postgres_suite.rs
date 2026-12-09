@@ -14503,6 +14503,103 @@ async fn limits_are_refused_for_an_unknown_or_closed_account() {
     );
 }
 
+/// An enabled rate bucket refilling faster than governor can enforce is
+/// refused when the limits are set, even with no snapshot to carry them, and
+/// the ceiling itself is accepted (#197).
+#[tokio::test]
+async fn limits_faster_than_governor_enforces_are_refused() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let burst = u64::from(u32::MAX);
+    let faster = ResolvedLimits::new(64)
+        .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND + 1, burst)
+        .account_limits();
+    assert_eq!(
+        AdminStore::set_account_limits(&*store, ACCOUNT, faster)
+            .await
+            .unwrap_err(),
+        SetLimitsError::Unenforceable(
+            tollgate_core::SnapshotValidationError::WeightedRateOutsideGovernorDomain {
+                units_per_second: tollgate_core::MAX_RATE_PER_SECOND + 1,
+                burst_units: burst,
+            }
+        )
+    );
+    let requests = std::num::NonZeroU32::new(1_000_000_001).unwrap();
+    let burst_requests = std::num::NonZeroU32::new(10).unwrap();
+    let faster_requests = ResolvedLimits::new(64)
+        .with_request_rate(requests, burst_requests)
+        .account_limits();
+    assert_eq!(
+        AdminStore::set_account_limits(&*store, ACCOUNT, faster_requests)
+            .await
+            .unwrap_err(),
+        SetLimitsError::Unenforceable(
+            tollgate_core::SnapshotValidationError::RequestRateOutsideGovernorDomain {
+                requests_per_second: requests,
+                burst_requests,
+            }
+        )
+    );
+    let ceiling = ResolvedLimits::new(64)
+        .with_weighted_rate(tollgate_core::MAX_RATE_PER_SECOND, burst)
+        .account_limits();
+    AdminStore::set_account_limits(&*store, ACCOUNT, ceiling)
+        .await
+        .expect("the ceiling itself is enforceable");
+}
+
+/// A snapshot stored before the rate ceiling (#197) may carry a rate governor
+/// has always enforced as the ceiling. Reading it keeps it serving, at that
+/// rate, rather than withdrawing a principal that has been admitting; the
+/// read warns, and republishing within the ceiling restores a rate that means
+/// what it says.
+#[tokio::test]
+async fn a_stored_rate_above_the_ceiling_keeps_serving() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 1_000).await else {
+        return;
+    };
+    let principal = Principal(0x97);
+    let submitted = account_snapshot(ACCOUNT, 1, AccountStatus::Active);
+    AdminStore::publish_snapshot(&*store, principal, publishable(Arc::new(submitted)))
+        .await
+        .unwrap();
+
+    // Write the rate as a store that predates the ceiling would have.
+    let faster = tollgate_core::MAX_RATE_PER_SECOND + 1;
+    let pool = corruption_pool().await;
+    sqlx::query(
+        "UPDATE tollgate_snapshots
+         SET snapshot = jsonb_set(snapshot, '{limits,rate_units_per_second}', to_jsonb($2::bigint))
+         WHERE principal = $1",
+    )
+    .bind(principal.0.to_be_bytes().to_vec())
+    .bind(i64::try_from(faster).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let SnapshotResolution::Present(fetched) = store.snapshot(principal).await.unwrap() else {
+        panic!("a stored rate above the ceiling must keep serving");
+    };
+    let weighted = fetched
+        .limits
+        .weighted_rate()
+        .expect("the fixture enables the bucket");
+    assert_eq!(weighted.units_per_second(), faster, "read as stored");
+    assert!(
+        fetched
+            .limits
+            .account_rate_policy()
+            .check_enforceable()
+            .is_err(),
+        "and reported as above the ceiling"
+    );
+}
+
 /// A database written before accounts owned their limits is brought to one set
 /// per account when a store connects: the newest live snapshot's, restamped
 /// onto the rest (INVARIANTS.md 47).

@@ -2866,6 +2866,10 @@ impl AdminStore for MemoryStore {
         account: AccountId,
         limits: AccountLimits,
     ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
+        limits
+            .rate()
+            .check_enforceable()
+            .map_err(SetLimitsError::Unenforceable)?;
         let (republished, before, after) = {
             let mut inner = self.lock();
             let record = inner
