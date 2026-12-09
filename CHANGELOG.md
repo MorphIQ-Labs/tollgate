@@ -8,6 +8,16 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.38.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.38.0...v0.38.1) - 2026-12-09
+
+### Added
+
+- *(tls)* move every TLS user to aws-lc-rs for post-quantum key exchange (#200)
+
+### Fixed
+
+- *(store)* an upgrade that resets the billing date funds the full allowance (#202)
+
 ## [0.38.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.37.0...v0.38.0) - 2026-12-09
 
 ### Fixed
