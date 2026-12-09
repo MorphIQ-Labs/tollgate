@@ -8143,7 +8143,9 @@ record unbounded under a looping or compromised integration. A cycle's starts
 are its opening and one per plan change in it, so 64 admits a change every
 half day of a long month; a start past it answers `409 billing-cycle-full`
 until the cycle ends. With cycle ends 27 days apart, that bounds the record to
-64 rows per 27 days per account. Refusing a zero-effect amendment instead was
+64 rows per cycle, so a window of length W adds at most (W / 27 days + 2) × 64
+rows per account: the bound is per cycle rather than per 27 days, because one
+cycle's last starts and the next one's first can fall on the same day. Refusing a zero-effect amendment instead was
 rejected, because it would make an id's outcome depend on the schedule at
 retry time.
 

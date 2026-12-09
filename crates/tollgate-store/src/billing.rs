@@ -53,9 +53,13 @@ pub const MAX_BILLING_PERIOD_ID_LEN: usize = 128;
 
 /// The most starts one billing cycle records, the one that opened it
 /// included (#186). Every start is kept for the account's lifetime, because
-/// its id is the idempotency key, so this is what bounds that record: with
-/// cycle ends at least [`MIN_BILLING_PERIOD`] apart, an account records at
-/// most this many starts per 27 days.
+/// its id is the idempotency key, so this is what bounds that record. Every
+/// start of a cycle falls after the previous cycle's end and before its own,
+/// and each new cycle ends at least [`MIN_BILLING_PERIOD`] after the one
+/// before it, so a window of length W meets at most W / 27 days + 2 cycles,
+/// each recording at most this many starts. The bound is per cycle, not per
+/// 27 days: one cycle's last starts and the next one's first can fall on the
+/// same day, and a short first cycle can be followed at once by a second.
 ///
 /// A legitimate cycle records its opening and one start per plan change the
 /// customer makes in it. Sixty-four admits a plan change every half day of a
