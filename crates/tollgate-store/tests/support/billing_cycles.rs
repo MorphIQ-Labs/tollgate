@@ -1,5 +1,7 @@
 //! Shared billing-cycle scenarios (#186), run by `store_suite` and
 //! `postgres_suite` against the same `AdminStore` contract.
+use std::num::NonZeroUsize;
+
 use jiff::Timestamp;
 use tollgate_core::{
     AccountId, AccountStatus, BudgetSchedule, CapacityClass, CostUnits, Period, Rollover,
@@ -15,8 +17,13 @@ const DAY: i64 = 86_400;
 const NOV_20: i64 = 1_795_132_800;
 /// 2026-12-08T00:00:00Z.
 const DEC_08: i64 = 1_796_688_000;
+/// 2026-12-18T00:00:00Z.
+const DEC_18: i64 = 1_797_552_000;
 /// 2026-12-20T00:00:00Z.
 const DEC_20: i64 = 1_797_724_800;
+/// 2027-01-17T00:00:00Z: 28 days after `DEC_20`, past the next cycle's
+/// earliest end.
+const JAN_17: i64 = 1_800_144_000;
 /// 2027-01-08T00:00:00Z.
 const JAN_08: i64 = 1_799_366_400;
 /// 2027-02-08T00:00:00Z.
@@ -113,6 +120,99 @@ pub async fn a_billing_date_reset_mid_cycle_re_anchors_the_open_cycle(store: &im
     );
     let renewal = store
         .start_billing_period(account, start("in_2", FEB_08), t(JAN_08))
+        .await
+        .unwrap();
+    assert!(matches!(
+        renewal.outcome,
+        BillingPeriodOutcome::Started { expired, .. } if expired == CostUnits(1000)
+    ));
+    assert_eq!(
+        view(store, account).await.conservation.deposited,
+        CostUnits(2000)
+    );
+}
+
+/// An upgrade late in a cycle is never refused (#186). Two days before the
+/// cycle ends, the customer upgrades and the billing system resets the
+/// billing date, so the new period ends past the next cycle's earliest end.
+/// Without an increase that end is the next cycle arriving early, and is
+/// refused; with one it is a plan change, which re-anchors the cycle and
+/// funds only the increase, as an earlier reset does. The account stays
+/// funded past the old end, and the next renewal is spaced from the new one.
+pub async fn an_upgrade_late_in_a_cycle_is_never_refused(store: &impl AdminStore) {
+    let account = AccountId(84);
+    operator_account(store, account).await;
+    store
+        .set_budget_schedule(account, Some(billing(500)), t(NOV_20))
+        .await
+        .unwrap();
+    store
+        .start_billing_period(account, start("in_1", DEC_20), t(NOV_20))
+        .await
+        .unwrap();
+    let opened = view(store, account).await;
+
+    assert_eq!(
+        store
+            .start_billing_period(account, start("in_early", JAN_17), t(DEC_18))
+            .await
+            .unwrap_err(),
+        BillingPeriodError::CycleOpen {
+            open_until: t(DEC_20)
+        },
+        "the same plan this far out is the next cycle arriving early"
+    );
+
+    store
+        .set_budget_schedule(account, Some(billing(1000)), t(DEC_18))
+        .await
+        .unwrap();
+    let upgrade = store
+        .start_billing_period(account, start("in_upgrade", JAN_17), t(DEC_18))
+        .await
+        .expect("an upgrade is never refused while its cycle is open");
+    let BillingPeriodOutcome::Amended { period, deposited } = upgrade.outcome else {
+        panic!("expected an amendment, got {:?}", upgrade.outcome);
+    };
+    assert_eq!(deposited, CostUnits(500), "only the increase");
+    assert_eq!(period.started_at, t(DEC_18), "re-anchored at the upgrade");
+    assert_eq!(period.ends_at, t(JAN_17));
+    assert_eq!(period.allowance, CostUnits(1000));
+    let repeat = store
+        .start_billing_period(account, start("in_upgrade", JAN_17), t(DEC_18))
+        .await
+        .unwrap();
+    assert!(matches!(
+        repeat.outcome,
+        BillingPeriodOutcome::AlreadyStarted { .. }
+    ));
+
+    // The old end passes without closing the cycle.
+    store
+        .roll_due_periods(t(DEC_20 + DAY), NonZeroUsize::new(16).unwrap())
+        .await
+        .unwrap();
+    let upgraded = view(store, account).await;
+    assert_eq!(upgraded.conservation.deposited, CostUnits(1000));
+    assert_eq!(upgraded.conservation.expired, CostUnits::ZERO);
+    assert_eq!(
+        upgraded.period_start, opened.period_start,
+        "leases continue"
+    );
+    assert_eq!(upgraded.billing_period_end, Some(t(JAN_17)));
+
+    // The next renewal is spaced from the new end, and funds in full.
+    assert_eq!(
+        store
+            .start_billing_period(account, start("in_soon", JAN_17 + 26 * DAY), t(JAN_17))
+            .await
+            .unwrap_err(),
+        BillingPeriodError::EndOutOfRange {
+            started_at: t(JAN_17)
+        }
+    );
+    let renewal = store
+        .start_billing_period(account, start("in_2", JAN_17 + 30 * DAY), t(JAN_17))
         .await
         .unwrap();
     assert!(matches!(
