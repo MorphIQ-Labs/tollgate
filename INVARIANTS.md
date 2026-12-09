@@ -1316,11 +1316,26 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     before allocation or task startup. A snapshot is publishable only when
     both carried weighted-rate scalars fit governor's non-zero `u32` domain
     in full width — including the rollback pair carried while weighted rate
-    is disabled — and when
+    is disabled — when every enabled bucket, weighted or request, refills no
+    faster than `MAX_RATE_PER_SECOND` (1e9 a second, governor's one-nanosecond
+    refill quantum, #197), and when
     checked arithmetic proves that its worst registered operation at
     `max_items_per_request` — including fixed and minimum charges — does not
     exceed `rate_burst_units`; overflow and above-burst results are refused at
-    every publication or decode boundary. *Tests:*
+    every publication or decode boundary. The rate ceiling is refused at
+    publication and by `set_account_limits`, even with no snapshot to carry
+    the limits (`SetLimitsError::Unenforceable`). A reader does not refuse a
+    stored snapshot above it (`PublishableSnapshot::try_from_stored`): such a
+    snapshot was published before the ceiling existed, governor has always
+    enforced it at exactly the ceiling, and refusing it would withdraw a
+    principal that has been serving. The reader keeps it at that rate and logs
+    a warning; republishing within the ceiling restores a configured rate that
+    means what it says. Witnesses:
+    `publication_refuses_a_rate_governor_cannot_enforce`,
+    `limits_faster_than_governor_enforces_are_refused` (both stores),
+    `a_stored_rate_above_the_ceiling_keeps_serving` (PostgreSQL) and
+    `a_served_snapshot_above_the_rate_ceiling_stays_present` (HTTP).
+    *Tests:*
     `nonpositive_lease_ttl_is_rejected_without_debiting` (both stores),
     `invalid_lease_manager_durations_are_rejected`,
     `invalid_snapshot_manager_intervals_are_rejected`,

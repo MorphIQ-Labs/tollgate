@@ -10,7 +10,7 @@ use tokio::sync::broadcast;
 use tollgate_core::{
     AccountId, AccountLimits, AccountStatus, BudgetSchedule, CapacityClass, CostUnits,
     FencingToken, Generation, KeyId, LeaseGrant, LeaseId, Principal, PublishableSnapshot,
-    RelimitError, RequestId, UsageEvent,
+    RelimitError, RequestId, SnapshotValidationError, UsageEvent,
 };
 
 use crate::{
@@ -1301,6 +1301,11 @@ impl From<StoreError> for SetStatusError {
 /// leaves the record and every snapshot as they were.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetLimitsError {
+    /// An enabled rate bucket refills faster than
+    /// [`MAX_RATE_PER_SECOND`](tollgate_core::MAX_RATE_PER_SECOND), so it could
+    /// not be enforced as written (#197). Checked before the account is read,
+    /// so it is refused even when no snapshot would carry the limits.
+    Unenforceable(SnapshotValidationError),
     /// No such account.
     UnknownAccount,
     /// The account is [`AccountStatus::Closed`], which is terminal.
@@ -1321,6 +1326,7 @@ pub enum SetLimitsError {
 impl std::fmt::Display for SetLimitsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SetLimitsError::Unenforceable(error) => error.fmt(f),
             SetLimitsError::UnknownAccount => f.write_str("unknown account"),
             SetLimitsError::AccountClosed => f.write_str("account is closed"),
             SetLimitsError::Unpublishable { principal, error } => write!(

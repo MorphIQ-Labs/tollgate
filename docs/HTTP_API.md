@@ -718,7 +718,10 @@ next generation. Instances enforce the newest revision, whatever order the
 snapshots reach them in.
 
 The body names the account's members of a snapshot's `limits` object. Omit a
-request rate or the concurrency ceiling to have none.
+request rate or the concurrency ceiling to have none. An enabled rate,
+`rate_units_per_second` or `request_rate_per_second`, is at most 1,000,000,000
+a second: the rate buckets refill at most once a nanosecond, so a faster rate
+could not be enforced as written.
 
 ```json
 {"rate_units_per_second": 1000, "rate_burst_units": 2000,
@@ -731,9 +734,12 @@ already holds answers zeroes. Here `unreadable` counts live snapshots that do
 not decode: they are left as they are, and are not part of `republished`.
 
 Errors: `404 unknown-account`, `409 account-closed`, and
-`422 invalid-snapshot-limits` when a live snapshot could not carry the new
-limits, because its principal ceiling would not fit or its largest quote would
-exceed the burst. Nothing changes in that case; the title names the principal.
+`422 invalid-snapshot-limits` when an enabled rate refills faster than
+1,000,000,000 a second (`MAX_RATE_PER_SECOND`, the most the rate buckets
+enforce), checked before the account is read, or when a live snapshot could not
+carry the new limits, because its principal ceiling would not fit or its
+largest quote would exceed the burst. Nothing changes in either case; in the
+second the title names the principal.
 
 ### `POST /v1/admin/accounts/{account}/keys`
 

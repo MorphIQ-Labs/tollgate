@@ -570,6 +570,10 @@ impl From<SetStatusError> for ApiError {
 impl From<SetLimitsError> for ApiError {
     fn from(e: SetLimitsError) -> Self {
         match e {
+            // The code a publication gets for a rate it cannot enforce.
+            SetLimitsError::Unenforceable(_) => {
+                ApiError::out_of_range("invalid-snapshot-limits", e.to_string())
+            }
             SetLimitsError::UnknownAccount => ApiError::not_found("unknown-account", e.to_string()),
             SetLimitsError::AccountClosed => ApiError {
                 status: StatusCode::CONFLICT,

@@ -435,7 +435,7 @@ Every failure is RFC 7807 with a stable `code`. Retry behaviour by class:
 | `unknown-credential` | 404 | not this account's credential | no |
 | `credential-retired` | 409 | a revoked credential cannot be bound to a policy | no — issue a new one |
 | `invalid-credential-binding` | 422 | the snapshot names another key or account | no — fix the body |
-| `invalid-snapshot-limits` | 422 | the snapshot's limits cannot be enforced | no — fix the body |
+| `invalid-snapshot-limits` | 422 | the snapshot's limits cannot be enforced, such as an enabled rate above 1,000,000,000 a second | no — fix the body |
 | `snapshot-status-mismatch` | 409 | the snapshot's status disagrees with the ledger | no — use the status route |
 | `snapshot-capacity-class-mismatch` | 409 | the snapshot's class disagrees with the ledger | no — use the class route |
 | `snapshot-account-limits-mismatch` | 409 | the snapshot's account limits differ from the account's | with the account's limits, or after changing them |

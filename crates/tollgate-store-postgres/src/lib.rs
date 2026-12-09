@@ -5756,12 +5756,23 @@ fn decode_publishable(
     let limits_revision = snapshot.limits_revision;
     let mut snapshot = snapshot.into_snapshot(generation);
     snapshot.limits_revision = limits_revision;
-    let publishable = PublishableSnapshot::try_new(Arc::new(snapshot)).map_err(|error| {
-        StoreError(format!(
-            "invalid stored snapshot for principal {:#034x}: {error}",
-            principal.0
-        ))
-    })?;
+    // Read as stored: a snapshot published before the rate ceiling keeps
+    // serving at the rate it was always enforced at, and is reported (#197).
+    let publishable =
+        PublishableSnapshot::try_from_stored(Arc::new(snapshot)).map_err(|error| {
+            StoreError(format!(
+                "invalid stored snapshot for principal {:#034x}: {error}",
+                principal.0
+            ))
+        })?;
+    if let Err(error) = publishable.limits.account_rate_policy().check_enforceable() {
+        tracing::warn!(
+            principal = format_args!("{:#034x}", principal.0),
+            generation = publishable.generation.0,
+            %error,
+            "stored snapshot's rate is enforced at the ceiling; republish it within the ceiling"
+        );
+    }
     Ok(match budget {
         Some(budget) => publishable.with_budget(Some(budget)),
         None => publishable,
@@ -6525,6 +6536,10 @@ impl AdminStore for PostgresStore {
         account: AccountId,
         limits: AccountLimits,
     ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
+        limits
+            .rate()
+            .check_enforceable()
+            .map_err(SetLimitsError::Unenforceable)?;
         let mut tx = self.begin_write().await.map_err(storage)?;
         let result = async {
             let row = lock_row(

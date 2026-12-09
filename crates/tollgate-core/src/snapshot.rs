@@ -259,6 +259,18 @@ impl RequestRateLimit {
     }
 }
 
+/// The fastest refill an enabled rate bucket can enforce, per second, for
+/// the weighted and the request dimension alike (#197).
+///
+/// governor refills one cell per whole nanosecond at best: `Quota::per_second`
+/// truncates `1s / rate` to nanoseconds and the bucket floors it at one, so a
+/// rate above this is enforced as exactly this. Publication refuses one
+/// rather than letting a configured value mean less than it says. The
+/// compatibility pair carried while the weighted bucket is disabled is not
+/// held to it: that pair is the rollback value older readers enforce, where
+/// `u32::MAX` already stood for "unlimited".
+pub const MAX_RATE_PER_SECOND: u64 = 1_000_000_000;
+
 /// The account-wide rate dimensions carried inside a principal snapshot.
 ///
 /// Admission compiles these values into shared mutable governor buckets. A
@@ -290,6 +302,35 @@ impl AccountRatePolicy {
     #[must_use]
     pub const fn request_rate(self) -> Option<RequestRateLimit> {
         self.request_rate
+    }
+
+    /// Check that every enabled bucket refills no faster than
+    /// [`MAX_RATE_PER_SECOND`], the most governor enforces (#197).
+    ///
+    /// # Errors
+    ///
+    /// [`SnapshotValidationError::WeightedRateOutsideGovernorDomain`] for an
+    /// enabled weighted bucket, and
+    /// [`SnapshotValidationError::RequestRateOutsideGovernorDomain`] for an
+    /// enabled request bucket, that refills faster.
+    pub fn check_enforceable(self) -> Result<(), SnapshotValidationError> {
+        if let Some(weighted) = self.weighted_rate
+            && weighted.units_per_second > MAX_RATE_PER_SECOND
+        {
+            return Err(SnapshotValidationError::WeightedRateOutsideGovernorDomain {
+                units_per_second: weighted.units_per_second,
+                burst_units: weighted.burst_units,
+            });
+        }
+        if let Some(requests) = self.request_rate
+            && u64::from(requests.requests_per_second.get()) > MAX_RATE_PER_SECOND
+        {
+            return Err(SnapshotValidationError::RequestRateOutsideGovernorDomain {
+                requests_per_second: requests.requests_per_second,
+                burst_requests: requests.burst_requests,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -925,14 +966,25 @@ impl std::error::Error for RelimitError {}
 /// overflow is a refusal, never a wrapped low quote (INVARIANTS GL-11/#16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotValidationError {
-    /// The carried compatibility pair cannot be represented by governor.
-    /// It is validated even when disabled because an older reader will still
-    /// enforce these values during a mixed-version rollout.
+    /// The weighted rate cannot be enforced as configured. The carried
+    /// compatibility pair must fit governor's non-zero `u32` domain, even when
+    /// disabled, because an older reader will still enforce it during a
+    /// mixed-version rollout; an enabled rate must also refill no faster than
+    /// [`MAX_RATE_PER_SECOND`].
     WeightedRateOutsideGovernorDomain {
         /// The refill rate supplied.
         units_per_second: u64,
         /// The burst supplied.
         burst_units: u64,
+    },
+    /// An enabled request-count bucket refills faster than
+    /// [`MAX_RATE_PER_SECOND`], so governor could not enforce it as
+    /// configured (#197).
+    RequestRateOutsideGovernorDomain {
+        /// The refill rate supplied.
+        requests_per_second: NonZeroU32,
+        /// The burst supplied.
+        burst_requests: NonZeroU32,
     },
     /// The most expensive registered operation overflows at the batch cap.
     QuoteOverflow {
@@ -976,7 +1028,14 @@ impl std::fmt::Display for SnapshotValidationError {
                 burst_units,
             } => write!(
                 f,
-                "weighted rate ({units_per_second}/s, burst {burst_units}) must fit governor's non-zero u32 domain"
+                "weighted rate ({units_per_second}/s, burst {burst_units}) must fit governor's non-zero u32 domain, and refill at most {MAX_RATE_PER_SECOND}/s when enabled"
+            ),
+            SnapshotValidationError::RequestRateOutsideGovernorDomain {
+                requests_per_second,
+                burst_requests,
+            } => write!(
+                f,
+                "request rate ({requests_per_second}/s, burst {burst_requests}) must refill at most {MAX_RATE_PER_SECOND}/s"
             ),
             SnapshotValidationError::QuoteOverflow {
                 operation_index,
@@ -1025,10 +1084,32 @@ impl PublishableSnapshot {
     /// # Errors
     ///
     /// A [`SnapshotValidationError`] when the carried weighted-rate pair is
-    /// outside governor's domain, when the most expensive operation's quote
+    /// outside governor's domain, when an enabled bucket refills faster than
+    /// [`MAX_RATE_PER_SECOND`], or when the most expensive operation's quote
     /// at the batch cap overflows, exceeds the burst, or exceeds an elastic
     /// account's overage cap.
     pub fn try_new(snapshot: Arc<AccountSnapshot>) -> Result<Self, SnapshotValidationError> {
+        snapshot.limits.account_rate_policy().check_enforceable()?;
+        Self::try_from_stored(snapshot)
+    }
+
+    /// Validate a snapshot a store already holds, as a reader decodes it.
+    ///
+    /// Every check of [`try_new`](Self::try_new) except the
+    /// [`MAX_RATE_PER_SECOND`] ceiling (#197). A snapshot published before
+    /// that ceiling existed may carry a faster rate, which governor has always
+    /// enforced as the ceiling. Refusing it on read would withdraw a principal
+    /// that has been serving, so a reader keeps it, at the rate it was in fact
+    /// enforced at, and reports it with
+    /// [`AccountRatePolicy::check_enforceable`]. Republishing the snapshot
+    /// within the ceiling restores a rate that means what it says.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_new`](Self::try_new), except for the ceiling.
+    pub fn try_from_stored(
+        snapshot: Arc<AccountSnapshot>,
+    ) -> Result<Self, SnapshotValidationError> {
         let legacy_rate = snapshot.limits.legacy_weighted_rate();
         if legacy_rate.units_per_second() == 0
             || legacy_rate.units_per_second() > u64::from(u32::MAX)
@@ -1747,6 +1828,65 @@ mod tests {
             "principal_max_concurrent_requests": 4
         });
         assert!(serde_json::from_value::<ResolvedLimits>(equal).is_ok());
+    }
+
+    /// governor enforces at most one cell per nanosecond, so an enabled rate
+    /// above `MAX_RATE_PER_SECOND` is refused at publication; the ceiling
+    /// itself, and the disabled compatibility pair at `u32::MAX`, are not
+    /// (#197). A stored snapshot above it still decodes for a reader, which
+    /// reports it.
+    #[test]
+    fn publication_refuses_a_rate_governor_cannot_enforce() {
+        let publish = |limits: ResolvedLimits| {
+            let mut snapshot = snapshot(AccountStatus::Active, t(1_000));
+            snapshot.limits = limits;
+            (
+                PublishableSnapshot::try_new(Arc::new(snapshot.clone())).map(|_| ()),
+                PublishableSnapshot::try_from_stored(Arc::new(snapshot)).is_ok(),
+            )
+        };
+        let burst = u64::from(u32::MAX);
+        let ceiling = ResolvedLimits::new(64).with_weighted_rate(MAX_RATE_PER_SECOND, burst);
+        assert!(publish(ceiling).0.is_ok());
+        assert!(
+            publish(ResolvedLimits::new(64)).0.is_ok(),
+            "the disabled compatibility pair is not held to the ceiling"
+        );
+        let faster = ResolvedLimits::new(64).with_weighted_rate(MAX_RATE_PER_SECOND + 1, burst);
+        assert_eq!(
+            publish(faster),
+            (
+                Err(SnapshotValidationError::WeightedRateOutsideGovernorDomain {
+                    units_per_second: MAX_RATE_PER_SECOND + 1,
+                    burst_units: burst,
+                }),
+                true
+            )
+        );
+        assert_eq!(
+            faster.account_rate_policy().check_enforceable(),
+            publish(faster).0,
+            "a reader reports what publication would refuse"
+        );
+
+        let at = NonZeroU32::new(u32::try_from(MAX_RATE_PER_SECOND).unwrap()).unwrap();
+        let above = at.checked_add(1).unwrap();
+        let burst = NonZeroU32::new(10).unwrap();
+        assert!(
+            publish(ResolvedLimits::new(64).with_request_rate(at, burst))
+                .0
+                .is_ok()
+        );
+        assert_eq!(
+            publish(ResolvedLimits::new(64).with_request_rate(above, burst)),
+            (
+                Err(SnapshotValidationError::RequestRateOutsideGovernorDomain {
+                    requests_per_second: above,
+                    burst_requests: burst,
+                }),
+                true
+            )
+        );
     }
 
     #[test]

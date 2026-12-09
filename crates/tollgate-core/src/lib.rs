@@ -52,8 +52,8 @@ pub use reservation::{
 pub use sharding::{LocalSharding, Locality, ShardOccupancy};
 pub use snapshot::{
     AccountLimits, AccountRatePolicy, AccountSnapshot, AccountSnapshotBuilder, AccountStatus,
-    CapacityClass, EnforcementMode, PermissionBits, PublishableSnapshot, RelimitError,
-    RequestRateLimit, ResolvedLimits, ResolvedLimitsError, SnapshotValidationError,
+    CapacityClass, EnforcementMode, MAX_RATE_PER_SECOND, PermissionBits, PublishableSnapshot,
+    RelimitError, RequestRateLimit, ResolvedLimits, ResolvedLimitsError, SnapshotValidationError,
     WeightedRateLimit,
 };
 pub use units::CostUnits;

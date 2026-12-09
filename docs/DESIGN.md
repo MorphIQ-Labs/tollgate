@@ -489,7 +489,23 @@ max(fixed_request + max_weight * max_items_per_request, minimum_charge)
 The fixed-width operations are checked. Before that scan, both weighted-rate
 scalars are checked in full width against governor's non-zero `u32` domain;
 zero or a wider value refuses publication rather than being repaired by the
-request-path defensive narrowing (GL-66). The carried pair is checked even when
+request-path defensive narrowing (GL-66). An enabled bucket must also refill no
+faster than `MAX_RATE_PER_SECOND`, 1e9 a second (#197). governor refills one
+cell per whole nanosecond at best: `Quota::per_second` truncates `1s / rate`
+to nanoseconds and the bucket floors it at one. So a rate between 1e9 and
+`u32::MAX`, which the `u32` check alone accepted, was enforced up to 4.3 times
+slower than configured, with nothing to say so. The hot-path benchmark found it.
+Its "effectively unlimited" `u32::MAX` rate was really one unit per nanosecond,
+and on a fast enough host its 114-unit quote drained the bucket inside a
+measurement. Publication and `set_account_limits` now refuse such a rate. A
+reader keeps a stored one (`PublishableSnapshot::try_from_stored`), because it
+was published under the old domain and has always served at the ceiling.
+Withdrawing it on upgrade would turn a silent clamp into an outage. The reader
+logs a warning instead, and republishing restores the configured meaning. The
+rollback pair carried while the weighted bucket is disabled is not held to the
+ceiling: it is the value pre-GL-91 readers enforce, where `u32::MAX` already
+meant "unlimited". Clamping stored rows with a migration was rejected: it
+would rewrite operator configuration to fix a reading problem. The carried pair is checked even when
 the new weighted-rate flag is disabled because a pre-GL-91 reader still enforces
 it during rollback. Overflow or a result greater than the carried
 `rate_burst_units` refuses publication; equality is valid. A table with no
