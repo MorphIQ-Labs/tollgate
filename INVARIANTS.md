@@ -2754,9 +2754,10 @@ suites, each at its backend's highest storable total),
       closed it, which the ledger's period start shows whatever the caller's
       clock), the start belongs to it. An end before the cycle's is a late
       event for an earlier cycle and is refused (`Superseded`); an end 27 days
-      or more past the cycle's end is the next cycle arriving early, refused
-      while the cycle is open (`CycleOpen`), whose retry succeeds once it has
-      ended and the end is within 45 days of the retry; and a start past the
+      or more past the cycle's end, from a start that does not raise the
+      cycle's allowance, is the next cycle arriving early, refused while the
+      cycle is open (`CycleOpen`), whose retry succeeds once it has ended and
+      the end is within 45 days of the retry; and a start past the
       cycle's 64th (`MAX_STARTS_PER_CYCLE`) is refused until it ends
       (`CycleFull`), which bounds the start record to 64 rows per cycle.
       Otherwise it deposits only the increase of the schedule's allowance over
@@ -2766,9 +2767,12 @@ suites, each at its backend's highest storable total),
       the customer's billing date does, and only an end more than 45 days
       after that is refused (`EndOutOfRange`), which a retry nearer the end
       may start. The ledger's period start does not move, so the cycle's
-      leases keep serving and nothing expires. A new id, a later end or a
-      re-anchor therefore never refunds spent units, and a later end never
-      brings the next full allowance sooner.
+      leases keep serving and nothing expires. An upgrade, a start that
+      raises the cycle's allowance, is never refused as the next cycle
+      arriving early, however late in the cycle it comes: its end may reach 27
+      days or more past the cycle's, which only an upgrade's may. A new id, a
+      later end or a re-anchor therefore never refunds spent units, and a
+      later end never brings the next full allowance sooner.
     - **Once the cycle has ended**, a start ending no later than it is a late
       event (`Superseded`); any other opens a new cycle as a boundary
       crossing on the caller's date: it expires the unspent allowance, deposits
@@ -2820,6 +2824,8 @@ suites, each at its backend's highest storable total),
     from `billing::plan_start` (the closed-cycle guard, the start instant, the
     start limit and the distinct refusals are tested, not modelled):
     `a_reset_billing_date_re_anchors_the_open_cycle`,
+    `an_upgrade_in_an_open_cycle_is_never_refused`,
+    `the_next_cycle_arriving_early_is_refused`,
     `a_cycle_funds_exactly_its_highest_allowance`,
     `a_cycle_stays_within_the_ceiling`,
     `cycle_ends_advance_at_least_the_minimum`,
@@ -2840,9 +2846,11 @@ suites, each at its backend's highest storable total),
     which drives starts, schedule changes, rollovers and delays by an
     operator and a provisioner against one model and checks from the store's
     own outcomes that each cycle funds exactly its highest allowance, never
-    moves its end earlier, and ends 27 days after the last;
+    moves its end earlier, ends 27 days after the last, and amends that far
+    only for an upgrade;
     `a_billing_cycle_funds_at_most_its_highest_allowance`,
     `a_billing_date_reset_mid_cycle_re_anchors_the_open_cycle`,
+    `an_upgrade_late_in_a_cycle_is_never_refused`,
     `a_billing_cycle_records_at_most_its_start_limit`,
     `resubscribing_within_a_cycle_funds_only_the_increase`,
     `a_billing_period_start_replaces_the_allowance_and_keeps_top_ups`,

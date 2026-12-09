@@ -1736,13 +1736,15 @@ pub trait AdminStore: Send + Sync {
     ///   A calendar target is funded by the rollover at the first calendar
     ///   boundary after the ledger's period start: on its next pass if that
     ///   start lies in an earlier calendar period, otherwise at the next
-    ///   boundary. The start is, for example the open cycle's start, a closed cycle's end, or a calendar boundary the rollover crossed after an earlier exit. A repeat is not a transition, so it moves nothing.
+    ///   boundary. That start is, for example, the open cycle's start, a
+    ///   closed cycle's end, or a calendar boundary the rollover crossed after
+    ///   an earlier exit. A repeat is not a transition, so it moves nothing.
     ///
-    /// `now` decides only whether a cycle re-entered is still open.
+    /// Here `now` decides only whether a cycle re-entered is still open;
+    /// [`set_provisioned_budget_schedule`](Self::set_provisioned_budget_schedule)
+    /// also uses it to decide whether a cycle being left is still open.
     ///
     /// Changing a billing cycle's allowance applies from the next start.
-    ///
-    /// Set or clear an account's periodic allowance.
     ///
     /// Returns a receipt rather than `()` so the change can be audited like
     /// every other administrative mutation: an operator surface has to be able
@@ -1778,6 +1780,11 @@ pub trait AdminStore: Send + Sync {
     ///   repeating what an operator set succeeds.
     /// - Any other schedule, clearing one included, on an account whose
     ///   schedule is held is [`BudgetError::OperatorHold`].
+    /// - Leaving a billing cycle that an operator's start opened or amended,
+    ///   while that cycle is still open, is [`BudgetError::OperatorHold`] too
+    ///   (#186), since leaving would expire what the operator funded. `now`
+    ///   decides whether the cycle is open, with the ledger's period start
+    ///   ([`BillingCycle::holds_against_leaving`](crate::BillingCycle::holds_against_leaving)).
     ///
     /// A provisioner's write never sets or clears the hold. Otherwise it
     /// moves the account's period as `set_budget_schedule` does: leaving a
@@ -1861,7 +1868,8 @@ pub trait AdminStore: Send + Sync {
     /// the previous cycle's end. While a cycle is open,
     /// a start amends it: it deposits only the increase of the schedule's
     /// allowance over the cycle's, keeps or extends the end within the cycle's
-    /// bound, and never shortens it.
+    /// bound, re-anchoring the cycle when the end is past it, and never
+    /// shortens it.
     ///
     /// `period_id` is the idempotency key, and it is remembered for the
     /// account's lifetime: a period an account has started never starts
@@ -1876,8 +1884,10 @@ pub trait AdminStore: Send + Sync {
     /// Ids are opaque, so starts are ordered by their ends: one ending before
     /// the open cycle is refused as
     /// [`Superseded`](crate::BillingPeriodError::Superseded), and a renewal
-    /// that arrives before the cycle has ended is
-    /// [`CycleOpen`](crate::BillingPeriodError::CycleOpen).
+    /// that arrives before the cycle has ended, ending
+    /// [`MIN_BILLING_PERIOD`](crate::MIN_BILLING_PERIOD) or more past it, is
+    /// [`CycleOpen`](crate::BillingPeriodError::CycleOpen). A start that
+    /// raises the allowance is an upgrade, never taken for that renewal.
     async fn start_billing_period(
         &self,
         account: AccountId,

@@ -97,7 +97,9 @@ This Lean package contains exact models for critical contracts:
   bound and the ceiling: a start preserves the equation and never touches
   top-ups, a cycle funds exactly its highest authorized allowance and stays
   within the ceiling, a new cycle ends at least the minimum after the last
-  while an amendment never reaches that far, an open cycle's start adds only
+  while an amendment reaches that far only by raising the allowance, an
+  upgrade is never refused while its cycle is open, the next cycle arriving
+  early without one is, an open cycle's start adds only
   the increase and never moves its end earlier, an end past the cycle's bound
   re-anchors it at the start and still adds only the increase, an ended cycle
   is replaced by the next, starts are idempotent per id, and a lapse expires

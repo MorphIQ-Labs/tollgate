@@ -141,15 +141,21 @@ account.
 
 - **Renewal:** start the next period once the current one has ended. One that
   arrives earlier answers `409 billing-cycle-open`; retry after the account's
-  `billing_period_end`.
+  `billing_period_end`. A renewal that moves to a higher plan must also wait
+  for that end before it starts. Started early, it is an upgrade of the open
+  cycle: it adds only the difference and moves the cycle's end to its own, so
+  the renewed month's full allowance is never deposited.
 - **Upgrade:** set the new schedule, then start the period the upgrade invoice
   pays for. It adds the difference between the plans and keeps the renewal
   date, as a billing system's proration does; an `ends_at` may stay or move
   later, but never earlier. An upgrade that resets the billing date, so its
   period ends more than 45 days after the cycle began, re-anchors the cycle at
   the upgrade: it still adds only the difference, nothing expires, and the
-  next renewal must end at least 27 days after the new date. Only an `ends_at`
-  more than 45 days from the upgrade itself is refused.
+  next renewal must end at least 27 days after the new date. That holds
+  however late in the cycle the upgrade comes, even when its new date ends 27
+  days or more past the old one: an upgrade is never refused as an early
+  renewal. Only an `ends_at` more than 45 days from the upgrade itself is
+  refused.
 - **Downgrade:** set the smaller schedule. The current cycle keeps what it has,
   and the next renewal deposits the smaller allowance.
 - **Cancel immediately:** set a calendar schedule, such as a free plan's
@@ -164,8 +170,9 @@ account.
   so a new subscription before the old cycle ends adds only an increase over
   that cycle's allowance, and its end extends the cycle, re-anchoring it at the
   new subscription when that end is more than 45 days from the cycle's start.
-  One ending 27 days or more after the old cycle is the next cycle and answers
-  `409 billing-cycle-open` until the old one ends. One ending before the old
+  One ending 27 days or more after the old cycle, at a plan no higher than the
+  old cycle's, is the next cycle and answers `409 billing-cycle-open` until the
+  old one ends. One ending before the old
   cycle does, such as a first period aligned to the 1st, is refused as
   `409 billing-period-superseded`, and its renewal can be refused too while it
   ends less than 27 days after the old cycle. In both cases an operator can

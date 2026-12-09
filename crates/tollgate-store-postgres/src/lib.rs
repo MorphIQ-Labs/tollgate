@@ -2322,8 +2322,11 @@ impl Sweep {
     }
 }
 
-/// The account's current billing cycle from three of `row`'s columns, from
-/// `at`: its start, end and highest allowance (#186). NULL together before
+/// The account's current billing cycle from five consecutive columns of
+/// `row`, from `at` (#186): `billing_cycle_start_us`, `billing_cycle_end_us`,
+/// `billing_cycle_allowance`, `billing_cycle_starts` and
+/// `billing_cycle_operator_funded`, in that order. Every query it decodes
+/// selects them together. The cycle is absent while the start is NULL, before
 /// the account's first start.
 fn decode_cycle(
     row: &PgRow,

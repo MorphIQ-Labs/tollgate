@@ -8,8 +8,9 @@
 //! accounts must read as the model says. Independently of the model, the
 //! store's own outcomes are held to the funding rules: what a cycle has
 //! deposited is exactly its highest allowance, a cycle's end never moves
-//! earlier, and a new cycle ends at least `MIN_BILLING_PERIOD` after the
-//! previous one.
+//! earlier, a new cycle ends at least `MIN_BILLING_PERIOD` after the
+//! previous one, and only an amendment that raises the allowance ends that
+//! far past the cycle it amends.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -162,7 +163,7 @@ impl Account {
             if end < cycle.end {
                 return Err(BillingPeriodError::Superseded { open_until });
             }
-            if end >= cycle.end + MIN_PERIOD {
+            if allowance <= cycle.allowance && end >= cycle.end + MIN_PERIOD {
                 return Err(BillingPeriodError::CycleOpen { open_until });
             }
             if cycle.starts >= MAX_STARTS_PER_CYCLE {
@@ -312,6 +313,13 @@ impl Funding {
                 assert!(
                     period.ends_at >= previous,
                     "{step}: an end never moves earlier"
+                );
+                let next = previous
+                    .checked_add(jiff::SignedDuration::from_micros(MIN_PERIOD))
+                    .unwrap();
+                assert!(
+                    period.ends_at < next || *deposited > CostUnits::ZERO,
+                    "{step}: only an upgrade amends as far as the next cycle's end"
                 );
                 self.cycle_end = Some(period.ends_at);
                 self.funded += deposited.get();

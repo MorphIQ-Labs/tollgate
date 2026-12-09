@@ -5209,6 +5209,12 @@ async fn a_billing_date_reset_mid_cycle_re_anchors_the_open_cycle() {
 }
 
 #[tokio::test]
+async fn an_upgrade_late_in_a_cycle_is_never_refused() {
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    billing_cycles::an_upgrade_late_in_a_cycle_is_never_refused(&*store).await;
+}
+
+#[tokio::test]
 async fn a_billing_cycle_records_at_most_its_start_limit() {
     let store = MemoryStore::new(GrantPolicy::default()).unwrap();
     billing_cycles::a_billing_cycle_records_at_most_its_start_limit(&*store).await;

@@ -10510,6 +10510,15 @@ async fn a_billing_date_reset_mid_cycle_re_anchors_the_open_cycle() {
 }
 
 #[tokio::test]
+async fn an_upgrade_late_in_a_cycle_is_never_refused() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(GrantPolicy::default(), 0).await else {
+        return;
+    };
+    billing_cycles::an_upgrade_late_in_a_cycle_is_never_refused(&*store).await;
+}
+
+#[tokio::test]
 async fn a_billing_cycle_records_at_most_its_start_limit() {
     let _guard = DB_LOCK.lock().await;
     let Some(store) = store_with_balance(GrantPolicy::default(), 0).await else {

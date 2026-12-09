@@ -8121,6 +8121,37 @@ an end more than 45 days from the start itself is refused, and a retry nearer
 it succeeds. `Conservation.lean` models the anchor
 (`a_reset_billing_date_re_anchors_the_open_cycle`).
 
+**An upgrade is never refused as an early renewal.** Re-anchoring still
+refused an upgrade in the last few days of a cycle. A 30-day period reset
+there ends 27 days or more past the old end, which is how an early renewal
+looks, so the `CycleOpen` check, made before the re-anchor, answered
+`409 billing-cycle-open`. The paid upgrade was unfunded until a retry after the
+old end, and an integration that gave up left it unfunded. A refusal for an
+upgrade is wrong for the business, whatever its timing. The two now differ by
+allowance: a start that raises the cycle's allowance is an upgrade and amends
+the cycle like any other, re-anchoring it, while one that does not is still
+the next cycle arriving early. The funding argument holds without the old
+"short of the next cycle's earliest end" condition. Every start of a cycle falls
+between the previous cycle's end and its own, new cycles' ends stay at least
+27 days apart, and an amendment adds only the rise in the cycle's allowance,
+however far it moves the end. So a window of length W still meets at most
+W / 27 days + 2 cycles, each funding at most its highest allowance. Two
+alternatives were rejected. Taking every late start as an amendment would
+silently absorb a genuine early renewal and lose its month's allowance.
+Opening a new cycle for a late upgrade would bring a full allowance sooner than
+the cycle's end, which the amendment rule exists to prevent. What remains
+refused is a late reset at a plan no higher than the cycle's highest. That
+includes a downgrade followed by an upgrade back to the earlier plan, since
+the cycle has already funded that plan; its retry after the cycle's end opens
+the next cycle. The ambiguity now resolves the other way for an early renewal
+that also raises the plan: it is taken as an upgrade and adds only the
+difference. Billing systems send renewals at the period boundary, so that is
+the rarer case, and `ACCOUNT_ADMINISTRATION.md` tells integrations to start a
+renewal only after the old end. `Conservation.lean` proves
+`an_upgrade_in_an_open_cycle_is_never_refused` and
+`the_next_cycle_arriving_early_is_refused`. The generated walk checks, from
+the store's own outcomes, that only an upgrade amends that far.
+
 **A cycle records at most 64 starts.** Every start is kept for the account's
 lifetime, because its id is the idempotency key, and while a cycle is open any
 new id was accepted, even one that funded nothing. Review found that left the
@@ -8128,7 +8159,9 @@ record unbounded under a looping or compromised integration. A cycle's starts
 are its opening and one per plan change in it, so 64 admits a change every
 half day of a long month; a start past it answers `409 billing-cycle-full`
 until the cycle ends. With cycle ends 27 days apart, that bounds the record to
-64 rows per 27 days per account. Refusing a zero-effect amendment instead was
+64 rows per cycle, so a window of length W adds at most (W / 27 days + 2) × 64
+rows per account: the bound is per cycle rather than per 27 days, because one
+cycle's last starts and the next one's first can fall on the same day. Refusing a zero-effect amendment instead was
 rejected, because it would make an id's outcome depend on the schedule at
 retry time.
 
