@@ -1862,7 +1862,8 @@ pub trait AdminStore: Send + Sync {
     /// the previous cycle's end. While a cycle is open,
     /// a start amends it: it deposits only the increase of the schedule's
     /// allowance over the cycle's, keeps or extends the end within the cycle's
-    /// bound, and never shortens it.
+    /// bound, re-anchoring the cycle when the end is past it, and never
+    /// shortens it.
     ///
     /// `period_id` is the idempotency key, and it is remembered for the
     /// account's lifetime: a period an account has started never starts
@@ -1877,8 +1878,10 @@ pub trait AdminStore: Send + Sync {
     /// Ids are opaque, so starts are ordered by their ends: one ending before
     /// the open cycle is refused as
     /// [`Superseded`](crate::BillingPeriodError::Superseded), and a renewal
-    /// that arrives before the cycle has ended is
-    /// [`CycleOpen`](crate::BillingPeriodError::CycleOpen).
+    /// that arrives before the cycle has ended, ending
+    /// [`MIN_BILLING_PERIOD`](crate::MIN_BILLING_PERIOD) or more past it, is
+    /// [`CycleOpen`](crate::BillingPeriodError::CycleOpen). A start that
+    /// raises the allowance is an upgrade, never taken for that renewal.
     async fn start_billing_period(
         &self,
         account: AccountId,

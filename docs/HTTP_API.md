@@ -513,7 +513,9 @@ however many starts it receives:
   This is what an upgrade or a resubscription within the cycle sends. An end
   more than 45 days after the cycle began re-anchors the cycle at the server's
   time, as an upgrade that resets the billing date does; the account's
-  `period_start` does not move. A cycle records at most 64 starts.
+  `period_start` does not move. An upgrade is never refused as the next cycle
+  arriving early, however late in the cycle it comes. A cycle records at most
+  64 starts.
 
 Request `StartBillingPeriodRequest`:
 
@@ -533,8 +535,9 @@ Request `StartBillingPeriodRequest`:
   When it passes, the rollover expires the allowance and deposits nothing.
 - A cycle's end never moves earlier: an `ends_at` before the open cycle's (the
   account's `billing_period_end`), or no later than an ended cycle's, is a late
-  event and is refused. An end 27 days or more past the open cycle's is the
-  next cycle arriving early and is refused while the cycle is open; a retry
+  event and is refused. An end 27 days or more past the open cycle's, from a
+  start that does not raise the cycle's allowance, is the next cycle arriving
+  early and is refused while the cycle is open; a retry
   succeeds once the cycle has ended and `ends_at` is within 45 days of the
   retry. An amendment more than 45 days after both the cycle's start and the
   server's time is refused; a retry nearer that end re-anchors the cycle.
@@ -555,7 +558,8 @@ re-anchored the cycle), its new `ends_at`, and its highest `allowance`. A repeat
 Errors: `404 unknown-account`; `409 not-billing-cycle` when the schedule is not
 `BillingCycle`; `409 billing-period-conflict` for a started id with a different
 `ends_at`; `409 billing-period-superseded` for a late event; `409
-billing-cycle-open` when the next cycle arrives before the open one has ended;
+billing-cycle-open` when the next cycle arrives before the open one has ended,
+which an upgrade never does;
 `409 billing-cycle-full` when the open cycle has recorded 64 starts; `422
 invalid-period-end`; `422 units-out-of-range`. For a provisioner, `403
 scope-forbidden` when the schedule's allowance is above its ceiling, and `403
