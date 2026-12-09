@@ -9,8 +9,9 @@
 //! store's own outcomes are held to the funding rules: what a cycle has
 //! deposited is exactly its highest allowance, a cycle's end never moves
 //! earlier, a new cycle ends at least `MIN_BILLING_PERIOD` after the
-//! previous one, and only an amendment that raises the allowance ends that
-//! far past the cycle it amends.
+//! previous one unless it is an upgrade that resets the billing date, which
+//! raises the allowance strictly, no amendment ends that far past the cycle it
+//! amends, and an upgrade that amends keeps the cycle's end.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -158,77 +159,104 @@ impl Account {
             });
         }
         let operator = matches!(actor, Actor::Operator);
-        let (outcome, cycle) = if let Some(cycle) = self.open(now) {
-            let open_until = ts(cycle.end);
-            if end < cycle.end {
-                return Err(BillingPeriodError::Superseded { open_until });
-            }
-            if allowance <= cycle.allowance && end >= cycle.end + MIN_PERIOD {
-                return Err(BillingPeriodError::CycleOpen { open_until });
-            }
-            if cycle.starts >= MAX_STARTS_PER_CYCLE {
-                return Err(BillingPeriodError::CycleFull { open_until });
-            }
-            let start = if end <= cycle.start + MAX_PERIOD {
-                cycle.start
-            } else if end <= now + MAX_PERIOD {
-                now
-            } else {
-                return Err(BillingPeriodError::EndOutOfRange {
-                    started_at: ts(now),
-                });
-            };
-            let deposit = allowance.saturating_sub(cycle.allowance);
-            let highest = allowance.max(cycle.allowance);
-            self.deposited += deposit;
-            self.allowance += deposit;
-            let period = Self::period(id, start, end, highest);
-            (
-                BillingPeriodOutcome::Amended {
-                    period,
-                    deposited: CostUnits(deposit),
-                },
-                Cycle {
-                    start,
-                    end,
-                    allowance: highest,
-                    starts: cycle.starts + 1,
-                    operator_funded: cycle.operator_funded || operator,
-                },
-            )
-        } else {
+        let Some(cycle) = self.open(now) else {
             if let Some(cycle) = self.cycle.filter(|cycle| end <= cycle.end) {
                 return Err(BillingPeriodError::Superseded {
                     open_until: ts(cycle.end),
                 });
             }
-            let start = now.max(self.period_start + 1);
-            let spaced = self.cycle.is_none_or(|cycle| end >= cycle.end + MIN_PERIOD);
-            if end <= start || end > start + MAX_PERIOD || !spaced {
+            if self.cycle.is_some_and(|cycle| end < cycle.end + MIN_PERIOD) {
                 return Err(BillingPeriodError::EndOutOfRange {
-                    started_at: ts(start),
+                    started_at: ts(now.max(self.period_start + 1)),
                 });
             }
-            let expired = self.allowance;
-            self.expired += expired;
-            self.deposited += allowance;
-            self.allowance = allowance;
-            self.period_start = start;
-            let period = Self::period(id, start, end, allowance);
-            (
-                BillingPeriodOutcome::Started {
-                    period,
-                    expired: CostUnits(expired),
-                },
-                Cycle {
-                    start,
-                    end,
-                    allowance,
-                    starts: 1,
-                    operator_funded: operator,
-                },
-            )
+            return self.open_cycle(id, end, now, allowance, 1, operator);
         };
+        let open_until = ts(cycle.end);
+        if end < cycle.end {
+            return Err(BillingPeriodError::Superseded { open_until });
+        }
+        if allowance <= cycle.allowance && end >= cycle.end + MIN_PERIOD {
+            return Err(BillingPeriodError::CycleOpen { open_until });
+        }
+        if cycle.starts >= MAX_STARTS_PER_CYCLE {
+            return Err(BillingPeriodError::CycleFull { open_until });
+        }
+        if allowance > cycle.allowance && end > cycle.end {
+            // An upgrade that resets the billing date: a new cycle, its
+            // start count carried over.
+            return self.open_cycle(id, end, now, allowance, cycle.starts + 1, operator);
+        }
+        let start = if end <= cycle.start + MAX_PERIOD {
+            cycle.start
+        } else if end <= now + MAX_PERIOD {
+            now
+        } else {
+            return Err(BillingPeriodError::EndOutOfRange {
+                started_at: ts(now),
+            });
+        };
+        let deposit = allowance.saturating_sub(cycle.allowance);
+        let highest = allowance.max(cycle.allowance);
+        self.deposited += deposit;
+        self.allowance += deposit;
+        let outcome = BillingPeriodOutcome::Amended {
+            period: Self::period(id, start, end, highest),
+            deposited: CostUnits(deposit),
+        };
+        let cycle = Cycle {
+            start,
+            end,
+            allowance: highest,
+            starts: cycle.starts + 1,
+            operator_funded: cycle.operator_funded || operator,
+        };
+        self.record(id, end, cycle, outcome)
+    }
+
+    /// The model of a start that opens a cycle, after a renewal or an
+    /// upgrade that resets the billing date.
+    fn open_cycle(
+        &mut self,
+        id: &str,
+        end: i64,
+        now: i64,
+        allowance: u64,
+        starts: u32,
+        operator: bool,
+    ) -> Result<BillingPeriodOutcome, BillingPeriodError> {
+        let start = now.max(self.period_start + 1);
+        if end <= start || end > start + MAX_PERIOD {
+            return Err(BillingPeriodError::EndOutOfRange {
+                started_at: ts(start),
+            });
+        }
+        let expired = self.allowance;
+        self.expired += expired;
+        self.deposited += allowance;
+        self.allowance = allowance;
+        self.period_start = start;
+        let outcome = BillingPeriodOutcome::Started {
+            period: Self::period(id, start, end, allowance),
+            expired: CostUnits(expired),
+        };
+        let cycle = Cycle {
+            start,
+            end,
+            allowance,
+            starts,
+            operator_funded: operator,
+        };
+        self.record(id, end, cycle, outcome)
+    }
+
+    fn record(
+        &mut self,
+        id: &str,
+        end: i64,
+        cycle: Cycle,
+        outcome: BillingPeriodOutcome,
+    ) -> Result<BillingPeriodOutcome, BillingPeriodError> {
         self.period_end = Some(end);
         self.cycle = Some(cycle);
         let recorded = match &outcome {
@@ -301,8 +329,10 @@ impl Funding {
                         .checked_add(jiff::SignedDuration::from_micros(MIN_PERIOD))
                         .unwrap();
                     assert!(
-                        period.ends_at >= earliest,
-                        "{step}: a new cycle ends 27 days after the last"
+                        period.ends_at >= earliest
+                            || (period.ends_at > previous && period.allowance.get() > self.funded),
+                        "{step}: a new cycle ends 27 days after the last, unless \
+                         it is an upgrade that resets the billing date"
                     );
                 }
                 self.cycle_end = Some(period.ends_at);
@@ -318,8 +348,12 @@ impl Funding {
                     .checked_add(jiff::SignedDuration::from_micros(MIN_PERIOD))
                     .unwrap();
                 assert!(
-                    period.ends_at < next || *deposited > CostUnits::ZERO,
-                    "{step}: only an upgrade amends as far as the next cycle's end"
+                    period.ends_at < next,
+                    "{step}: no amendment reaches the next cycle's end"
+                );
+                assert!(
+                    *deposited == CostUnits::ZERO || period.ends_at == previous,
+                    "{step}: an upgrade that amends keeps the billing date"
                 );
                 self.cycle_end = Some(period.ends_at);
                 self.funded += deposited.get();

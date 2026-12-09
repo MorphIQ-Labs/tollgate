@@ -141,21 +141,28 @@ account.
 
 - **Renewal:** start the next period once the current one has ended. One that
   arrives earlier answers `409 billing-cycle-open`; retry after the account's
-  `billing_period_end`. A renewal that moves to a higher plan must also wait
-  for that end before it starts. Started early, it is an upgrade of the open
-  cycle: it adds only the difference and moves the cycle's end to its own, so
-  the renewed month's full allowance is never deposited.
+  `billing_period_end`. A renewal that moves to a higher plan should also wait
+  for that end. Started early, it is taken as an upgrade that resets the
+  billing date: it opens the new cycle at once, so what was left of the old
+  one expires early.
 - **Upgrade:** set the new schedule, then start the period the upgrade invoice
-  pays for. It adds the difference between the plans and keeps the renewal
-  date, as a billing system's proration does; an `ends_at` may stay or move
-  later, but never earlier. An upgrade that resets the billing date, so its
-  period ends more than 45 days after the cycle began, re-anchors the cycle at
-  the upgrade: it still adds only the difference, nothing expires, and the
-  next renewal must end at least 27 days after the new date. That holds
-  however late in the cycle the upgrade comes, even when its new date ends 27
-  days or more past the old one: an upgrade is never refused as an early
-  renewal. Only an `ends_at` more than 45 days from the upgrade itself is
-  refused.
+  pays for, with the `ends_at` the billing system gives it. An upgrade is
+  never refused for its timing, and tollgate follows the billing system:
+  - **Billing date kept** (`ends_at` equal to the account's
+    `billing_period_end`): the billing system charges the prorated
+    difference, so the start adds the difference between the plans and the
+    renewal date stays (`outcome: "amended"`).
+  - **Billing date reset** (`ends_at` later than `billing_period_end`): the
+    billing system charges a full new period, so the start opens a new cycle
+    now (`outcome: "started"`): what was left of the old allowance expires,
+    the full new allowance is deposited, top-ups are kept, and leases from the
+    old period lapse. However late in the cycle it comes, it is not refused as
+    an early renewal; only an `ends_at` more than 45 days from the upgrade is
+    refused. The next renewal must end at least 27 days after the new date.
+
+  A second upgrade in the same period is handled the same way. Repeating a
+  reset at a plan no higher than the current one is not an upgrade: it moves
+  the end but deposits nothing.
 - **Downgrade:** set the smaller schedule. The current cycle keeps what it has,
   and the next renewal deposits the smaller allowance.
 - **Cancel immediately:** set a calendar schedule, such as a free plan's
@@ -167,9 +174,12 @@ account.
   cancellation after a cycle ended this month waits for the 1st. Prefer cancelling at the period's
   end: the subscription then simply does not renew.
 - **Resubscribe within the cycle:** the cycle's bound survives a cancellation,
-  so a new subscription before the old cycle ends adds only an increase over
-  that cycle's allowance, and its end extends the cycle, re-anchoring it at the
-  new subscription when that end is more than 45 days from the cycle's start.
+  so a new subscription before the old cycle ends at a plan no higher than
+  that cycle's deposits nothing, and its end extends the cycle, re-anchoring it
+  at the new subscription when that end is more than 45 days from the cycle's
+  start. One at a higher plan ending later than the old cycle is an upgrade
+  that resets the billing date, and opens a new cycle with its full
+  allowance.
   One ending 27 days or more after the old cycle, at a plan no higher than the
   old cycle's, is the next cycle and answers `409 billing-cycle-open` until the
   old one ends. One ending before the old

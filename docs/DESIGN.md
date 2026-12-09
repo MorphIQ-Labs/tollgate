@@ -8153,14 +8153,56 @@ renewal only after the old end. `Conservation.lean` proves
 `the_next_cycle_arriving_early_is_refused`. The generated walk checks, from
 the store's own outcomes, that only an upgrade amends that far.
 
+**An upgrade that resets the billing date opens a new cycle (#194,
+2026-12-09).** The two paragraphs above kept every start into an open cycle
+an amendment, so an upgrade that reset the billing date funded only the
+difference between plans. Billing systems do otherwise: Stripe's
+`billing_cycle_anchor: now`, Chargebee's change of term end and others charge
+a full new period at the new price and credit the unused part of the old one.
+A customer who had spent their 500 and upgraded to 1000 with a reset paid for
+a month of 1000 and got 500. Now a start that raises the cycle's allowance
+*and* ends later than the cycle opens a new cycle at the caller's time, with
+the ledger effect of any new cycle: the unspent allowance expires, the full
+allowance is deposited, top-ups are kept and the period start moves, so the
+old period's leases lapse. The request alone decides it, with no new field: a
+billing system that keeps the date sends the cycle's own end, which amends and
+adds the difference as before. The reset is not spaced from the open cycle's
+end, because an upgrade is never refused, and the next renewal is spaced from
+the reset's end.
+
+Refills stay bounded by what an upgrade is rather than by a cap. A reset needs
+an allowance strictly above the open cycle's, and the new cycle's allowance is
+its own, so each further reset in a renewal interval is to a higher plan than
+the last, and the caller's ceiling ends the run; repeating a reset at the same
+plan is no upgrade, and amends. A limit of one reset per renewal period was
+rejected, because it would refuse a customer's second upgrade, and an upgrade
+is never refused for a business reason. The start count carries across a
+reset, so the start limit below still bounds the record when an integration
+loops through ever-higher plans one unit apart; exempting upgrades from it
+would tie the record's size to the ceiling in units. Re-anchoring stays, now
+only for an amendment: a billing-date change on the same plan, which a refund
+would let a caller use to refill. Proration by days remaining was rejected:
+billing systems charge a full period on a reset, so the full allowance is what
+was paid for. A reset upgrade now answers `outcome: "started"` with `expired`
+rather than `"amended"`; no wire or schema change. Across a mixed-version
+rollout an older server still amends, and each outcome is idempotent per
+`period_id`, so the first server to record an id decides it.
+`Conservation.lean` proves
+`an_upgrade_resetting_the_billing_date_starts_a_new_cycle`,
+`an_upgrade_keeping_the_billing_date_adds_the_increase` and the restated
+`cycle_ends_advance_at_least_the_minimum`, which shows that between renewals
+only a strictly higher allowance refunds the cycle; the generated walk checks
+the same from the store's own outcomes.
+
 **A cycle records at most 64 starts.** Every start is kept for the account's
 lifetime, because its id is the idempotency key, and while a cycle is open any
 new id was accepted, even one that funded nothing. Review found that left the
 record unbounded under a looping or compromised integration. A cycle's starts
 are its opening and one per plan change in it, so 64 admits a change every
 half day of a long month; a start past it answers `409 billing-cycle-full`
-until the cycle ends. With cycle ends 27 days apart, that bounds the record to
-64 rows per cycle, so a window of length W adds at most (W / 27 days + 2) × 64
+until the cycle ends. A reset upgrade's new cycle carries the count over, so
+the limit is per renewal interval. With renewal ends 27 days apart, that
+bounds the record to 64 rows per interval, so a window of length W adds at most (W / 27 days + 2) × 64
 rows per account: the bound is per cycle rather than per 27 days, because one
 cycle's last starts and the next one's first can fall on the same day. Refusing a zero-effect amendment instead was
 rejected, because it would make an id's outcome depend on the schedule at

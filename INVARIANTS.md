@@ -2760,19 +2760,31 @@ suites, each at its backend's highest storable total),
       the end is within 45 days of the retry; and a start past the
       cycle's 64th (`MAX_STARTS_PER_CYCLE`) is refused until it ends
       (`CycleFull`), which bounds the start record to 64 rows per cycle.
-      Otherwise it deposits only the increase of the schedule's allowance over
-      the cycle's, nothing for an equal or lower one, and keeps or extends the
-      end. An end more than 45 days after the cycle began re-anchors it: the
-      cycle starts again at the caller's time, as a plan change that resets
-      the customer's billing date does, and only an end more than 45 days
-      after that is refused (`EndOutOfRange`), which a retry nearer the end
-      may start. The ledger's period start does not move, so the cycle's
-      leases keep serving and nothing expires. An upgrade, a start that
-      raises the cycle's allowance, is never refused as the next cycle
-      arriving early, however late in the cycle it comes: its end may reach 27
-      days or more past the cycle's, which only an upgrade's may. A new id, a
-      later end or a re-anchor therefore never refunds spent units, and a
-      later end never brings the next full allowance sooner.
+      An **upgrade that resets the billing date** (#194), a start that raises
+      the cycle's allowance and ends later than the cycle, opens a new cycle
+      at the caller's time, as a billing system charges a full new period: as
+      at any new cycle, the unspent allowance expires, the full allowance is
+      deposited, top-ups are kept and the period start moves forward, so the
+      old period's leases lapse. Its end must be within 45 days of its start
+      (`EndOutOfRange`), but it is not spaced from the open cycle's end, so
+      an upgrade is never refused as the next cycle arriving early, however
+      late in the cycle it comes. Its start count carries over, so resets
+      still meet `CycleFull`. Any other start amends the cycle: it deposits
+      only the increase of the schedule's allowance over the cycle's (an
+      upgrade that keeps the billing date), nothing for an equal or lower one,
+      and keeps or extends the end. An amendment's end more than 45 days after
+      the cycle began re-anchors it: the cycle starts again at the caller's
+      time, as a billing-date change on the same plan does, and only an end
+      more than 45 days after that is refused (`EndOutOfRange`), which a
+      retry nearer the end may start. An amendment moves neither the ledger's
+      period start nor the allowance, so the cycle's leases keep serving and
+      nothing expires. A new id, a later end or a re-anchor therefore never
+      refunds spent units, and a later end never brings the next full
+      allowance sooner. Only an upgrade refunds an open cycle, and only to a
+      strictly higher allowance than the cycle's, so within one renewal
+      interval funding is refreshed by at most a strictly rising run of
+      allowances, which the caller's ceiling bounds; no limit applies to the
+      number of upgrades beyond the start limit.
     - **Once the cycle has ended**, a start ending no later than it is a late
       event (`Superseded`); any other opens a new cycle as a boundary
       crossing on the caller's date: it expires the unspent allowance, deposits
@@ -2780,11 +2792,12 @@ suites, each at its backend's highest storable total),
       strictly forward, so a lease from the replaced period lapses as at a
       calendar boundary. Its end is within 45 days of its start and, after a
       previous cycle, at least 27 days after that cycle's end, measured
-      between ends so a late-processed renewal still starts. Cycle ends
-      therefore advance at least 27 days each time, and each cycle is funded
+      between ends so a late-processed renewal still starts. Renewal ends
+      therefore advance at least 27 days each time, and each renewal is funded
       before its end, so a window of length W funds at most
-      (W + 45 days) / 27 days + 1 cycles and short cycles cannot refill an
+      (W + 45 days) / 27 days + 1 renewals and short cycles cannot refill an
       account; two can be funded close together once, after a late renewal.
+      Between renewals, only the strictly rising upgrades above refund.
 
     The id is the idempotency key for the account's lifetime: a repeat with the
     same end moves nothing, and a different end is a conflict. A caller's
@@ -2806,8 +2819,9 @@ suites, each at its backend's highest storable total),
     rollover deposits only when it crosses into a later period, and nothing
     moves the period start backwards, so a calendar period is funded at most
     once however often an account enters and leaves a cycle. A cycle's funding
-    bound persists across an exit, so resubscribing in the same cycle funds
-    only the increase, and re-entering a cycle that is still open reports its
+    bound persists across an exit, so resubscribing in the same cycle at a
+    plan no higher than its allowance funds nothing (a higher plan with a
+    later end is a reset upgrade), and re-entering a cycle that is still open reports its
     end as the account's billing period end, so a carried calendar allowance
     expires there.
     Such a schedule change's receipt is `AdminState::BudgetPeriod`, recording
@@ -2823,7 +2837,9 @@ suites, each at its backend's highest storable total),
     Exact-model proof in `Conservation.lean`, which states where it departs
     from `billing::plan_start` (the closed-cycle guard, the start instant, the
     start limit and the distinct refusals are tested, not modelled):
-    `a_reset_billing_date_re_anchors_the_open_cycle`,
+    `a_billing_date_reset_on_the_same_plan_re_anchors_the_open_cycle`,
+    `an_upgrade_keeping_the_billing_date_adds_the_increase`,
+    `an_upgrade_resetting_the_billing_date_starts_a_new_cycle`,
     `an_upgrade_in_an_open_cycle_is_never_refused`,
     `the_next_cycle_arriving_early_is_refused`,
     `a_cycle_funds_exactly_its_highest_allowance`,
@@ -2846,11 +2862,12 @@ suites, each at its backend's highest storable total),
     which drives starts, schedule changes, rollovers and delays by an
     operator and a provisioner against one model and checks from the store's
     own outcomes that each cycle funds exactly its highest allowance, never
-    moves its end earlier, ends 27 days after the last, and amends that far
-    only for an upgrade;
+    moves its end earlier, ends 27 days after the last unless it is an
+    upgrade that resets the billing date to a strictly higher allowance,
+    never amends that far, and keeps its end when an upgrade amends it;
     `a_billing_cycle_funds_at_most_its_highest_allowance`,
-    `a_billing_date_reset_mid_cycle_re_anchors_the_open_cycle`,
-    `an_upgrade_late_in_a_cycle_is_never_refused`,
+    `a_billing_date_reset_on_the_same_plan_re_anchors_the_open_cycle`,
+    `an_upgrade_that_resets_the_billing_date_starts_a_new_cycle`,
     `a_billing_cycle_records_at_most_its_start_limit`,
     `resubscribing_within_a_cycle_funds_only_the_increase`,
     `a_billing_period_start_replaces_the_allowance_and_keeps_top_ups`,
@@ -2877,8 +2894,9 @@ suites, each at its backend's highest storable total),
     `leaving_a_cycle_begun_this_month_funds_the_calendar_plan_next_month`,
     `a_start_racing_the_close_of_its_cycle_is_refused` and
     `a_billing_accounts_budget_view_reports_its_cycle_end`; the refusal each
-    case returns is pinned by a unit test of the shared `plan_start`,
-    `starts_are_refused_with_the_error_a_retry_can_act_on`, and end to end on
+    case returns is pinned by unit tests of the shared `plan_start`,
+    `starts_are_refused_with_the_error_a_retry_can_act_on` and
+    `an_upgrade_that_resets_the_billing_date_opens_a_new_cycle`, and end to end on
     both backends by `a_billing_cycle_funds_at_most_its_highest_allowance` and
     `a_short_cycle_cannot_refill_the_allowance`; on PostgreSQL, a
     held account's queued close is bounded like a crossing and deposits

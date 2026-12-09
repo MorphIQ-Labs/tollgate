@@ -1648,7 +1648,7 @@ async fn a_provisioner_starts_bounded_idempotent_billing_periods() {
         common::OPERATOR,
         "POST",
         &periods,
-        start("in_2", &ends_in(32)),
+        start("in_2", &ends),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "an operator has no ceiling: {body}");
@@ -1656,7 +1656,39 @@ async fn a_provisioner_starts_bounded_idempotent_billing_periods() {
     assert_eq!(
         body["deposited"],
         common::PROVISIONER_MAX_BUDGET + 1 - 600,
-        "the open cycle gains only the increase"
+        "an upgrade keeping the billing date gains only the increase"
+    );
+
+    // An upgrade that resets the billing date opens a new cycle (#194): what
+    // was left expires and the full allowance is deposited.
+    let (status, _) = call(
+        &app,
+        common::OPERATOR,
+        "PUT",
+        format!("{base}/budget"),
+        billing_budget(common::PROVISIONER_MAX_BUDGET + 2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &app,
+        common::OPERATOR,
+        "POST",
+        &periods,
+        start("in_reset", &ends_in(32)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "started");
+    assert_eq!(body["expired"], common::PROVISIONER_MAX_BUDGET + 1);
+    assert_eq!(
+        body["period"]["allowance"],
+        common::PROVISIONER_MAX_BUDGET + 2
+    );
+    assert_eq!(
+        deposited(view(&store, account).await),
+        CostUnits(2 * common::PROVISIONER_MAX_BUDGET + 3),
+        "the full new allowance"
     );
 
     let (status, body) = call(

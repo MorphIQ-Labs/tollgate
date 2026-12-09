@@ -1865,11 +1865,13 @@ pub trait AdminStore: Send + Sync {
     /// and its end must follow within
     /// [`MAX_BILLING_PERIOD`](crate::MAX_BILLING_PERIOD) and, after a first
     /// cycle, at least [`MIN_BILLING_PERIOD`](crate::MIN_BILLING_PERIOD) after
-    /// the previous cycle's end. While a cycle is open,
-    /// a start amends it: it deposits only the increase of the schedule's
-    /// allowance over the cycle's, keeps or extends the end within the cycle's
-    /// bound, re-anchoring the cycle when the end is past it, and never
-    /// shortens it.
+    /// the previous cycle's end. While a cycle is open, an upgrade that resets
+    /// the billing date, raising the allowance and ending later than the
+    /// cycle, opens a new cycle in the same way, unspaced from the open one's
+    /// end (#194). Any other start amends it: it deposits only the increase of
+    /// the schedule's allowance over the cycle's, keeps or extends the end
+    /// within the cycle's bound, re-anchoring the cycle when the end is past
+    /// it, and never shortens it.
     ///
     /// `period_id` is the idempotency key, and it is remembered for the
     /// account's lifetime: a period an account has started never starts

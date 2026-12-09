@@ -5203,15 +5203,15 @@ async fn setting_a_budget_schedule_reports_what_it_replaced() {
 mod billing_cycles;
 
 #[tokio::test]
-async fn a_billing_date_reset_mid_cycle_re_anchors_the_open_cycle() {
+async fn a_billing_date_reset_on_the_same_plan_re_anchors_the_open_cycle() {
     let store = MemoryStore::new(GrantPolicy::default()).unwrap();
-    billing_cycles::a_billing_date_reset_mid_cycle_re_anchors_the_open_cycle(&*store).await;
+    billing_cycles::a_billing_date_reset_on_the_same_plan_re_anchors_the_open_cycle(&*store).await;
 }
 
 #[tokio::test]
-async fn an_upgrade_late_in_a_cycle_is_never_refused() {
+async fn an_upgrade_that_resets_the_billing_date_starts_a_new_cycle() {
     let store = MemoryStore::new(GrantPolicy::default()).unwrap();
-    billing_cycles::an_upgrade_late_in_a_cycle_is_never_refused(&*store).await;
+    billing_cycles::an_upgrade_that_resets_the_billing_date_starts_a_new_cycle(&*store).await;
 }
 
 #[tokio::test]
@@ -8823,8 +8823,8 @@ async fn a_rollover_page_crosses_calendar_periods_before_closing_billing_periods
 }
 
 /// A cycle funds at most its highest authorized allowance, however many starts
-/// it receives (#186): new ids and later ends amend it, an upgrade adds only the
-/// increase, a downgrade adds nothing, and an end past both the cycle's bound
+/// it receives (#186): new ids and later ends amend it, an upgrade that keeps
+/// the billing date adds only the increase, a downgrade adds nothing, and an end past both the cycle's bound
 /// and the bound from now is refused. Only once the cycle has ended does a
 /// start fund a full allowance again.
 #[tokio::test]
@@ -8883,7 +8883,7 @@ async fn a_billing_cycle_funds_at_most_its_highest_allowance() {
         )
         .await
         .unwrap();
-        let change = start_period(&store, id, JAN + 7 * DAY, FEB + 6 * DAY)
+        let change = start_period(&store, id, JAN + 7 * DAY, FEB + 5 * DAY + 5)
             .await
             .unwrap();
         assert_eq!(amended(&change).1, CostUnits(deposit), "{id}");
