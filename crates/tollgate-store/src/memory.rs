@@ -1374,7 +1374,7 @@ impl MemoryStore {
         )?;
         let before = record.period_state();
         let (outcome_of, period) = match plan {
-            crate::StartPlan::NewCycle { started_at } => {
+            crate::StartPlan::NewCycle { started_at, .. } => {
                 let expired = record
                     .replace_allowance(schedule.allowance, started_at)
                     .ok_or(BillingPeriodError::UnitsOutOfRange)?;

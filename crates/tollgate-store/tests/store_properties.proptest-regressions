@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 2509e594c497090a674c88c7b429d8c56db23aa1ab2b0f86f0c4c62ae58f3be7 # shrinks to walk = [(Operator, 0, Start { id: 1, end: FromNow(1), nudge: true }), (Operator, 0, Schedule(Some(2))), (Operator, 0, Start { id: 0, end: FromCycle(5), nudge: false })]
+cc c28d995b7266169068203579d0304159e3eb47526145db52f76d6479475bd90f # shrinks to walk = [(Operator, 1, Start { id: 0, end: FromNow(1), nudge: true }), (Operator, 1, Schedule(Some(2))), (Operator, 1, Start { id: 1, end: FromNow(2), nudge: false })]

@@ -507,15 +507,21 @@ however many starts it receives:
   the schedule's allowance is deposited in its place, never beside it. The
   cycle starts at the server's time, or one microsecond after the previous
   period's start if that is later.
-- **While a cycle is open**, a start amends it. It deposits only the increase
-  of the schedule's allowance over the cycle's highest so far, nothing for an
-  equal or lower one, and keeps or extends the cycle's end. Nothing expires.
-  This is what an upgrade or a resubscription within the cycle sends. An end
-  more than 45 days after the cycle began re-anchors the cycle at the server's
-  time, as an upgrade that resets the billing date does; the account's
-  `period_start` does not move. An upgrade is never refused as the next cycle
-  arriving early, however late in the cycle it comes. A cycle records at most
-  64 starts.
+- **While a cycle is open**, an **upgrade that resets the billing date**, a
+  start whose schedule allowance is above the cycle's highest and whose
+  `ends_at` is later than the cycle's, opens a new cycle at the server's time,
+  as a billing system charges a full new period: it has the effect of any new
+  cycle above, and answers `started`. Its end must be within 45 days of its
+  start but is not spaced from the open cycle's, so an upgrade is never
+  refused as the next cycle arriving early, however late in the cycle it
+  comes. Any other start amends the cycle. It deposits only the increase of
+  the schedule's allowance over the cycle's highest so far (an upgrade that
+  keeps the billing date), nothing for an equal or lower one, and keeps or
+  extends the cycle's end. Nothing expires. An amendment's end more than 45
+  days after the cycle began re-anchors the cycle at the server's time, as a
+  billing-date change on the same plan does; the account's `period_start`
+  does not move. A cycle records at most 64 starts, and a reset's new cycle
+  carries its count over.
 
 Request `StartBillingPeriodRequest`:
 
@@ -537,7 +543,8 @@ Request `StartBillingPeriodRequest`:
   account's `billing_period_end`), or no later than an ended cycle's, is a late
   event and is refused. An end 27 days or more past the open cycle's, from a
   start that does not raise the cycle's allowance, is the next cycle arriving
-  early and is refused while the cycle is open; a retry
+  early and is refused while the cycle is open (one that raises it is a reset
+  upgrade, above); a retry
   succeeds once the cycle has ended and `ends_at` is within 45 days of the
   retry. An amendment more than 45 days after both the cycle's start and the
   server's time is refused; a retry nearer that end re-anchors the cycle.
@@ -549,7 +556,8 @@ Request `StartBillingPeriodRequest`:
  "ends_at": "2027-01-06T00:00:00Z", "allowance": 500}, "expired": 120}
 ```
 
-`expired` is the unspent allowance the previous period lost. An amendment
+`expired` is the unspent allowance the previous period lost, for a reset
+upgrade as for a renewal. An amendment
 answers `{"outcome": "amended", "period": {…}, "deposited": 400}`. Its `period`
 is the cycle after it: the cycle's `started_at` (the start's own time when it
 re-anchored the cycle), its new `ends_at`, and its highest `allowance`. A repeat answers `{"outcome": "already_started", "period":

@@ -97,11 +97,16 @@ This Lean package contains exact models for critical contracts:
   bound and the ceiling: a start preserves the equation and never touches
   top-ups, a cycle funds exactly its highest authorized allowance and stays
   within the ceiling, a new cycle ends at least the minimum after the last
-  while an amendment reaches that far only by raising the allowance, an
-  upgrade is never refused while its cycle is open, the next cycle arriving
-  early without one is, an open cycle's start adds only
-  the increase and never moves its end earlier, an end past the cycle's bound
-  re-anchors it at the start and still adds only the increase, an ended cycle
+  unless an upgrade that resets the billing date opens it, which needs a
+  strictly higher allowance, so between renewals only a strictly rising run of
+  allowances refunds, an amendment never reaches the next cycle's earliest end
+  unless it keeps the cycle's own, an upgrade is never refused while its cycle
+  is open, one that keeps the billing date adds only the increase and one that
+  resets it starts a new cycle with the full allowance, the next cycle
+  arriving early without one is refused, an open cycle's start that does not
+  reset the date adds only the increase and never moves its end earlier, a
+  billing-date change on the same plan past the cycle's bound re-anchors it at
+  the start and deposits nothing, an ended cycle
   is replaced by the next, starts are idempotent per id, and a lapse expires
   the allowance and deposits nothing. Leaving a cycle for a calendar plan, the
   per-cycle start limit and the operator-funded cycle a provisioner may not

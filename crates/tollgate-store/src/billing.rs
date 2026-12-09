@@ -5,13 +5,14 @@
 //! subscription renews on the customer's own date, and an upgrade starts a new
 //! cycle mid-month, so a [`Period::BillingCycle`](tollgate_core::Period::BillingCycle)
 //! account's periods are started by [`AdminStore::start_billing_period`]
-//! instead. Starts group into cycles whose ends advance at least 27 days each
-//! time, and a cycle funds at most its highest authorized allowance
-//! ([`plan_start`]). The start that opens
-//! a cycle has the ledger effect of a boundary crossing: the unspent allowance
-//! expires, top-ups persist, and the schedule's allowance is deposited. A start
-//! while the cycle is open deposits only an increase over the cycle's
-//! allowance.
+//! instead. Starts group into cycles, a cycle funds at most its highest
+//! authorized allowance, and renewals' ends advance at least 27 days each
+//! time ([`plan_start`]). The start that opens a cycle has the ledger effect
+//! of a boundary crossing: the unspent allowance expires, top-ups persist, and
+//! the schedule's allowance is deposited. An upgrade that resets the billing
+//! date opens a cycle too, as a billing system charges a full new period
+//! (#194); any other start while the cycle is open deposits only an increase
+//! over the cycle's allowance.
 //!
 //! [`AdminStore::start_billing_period`]: crate::AdminStore::start_billing_period
 
@@ -33,11 +34,13 @@ pub const MAX_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(45 * 2
 /// anchors periods at local midnight still renews across a daylight-saving
 /// change, which shortens a 28-day February period by an hour in UTC.
 ///
-/// It is what bounds funding over time. A cycle funds at most one allowance,
-/// and is funded before its end, so with ends at least this far apart a caller
-/// cannot refill an account by opening short cycles: however late a renewal is
-/// processed, a window of length W holds at most (W + 45 days) / 27 days + 1
-/// funded cycles. Two can be funded close together once, when a renewal
+/// It is what bounds funding over time. A renewal funds at most one
+/// allowance, and is funded before its end, so with ends at least this far
+/// apart a caller cannot refill an account by opening short cycles: however
+/// late a renewal is processed, a window of length W holds at most
+/// (W + 45 days) / 27 days + 1 funded renewals. Between them, only an upgrade
+/// that resets the billing date opens a cycle, and only to a strictly higher
+/// allowance than the open cycle's, so the caller's ceiling ends that run. Two can be funded close together once, when a renewal
 /// processed late ends just after the cycle before it; the next must then end
 /// 27 days later still. It is measured between ends, not from the processing
 /// time, so a renewal of a 28-day February period, or one paid late after
@@ -45,7 +48,7 @@ pub const MAX_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(45 * 2
 /// while a cycle is open that ends this far past the cycle's end, and does not
 /// raise its allowance, is the next cycle arriving early, and is refused
 /// rather than taken as an amendment. One that raises it is an upgrade that
-/// resets the billing date, and amends the cycle however late it comes.
+/// resets the billing date, and opens a new cycle however late it comes.
 pub const MIN_BILLING_PERIOD: SignedDuration = SignedDuration::from_hours(27 * 24);
 
 /// The longest [`BillingPeriodId`], in bytes.
@@ -53,11 +56,14 @@ pub const MAX_BILLING_PERIOD_ID_LEN: usize = 128;
 
 /// The most starts one billing cycle records, the one that opened it
 /// included (#186). Every start is kept for the account's lifetime, because
-/// its id is the idempotency key, so this is what bounds that record. Every
-/// start of a cycle falls after the previous cycle's end and before its own,
-/// and each new cycle ends at least [`MIN_BILLING_PERIOD`] after the one
-/// before it, so a window of length W meets at most W / 27 days + 2 cycles,
-/// each recording at most this many starts. The bound is per cycle, not per
+/// its id is the idempotency key, so this is what bounds that record. A cycle
+/// an upgrade that resets the billing date opens carries the count of the
+/// cycle it replaces (#194), so the bound is per renewal interval: a renewal
+/// and the resets after it. Every start of an interval falls after the
+/// previous interval's last end and before its own, and each renewal ends at
+/// least [`MIN_BILLING_PERIOD`] after the end before it, so a window of length
+/// W meets at most W / 27 days + 2 intervals, each recording at most this many
+/// starts. The bound is per cycle, not per
 /// 27 days: one cycle's last starts and the next one's first can fall on the
 /// same day, and a short first cycle can be followed at once by a second.
 ///
@@ -143,9 +149,9 @@ pub struct BillingPeriodStart {
 /// One accepted billing-period start, as the store recorded it.
 ///
 /// Every start belongs to a cycle (#186). A start that opens a cycle begins
-/// it; a start while the cycle is open amends it, so it shares the cycle's
-/// `started_at`, unless its end re-anchors the cycle at the start's own time
-/// ([`plan_start`]).
+/// it, as does an upgrade that resets the billing date; any other start while
+/// the cycle is open amends it, so it shares the cycle's `started_at`, unless
+/// its end re-anchors the cycle at the start's own time ([`plan_start`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
 pub struct BillingPeriod {
@@ -227,15 +233,20 @@ impl BillingCycle {
                 starts: cycle.starts.saturating_add(1),
                 operator_funded: cycle.operator_funded || by_operator,
             },
-            (StartPlan::Amend { started_at, .. } | StartPlan::NewCycle { started_at }, _) => {
-                BillingCycle {
-                    started_at,
-                    ends_at,
-                    allowance,
-                    starts: 1,
-                    operator_funded: by_operator,
-                }
-            }
+            (StartPlan::NewCycle { started_at, starts }, _) => BillingCycle {
+                started_at,
+                ends_at,
+                allowance,
+                starts,
+                operator_funded: by_operator,
+            },
+            (StartPlan::Amend { started_at, .. }, None) => BillingCycle {
+                started_at,
+                ends_at,
+                allowance,
+                starts: 1,
+                operator_funded: by_operator,
+            },
         }
     }
 }
@@ -248,6 +259,11 @@ pub enum StartPlan {
     NewCycle {
         /// The new cycle's start.
         started_at: Timestamp,
+        /// The starts the new cycle has recorded, this one included: one
+        /// after a renewal, and one more than the open cycle's for an upgrade
+        /// that resets the billing date, so resets do not restart the count
+        /// [`MAX_STARTS_PER_CYCLE`] bounds.
+        starts: u32,
     },
     /// Amend the open cycle: deposit `deposit`, the increase of the
     /// schedule's allowance over the cycle's, and record the new end and
@@ -268,26 +284,33 @@ pub enum StartPlan {
 /// period start.
 ///
 /// While a cycle is open (`now` before its end, and the rollover has not
-/// closed it), every start belongs to it: one ending earlier is a late event for
-/// an earlier cycle and is refused; one ending [`MIN_BILLING_PERIOD`] or more
-/// past the cycle's end without raising its allowance is the next cycle
-/// arriving early, refused while the cycle is open; one past the cycle's
-/// [`MAX_STARTS_PER_CYCLE`] is refused until it ends; and any other funds
-/// only the increase over the cycle's allowance and keeps or extends the end.
-/// An upgrade is therefore never taken for an early renewal, however late in
-/// the cycle it comes and however far its reset billing date reaches. An end
-/// more than
-/// [`MAX_BILLING_PERIOD`] after the cycle began re-anchors it: the cycle starts
-/// again at `now`, as a plan change that resets the customer's billing date
-/// does, and only an end more than [`MAX_BILLING_PERIOD`] after `now` is
-/// refused. Re-anchoring moves neither the ledger's period start nor the
-/// allowance, so leases continue. Once the cycle has ended, a start ending no
-/// later than it is a late event and is refused. So a cycle funds at most its
-/// highest authorized allowance, however many starts it receives, and moving
-/// an end later never brings the next full allowance sooner. Once the cycle
-/// has ended, a start opens a new one with the full allowance, ending within
-/// [`MAX_BILLING_PERIOD`] of its start and at least [`MIN_BILLING_PERIOD`]
-/// after the previous cycle's end.
+/// closed it), every start belongs to it: one ending earlier is a late event
+/// for an earlier cycle and is refused; one ending [`MIN_BILLING_PERIOD`] or
+/// more past the cycle's end without raising its allowance is the next cycle
+/// arriving early, refused while the cycle is open; and one past the cycle's
+/// [`MAX_STARTS_PER_CYCLE`] is refused until it ends.
+///
+/// An upgrade, a start whose allowance is above the cycle's, is never refused
+/// for its timing. One that resets the billing date, ending later than the
+/// cycle, opens a new cycle at `now` with the full allowance, as a billing
+/// system charges a full new period (#194). Its end must be within
+/// [`MAX_BILLING_PERIOD`] of its start but is not spaced from the open
+/// cycle's, and its start count carries over. One that keeps the date amends.
+///
+/// Any other start amends the cycle: it funds only the increase over the
+/// cycle's allowance and keeps or extends the end. An end more than
+/// [`MAX_BILLING_PERIOD`] after the cycle began re-anchors it: the cycle
+/// starts again at `now`, as a billing-date change on the same plan does, and
+/// only an end more than [`MAX_BILLING_PERIOD`] after `now` is refused.
+/// Re-anchoring moves neither the ledger's period start nor the allowance, so
+/// leases continue. So an amendment never refunds a cycle, and moving an end
+/// later never brings the next full allowance sooner; only a strictly higher
+/// allowance does, which the caller's ceiling bounds.
+///
+/// Once the cycle has ended, a start ending no later than it is a late event
+/// and is refused, and any other opens a new cycle with the full allowance,
+/// ending within [`MAX_BILLING_PERIOD`] of its start and at least
+/// [`MIN_BILLING_PERIOD`] after the previous cycle's end.
 ///
 /// # Errors
 /// [`BillingPeriodError::Superseded`], [`BillingPeriodError::CycleOpen`],
@@ -320,6 +343,20 @@ pub fn plan_start(
         if cycle.starts >= MAX_STARTS_PER_CYCLE {
             return Err(BillingPeriodError::CycleFull {
                 open_until: cycle.ends_at,
+            });
+        }
+        // An upgrade that resets the billing date: the billing system charges
+        // a full new period now and credits the unused old one, so the start
+        // opens a new cycle with the full allowance, as a renewal does. It is
+        // not spaced from the open cycle's end, since an upgrade is never
+        // refused; its start count carries over, so a looping integration
+        // still meets the cycle's limit. One that keeps the date amends.
+        if upgrade && ends_at > cycle.ends_at {
+            let started_at = next_period_start(now, period_start)?;
+            check_period_end(None, started_at, ends_at)?;
+            return Ok(StartPlan::NewCycle {
+                started_at,
+                starts: cycle.starts.saturating_add(1),
             });
         }
         // An end past the cycle's bound re-anchors it: a plan change that
@@ -356,7 +393,10 @@ pub fn plan_start(
     }
     let started_at = next_period_start(now, period_start)?;
     check_period_end(cycle.map(|cycle| cycle.ends_at), started_at, ends_at)?;
-    Ok(StartPlan::NewCycle { started_at })
+    Ok(StartPlan::NewCycle {
+        started_at,
+        starts: 1,
+    })
 }
 
 /// What a start did.
@@ -658,8 +698,9 @@ mod tests {
         }
     }
 
-    /// An open cycle reaches exactly 45 days from its start; an end past
-    /// that re-anchors it at the start's own time, funding only the increase.
+    /// Without an upgrade, an open cycle reaches exactly 45 days from its
+    /// start; an end past that re-anchors it at the start's own time and
+    /// deposits nothing.
     #[test]
     fn an_open_cycle_extends_to_its_bound_then_re_anchors() {
         let cycle = BillingCycle {
@@ -672,25 +713,25 @@ mod tests {
         let now = at("2026-12-20T00:00:00Z");
         let bound = at("2027-01-20T00:00:00Z");
         assert_eq!(
-            plan_start(Some(cycle), CostUnits(700), bound, now, cycle.started_at),
+            plan_start(Some(cycle), CostUnits(500), bound, now, cycle.started_at),
             Ok(StartPlan::Amend {
                 started_at: cycle.started_at,
-                deposit: CostUnits(200),
-                allowance: CostUnits(700),
+                deposit: CostUnits::ZERO,
+                allowance: CostUnits(500),
             })
         );
         assert_eq!(
             plan_start(
                 Some(cycle),
-                CostUnits(700),
+                CostUnits(500),
                 bound.checked_add(SignedDuration::from_micros(1)).unwrap(),
                 now,
                 cycle.started_at
             ),
             Ok(StartPlan::Amend {
                 started_at: now,
-                deposit: CostUnits(200),
-                allowance: CostUnits(700),
+                deposit: CostUnits::ZERO,
+                allowance: CostUnits(500),
             }),
             "an end past the cycle's bound re-anchors it at now"
         );
@@ -711,40 +752,61 @@ mod tests {
         );
     }
 
-    /// An upgrade late in an open cycle, whose reset billing date ends past
-    /// the next cycle's earliest end, re-anchors the cycle and funds the
-    /// increase; it is not taken for the next cycle arriving early, which an
-    /// equal or lower allowance still is. Its end must still be within 45
-    /// days of now.
+    /// An upgrade that keeps the billing date amends the open cycle and funds
+    /// the increase. One that resets it opens a new cycle now with the full
+    /// allowance, however late in the cycle and however close to the open
+    /// cycle's end its own end falls, and carries the start count over. An
+    /// equal or lower allowance with the same far end is still the next cycle
+    /// arriving early, and the reset's end is bounded from its own start.
     #[test]
-    fn an_upgrade_late_in_an_open_cycle_re_anchors_it() {
+    fn an_upgrade_that_resets_the_billing_date_opens_a_new_cycle() {
         let cycle = BillingCycle {
             started_at: at("2026-11-20T00:00:00Z"),
             ends_at: at("2026-12-20T00:00:00Z"),
             allowance: CostUnits(500),
-            starts: 1,
-            operator_funded: false,
+            starts: 3,
+            operator_funded: true,
         };
         let now = at("2026-12-18T00:00:00Z");
         let reset = at("2027-01-17T00:00:00Z");
-        let next = cycle.ends_at.checked_add(MIN_BILLING_PERIOD).unwrap();
-        assert!(reset >= next, "the reset end reaches the next cycle's");
+        let reset_plan = StartPlan::NewCycle {
+            started_at: now,
+            starts: 4,
+        };
+        let opens = Ok(reset_plan);
         assert_eq!(
-            plan_start(Some(cycle), CostUnits(1000), reset, now, cycle.started_at),
+            plan_start(
+                Some(cycle),
+                CostUnits(1000),
+                cycle.ends_at,
+                now,
+                cycle.started_at
+            ),
             Ok(StartPlan::Amend {
-                started_at: now,
+                started_at: cycle.started_at,
                 deposit: CostUnits(500),
                 allowance: CostUnits(1000),
-            })
+            }),
+            "the billing date kept: amend with the increase"
         );
         assert_eq!(
-            plan_start(Some(cycle), CostUnits(501), next, now, cycle.started_at),
-            Ok(StartPlan::Amend {
-                started_at: now,
-                deposit: CostUnits(1),
-                allowance: CostUnits(501),
-            }),
-            "any increase is an upgrade, at the next cycle's earliest end"
+            plan_start(Some(cycle), CostUnits(1000), reset, now, cycle.started_at),
+            opens
+        );
+        let just_after = cycle
+            .ends_at
+            .checked_add(SignedDuration::from_micros(1))
+            .unwrap();
+        assert_eq!(
+            plan_start(
+                Some(cycle),
+                CostUnits(501),
+                just_after,
+                now,
+                cycle.started_at
+            ),
+            opens,
+            "any increase with any later end is a reset"
         );
         for allowance in [500, 300] {
             assert_eq!(
@@ -769,7 +831,16 @@ mod tests {
         assert_eq!(
             plan_start(Some(cycle), CostUnits(1000), far, now, cycle.started_at),
             Err(BillingPeriodError::EndOutOfRange { started_at: now }),
-            "an upgrade's end is still bounded from now"
+            "a reset's end is bounded from its start"
+        );
+        let behind = at("2026-12-01T00:00:00Z");
+        assert_eq!(
+            plan_start(Some(cycle), CostUnits(1000), reset, behind, now),
+            Ok(StartPlan::NewCycle {
+                started_at: now.checked_add(SignedDuration::from_micros(1)).unwrap(),
+                starts: 4,
+            }),
+            "a reset starts strictly after the period it replaces"
         );
         let full = BillingCycle {
             starts: MAX_STARTS_PER_CYCLE,
@@ -780,7 +851,18 @@ mod tests {
             Err(BillingPeriodError::CycleFull {
                 open_until: cycle.ends_at
             }),
-            "the start limit still applies"
+            "resets count toward the start limit"
+        );
+        assert_eq!(
+            BillingCycle::after(Some(cycle), reset_plan, CostUnits(1000), reset, false),
+            BillingCycle {
+                started_at: now,
+                ends_at: reset,
+                allowance: CostUnits(1000),
+                starts: 4,
+                operator_funded: false,
+            },
+            "the new cycle is the provisioner's, its count carried over"
         );
     }
 
@@ -952,7 +1034,10 @@ mod tests {
         let ends = at("2027-01-10T00:00:00Z");
         let opened = BillingCycle::after(
             None,
-            StartPlan::NewCycle { started_at: now },
+            StartPlan::NewCycle {
+                started_at: now,
+                starts: 1,
+            },
             CostUnits(500),
             ends,
             true,
@@ -978,7 +1063,10 @@ mod tests {
         assert!(marked.operator_funded);
         let renewed = BillingCycle::after(
             Some(amended),
-            StartPlan::NewCycle { started_at: ends },
+            StartPlan::NewCycle {
+                started_at: ends,
+                starts: 1,
+            },
             CostUnits(500),
             at("2027-02-10T00:00:00Z"),
             false,

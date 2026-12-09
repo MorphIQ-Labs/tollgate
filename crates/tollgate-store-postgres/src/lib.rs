@@ -1001,7 +1001,7 @@ impl PostgresStore {
                     .ok_or(BillingPeriodError::UnitsOutOfRange)
             };
             let (after, outcome, period) = match plan {
-                tollgate_store::StartPlan::NewCycle { started_at } => {
+                tollgate_store::StartPlan::NewCycle { started_at, .. } => {
                     let allowance = units(schedule.allowance)?;
                     let expired = to_units(row.get(5), "allowance_balance")?;
                     let after = sqlx::query(
