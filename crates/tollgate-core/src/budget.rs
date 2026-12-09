@@ -42,8 +42,12 @@ pub enum Period {
     /// end (#186): a subscription renews on the customer's own date, and an
     /// upgrade starts a new cycle mid-month.
     ///
-    /// Starting a period expires the unspent allowance and deposits the
-    /// schedule's allowance, exactly as a calendar boundary does. A rollover
+    /// A start that opens a new cycle, because none is open, expires the
+    /// unspent allowance and deposits the schedule's allowance, exactly as a
+    /// calendar boundary does. A start while a cycle is open amends it
+    /// instead: nothing expires, and only the increase of the schedule's
+    /// allowance over the cycle's highest is deposited, so a cycle funds at
+    /// most its highest allowance however many starts it receives. A rollover
     /// pass never deposits for this period: it only expires the allowance of
     /// a period whose end has passed with no successor, so a subscription
     /// that stops renewing stops funding the account.

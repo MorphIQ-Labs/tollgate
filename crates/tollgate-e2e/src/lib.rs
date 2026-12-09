@@ -1219,7 +1219,8 @@ impl ControlPlane {
     /// published here: the server's maintenance pass finds the accounts past
     /// their boundary and crosses it.
     ///
-    /// The only period is a UTC calendar month and every process reads the
+    /// It ages calendar-month periods only; a billing-cycle period ends at
+    /// its own `ends_at` and is not moved here. Every process reads the
     /// host's clock, so the stored period markers move instead of the clock:
     /// each account's, and that of every lease it funded, which settlement
     /// compares with it. What this does not reproduce is an instance's own
