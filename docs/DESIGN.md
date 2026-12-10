@@ -10539,3 +10539,59 @@ so the figures the documents quoted are corrected. The absolute thresholds of
 the `managed_credential` rows, which sat at 2,000-3,000ns, would have accepted
 a return to the software backend at about 800ns; they are now 500-1,100ns.
 
+
+## The controlled perf host moves to an M5 Pro (2026-12-10)
+
+The timed Criterion gate is enforced on one controlled host, and that host is
+now an Apple M5 Pro (18 logical CPUs, macOS 27.2.1, rustc 1.100.1). It
+replaces the M1 Pro that recorded every earlier baseline. The two baselines
+are not comparable row by row, so the whole file was re-recorded from repeated
+full runs, the only supported way.
+
+**A host ID names no machine.** The M1 Pro's ID began with its hostname. The
+new ID, `1e0b70599af0-apple-m5-pro`, is the first twelve hex digits of the
+SHA-256 of the host's short name, followed by its CPU. A host can derive its own
+ID, and a checked-in baseline does not publish a machine name.
+`docs/PERFORMANCE.md` gives the command.
+
+**How it was recorded.** The recorder refuses to replace another host's
+baseline, so it recorded into a new file, and that file replaced
+`testing/perf_baseline.json` whole. The series ran at `ca5562f`, on AC power,
+with every Docker container on the host stopped and, in the first series, idle
+gaps of three to five minutes. Four runs were attempted. One was rejected as `UNREADABLE` (16 of 21
+benchmarks too unstable to read) because the host went onto battery and slept
+partway through. That is the case the power check exists for, and the run
+deposited no sample. The other three were `trusted`, and each row is the
+median of those three. The median row runs at ×0.52 of its M1 Pro figure, with
+a range of ×0.23–×1.01: `admission/full_check` reads 54.6 ns against
+103.8 ns, and `lease/reserve_commit` 22.1 ns against 53.5 ns.
+
+**Allowances start again.** The recorder does not carry a per-row
+`max_regression` across hosts, so every row restarts at the default 5%, and
+the run history sizes them as soon as it has evidence (six believed runs across
+two revisions). Eleven rows already spread by more than 5% inside the
+recording series. So a second series of three trusted runs, at the revision
+that first carried the baseline, was re-recorded from. It ran back to back,
+without idle gaps. With six runs over two revisions, the recorder widened 48
+rows: 35 to 10%, 11 to 15%, `admission/full_check_denied` to 20%, and the
+pinned `admission/full_check_contended_8_distinct_accounts` to 40%. That row
+is bimodal here as it was on the M1 Pro, reading 61 ns or 83 ns with no code
+change. Its M1 Pro allowance was 120%, and its same-run ratios still guard it.
+The validating full run passed all 69 rows with the baseline enforced, its
+trust `trusted`. It ran under a load average of 5.2 with 5.3 GB of 6 GB swap
+in use.
+
+**One same-run ratio was host-shaped.** `full_check_contended_8_distinct_accounts_rotating`
+over its pinned twin bounds how many per-account lines an admission migrates.
+The faster core shortens the pinned denominator (150 ns → 61 ns) more than the
+cross-core numerator (1.41 µs → 0.90 µs), so the ratio read ×14.16, ×15.04 and
+×14.61 with no code change, the second over its ×15 bound. The bound is now ×18,
+the same 19% margin over the widest reading. Its resolution is stated in the
+manifest: at the M1 Pro's per-line cost it rejects four added lines and at best
+three, and this host's per-line cost has not been measured.
+
+**The absolute thresholds did not move.** All 69 rows' `target_ns` and
+`threshold_ns` were calibrated on the M1 Pro, so on this host most are about
+twice as loose. Several row comments claim their absolute rejects a named
+regression "on any host", and that claim now needs re-deriving row by row with
+evidence. It is a different change from re-recording, and GH-203 tracks it.
