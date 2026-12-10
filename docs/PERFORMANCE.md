@@ -43,10 +43,18 @@ inconclusive results as well as successes. Changing a measurement environment is
 a diagnostic step; repeated retries until one passes are not a regression fix.
 
 Absolute bounds are calibrated measurements. The current recorded regression
-baseline identifies `mistral-apple-m1-pro`; only that actual host should set
-`TOLLGATE_PERF_HOST=mistral-apple-m1-pro` when running the Criterion script to
-activate its baseline comparisons. Never set a host label to make foreign
+baseline identifies `1e0b70599af0-apple-m5-pro`; only that actual host should set
+`TOLLGATE_PERF_HOST=1e0b70599af0-apple-m5-pro` when running the Criterion script
+to activate its baseline comparisons. Never set a host label to make foreign
 measurements appear comparable.
+
+A host ID names no machine. It is the first twelve hex digits of the SHA-256 of
+the host's short name, then its CPU, so a host derives its own and a recorded
+file does not publish a machine name:
+
+```sh
+printf '%s' "$(hostname -s)" | shasum -a 256 | cut -c1-12
+```
 
 The label is not enough on its own. The gate also compares the run's target
 architecture, CPU, operating system, compiler and Criterion profile with the
@@ -178,9 +186,9 @@ at the current revision in the same measurement environment:
 
 ```sh
 # start a fresh series at the revision you are recording
-TOLLGATE_PERF_HOST=mistral-apple-m1-pro ./scripts/check_perf_thresholds.sh --fresh-samples
-TOLLGATE_PERF_HOST=mistral-apple-m1-pro ./scripts/check_perf_thresholds.sh
-TOLLGATE_PERF_HOST=mistral-apple-m1-pro ./scripts/check_perf_thresholds.sh --record
+TOLLGATE_PERF_HOST=1e0b70599af0-apple-m5-pro ./scripts/check_perf_thresholds.sh --fresh-samples
+TOLLGATE_PERF_HOST=1e0b70599af0-apple-m5-pro ./scripts/check_perf_thresholds.sh
+TOLLGATE_PERF_HOST=1e0b70599af0-apple-m5-pro ./scripts/check_perf_thresholds.sh --record
 ```
 
 Recording refuses with fewer than three distinct readable samples, because a

@@ -617,10 +617,10 @@
       "max_ratio": 3.0
     },
     {
-      "_comment": "#140: how many per-account lines an admission migrates. Each additional per-account line written per admission adds roughly x0.6-x0.8 (70-100ns on the controlled host). The ratio's spread is its denominator's: the pinned contended row is bimodal, 111-157ns across runs on rustc 1.100.1 with a trusted interval in both modes, against a rotating numerator of 1.31-1.41us, so the ratio reads x5.7-x12.6 with no code change (it read x8.4-x9.5 on 1.97.1, the range this bound was first sized to). x15 clears the widest reading by 19% and still rejects a change that adds three or four lines.",
+      "_comment": "#140: how many per-account lines an admission migrates. Each additional per-account line written per admission added roughly 70-100ns on the M1 Pro that first calibrated this row. The ratio is host-shaped, because a faster core shortens the pinned denominator more than the cross-core numerator: on the M1 Pro the pinned row was bimodal at 111-157ns against a rotating 1.31-1.41us (x5.7-x12.6, bound x15); on the M5 Pro that now calibrates the gate it reads 60.6-61.4ns against 870-912ns, x14.16, x15.04 and x14.61 in the three trusted runs at ca5562f, the second over the old bound with no code change. x18 clears the widest reading by 19%, the margin the old bound was sized with. At the M1 Pro's per-line cost, which this host has not measured and is likely lower here, three added lines would read about x18.0-x19.5 and four x19.2-x21.2, so the bound rejects four and at best three; the old bound's claim was three or four.",
       "numerator": "admission/full_check_contended_8_distinct_accounts_rotating",
       "denominator": "admission/full_check_contended_8_distinct_accounts",
-      "max_ratio": 15.0
+      "max_ratio": 18.0
     }
   ]
 }
