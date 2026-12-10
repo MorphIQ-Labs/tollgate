@@ -10557,8 +10557,8 @@ ID, and a checked-in baseline does not publish a machine name.
 **How it was recorded.** The recorder refuses to replace another host's
 baseline, so it recorded into a new file, and that file replaced
 `testing/perf_baseline.json` whole. The series ran at `ca5562f`, on AC power,
-with every Docker container on the host stopped and idle gaps of three to five
-minutes. Four runs were attempted. One was rejected as `UNREADABLE` (16 of 21
+with every Docker container on the host stopped and, in the first series, idle
+gaps of three to five minutes. Four runs were attempted. One was rejected as `UNREADABLE` (16 of 21
 benchmarks too unstable to read) because the host went onto battery and slept
 partway through. That is the case the power check exists for, and the run
 deposited no sample. The other three were `trusted`, and each row is the
@@ -10570,9 +10570,16 @@ a range of ×0.23–×1.01: `admission/full_check` reads 54.6 ns against
 `max_regression` across hosts, so every row restarts at the default 5%, and
 the run history sizes them as soon as it has evidence (six believed runs across
 two revisions). Eleven rows already spread by more than 5% inside the
-recording series. The baseline was therefore re-recorded from a second series at the
-revision that first carried it. That recording derived the allowances from both
-series, and the fresh run that validates it is in the pull request.
+recording series. So a second series of three trusted runs, at the revision
+that first carried the baseline, was re-recorded from. It ran back to back,
+without idle gaps. With six runs over two revisions, the recorder widened 48
+rows: 35 to 10%, 11 to 15%, `admission/full_check_denied` to 20%, and the
+pinned `admission/full_check_contended_8_distinct_accounts` to 40%. That row
+is bimodal here as it was on the M1 Pro, reading 61 ns or 83 ns with no code
+change. Its M1 Pro allowance was 120%, and its same-run ratios still guard it.
+The validating full run passed all 69 rows with the baseline enforced, its
+trust `trusted`. It ran under a load average of 5.2 with 5.3 GB of 6 GB swap
+in use.
 
 **One same-run ratio was host-shaped.** `full_check_contended_8_distinct_accounts_rotating`
 over its pinned twin bounds how many per-account lines an admission migrates.
