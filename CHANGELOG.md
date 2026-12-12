@@ -8,6 +8,12 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.39.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.38.1...v0.39.0) - 2026-12-12
+
+### Added
+
+- *(control)* [**breaking**] let a provisioner change an account's limits to an approved template's (#205) (#206)
+
 ## [0.38.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.38.0...v0.38.1) - 2026-12-09
 
 ### Added
