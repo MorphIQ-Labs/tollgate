@@ -51,7 +51,8 @@ permission bits, never plan names, product currencies or SQL.
 - **A control-plane server** over rustls with mTLS, rotating bearer tokens or
   Google service-account identity, disjoint instance, operator and scoped
   self-service provisioner roles, and an audit trail for every administrative
-  change and refusal.
+  change and refusal. Provisioners can move their accounts between approved
+  limits while operator-set limits hold.
 
 ## Guarantees, and how they're checked
 

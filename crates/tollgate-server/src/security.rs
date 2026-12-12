@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tollgate_auth::CredentialVerifier;
 use tollgate_core::{
-    AccountId, AccountSnapshot, AccountStatus, CapacityClass, CostTable, CostUnits,
+    AccountId, AccountLimits, AccountSnapshot, AccountStatus, CapacityClass, CostTable, CostUnits,
     EnforcementMode, Generation, PermissionBits, PolicyRevision, Principal, PublishableSnapshot,
     ResolvedLimits,
 };
@@ -35,7 +35,8 @@ pub enum Role {
     /// A self-service account service (#39): creates unfunded, suspended,
     /// best-effort accounts, activates them, sets budgets within its
     /// ceiling, sets the capacity classes its identity lists, and manages
-    /// their credentials, on accounts this identity created only (#187). It
+    /// their credentials and sets their account limits from approved templates
+    /// (#205). Account access is governed by the provisioner ownership rule. It
     /// can never fund, suspend, close, grant an unlisted class (`Assured` by
     /// default, #186), or publish principal snapshots.
     Provisioner,
@@ -212,6 +213,15 @@ impl ProvisionerLimits {
     /// one it created, or an unattributed one it owns (#187).
     pub fn allows_capacity_class(&self, class: CapacityClass) -> bool {
         self.capacity_classes.contains(&class)
+    }
+
+    /// Whether one approved template grants exactly these account-wide limits.
+    /// Principal limits, pricing, permissions and policy revision are governed
+    /// separately by snapshot publication.
+    pub fn allows_account_limits(&self, limits: AccountLimits) -> bool {
+        self.policy_templates
+            .iter()
+            .any(|template| template.limits.account_limits() == limits)
     }
 
     /// Whether one complete approved template matches this strict snapshot.
@@ -1276,6 +1286,25 @@ mod provisioner_policy_tests {
             !limits.allows_snapshot(&candidate),
             "templates cannot approve unfunded credit"
         );
+    }
+
+    #[test]
+    fn account_limits_must_come_from_one_approved_template() {
+        let mut first = template(1, 1);
+        first.limits = ResolvedLimits::new(1).with_weighted_rate(20, 40);
+        let mut second = template(2, 2);
+        second.limits = ResolvedLimits::new(8).with_weighted_rate(50, 100);
+        let grant =
+            ProvisionerLimits::new(CostUnits(100), vec![first.clone(), second.clone()]).unwrap();
+
+        assert!(grant.allows_account_limits(first.limits.account_limits()));
+        assert!(grant.allows_account_limits(second.limits.account_limits()));
+        let mixed = ResolvedLimits::new(1)
+            .with_weighted_rate(20, 100)
+            .account_limits();
+        assert!(!grant.allows_account_limits(mixed));
+        let different_batch = ResolvedLimits::new(2).with_weighted_rate(20, 40);
+        assert!(grant.allows_account_limits(different_batch.account_limits()));
     }
 
     #[test]

@@ -112,7 +112,7 @@ A provisioner's argument and account limits are listed under
 | POST | /v1/admin/accounts/{account}/restore-forfeited | operator |
 | POST | /v1/admin/accounts/{account}/status | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/capacity-class | operator, provisioner |
-| POST | /v1/admin/accounts/{account}/limits | operator |
+| POST | /v1/admin/accounts/{account}/limits | operator, provisioner |
 | POST | /v1/admin/accounts/{account}/keys | operator, provisioner |
 | GET | /v1/admin/accounts/{account}/keys | operator, provisioner |
 | DELETE | /v1/admin/accounts/{account}/keys/{key} | operator, provisioner |
@@ -361,6 +361,7 @@ written to the audit log with the actor, the role and the action.
 | `POST /accounts` | `initial_balance: 0` and `status: "Suspended"`; the account is created `BestEffort` | any other balance or status |
 | `POST …/status` | `Active` | `Suspended`, `Closed` |
 | `POST …/capacity-class` | a class its identity's `allowed_capacity_classes` lists; `BestEffort` alone by default | any other class |
+| `POST …/limits` | the exact account-wide limits from one template its identity approves | any other limits |
 | `PUT …/budget` | an allowance up to its `max_budget_allowance`, or `null` | a larger allowance |
 | `POST …/budget/periods` | a period whose schedule's allowance is at most its `max_budget_allowance`; a cycle funds at most its highest such allowance | a larger allowance, compared under the deposit's lock |
 | `PUT …/keys/{key}/snapshot` | a `Strict` snapshot with a store-allocated generation | `Elastic`, which extends unfunded credit |
@@ -377,14 +378,14 @@ gets `403 account-not-owned`. Activation additionally answers
 `403 operator-hold` when an operator set the account's current status: an
 operator's suspension holds until an operator lifts it. The same kind of hold
 covers what else an operator can set on a provisioned account (#186): once an
-operator has set the class or the schedule, a provisioner asking for a
+operator has set the class, schedule or account limits (#205), a provisioner asking for a
 different one gets `403 operator-hold`, and once an operator has published or
 withdrawn any of the account's credential policies, every provisioner
 publication, and every withdrawal of a live policy, on any of its credentials
-gets it. Repeating the operator's class (when the identity's grant lists it) or
-schedule, or withdrawing an already withdrawn policy, succeeds and changes
+gets it. Repeating the operator's class or limits within the identity's grant,
+repeating the schedule, or withdrawing an already withdrawn policy succeeds and changes
 nothing. Issuing and revoking credentials are never held. The account's
-`origin`, `created_by`, `status_set_by`, `capacity_class_held`, `budget_held`
+`origin`, `created_by`, `status_set_by`, `capacity_class_held`, `limits_held`, `budget_held`
 and `key_policy_held` report these facts.
 
 A provisioner's snapshot must match one complete operator-approved template
@@ -423,7 +424,7 @@ consistent backend snapshot as of `as_of`.
 ```json
 {"account_id": "…", "as_of": "…", "status": "Active",
  "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
- "capacity_class_held": false, "budget_held": false, "key_policy_held": false,
+ "capacity_class_held": false, "limits_held": false, "budget_held": false, "key_policy_held": false,
  "created_by": null, "budget": null, "period_start": "…",
  "billing_period_end": null, "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
  "expired_allowance": 0, "settlement_loss": 0, "deposited": 1000,
@@ -433,9 +434,9 @@ consistent backend snapshot as of `as_of`.
 `origin` is the authority that created the account, `Operator` or
 `Provisioner`, and never changes. `status_set_by` is the authority that set
 the current status; a client reading a server that predates it sees
-`Operator`. `capacity_class_held`, `budget_held` and `key_policy_held` say
-whether an operator has set the class, the schedule or any credential policy,
-which holds it against a provisioner (#186); a server that predates them omits
+`Operator`. `capacity_class_held`, `limits_held`, `budget_held` and `key_policy_held` say
+whether an operator has set the class, the account limits, the schedule or
+any credential policy, which holds it against a provisioner. A server that predates them omits
 them, which reads as `false`. `created_by` is the provisioner identity that created the
 account (#187), or `null` for an operator's account and for a provisioner's
 account created before creators were recorded; a server that predates it omits
@@ -718,16 +719,25 @@ Errors: `404 unknown-account`, `409 account-closed`; for a provisioner,
 
 ### `POST /v1/admin/accounts/{account}/limits`
 
-Role `operator`. Replace the limits the account owns, which every one of its
+Roles `operator` and `provisioner`. Replace the limits the account owns, which every one of its
 principals' snapshots carries: the weighted rate, the request rate and the
 account concurrency ceiling. The batch cap and the per-principal ceiling are
 each snapshot's own.
 
-An account's first published snapshot sets these. Afterwards a publication
+The first published snapshot initializes these if the account has no
+limits yet. Afterwards a publication
 carrying different ones is refused, and this route is how they change. It
 raises the account's limits revision and republishes every live snapshot at its
 next generation. Instances enforce the newest revision, whatever order the
 snapshots reach them in.
+
+For a provisioner, the entire account-wide limits value must match a single
+template from that identity's `allowed_policy_templates`. The server checks
+this before reading the account. The identity must own the account under the
+usual [provisioner scope](#the-provisioner-scope). After an explicit operator
+write, including a repeat, a provisioner may only repeat those limits while
+they are still granted. Snapshot publication can initialize account limits.
+Only the explicit limits write establishes the limits hold.
 
 The body names the account's members of a snapshot's `limits` object. Omit a
 request rate or the concurrency ceiling to have none. An enabled rate,
@@ -742,7 +752,9 @@ could not be enforced as written.
 ```
 
 `200` with `{"republished": 2, "unreadable": 0}`; setting the limits the account
-already holds answers zeroes. Here `unreadable` counts live snapshots that do
+already holds answers zeroes. An operator repeat sets `limits_held` without
+advancing the revision. The audit receipt records the role and both limits
+states, including the hold and revision. Here `unreadable` counts live snapshots that do
 not decode: they are left as they are, and are not part of `republished`.
 
 Errors: `404 unknown-account`, `409 account-closed`, and
@@ -751,7 +763,10 @@ Errors: `404 unknown-account`, `409 account-closed`, and
 enforce), checked before the account is read, or when a live snapshot could not
 carry the new limits, because its principal ceiling would not fit or its
 largest quote would exceed the burst. Nothing changes in either case; in the
-second the title names the principal.
+second the title names the principal. Provisioner errors are
+`403 scope-forbidden` for limits outside the template grant,
+`403 account-not-provisioned` or `403 account-not-owned` for ownership, and
+`403 operator-hold` when approved limits differ from the operator's.
 
 ### `POST /v1/admin/accounts/{account}/keys`
 

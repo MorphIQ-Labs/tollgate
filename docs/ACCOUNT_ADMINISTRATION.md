@@ -224,13 +224,22 @@ ceiling: every principal's snapshot carries the same ones, because instances
 enforce them through state the principals share. The batch cap and the
 per-principal ceiling stay each snapshot's own.
 
-The first snapshot published for an account sets its limits. A provisioner's
-therefore come from its approved template. To change them an operator calls
-`POST /v1/admin/accounts/{account}/limits`, which republishes every live
-snapshot of the account at once; a publication carrying other limits is refused
-from then on. The change is refused whole, naming the principal, if a live
-snapshot could not carry it: publish that principal a snapshot that fits, or
-revoke it, and repeat. See the [HTTP reference](HTTP_API.md).
+The first snapshot for an account with unset limits initializes them. To
+set or change them,
+call `POST /v1/admin/accounts/{account}/limits`. An operator can supply any
+valid limits. A provisioner can supply the exact account-wide limits from one
+of its approved templates for an account it owns. A plan change can then
+rebind the keys to the new template.
+
+Changing limits republishes every live snapshot for the account, including
+operator-published ones. A publication carrying different account limits is
+refused. If any live snapshot cannot carry the new limits, the change is
+refused in full and the error names that principal. Publish a compatible
+snapshot for that principal or revoke it, then retry.
+
+An explicit operator limits write establishes `limits_held`, even when the
+operator repeats the current value. A provisioner may repeat held limits it
+is still granted. See the [HTTP reference](HTTP_API.md).
 
 ## Issuing a credential
 
@@ -352,8 +361,8 @@ derive principals themselves.
 - **The ledger owns status, capacity class and account limits.** A snapshot
   must carry the account's current values (`409 snapshot-status-mismatch`,
   `409 snapshot-capacity-class-mismatch`,
-  `409 snapshot-account-limits-mismatch`). An account's first publication sets
-  its limits; see [account limits](#account-limits). The server stamps the
+  `409 snapshot-account-limits-mismatch`). The first publication can
+  initialize unset [account limits](#account-limits). The server stamps the
   budget and the limits revision.
 - **Retired credentials are never granted a policy again.** `PUT` on a revoked
   key answers `409 credential-retired`. `DELETE` still works, and is how you
@@ -374,7 +383,7 @@ generation and whether it is withdrawn, and never a principal.
 ```json
 { "account_id": "…", "as_of": "…", "status": "Active",
   "capacity_class": "Assured", "origin": "Operator", "status_set_by": "Operator",
-  "capacity_class_held": false, "budget_held": false, "key_policy_held": false,
+  "capacity_class_held": false, "limits_held": false, "budget_held": false, "key_policy_held": false,
   "created_by": null, "budget": { … }, "period_start": "…",
   "balance": 600, "outstanding_lease_grants": 400, "settled_usage": 0,
   "expired_allowance": 0, "settlement_loss": 0,
@@ -384,9 +393,9 @@ generation and whether it is withdrawn, and never a principal.
 
 `origin` names the authority that created the account and `status_set_by` the
 one that set its current status, each `Operator` or `Provisioner`.
-`capacity_class_held`, `budget_held` and `key_policy_held` say whether an
-operator has set the class, the schedule or any credential policy, holding it
-against a provisioner (#186).
+`capacity_class_held`, `limits_held`, `budget_held` and `key_policy_held` say whether an
+operator has set the class, the account limits, the schedule or any credential
+policy, holding it against a provisioner.
 `created_by` names the provisioner identity that created it, or is `null`
 (#187). They are what a provisioner's scope and an operator hold are decided
 from.
@@ -487,6 +496,9 @@ issued verified only for a caller that hex-decoded the presented value. A
 verifier that forwards the presented text, like the reference embedder, refused
 every such credential. Credentials issued now verify as presented. Re-issue any
 credential minted by an earlier `tollgate-server` and revoke the old one.
+
+**Migration `0034`** adds the operator hold for account limits. Before serving
+provisioner limits changes, complete the [limits hold rollout](CONTROL_PLANE_SECURITY.md#rolling-out-the-limits-hold).
 
 **Migration `0025`** adds the account's limits and their revision. When a
 server first starts on it, each account with live snapshots takes the limits of

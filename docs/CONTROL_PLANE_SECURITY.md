@@ -101,15 +101,15 @@ Use separate instance, operator and provisioner identities. Roles are disjoint:
 | Role | Routes under `/v1` |
 | --- | --- |
 | `instance` | `POST /leases/{acquire,release,consolidate,reclaim}`, `GET /snapshots`, `GET /snapshots/{principal}`, `GET /keys`, `POST /usage/ingest` |
-| `operator` | `POST /admin/accounts`, `GET /admin/accounts/{id}`, `POST /admin/accounts/{id}/{deposit,status,capacity-class}`, `GET /admin/accounts/{id}/usage/{request}`, `POST /admin/accounts/{id}/usage/{request}/credit`, `POST /admin/accounts/{id}/leases/{lease}/restore-forfeited`, `POST /admin/accounts/{id}/restore-forfeited`, `PUT /admin/accounts/{id}/budget`, `POST`/`GET /admin/accounts/{id}/keys`, `DELETE /admin/accounts/{id}/keys/{key}`, `PUT`/`DELETE /admin/accounts/{id}/keys/{key}/snapshot`, `PUT /admin/snapshots/{principal}`, `DELETE /admin/snapshots/{principal}` |
+| `operator` | `POST /admin/accounts`, `GET /admin/accounts/{id}`, `POST /admin/accounts/{id}/{deposit,status,capacity-class,limits}`, `GET /admin/accounts/{id}/usage/{request}`, `POST /admin/accounts/{id}/usage/{request}/credit`, `POST /admin/accounts/{id}/leases/{lease}/restore-forfeited`, `POST /admin/accounts/{id}/restore-forfeited`, `PUT /admin/accounts/{id}/budget`, `POST`/`GET /admin/accounts/{id}/keys`, `DELETE /admin/accounts/{id}/keys/{key}`, `PUT`/`DELETE /admin/accounts/{id}/keys/{key}/snapshot`, `PUT /admin/snapshots/{principal}`, `DELETE /admin/snapshots/{principal}` |
 | `provisioner` | every `operator` route except `POST /admin/accounts/{id}/deposit`, the two `/admin/accounts/{id}/usage/…` routes and `/admin/snapshots/{principal}`, within the [provisioner scope](HTTP_API.md#the-provisioner-scope) |
 
 **Give an internet-facing account service a `provisioner`, never an
 `operator`.** A provisioner creates only unfunded, suspended, best-effort
 accounts; activates them; sets budgets up to its `max_budget_allowance`; starts
 billing periods whose allowance is within that ceiling (#186); sets the
-capacity classes its entry lists; and manages credentials and strict key
-snapshots — all on accounts this identity created (#187). It cannot deposit,
+capacity classes its entry lists; changes account limits to those of one
+approved template; and manages credentials and strict key snapshots — all on accounts this identity created (#187). It cannot deposit,
 credit a charge, suspend, close, grant a class its entry does not list
 (`Assured` by default), publish a principal snapshot, reach an account an
 operator or another provisioner identity created, or lift a status an operator
@@ -147,6 +147,7 @@ provisioner's hands. The account read reports each:
 |---|---|---|
 | status | `status_set_by: Operator` | not activate it |
 | capacity class | `capacity_class_held` | repeat the operator's class, not change it |
+| account limits | `limits_held` | repeat the operator's limits if an approved template grants them |
 | budget schedule | `budget_held` | repeat the operator's schedule, not change or clear it |
 | credential policies | `key_policy_held` | not publish or withdraw any of the account's policies, a new credential's included |
 
@@ -154,7 +155,7 @@ Anything else is refused `403 operator-hold`, found inside the store's own
 transaction and audited as a `failed` event, so a plan sync that agrees with
 the operator is not an error but one that disagrees is visible. A class the
 identity's grant does not list is `403 scope-forbidden` first, even as a
-repeat; a plan sync only asks for classes its identity lists. Credential policy
+repeat. The same order applies to account limits outside the template grant. Credential policy
 is held for the whole account because a provisioner may still revoke and issue
 credentials: a customer retiring a leaked key must not depend on who issued it,
 and a hold on one credential would end with it. A policy belongs to the account
@@ -673,6 +674,29 @@ the optional field. Consumers must classify errors by status/code, not by parsin
 the old backend-specific title. A rollback to an older server restores the
 disclosure defect.
 
+## Rolling out the limits hold
+
+Keep provisioner access to the limits route gated during the rollout. Drain
+older limits writers, then let the upgraded server apply migration `0034`.
+The migration holds provisioned accounts with a limits revision greater than
+one, which only an operator could previously have raised. At revision one, a
+first publication and an explicit operator write leave the same ledger state.
+Use retained `confirmed` audit events with role `operator` and action
+`set_account_limits` to identify settings to preserve. Repeat the current
+limits as an operator and confirm `limits_held` on the account read before
+opening the route to provisioners.
+
+Only explicit operator limits writes establish this hold. A credential-policy
+hold governs publication and withdrawal. Limits republication can still update
+the account-wide fields on a held policy, so set the limits explicitly as an
+operator to hold those fields as well.
+
+The migration holds an exclusive table lock through the backfill. Older
+binaries cannot record the hold and reject the newer migration on startup.
+Rolling back across `0034` requires removing its column and migration record
+with writers stopped. This discards the holds, so keep the provisioner route
+gated and re-establish the intended holds on re-upgrade.
+
 ## Administrative audit
 
 Every HTTP administrative operation reaching the store emits structured
@@ -684,13 +708,16 @@ separate read that could describe somebody else's concurrent write.
 
 Receipts identify changed fields: creation balance/status/class/origin,
 deposited and top-up totals, status and the authority that set it, capacity
-class and budget schedule each with whether an operator holds it, an account's
+class, account limits and budget schedule each with whether an operator holds
+the value, an account's
 restored and forgiven counters around a
 [credit](USAGE_CREDITS.md), or snapshot generation plus revocation state. The resource identifies the account or principal, and a credit's names the request too. Snapshot receipts name
 the immutable publication generation; they do not copy its full policy graph.
 An operator's key-snapshot write also holds the account's credential policies,
 which the account read reports.
-No-op operations report equal states. `failed` carries a stable code/status;
+No-op operations report equal states. An operator repeat that establishes a
+limits hold records the hold change even when the limits and revision are the
+same. `failed` carries a stable code/status;
 `cancelled_unknown` marks an interrupted operation. Neither invents a before/after
 pair or asserts that a storage error ruled out a commit. Unmatched `started`
 events after a process crash also require reconciliation.

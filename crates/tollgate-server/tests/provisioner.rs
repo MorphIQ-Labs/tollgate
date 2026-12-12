@@ -427,6 +427,11 @@ async fn a_provisioner_cannot_reach_an_account_an_operator_created() {
             format!("{base}/keys"),
             json!({"key_id": KeyId(101), "max_active_keys": 4}),
         ),
+        (
+            "POST",
+            format!("{base}/limits"),
+            json!(common::provisioner_template().limits.account_limits()),
+        ),
         ("GET", format!("{base}/keys"), Value::Null),
         ("DELETE", format!("{base}/keys/{key}"), Value::Null),
         (
@@ -517,6 +522,11 @@ fn account_routes(account: AccountId, key: KeyId) -> Vec<(&'static str, String, 
             "POST",
             format!("{base}/keys"),
             json!({"key_id": KeyId(account.0 + 5_000), "max_active_keys": 4}),
+        ),
+        (
+            "POST",
+            format!("{base}/limits"),
+            json!(common::provisioner_template().limits.account_limits()),
         ),
         ("GET", format!("{base}/keys"), Value::Null),
         ("DELETE", format!("{base}/keys/{key}"), Value::Null),
@@ -1160,6 +1170,153 @@ async fn unapproved_snapshot_fields_are_audited_before_any_store_call() {
         assert_eq!(events[0]["actor"], "test-provisioner");
         assert_eq!(events[0]["code"], "scope-forbidden");
     }
+}
+
+#[tokio::test]
+async fn unapproved_account_limits_are_audited_before_any_store_call() {
+    let app = router(ServerState {
+        store: Arc::new(delegating::RejectingStore::new(
+            "limits refusal must precede every store call",
+        )),
+        clock: Arc::new(SystemClock),
+        security: common::security(),
+        issuer: None,
+    });
+    let path = format!("/v1/admin/accounts/{}/limits", AccountId(205));
+    let paid = common::paid_provisioner_template().limits.account_limits();
+    let mut other = json!(paid);
+    other["rate_burst_units"] = json!(401);
+    for (actor, limits) in [
+        (common::PROVISIONER, other),
+        (common::ASSURED_PROVISIONER, json!(paid)),
+    ] {
+        let capture = common::EventCapture::default();
+        let (status, problem) = capture
+            .during(call(&app, actor, "POST", &path, limits))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(problem["code"], "scope-forbidden");
+        let events = audit(&capture);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["outcome"], "refused");
+        assert_eq!(events[0]["action"], "set_account_limits");
+        assert_eq!(events[0]["role"], "provisioner");
+        assert_eq!(events[0]["code"], "scope-forbidden");
+    }
+}
+
+#[tokio::test]
+async fn a_provisioner_can_upgrade_and_downgrade_limits_until_an_operator_holds_them() {
+    use tollgate_store::{SnapshotResolution, SnapshotSource};
+
+    let (store, app) = app();
+    let account = AccountId(205);
+    let base = format!("/v1/admin/accounts/{account}");
+    let path = format!("{base}/limits");
+    let actor = common::PROVISIONER;
+    let first = provisioned(&app, account).await;
+    let second = KeyId(first.0 + 1);
+    let (status, body) = call(
+        &app,
+        actor,
+        "POST",
+        format!("{base}/keys"),
+        json!({"key_id": second, "max_active_keys": 4}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let free = common::provisioner_template().limits;
+    let paid = common::paid_provisioner_template().limits;
+    for key in [first, second] {
+        let (status, body) = call(
+            &app,
+            actor,
+            "PUT",
+            format!("{base}/keys/{key}/snapshot"),
+            key_snapshot(account, EnforcementMode::Strict),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let principals = store.principals().await.unwrap().unwrap();
+    assert_eq!(principals.len(), 2);
+    let capture = common::EventCapture::default();
+    for (revision, limits) in [(2, paid), (3, free)] {
+        let (status, body) = capture
+            .during(call(
+                &app,
+                actor,
+                "POST",
+                &path,
+                json!(limits.account_limits()),
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"republished": 2, "unreadable": 0}));
+        for &principal in &principals {
+            let SnapshotResolution::Present(live) = store.snapshot(principal).await.unwrap() else {
+                panic!("principal {principal} has a live snapshot");
+            };
+            assert_eq!((live.limits, live.limits_revision), (limits, revision));
+        }
+        for key in [first, second] {
+            let mut snapshot = key_snapshot(account, EnforcementMode::Strict);
+            snapshot["snapshot"]["limits"] = json!(limits);
+            let (status, body) = call(
+                &app,
+                actor,
+                "PUT",
+                format!("{base}/keys/{key}/snapshot"),
+                snapshot,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    }
+    let events = audit(&capture);
+    let upgrade = events
+        .iter()
+        .find(|event| event["outcome"] == "confirmed")
+        .unwrap();
+    assert_eq!(upgrade["role"], "provisioner");
+    assert!(upgrade["before"].contains("revision: 1"));
+    assert!(upgrade["after"].contains("revision: 2"));
+
+    let (status, body) = call(
+        &app,
+        common::OPERATOR,
+        "POST",
+        &path,
+        json!(free.account_limits()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["republished"], 0);
+    let (status, body) = call(&app, actor, "GET", &base, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["limits_held"], true);
+
+    let capture = common::EventCapture::default();
+    let (status, problem) = capture
+        .during(call(
+            &app,
+            actor,
+            "POST",
+            &path,
+            json!(paid.account_limits()),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    assert_eq!(problem["code"], "operator-hold");
+    assert!(audit(&capture).iter().any(|event| {
+        event["role"] == "provisioner"
+            && event["outcome"] == "failed"
+            && event["code"] == "operator-hold"
+    }));
+    let (status, body) = call(&app, actor, "POST", &path, json!(free.account_limits())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"republished": 0, "unreadable": 0}));
 }
 
 #[tokio::test]

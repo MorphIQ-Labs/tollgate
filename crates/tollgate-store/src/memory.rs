@@ -274,7 +274,7 @@ struct AccountRecord {
     /// divergence GL-51 abolished for status (GL-99).
     capacity_class: CapacityClass,
     /// Mirrors `tollgate_accounts.account_limits` and `limits_revision`:
-    /// `None` and zero until a first publication or an operator sets them.
+    /// `None` and zero until a publication or explicit limits write sets them.
     limits: Option<AccountLimits>,
     limits_revision: u32,
     /// Mirrors `tollgate_accounts.origin`: which authority created the
@@ -290,6 +290,8 @@ struct AccountRecord {
     /// has set the class, which holds it against a provisioner (#186). Set by
     /// every operator class write, never cleared.
     capacity_class_held: bool,
+    /// Whether an operator explicitly set the account's limits (#205).
+    limits_held: bool,
     /// Mirrors `tollgate_accounts.budget_held`, for the schedule (#186).
     budget_held: bool,
     /// Mirrors `tollgate_accounts.key_policy_held`: whether an operator has
@@ -1195,6 +1197,7 @@ impl MemoryStore {
                 created_by,
                 status_set_by: origin,
                 capacity_class_held: false,
+                limits_held: false,
                 budget_held: false,
                 key_policy_held: false,
                 next_fence: 1,
@@ -1438,6 +1441,87 @@ impl MemoryStore {
             .insert(period.period_id.clone(), period);
         let after = record.period_state();
         Ok(AdminReceipt::new(outcome_of, before, after))
+    }
+
+    /// Decide the hold under the guard that orders limits and snapshot writes.
+    fn set_limits_as(
+        &self,
+        account: AccountId,
+        limits: AccountLimits,
+        scope: Option<&ProvisionerScope>,
+    ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
+        limits
+            .rate()
+            .check_enforceable()
+            .map_err(SetLimitsError::Unenforceable)?;
+        let (republished, before, after) = {
+            let mut inner = self.lock();
+            let record = inner
+                .accounts
+                .get(&account)
+                .ok_or(SetLimitsError::UnknownAccount)?;
+            if let Some(scope) = scope {
+                if record.origin != AdminAuthority::Provisioner {
+                    return Err(SetLimitsError::NotProvisioned);
+                }
+                if !scope.reaches(record.created_by.as_ref()) {
+                    return Err(SetLimitsError::NotOwned);
+                }
+            }
+            if record.status == AccountStatus::Closed {
+                return Err(SetLimitsError::AccountClosed);
+            }
+            let changed = record.limits != Some(limits);
+            if scope.is_some() && record.limits_held && changed {
+                return Err(SetLimitsError::OperatorHold);
+            }
+            let before = AdminState::AccountLimits {
+                limits: record.limits,
+                revision: record.limits_revision,
+                held: record.limits_held,
+            };
+            let held = record.limits_held || scope.is_none();
+            if !changed && record.limits_held == held {
+                return Ok(AdminReceipt::new(StatusChange::default(), before, before));
+            }
+            let revision = record
+                .limits_revision
+                .checked_add(u32::from(changed))
+                .ok_or_else(|| StoreError("account limits revision overflow".into()))?;
+            // Every snapshot is planned before the ledger or hold moves.
+            let planned = if changed {
+                plan_relimit(&inner, account, limits, revision)?
+            } else {
+                Vec::new()
+            };
+            let record = inner
+                .accounts
+                .get_mut(&account)
+                .expect("the account was found under this same guard");
+            record.limits = Some(limits);
+            record.limits_revision = revision;
+            record.limits_held = held;
+            (
+                apply_republish(&mut inner, planned),
+                before,
+                AdminState::AccountLimits {
+                    limits: Some(limits),
+                    revision,
+                    held,
+                },
+            )
+        };
+        let change = StatusChange {
+            republished: republished.len(),
+            unreadable: 0,
+        };
+        for (principal, snapshot) in republished {
+            self.push_to_subscribers(SnapshotPush {
+                principal,
+                resolution: SnapshotResolution::Present(snapshot),
+            });
+        }
+        Ok(AdminReceipt::new(change, before, after))
     }
 
     /// The one capacity-class transition, for either authority (#186).
@@ -2866,59 +2950,16 @@ impl AdminStore for MemoryStore {
         account: AccountId,
         limits: AccountLimits,
     ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
-        limits
-            .rate()
-            .check_enforceable()
-            .map_err(SetLimitsError::Unenforceable)?;
-        let (republished, before, after) = {
-            let mut inner = self.lock();
-            let record = inner
-                .accounts
-                .get(&account)
-                .ok_or(SetLimitsError::UnknownAccount)?;
-            if record.status == AccountStatus::Closed {
-                return Err(SetLimitsError::AccountClosed);
-            }
-            let before = AdminState::AccountLimits {
-                limits: record.limits,
-                revision: record.limits_revision,
-            };
-            if record.limits == Some(limits) {
-                (Vec::new(), before, before)
-            } else {
-                let revision = record
-                    .limits_revision
-                    .checked_add(1)
-                    .ok_or_else(|| StoreError("account limits revision overflow".into()))?;
-                // Every snapshot is planned before anything moves.
-                let planned = plan_relimit(&inner, account, limits, revision)?;
-                let record = inner
-                    .accounts
-                    .get_mut(&account)
-                    .expect("the account was found under this same guard");
-                record.limits = Some(limits);
-                record.limits_revision = revision;
-                (
-                    apply_republish(&mut inner, planned),
-                    before,
-                    AdminState::AccountLimits {
-                        limits: Some(limits),
-                        revision,
-                    },
-                )
-            }
-        };
-        let change = StatusChange {
-            republished: republished.len(),
-            unreadable: 0,
-        };
-        for (principal, snapshot) in republished {
-            self.push_to_subscribers(SnapshotPush {
-                principal,
-                resolution: SnapshotResolution::Present(snapshot),
-            });
-        }
-        Ok(AdminReceipt::new(change, before, after))
+        self.set_limits_as(account, limits, None)
+    }
+
+    async fn set_provisioned_account_limits(
+        &self,
+        account: AccountId,
+        limits: AccountLimits,
+        scope: &ProvisionerScope,
+    ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
+        self.set_limits_as(account, limits, Some(scope))
     }
 
     async fn set_capacity_class(
@@ -3129,6 +3170,7 @@ impl AdminStore for MemoryStore {
             created_by: record.created_by.clone(),
             status_set_by: record.status_set_by,
             capacity_class_held: record.capacity_class_held,
+            limits_held: record.limits_held,
             budget_held: record.budget_held,
             key_policy_held: record.key_policy_held,
             schedule: record.schedule,

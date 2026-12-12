@@ -27,7 +27,7 @@
 //!   `PUT/DELETE /v1/admin/snapshots/{principal}` — administration.
 //! - `GET /livez`, `GET /readyz` — probes.
 //!
-//! All protected handlers require verified instance or operator evidence.
+//! All protected handlers require a verified identity with the route's role.
 //! [`serve`] owns TLS and refuses exposed plaintext; [`security::ServerSecurity`]
 //! atomically rotates roles, credentials and TLS. Administrative audit events
 //! carry receipts captured by the backend at mutation. See
@@ -184,7 +184,6 @@ fn router_with_maintenance<S: Backend>(
     // provisioner may send (#39).
     let operator = Router::new()
         .route("/accounts/{account}/deposit", post(deposit::<S>))
-        .route("/accounts/{account}/limits", post(set_account_limits::<S>))
         .route(
             "/accounts/{account}/usage/{request_id}",
             get(recorded_usage::<S>),
@@ -212,6 +211,7 @@ fn router_with_maintenance<S: Backend>(
             security::authorize,
         ));
     let shared = Router::new()
+        .route("/accounts/{account}/limits", post(set_account_limits::<S>))
         .route("/accounts", post(create_account::<S>))
         .route("/accounts/{account}", get(account::<S>))
         .route("/accounts/{account}/budget", put(set_budget::<S>))
@@ -1148,6 +1148,7 @@ async fn account<S: Backend>(
         created_by: view.created_by.clone(),
         status_set_by: view.status_set_by,
         capacity_class_held: view.capacity_class_held,
+        limits_held: view.limits_held,
         budget_held: view.budget_held,
         key_policy_held: view.key_policy_held,
         budget: view.schedule,
@@ -1725,22 +1726,41 @@ async fn set_capacity_class<S: Backend>(
     }))
 }
 
-/// Limits bound what an account may cost the service, so changing them is an
-/// operator's alone. A provisioner's first publication sets an account's from
-/// an approved template.
+/// An operator can set any valid limits. A provisioner is bounded by its
+/// template grant and the store's ownership and operator-hold checks.
 async fn set_account_limits<S: Backend>(
-    operator: OperatorIdentity,
+    admin: AdminIdentity,
     State(state): State<ServerState<S>>,
     ApiPath(account): ApiPath<AccountId>,
     ApiJson(limits): ApiJson<AccountLimits>,
 ) -> Result<Json<SetStatusResponse>, ApiError> {
-    let change = operator
-        .run(
+    let clock = state.clock.as_ref();
+    if let AdminIdentity::Provisioner(_, _, grant) = &admin
+        && !grant.allows_account_limits(limits)
+    {
+        return Err(admin.refuse(
             "set_account_limits",
             account,
-            state.clock.as_ref(),
-            state.store.set_account_limits(account, limits),
-        )
+            clock,
+            "scope-forbidden",
+            "account limits do not match an approved policy template",
+        ));
+    }
+    admin
+        .check_account(&*state.store, account, "set_account_limits", account, clock)
+        .await?;
+    let change = admin
+        .run("set_account_limits", account, clock, async {
+            match admin.scope() {
+                Some(scope) => {
+                    state
+                        .store
+                        .set_provisioned_account_limits(account, limits, &scope)
+                        .await
+                }
+                None => state.store.set_account_limits(account, limits).await,
+            }
+        })
         .await?;
     Ok(Json(SetStatusResponse {
         republished: change.republished,

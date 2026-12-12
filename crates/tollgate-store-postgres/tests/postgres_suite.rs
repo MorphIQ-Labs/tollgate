@@ -11872,6 +11872,55 @@ async fn a_provisioner_class_change_waits_for_an_operators_and_reads_its_hold() 
     assert!(view.capacity_class_held);
 }
 
+/// Either acquisition order leaves the operator's limits and matching snapshots.
+#[tokio::test]
+async fn concurrent_limits_writes_preserve_the_operators_limits() {
+    let _guard = DB_LOCK.lock().await;
+    let account = AccountId(205);
+    let Some((store, key_id, pool)) = racing_account(account).await else {
+        return;
+    };
+
+    for (operator_first, account, key_id) in [(true, account, key_id), {
+        let second = AccountId(206);
+        (false, second, unheld_policy_account(&store, second).await.0)
+    }] {
+        let target = owned_limits(50, 8).account_limits();
+        let other = owned_limits(20, 4).account_limits();
+        let operator = {
+            let store = Arc::clone(&store);
+            async move { AdminStore::set_account_limits(&*store, account, target).await }
+        };
+        let provisioner = {
+            let store = Arc::clone(&store);
+            async move {
+                AdminStore::set_provisioned_account_limits(&*store, account, other, &signup_scope())
+                    .await
+            }
+        };
+        let principal = Principal(key_id.0);
+        let revision = if operator_first {
+            let (operator, provisioner) =
+                race_behind_a_snapshot_row(&pool, principal, operator, provisioner).await;
+            operator.unwrap();
+            assert_eq!(provisioner.unwrap_err(), SetLimitsError::OperatorHold);
+            2
+        } else {
+            let (provisioner, operator) =
+                race_behind_a_snapshot_row(&pool, principal, provisioner, operator).await;
+            provisioner.unwrap();
+            operator.unwrap();
+            3
+        };
+        let (limits, actual_revision, _) = stated(&*store, principal.0).await;
+        assert_eq!(
+            (limits.account_limits(), actual_revision),
+            (target, revision)
+        );
+        assert!(view_of(&store, account).await.limits_held);
+    }
+}
+
 #[tokio::test]
 async fn a_provisioner_activation_waits_for_an_operators_suspension_and_reads_it() {
     let _guard = DB_LOCK.lock().await;
@@ -14382,11 +14431,13 @@ async fn changing_account_limits_republishes_every_live_snapshot() {
         (
             AdminState::AccountLimits {
                 limits: Some(first.account_limits()),
-                revision: 1
+                revision: 1,
+                held: false,
             },
             AdminState::AccountLimits {
                 limits: Some(second.account_limits()),
-                revision: 2
+                revision: 2,
+                held: true,
             },
         )
     );
@@ -14422,6 +14473,136 @@ async fn changing_account_limits_republishes_every_live_snapshot() {
         .await
         .unwrap();
     assert_eq!(stated(&*store, 1).await, (second, 2, 50));
+}
+
+#[tokio::test]
+async fn provisioned_limits_honour_provenance_and_operator_holds() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+
+    let account = AccountId(205);
+    let scope = signup_scope();
+    let first = owned_limits(10, 4);
+    let second = owned_limits(20, 4).account_limits();
+    let refused = owned_limits(10, 2).account_limits();
+    assert_eq!(
+        AdminStore::set_provisioned_account_limits(&*store, account, second, &scope)
+            .await
+            .unwrap_err(),
+        SetLimitsError::UnknownAccount
+    );
+    assert_eq!(
+        AdminStore::set_provisioned_account_limits(&*store, ACCOUNT, second, &scope)
+            .await
+            .unwrap_err(),
+        SetLimitsError::NotProvisioned
+    );
+    AdminStore::create_provisioned_account(&*store, account, signup())
+        .await
+        .unwrap();
+    AdminStore::activate_provisioned(&*store, account, &scope)
+        .await
+        .unwrap();
+    let other = tollgate_store::ProvisionerScope::new(
+        tollgate_store::ProvisionerIdentity::new("other").unwrap(),
+        false,
+    );
+    assert_eq!(
+        AdminStore::set_provisioned_account_limits(&*store, account, second, &other)
+            .await
+            .unwrap_err(),
+        SetLimitsError::NotOwned
+    );
+
+    let narrow = first
+        .with_concurrency(
+            std::num::NonZeroU32::new(4).unwrap(),
+            std::num::NonZeroU32::new(3),
+        )
+        .unwrap();
+    for (principal, limits) in [(1, first), (2, narrow)] {
+        let mut snapshot = account_snapshot(account, 1, AccountStatus::Active);
+        snapshot.capacity_class = CapacityClass::BestEffort;
+        snapshot.limits = limits;
+        AdminStore::publish_snapshot(
+            &*store,
+            Principal(principal),
+            publishable(Arc::new(snapshot)),
+        )
+        .await
+        .unwrap();
+    }
+    let error = AdminStore::set_provisioned_account_limits(&*store, account, refused, &scope)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SetLimitsError::Unpublishable {
+            principal: Principal(2),
+            ..
+        }
+    ));
+    assert_eq!(stated(&*store, 1).await, (first, 1, 1));
+    assert_eq!(stated(&*store, 2).await, (narrow, 1, 1));
+
+    let changed = AdminStore::set_provisioned_account_limits(&*store, account, second, &scope)
+        .await
+        .unwrap();
+    let unheld = AdminState::AccountLimits {
+        limits: Some(second),
+        revision: 2,
+        held: false,
+    };
+    assert_eq!(changed.outcome.republished, 2);
+    assert_eq!(changed.after, unheld);
+
+    let held = AdminState::AccountLimits {
+        limits: Some(second),
+        revision: 2,
+        held: true,
+    };
+    let operator = AdminStore::set_account_limits(&*store, account, second)
+        .await
+        .unwrap();
+    assert_eq!(operator.outcome.republished, 0);
+    assert_eq!((operator.before, operator.after), (unheld, held));
+    assert_eq!(stated(&*store, 1).await, (owned_limits(20, 4), 2, 2));
+    assert!(
+        AdminStore::account_view(&*store, account)
+            .await
+            .unwrap()
+            .unwrap()
+            .limits_held
+    );
+
+    assert_eq!(
+        AdminStore::set_provisioned_account_limits(
+            &*store,
+            account,
+            first.account_limits(),
+            &scope
+        )
+        .await
+        .unwrap_err(),
+        SetLimitsError::OperatorHold
+    );
+    let repeat = AdminStore::set_provisioned_account_limits(&*store, account, second, &scope)
+        .await
+        .unwrap();
+    assert_eq!(repeat.outcome.republished, 0);
+    assert_eq!((repeat.before, repeat.after), (held, held));
+
+    AdminStore::set_account_status(&*store, account, AccountStatus::Closed)
+        .await
+        .unwrap();
+    assert_eq!(
+        AdminStore::set_provisioned_account_limits(&*store, account, second, &scope)
+            .await
+            .unwrap_err(),
+        SetLimitsError::AccountClosed
+    );
 }
 
 /// If one live snapshot cannot carry the new limits, none moves and neither

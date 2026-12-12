@@ -499,6 +499,7 @@ mod tests {
             origin: crate::AdminAuthority::Operator,
             status_set_by: crate::AdminAuthority::Operator,
             capacity_class_held: false,
+            limits_held: false,
             budget_held: false,
             key_policy_held: false,
             created_by: None,
@@ -578,22 +579,38 @@ mod tests {
     fn an_account_response_without_holds_reads_as_unheld() {
         let mut response = account_response();
         response.capacity_class_held = true;
+        response.limits_held = true;
         response.budget_held = true;
         response.key_policy_held = true;
         let mut wire = serde_json::to_value(&response).unwrap();
-        let fields = ["capacity_class_held", "budget_held", "key_policy_held"];
+        let fields = [
+            "capacity_class_held",
+            "limits_held",
+            "budget_held",
+            "key_policy_held",
+        ];
         for field in fields {
             assert_eq!(wire[field], true, "{field}");
         }
         let parsed: AccountResponse = serde_json::from_value(wire.clone()).unwrap();
-        assert!(parsed.capacity_class_held && parsed.budget_held && parsed.key_policy_held);
+        assert!(
+            parsed.capacity_class_held
+                && parsed.limits_held
+                && parsed.budget_held
+                && parsed.key_policy_held
+        );
 
         let object = wire.as_object_mut().unwrap();
         for field in fields {
             object.remove(field);
         }
         let older: AccountResponse = serde_json::from_value(wire).unwrap();
-        assert!(!older.capacity_class_held && !older.budget_held && !older.key_policy_held);
+        assert!(
+            !older.capacity_class_held
+                && !older.limits_held
+                && !older.budget_held
+                && !older.key_policy_held
+        );
     }
 
     fn event(seq: u128) -> UsageEvent {
@@ -762,6 +779,9 @@ pub struct AccountResponse {
     /// predating the holds is.
     #[serde(default)]
     pub capacity_class_held: bool,
+    /// Whether an operator explicitly set the account's limits (#205).
+    #[serde(default)]
+    pub limits_held: bool,
     /// Whether an operator has set the budget, holding it (#186). Defaults
     /// as `capacity_class_held` does.
     #[serde(default)]

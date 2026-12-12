@@ -1792,6 +1792,28 @@ pub const CATALOG: &[Mutant] = &[
         ],
     },
     Mutant {
+        id: "postgres-hold-limits-lock",
+        disables: "ordering provisioner and operator limits writes",
+        file: STORE_POSTGRES_LIB,
+        find: r#"account_limits, limits_revision, origin, created_by, limits_held
+                     FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE","#,
+        replace: r#"account_limits, limits_revision, origin, created_by, limits_held
+                     FROM tollgate_accounts WHERE account_id = $1","#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "concurrent_limits_writes_preserve_the_operators_limits"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-limits-write",
+        disables: "persisting the operator hold on limits",
+        file: STORE_POSTGRES_LIB,
+        find: "limits_held = limits_held OR $4",
+        replace: "limits_held = limits_held OR ($4 AND FALSE)",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "provisioned_limits_honour_provenance_and_operator_holds"),
+        ],
+    },
+    Mutant {
         id: "postgres-hold-class-lock",
         disables: "ordering a provisioner's class change against an operator's",
         file: STORE_POSTGRES_LIB,

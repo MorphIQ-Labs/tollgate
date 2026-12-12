@@ -1119,6 +1119,107 @@ impl PostgresStore {
         finish_transaction(tx, result).await
     }
 
+    /// Limits and the hold are ordered by the account row, together with the
+    /// snapshots that carry the limits.
+    async fn set_limits_as(
+        &self,
+        account: AccountId,
+        limits: AccountLimits,
+        scope: Option<&ProvisionerScope>,
+    ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
+        limits
+            .rate()
+            .check_enforceable()
+            .map_err(SetLimitsError::Unenforceable)?;
+        let mut tx = self.begin_write().await.map_err(storage)?;
+        let result = async {
+            let row = lock_row(
+                &mut tx,
+                sqlx::query(
+                    "SELECT status, account_limits, limits_revision, origin, created_by, limits_held
+                     FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
+                )
+                .bind(id_bytes(account.0)),
+                self.waits.row,
+            )
+            .await
+            .map_err(storage)?
+            .ok_or(SetLimitsError::UnknownAccount)?;
+            if let Some(scope) = scope {
+                if decode_authority(row.get::<String, _>(3))? != AdminAuthority::Provisioner {
+                    return Err(SetLimitsError::NotProvisioned);
+                }
+                if !scope.reaches(decode_creator(row.get(4))?.as_ref()) {
+                    return Err(SetLimitsError::NotOwned);
+                }
+            }
+            if decode_status(row.get::<String, _>(0))? == AccountStatus::Closed {
+                return Err(SetLimitsError::AccountClosed);
+            }
+            let current = row
+                .get::<Option<serde_json::Value>, _>(1)
+                .map(decode_account_limits)
+                .transpose()?;
+            let current_revision = decode_limits_revision(row.get::<i64, _>(2))?;
+            let before_held: bool = row.get(5);
+            let changed = current != Some(limits);
+            if scope.is_some() && before_held && changed {
+                return Err(SetLimitsError::OperatorHold);
+            }
+            let before = AdminState::AccountLimits {
+                limits: current,
+                revision: current_revision,
+                held: before_held,
+            };
+            let held = before_held || scope.is_none();
+            if !changed && before_held == held {
+                return Ok((before, before, None));
+            }
+            let revision = current_revision
+                .checked_add(u32::from(changed))
+                .ok_or_else(|| StoreError("account limits revision overflow".into()))?;
+            let planned = if changed {
+                let (live, unreadable) = live_snapshots(&mut tx, account).await?;
+                Some((plan_relimit(live, limits, revision)?, unreadable))
+            } else {
+                None
+            };
+            store_account_limits(&mut tx, account, limits, revision, held).await?;
+            let restamped = match planned {
+                Some((planned, unreadable)) => {
+                    Some(apply_relimit(&mut tx, planned, unreadable).await?)
+                }
+                None => None,
+            };
+            let after = AdminState::AccountLimits {
+                limits: Some(limits),
+                revision,
+                held,
+            };
+            Ok((before, after, restamped))
+        }
+        .await;
+        let (before, after, restamped) = finish_transaction(tx, result).await?;
+        let mut change = StatusChange::default();
+        if let Some(restamped) = restamped {
+            change.republished = restamped.republished;
+            change.unreadable = restamped.unreadable;
+            if pushes_exceed_capacity(restamped.pushes.len()) {
+                tracing::warn!(
+                    %account,
+                    principals = restamped.pushes.len(),
+                    capacity = PUSH_CHANNEL_CAPACITY,
+                    "account limits change emitted more pushes than the channel holds; \
+                     subscribers will resync"
+                );
+            }
+            for push in restamped.pushes {
+                self.push_to_subscribers(push);
+            }
+        }
+        Ok(AdminReceipt::new(change, before, after))
+    }
+
     /// The one capacity-class transition, for either authority (#186). The
     /// hold and the write share the account row's `FOR UPDATE` lock, as they
     /// do for status, so an operator change racing a provisioner's is ordered,
@@ -5917,16 +6018,19 @@ async fn store_account_limits(
     account: AccountId,
     limits: AccountLimits,
     revision: u32,
+    hold: bool,
 ) -> Result<(), StoreError> {
     let value = serde_json::to_value(limits)
         .map_err(|e| StoreError(format!("account limits encode: {e}")))?;
     sqlx::query(
-        "UPDATE tollgate_accounts SET account_limits = $2, limits_revision = $3
+        "UPDATE tollgate_accounts
+            SET account_limits = $2, limits_revision = $3, limits_held = limits_held OR $4
          WHERE account_id = $1",
     )
     .bind(id_bytes(account.0))
     .bind(value)
     .bind(i64::from(revision))
+    .bind(hold)
     .execute(&mut **tx)
     .await
     .map_err(storage)?;
@@ -6073,7 +6177,7 @@ async fn adopt_account_limits(
         .collect();
     let chosen = newest.principal;
     let planned = plan_relimit(live, limits, 1)?;
-    store_account_limits(tx, account, limits, 1).await?;
+    store_account_limits(tx, account, limits, 1, false).await?;
     let restamped = apply_relimit(tx, planned, unreadable).await?;
     if !differing.is_empty() {
         tracing::warn!(
@@ -6427,7 +6531,7 @@ impl AdminStore for PostgresStore {
                         expired, status, capacity_class, budget_allowance, budget_period,
                         budget_rollover, period_start_us, origin, status_set_by, restored,
                         overage_forgiven, created_by, capacity_class_held, budget_held,
-                        key_policy_held, billing_period_end_us
+                        key_policy_held, billing_period_end_us, limits_held
                  FROM tollgate_accounts WHERE account_id = $1",
             )
             .bind(id_bytes(account.0))
@@ -6460,6 +6564,7 @@ impl AdminStore for PostgresStore {
             capacity_class_held: row.get(17),
             budget_held: row.get(18),
             key_policy_held: row.get(19),
+            limits_held: row.get(21),
             schedule: decode_schedule(
                 row.get::<Option<i64>, _>(8),
                 row.get::<Option<String>, _>(9),
@@ -6539,74 +6644,16 @@ impl AdminStore for PostgresStore {
         account: AccountId,
         limits: AccountLimits,
     ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
-        limits
-            .rate()
-            .check_enforceable()
-            .map_err(SetLimitsError::Unenforceable)?;
-        let mut tx = self.begin_write().await.map_err(storage)?;
-        let result = async {
-            let row = lock_row(
-                &mut tx,
-                sqlx::query(
-                    "SELECT status, account_limits, limits_revision
-                     FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
-                )
-                .bind(id_bytes(account.0)),
-                self.waits.row,
-            )
-            .await
-            .map_err(storage)?
-            .ok_or(SetLimitsError::UnknownAccount)?;
-            if decode_status(row.get::<String, _>(0))? == AccountStatus::Closed {
-                return Err(SetLimitsError::AccountClosed);
-            }
-            let held = row
-                .get::<Option<serde_json::Value>, _>(1)
-                .map(decode_account_limits)
-                .transpose()?;
-            let before = AdminState::AccountLimits {
-                limits: held,
-                revision: decode_limits_revision(row.get::<i64, _>(2))?,
-            };
-            if held == Some(limits) {
-                return Ok((before, before, None));
-            }
-            let AdminState::AccountLimits { revision, .. } = before else {
-                return Err(StoreError("account limits receipt".into()).into());
-            };
-            let revision = revision
-                .checked_add(1)
-                .ok_or_else(|| StoreError("account limits revision overflow".into()))?;
-            let (live, unreadable) = live_snapshots(&mut tx, account).await?;
-            let planned = plan_relimit(live, limits, revision)?;
-            store_account_limits(&mut tx, account, limits, revision).await?;
-            let restamped = apply_relimit(&mut tx, planned, unreadable).await?;
-            let after = AdminState::AccountLimits {
-                limits: Some(limits),
-                revision,
-            };
-            Ok((before, after, Some(restamped)))
-        }
-        .await;
-        let (before, after, restamped) = finish_transaction(tx, result).await?;
-        let mut change = StatusChange::default();
-        if let Some(restamped) = restamped {
-            change.republished = restamped.republished;
-            change.unreadable = restamped.unreadable;
-            if pushes_exceed_capacity(restamped.pushes.len()) {
-                tracing::warn!(
-                    %account,
-                    principals = restamped.pushes.len(),
-                    capacity = PUSH_CHANNEL_CAPACITY,
-                    "account limits change emitted more pushes than the channel holds; \
-                     subscribers will resync"
-                );
-            }
-            for push in restamped.pushes {
-                self.push_to_subscribers(push);
-            }
-        }
-        Ok(AdminReceipt::new(change, before, after))
+        self.set_limits_as(account, limits, None).await
+    }
+
+    async fn set_provisioned_account_limits(
+        &self,
+        account: AccountId,
+        limits: AccountLimits,
+        scope: &ProvisionerScope,
+    ) -> Result<AdminReceipt<StatusChange>, SetLimitsError> {
+        self.set_limits_as(account, limits, Some(scope)).await
     }
 
     async fn set_capacity_class(
@@ -6885,7 +6932,7 @@ async fn publish_in_tx(
     }
     // The first publication written for an account sets its limits.
     if written && held.is_none() {
-        store_account_limits(tx, account, submitted, revision).await?;
+        store_account_limits(tx, account, submitted, revision, false).await?;
     }
     let published = if generation.is_none() {
         let AdminState::Snapshot { generation, .. } = after else {
