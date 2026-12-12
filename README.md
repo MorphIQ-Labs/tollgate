@@ -51,7 +51,8 @@ permission bits, never plan names, product currencies or SQL.
 - **A control-plane server** over rustls with mTLS, rotating bearer tokens or
   Google service-account identity, disjoint instance, operator and scoped
   self-service provisioner roles, and an audit trail for every administrative
-  change and refusal.
+  change and refusal. Provisioners can move their accounts between approved
+  limits while operator-set limits hold.
 
 ## Guarantees, and how they're checked
 
@@ -66,7 +67,7 @@ Tollgate is built so that its claims are checked, not asserted:
   `deposited + overage_recorded + restored == balance + active grants + settled
   usage + settlement loss + expired`.
 - **Machine-checked proofs:** [26 Lean 4 modules](formal/lean/README.md)
-  with 471 theorems, and no `sorry` or axioms, model a request's charge
+  with 472 theorems, and no `sorry` or axioms, model a request's charge
   lifecycle, lease timing and fencing, idempotent ingest, sharded counters,
   snapshot revocation, conservation and more. CI checks them on every pull
   request.

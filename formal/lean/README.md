@@ -173,7 +173,7 @@ This Lean package contains exact models for critical contracts:
   remain separate implementation obligations.
 - `ControlPlane` models disjoint role evidence, route role-set admission, the
   provisioner's account provenance and operator hold (#39), the operator holds
-  on capacity class and budget schedule (one model, under which every
+  on capacity class, account limits and budget schedule (one model, under which every
   provisioner write to a value an operator set is refused or changes nothing)
   and on an account's credential policies (held for the whole account, so a
   credential issued after the hold is held too, with an operator publication
@@ -181,7 +181,8 @@ This Lean package contains exact models for critical contracts:
   ownership, in which a provisioned account is reachable by the identity that
   created it or, when it has no recorded creator, by the manifest's single owner,
   so no account has two provisioner owners (#187), whole-template policy
-  approval with strict enforcement (#43), and serialized administrative
+  approval with strict enforcement (#43), exact approval of the account-wide
+  limits from one template (#205), and serialized administrative
   receipt composition, whole-value replacement predecessors, and credential
   retirement identity preservation, idempotency and terminality. It assumes
   credential authenticity and atomic policy

@@ -1308,6 +1308,13 @@ pub enum SetLimitsError {
     Unenforceable(SnapshotValidationError),
     /// No such account.
     UnknownAccount,
+    /// The provisioner cannot administer an operator-created account.
+    NotProvisioned,
+    /// The account belongs to another provisioner or its creator was never
+    /// recorded and this provisioner does not own unattributed accounts.
+    NotOwned,
+    /// An operator set these limits and only an operator can change them.
+    OperatorHold,
     /// The account is [`AccountStatus::Closed`], which is terminal.
     AccountClosed,
     /// One of the account's live snapshots could not carry the new limits: its
@@ -1328,6 +1335,13 @@ impl std::fmt::Display for SetLimitsError {
         match self {
             SetLimitsError::Unenforceable(error) => error.fmt(f),
             SetLimitsError::UnknownAccount => f.write_str("unknown account"),
+            SetLimitsError::NotProvisioned => {
+                f.write_str("account was not created by a provisioner")
+            }
+            SetLimitsError::NotOwned => f.write_str(NOT_OWNED),
+            SetLimitsError::OperatorHold => {
+                f.write_str("an operator set these limits, and only an operator may change them")
+            }
             SetLimitsError::AccountClosed => f.write_str("account is closed"),
             SetLimitsError::Unpublishable { principal, error } => write!(
                 f,
@@ -1490,6 +1504,8 @@ pub struct AccountView {
     /// it against a provisioner (#186). Set by every operator class write and
     /// never cleared.
     pub capacity_class_held: bool,
+    /// An operator explicitly set the account's limits, holding them (#205).
+    pub limits_held: bool,
     /// Whether an operator has set the account's budget schedule, which holds
     /// it against a provisioner (#186). Set like `capacity_class_held`.
     pub budget_held: bool,
@@ -1942,8 +1958,9 @@ pub trait AdminStore: Send + Sync {
     ) -> Result<crate::AdminReceipt<()>, PublishSnapshotError>;
     /// Replace the account's limits, raise their revision and republish every
     /// live snapshot of the account carrying them at its next generation, in
-    /// one transaction (INVARIANTS.md 47). Setting the limits it already holds
-    /// changes nothing. Tombstones are not republished.
+    /// one transaction (INVARIANTS.md 47). An operator's write establishes a
+    /// hold, including a repeat. Repeating the current limits leaves the
+    /// revision and snapshots as they were. Tombstones are not republished.
     ///
     /// All or nothing: if any live snapshot could not carry them, none moves.
     /// A stored snapshot that does not decode already withdraws its principal;
@@ -1954,6 +1971,19 @@ pub trait AdminStore: Send + Sync {
         account: AccountId,
         limits: AccountLimits,
     ) -> Result<crate::AdminReceipt<StatusChange>, SetLimitsError>;
+    /// Change a provisioned account's limits (#205), using the same transaction
+    /// as [`set_account_limits`](Self::set_account_limits). The caller supplies
+    /// limits approved by an authenticated template grant. Under the write
+    /// lock, the store checks the account's origin and creator against
+    /// `scope` and refuses changes to limits an operator has set. Repeating the
+    /// current limits succeeds without moving the revision, hold or snapshots.
+    async fn set_provisioned_account_limits(
+        &self,
+        account: AccountId,
+        limits: AccountLimits,
+        scope: &crate::ProvisionerScope,
+    ) -> Result<crate::AdminReceipt<StatusChange>, SetLimitsError>;
+
     /// Withdraw a principal's snapshot by tombstoning it at its current
     /// generation, and push the revocation to subscribers. The tombstone is
     /// durable, so no positive snapshot at or below that generation can resurrect

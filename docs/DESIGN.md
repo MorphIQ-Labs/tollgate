@@ -10418,6 +10418,41 @@ rolling upgrade earlier servers neither compare nor stamp.
 and budget, already have one writer. The split ceiling and heaviest quote
 admission derives from snapshots only narrow, whatever order they arrive in.
 
+## Provisioner plan changes use approved account limits (GH-205)
+
+A signup service needed to change plans without holding an operator credential.
+An approved key policy could not replace the account's limits through
+publication because invariant 47 gives the account one revision for all of its
+snapshots. The existing limits route now accepts an explicitly approved account
+limits value from the caller's authenticated template set. It compares the
+whole account-wide value in O(approved templates) on this administrative
+request. Principal-specific limits, pricing and permissions are still approved
+on key policy publication.
+
+Both stores use the existing limits transition and serialize provisioner
+ownership, the hold and the write at the account. Validation of all readable
+live snapshots precedes mutation. A hold-only operator repeat updates the
+account and its audit receipt without a revision or snapshot update. An
+operator's initial publication or legacy adoption can establish revision one.
+Only an explicit limits write establishes the limits hold. Limits are stamped
+into every live snapshot, so the account-wide credential-policy hold
+(`key_policy_held`) refuses a provisioner's change as well; an operator who
+published a policy never loses its limits to a plan sync. The restamp touches
+only the account-wide members, so until a credential is rebound its snapshot
+pairs the new template's limits with the previous template's other fields. We
+accepted that window rather than require the route to carry a whole policy: the
+account-wide value is exactly one approved template's, every other field was
+approved when bound, and the rebind restores one whole policy. The capacity
+and budget siblings already serialize their own holds.
+
+PostgreSQL migration 0034 adds the hold and backfills provisioned accounts whose limits
+revision is above one, or whose limits exist at revision one with no snapshot
+ever stored. The account response field is additive with a false
+default when absent. The store trait, Rust error and receipt shapes change.
+The security guide defines rollout and recovery, including protection for
+revision-one settings. Account snapshots and admission use the existing
+revision and layout.
+
 ## A holder reports its own failures (GH-140)
 
 Operator credits need a person for every failed charge, after ingestion has

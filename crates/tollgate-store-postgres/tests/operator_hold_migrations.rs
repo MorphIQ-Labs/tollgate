@@ -1,5 +1,4 @@
-//! Migration 0031 (#186): which existing provisioned accounts it holds, and
-//! that rows a server predating it inserts are held by nothing.
+//! Migrations 0031 and 0034: which existing provisioned accounts they hold.
 use std::borrow::Cow;
 
 use sqlx::{Connection, PgConnection, migrate::Migrator};
@@ -198,6 +197,115 @@ async fn existing_holds_are_attributed_and_older_writers_hold_nothing() {
         .await
         .expect("an account an older binary created is held by nothing");
 
+    drop(store);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO public; DROP SCHEMA {schema} CASCADE"
+    )))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn limits_backfill_holds_only_provable_operator_changes() {
+    let _guard = DB_LOCK.lock().await;
+    let Ok(url) = std::env::var("TOLLGATE_PG_URL") else {
+        assert!(
+            std::env::var_os("TOLLGATE_REQUIRE_PG").is_none(),
+            "PostgreSQL is required"
+        );
+        eprintln!("SKIPPED: TOLLGATE_PG_URL not set");
+        return;
+    };
+    let mut connection = PgConnection::connect(&url)
+        .await
+        .expect("connect to test database");
+    let schema = format!("tollgate_limits_hold_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {schema}; SET search_path TO {schema}"
+    )))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    catalogue(33).run(&mut connection).await.unwrap();
+
+    let limits = tollgate_core::ResolvedLimits::new(1)
+        .with_weighted_rate(10, 20)
+        .account_limits();
+    let rows = [
+        // No limits yet: nothing to hold.
+        (AccountId(1), "Provisioner", 0, false),
+        // Limits at revision one and no snapshot ever stored: no publication
+        // or adoption can have set them, so an operator did.
+        (AccountId(2), "Provisioner", 1, true),
+        // Above revision one only an operator could have changed them.
+        (AccountId(3), "Provisioner", 2, true),
+        (AccountId(4), "Operator", 2, false),
+        // Revision one with a stored snapshot: indistinguishable from a
+        // provisioner's first bind, so unheld (documented in the migration).
+        (AccountId(5), "Provisioner", 1, false),
+    ];
+    for (account, origin, revision, _) in rows {
+        insert(&mut connection, account, origin, "BestEffort").await;
+        let value = (revision > 0).then(|| serde_json::to_value(limits).unwrap());
+        sqlx::query(
+            "UPDATE tollgate_accounts SET account_limits = $2, limits_revision = $3
+             WHERE account_id = $1",
+        )
+        .bind(account.0.to_be_bytes().to_vec())
+        .bind(value)
+        .bind(i64::from(revision))
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    }
+
+    let document = serde_json::json!({"account_id": AccountId(5).0, "key_id": 5});
+    sqlx::query(
+        "INSERT INTO tollgate_snapshots (principal, generation, snapshot, deleted)
+         VALUES ($1, 1, $2, FALSE)",
+    )
+    .bind(5_u128.to_be_bytes().to_vec())
+    .bind(document)
+    .execute(&mut connection)
+    .await
+    .unwrap();
+
+    catalogue(34).run(&mut connection).await.unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let schema_url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    let store = PostgresStore::connect(&schema_url, GrantPolicy::default())
+        .await
+        .unwrap();
+    let scope = tollgate_store::ProvisionerScope::new(
+        tollgate_store::ProvisionerIdentity::new("signup-service").unwrap(),
+        true,
+    );
+    for (account, origin, _, held) in rows {
+        let view = AdminStore::account_view(&*store, account)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.limits_held, held, "{account}");
+        if origin == "Provisioner" {
+            let result = AdminStore::set_provisioned_account_limits(
+                &*store,
+                account,
+                tollgate_core::ResolvedLimits::new(1).account_limits(),
+                &scope,
+            )
+            .await;
+            if held {
+                assert_eq!(
+                    result.unwrap_err(),
+                    tollgate_store::SetLimitsError::OperatorHold
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
     drop(store);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SET search_path TO public; DROP SCHEMA {schema} CASCADE"

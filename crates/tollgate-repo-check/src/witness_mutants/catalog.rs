@@ -1792,6 +1792,28 @@ pub const CATALOG: &[Mutant] = &[
         ],
     },
     Mutant {
+        id: "postgres-hold-limits-lock",
+        disables: "ordering provisioner and operator limits writes",
+        file: STORE_POSTGRES_LIB,
+        find: r#"key_policy_held
+                     FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE","#,
+        replace: r#"key_policy_held
+                     FROM tollgate_accounts WHERE account_id = $1","#,
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "concurrent_limits_writes_preserve_the_operators_limits"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-limits-write",
+        disables: "persisting the operator hold on limits",
+        file: STORE_POSTGRES_LIB,
+        find: "limits_held = limits_held OR $4",
+        replace: "limits_held = limits_held OR ($4 AND FALSE)",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "provisioned_limits_honour_provenance_and_operator_holds"),
+        ],
+    },
+    Mutant {
         id: "postgres-hold-class-lock",
         disables: "ordering a provisioner's class change against an operator's",
         file: STORE_POSTGRES_LIB,
@@ -1857,6 +1879,46 @@ pub const CATALOG: &[Mutant] = &[
                         && let Some(record)"#,
         witnesses: &[
             store(Target::Test("credential_activity"), "an_operator_withdrawing_again_holds_the_account"),
+        ],
+    },
+    Mutant {
+        id: "postgres-hold-limits-policy",
+        disables: "holding limits through an operator's credential policy",
+        file: STORE_POSTGRES_LIB,
+        find: "(before_held || policy_held) && changed",
+        replace: "before_held && changed",
+        witnesses: &[
+            store_postgres(Target::Test("postgres_suite"), "an_operators_policy_holds_the_accounts_limits_against_a_provisioner"),
+        ],
+    },
+    Mutant {
+        id: "memory-hold-limits-check",
+        disables: "refusing a provisioner's change to limits an operator set",
+        file: STORE_MEMORY,
+        find: "(record.limits_held || record.key_policy_held) && changed",
+        replace: "record.key_policy_held && changed",
+        witnesses: &[
+            store(Target::Test("store_suite"), "provisioned_limits_honour_provenance_and_operator_holds"),
+        ],
+    },
+    Mutant {
+        id: "memory-hold-limits-policy",
+        disables: "holding limits through an operator's credential policy",
+        file: STORE_MEMORY,
+        find: "(record.limits_held || record.key_policy_held) && changed",
+        replace: "record.limits_held && changed",
+        witnesses: &[
+            store(Target::Test("store_suite"), "an_operators_policy_holds_the_accounts_limits_against_a_provisioner"),
+        ],
+    },
+    Mutant {
+        id: "memory-hold-limits-write",
+        disables: "recording an operator's limits write as a hold",
+        file: STORE_MEMORY,
+        find: "let held = record.limits_held || scope.is_none();",
+        replace: "let held = record.limits_held;",
+        witnesses: &[
+            store(Target::Test("store_suite"), "provisioned_limits_honour_provenance_and_operator_holds"),
         ],
     },
     // ---- Example service ----

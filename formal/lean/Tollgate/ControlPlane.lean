@@ -237,7 +237,7 @@ theorem a_held_value_refuses_a_change {α : Type} [DecidableEq α] (v t : α)
     provisionerSet ⟨.provisioner, false, v, true⟩ t = .error .operatorHold := by
   simp [provisionerSet, differs]
 
-/-- Once an operator writes an account's class or schedule, every provisioner
+/-- Once an operator writes an account's class, limits or schedule, every provisioner
 write of it is refused or changes nothing. A refused or unchanged write leaves
 the state it found, so no sequence of them moves the value either. -/
 theorem an_operator_value_holds {α : Type} [DecidableEq α] (a t : Held α) (v target : α)
@@ -517,6 +517,23 @@ structure SnapshotPolicy where
 def approvePolicy (templates : List SnapshotPolicy) (candidate : SnapshotPolicy)
     (strict : Bool) : Option SnapshotPolicy :=
   if strict = true ∧ candidate ∈ templates then some candidate else none
+
+/-! The limits route approves the account-wide value of one template.
+The limit tuple is represented by a single exact value, just as in the
+whole-policy model. The generic hold model applies to the approved write. -/
+def approveAccountLimits (templates : List SnapshotPolicy) (candidate : Nat) : Option Nat :=
+  if candidate ∈ templates.map SnapshotPolicy.limits then some candidate else none
+
+theorem approved_account_limits_come_from_one_template
+    (templates : List SnapshotPolicy) (candidate approved : Nat)
+    (accepted : approveAccountLimits templates candidate = some approved) :
+    ∃ template ∈ templates, template.limits = approved := by
+  unfold approveAccountLimits at accepted
+  split at accepted
+  next h =>
+    cases accepted
+    exact List.mem_map.mp h
+  next h => cases accepted
 
 theorem approved_policy_is_one_whole_template
     (templates : List SnapshotPolicy) (candidate published : SnapshotPolicy) (strict : Bool)

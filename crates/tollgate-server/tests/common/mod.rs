@@ -53,6 +53,12 @@ pub fn provisioner_template() -> ProvisionerPolicyTemplate {
     }
 }
 
+pub fn paid_provisioner_template() -> ProvisionerPolicyTemplate {
+    let mut template = provisioner_template();
+    template.limits = template.limits.with_weighted_rate(200, 400);
+    template
+}
+
 pub fn policy() -> SecurityPolicy {
     let verifier = Arc::new(HmacRegistry::new(b"fixture-server-secret"));
     verifier.install_credentials([
@@ -76,7 +82,7 @@ pub fn policy() -> SecurityPolicy {
                 "test-provisioner",
                 ProvisionerLimits::new(
                     tollgate_core::CostUnits(PROVISIONER_MAX_BUDGET),
-                    vec![provisioner_template()],
+                    vec![provisioner_template(), paid_provisioner_template()],
                 )
                 .unwrap(),
             )

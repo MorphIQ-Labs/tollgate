@@ -1,5 +1,5 @@
 //! Operator holds and provisioner ownership over *sequences* of writes
-//! (#186, #187, INVARIANTS.md 41).
+//! (#186, #187, #205, INVARIANTS.md 41).
 //!
 //! Both backends are walked against the one model here, so each is held to the
 //! rule and the two to each other. After every write the outcome must be the
@@ -16,8 +16,8 @@ use tollgate_core::{
 };
 use tollgate_store::{
     AccountConfig, AdminAuthority, AdminStore, BudgetError, KeyDirectory, KeyError, KeyRecord,
-    KeySnapshotError, ProvisionerIdentity, ProvisionerScope, PublishSnapshotError, SetStatusError,
-    SnapshotResolution, SnapshotSource,
+    KeySnapshotError, ProvisionerIdentity, ProvisionerScope, PublishSnapshotError, SetLimitsError,
+    SetStatusError, SnapshotResolution, SnapshotSource,
 };
 
 pub trait Backend: KeyDirectory + AdminStore + SnapshotSource {}
@@ -48,6 +48,7 @@ pub enum Write {
     /// Operator only; a provisioner has no suspension and activates instead.
     Suspend,
     Class(bool),
+    Limits(u16),
     Budget(Option<u8>),
     Publish(usize),
     Withdraw(usize),
@@ -78,6 +79,7 @@ pub fn walk_strategy() -> impl Strategy<Value = Vec<(Actor, usize, Write)>> {
         1 => Just(Write::Activate),
         1 => Just(Write::Suspend),
         1 => any::<bool>().prop_map(Write::Class),
+        2 => (1_000_u16..1_003).prop_map(Write::Limits),
         1 => proptest::option::of(1_u8..3).prop_map(Write::Budget),
         3 => (0..KEYS).prop_map(Write::Publish),
         3 => (0..KEYS).prop_map(Write::Withdraw),
@@ -112,6 +114,8 @@ struct Account {
     status_by_operator: bool,
     class: CapacityClass,
     class_held: bool,
+    rate: Option<u16>,
+    limits_held: bool,
     schedule: Option<BudgetSchedule>,
     budget_held: bool,
     policy_held: bool,
@@ -145,7 +149,7 @@ macro_rules! refusals {
         }
     )*};
 }
-refusals!(BudgetError, KeySnapshotError);
+refusals!(BudgetError, KeySnapshotError, SetLimitsError);
 
 impl From<SetStatusError> for Refusal {
     fn from(error: SetStatusError) -> Self {
@@ -225,6 +229,13 @@ fn expected(
             account.class = class;
             account.class_held |= by_operator;
         }
+        Write::Limits(rate) => {
+            // Account limits are stamped into every live snapshot, so an
+            // operator's policy holds them as well as an operator's limits.
+            refuse_if((account.limits_held || account.policy_held) && account.rate != Some(rate))?;
+            account.rate = Some(rate);
+            account.limits_held |= by_operator;
+        }
         Write::Budget(allowance) => {
             let schedule = schedule(allowance);
             refuse_if(account.budget_held && account.schedule != schedule)?;
@@ -234,6 +245,7 @@ fn expected(
         Write::Publish(key) => {
             refuse_if(account.policy_held)?;
             account.policies[key] = Policy::Live;
+            account.rate.get_or_insert(1_000);
             account.policy_held |= by_operator;
         }
         // A policy's account is its credential's, whichever route names it.
@@ -242,6 +254,7 @@ fn expected(
                 return Err(Refusal::Binding);
             }
             account.policies[key] = Policy::Live;
+            account.rate.get_or_insert(1_000);
             account.policy_held = true;
         }
         Write::Rotate(key) => {
@@ -268,6 +281,10 @@ fn class(assured: bool) -> CapacityClass {
     } else {
         CapacityClass::BestEffort
     }
+}
+
+fn limits(rate: u16) -> ResolvedLimits {
+    ResolvedLimits::new(64).with_weighted_rate(rate.into(), 1_000)
 }
 
 fn schedule(allowance: Option<u8>) -> Option<BudgetSchedule> {
@@ -317,7 +334,7 @@ fn policy(account: AccountId, key: Option<KeyId>, model: &Account) -> Publishabl
         model.status,
         Timestamp::from_second(10_000).unwrap(),
         PermissionBits::ALL,
-        ResolvedLimits::new(64).with_weighted_rate(1_000, 1_000),
+        limits(model.rate.unwrap_or(1_000)),
         Arc::new(CostTable::builder(CostUnits(1), CostUnits(1)).build()),
     )
     .build();
@@ -372,6 +389,8 @@ async fn setup(store: &impl Backend) -> Vec<Account> {
             status_by_operator: creator.is_none(),
             class: CapacityClass::BestEffort,
             class_held: false,
+            rate: None,
+            limits_held: false,
             schedule: None,
             budget_held: false,
             policy_held: false,
@@ -421,6 +440,18 @@ async fn apply(
         (Write::Class(assured), Some(scope)) => {
             AdminStore::set_provisioned_capacity_class(store, account, class(assured), &scope)
                 .await?;
+        }
+        (Write::Limits(rate), None) => {
+            AdminStore::set_account_limits(store, account, limits(rate).account_limits()).await?;
+        }
+        (Write::Limits(rate), Some(scope)) => {
+            AdminStore::set_provisioned_account_limits(
+                store,
+                account,
+                limits(rate).account_limits(),
+                &scope,
+            )
+            .await?;
         }
         (Write::Budget(allowance), None) => {
             AdminStore::set_budget_schedule(
@@ -529,6 +560,7 @@ async fn assert_reads(store: &impl Backend, accounts: &[Account], step: &str) {
                 view.status_set_by == AdminAuthority::Operator,
                 view.capacity_class,
                 view.capacity_class_held,
+                view.limits_held,
                 view.schedule,
                 view.budget_held,
                 view.key_policy_held,
@@ -538,6 +570,7 @@ async fn assert_reads(store: &impl Backend, accounts: &[Account], step: &str) {
                 model.status_by_operator,
                 model.class,
                 model.class_held,
+                model.limits_held,
                 model.schedule,
                 model.budget_held,
                 model.policy_held,
@@ -547,7 +580,15 @@ async fn assert_reads(store: &impl Backend, accounts: &[Account], step: &str) {
         for (key, expected) in model.policies.into_iter().enumerate() {
             let current = principal(index, key, model.versions[key]);
             let policy = match store.snapshot(current).await.unwrap() {
-                SnapshotResolution::Present(_) => Policy::Live,
+                SnapshotResolution::Present(snapshot) => {
+                    assert_eq!(
+                        snapshot.limits.account_limits(),
+                        limits(model.rate.expect("a live policy initialized limits"))
+                            .account_limits(),
+                        "account {index} credential {key} after {step}"
+                    );
+                    Policy::Live
+                }
                 SnapshotResolution::Revoked { .. } => Policy::Withdrawn,
                 SnapshotResolution::Unknown => Policy::Absent,
                 SnapshotResolution::Unreadable { .. } => panic!("a written policy must read"),

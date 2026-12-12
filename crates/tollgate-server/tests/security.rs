@@ -57,7 +57,7 @@ async fn every_control_plane_route_requires_its_own_role_before_decoding() {
         ),
         ("POST", "/v1/admin/accounts/invalid/status", ADMIN),
         ("POST", "/v1/admin/accounts/invalid/capacity-class", ADMIN),
-        ("POST", "/v1/admin/accounts/invalid/limits", OPERATOR_ONLY),
+        ("POST", "/v1/admin/accounts/invalid/limits", ADMIN),
         ("GET", "/v1/admin/accounts/invalid", ADMIN),
         ("PUT", "/v1/admin/accounts/invalid/budget", ADMIN),
         ("POST", "/v1/admin/accounts/invalid/keys", ADMIN),
@@ -858,6 +858,9 @@ async fn every_admin_mutation_logs_its_actor_and_the_backend_receipt() {
         .unwrap();
     assert!(limited["before"].contains("revision: 1"), "{limited:?}");
     assert!(limited["after"].contains("revision: 2"), "{limited:?}");
+    assert_eq!(limited["role"], "operator");
+    assert!(limited["before"].contains("held: false"), "{limited:?}");
+    assert!(limited["after"].contains("held: true"), "{limited:?}");
     let removed = confirmed
         .iter()
         .find(|event| event["action"] == "remove_snapshot")

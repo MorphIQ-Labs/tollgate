@@ -247,6 +247,9 @@ pub enum AdminState {
         limits: Option<tollgate_core::AccountLimits>,
         /// Their revision; zero before any were set.
         revision: u32,
+        /// Whether an operator explicitly set the limits.
+        #[cfg_attr(feature = "wire", serde(default))]
+        held: bool,
     },
     /// A publication's identity, not a duplicate of its entire policy graph.
     /// The principal is the audit target and generations are immutable.

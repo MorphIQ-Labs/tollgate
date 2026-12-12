@@ -575,6 +575,11 @@ impl From<SetLimitsError> for ApiError {
                 ApiError::out_of_range("invalid-snapshot-limits", e.to_string())
             }
             SetLimitsError::UnknownAccount => ApiError::not_found("unknown-account", e.to_string()),
+            SetLimitsError::NotProvisioned => {
+                ApiError::refused_scope("account-not-provisioned", e.to_string())
+            }
+            SetLimitsError::NotOwned => ApiError::refused_scope("account-not-owned", e.to_string()),
+            SetLimitsError::OperatorHold => ApiError::refused_scope("operator-hold", e.to_string()),
             SetLimitsError::AccountClosed => ApiError {
                 status: StatusCode::CONFLICT,
                 code: "account-closed",

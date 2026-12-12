@@ -33,7 +33,7 @@ Tests verify enforcement; they don't replace it.
 | Unit, property and integration tests | The behavior. Property tests (`proptest`) cover the interleavings fixed tests miss. | Every pull request |
 | Backend parity | `MemoryStore` is the executable specification. `PostgresStore` passes the same scenario suite, test by test and name by name, and a check fails if a mirrored test drives a different contract on each side. | Every pull request |
 | Mutation testing | Code a pull request changes is mutated with `cargo-mutants`. A mutant that no test catches fails the build, so a test that doesn't bite can't pass as coverage. A test that merely runs out of time does not count as catching it: the mutant is run again, and a hang is accepted only by name, with a written reason. | Every pull request |
-| Machine-checked proofs | 26 Lean 4 modules with 471 theorems prove exact models of the critical accounting and concurrency state machines. The gate rejects any `sorry` or `admit`. | Every pull request |
+| Machine-checked proofs | 26 Lean 4 modules with 472 theorems prove exact models of the critical accounting and concurrency state machines. The gate rejects any `sorry` or `admit`. | Every pull request |
 | Proof mutation testing | Every transition in the Lean models is mutated, one change at a time: a flipped guard, a dropped update, a loosened bound. Some theorem must fail for each, so a proof cannot pass against a model it doesn't pin down. An equivalent mutant is excused only by name, with a written reason. | Every pull request |
 | Allocation assertions | The steady-state admission path allocates nothing it owns; counted deterministically. | Every pull request |
 | Performance gates | Hot-path benchmarks and loopback load tests against calibrated thresholds, with the host and revision recorded. See [performance](PERFORMANCE.md). | Locally, on a controlled host |
@@ -47,7 +47,7 @@ allocation counts.
 
 ## The invariant map
 
-Each invariant, and the Lean modules whose theorems it cites. 30 of the 49
+Each invariant, and the Lean modules whose theorems it cites. 31 of the 49
 rest partly on a machine-checked proof. The others are enforced by types, by
 their owning component, or by tested convention, as each one states. A dash
 means no proof is claimed, not that the invariant is unchecked.
@@ -99,13 +99,13 @@ theorem or invariant count stated on this page or in the README goes stale.
 | 38 | CLI information requests precede application startup and validation. | — |
 | 39 | Load execution failures remain reportable under the deployment panic policy. | — |
 | 40 | Instance-local sharding separates request-serving threads only while affinities outnumber neither the shards nor their holders. | — |
-| 41 | A provisioner can neither deposit, fund an account beyond one ceiling per billing cycle and one calendar allowance per calendar period, close, grant a capacity class its identity does not list, exceed its budget ceiling, extend credit, reach an operator's account or one recorded as another provisioner identity's, nor undo an operator's status, capacity class, budget schedule or key policy, exhaust snapshot generations through caller-selected jumps, or publish unapproved policy. | [Conservation](../formal/lean/Tollgate/Conservation.lean), [ControlPlane](../formal/lean/Tollgate/ControlPlane.lean) |
+| 41 | A provisioner can neither deposit, fund an account beyond one ceiling per billing cycle and one calendar allowance per calendar period, close, grant a capacity class its identity does not list, exceed its budget ceiling, extend credit, reach an operator's account or one recorded as another provisioner identity's, nor undo an operator's status, capacity class, account limits, budget schedule or key policy, exhaust snapshot generations through caller-selected jumps, or publish unapproved policy. | [Conservation](../formal/lean/Tollgate/Conservation.lean), [ControlPlane](../formal/lean/Tollgate/ControlPlane.lean) |
 | 42 | Instances starting together all migrate or wait; none is aborted for waiting. | — |
 | 43 | A connection to PostgreSQL is as protected as its settings require, and an exposed one is never silent. | — |
 | 44 | A committed charge is credited at most once, for exactly its recorded units, to the funding it came from. | [ControlPlane](../formal/lean/Tollgate/ControlPlane.lean), [UsageCredit](../formal/lean/Tollgate/UsageCredit.lean) |
 | 45 | A committed charge is given up only for a stated reason. | — |
 | 46 | An HTTP request presents one unambiguous credential or none. | — |
-| 47 | An account's limits have one writer and one order. | — |
+| 47 | An account's limits have one writer and one order. | [ControlPlane](../formal/lean/Tollgate/ControlPlane.lean) |
 | 48 | A failure the holder reports credits only the charge being recorded, and only while the holder could still have given its units back. | [UsageCredit](../formal/lean/Tollgate/UsageCredit.lean) |
 | 49 | Forfeited lease units return only by an operator's explicit restore, once per lease, and the lease then takes no more usage. | [Conservation](../formal/lean/Tollgate/Conservation.lean) |
 <!-- invariant-map:end -->

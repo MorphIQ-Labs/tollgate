@@ -850,6 +850,15 @@ where
         AdminStore::set_account_limits(&*self.inner, account, limits).await
     }
 
+    async fn set_provisioned_account_limits(
+        &self,
+        account: AccountId,
+        limits: tollgate_core::AccountLimits,
+        scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<StatusChange>, tollgate_store::SetLimitsError> {
+        AdminStore::set_provisioned_account_limits(&*self.inner, account, limits, scope).await
+    }
+
     async fn set_budget_schedule(
         &self,
         account: AccountId,
@@ -1338,6 +1347,18 @@ impl AdminStore for RejectingStore {
         _limits: tollgate_core::AccountLimits,
     ) -> Result<AdminReceipt<StatusChange>, tollgate_store::SetLimitsError> {
         unreachable!("{}: AdminStore::set_account_limits", self.reason)
+    }
+
+    async fn set_provisioned_account_limits(
+        &self,
+        _account: AccountId,
+        _limits: tollgate_core::AccountLimits,
+        _scope: &tollgate_store::ProvisionerScope,
+    ) -> Result<AdminReceipt<StatusChange>, tollgate_store::SetLimitsError> {
+        unreachable!(
+            "{}: AdminStore::set_provisioned_account_limits",
+            self.reason
+        )
     }
 
     async fn set_budget_schedule(

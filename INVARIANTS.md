@@ -3647,7 +3647,7 @@ suites, each at its backend's highest storable total),
     billing cycle and one calendar allowance per calendar period, close, grant a capacity class its identity
     does not list, exceed its budget ceiling, extend credit, reach an operator's
     account or one recorded as another provisioner identity's, nor undo an
-    operator's status, capacity class, budget schedule or key policy, exhaust
+    operator's status, capacity class, account limits, budget schedule or key policy, exhaust
     snapshot generations through caller-selected jumps, or publish unapproved
     policy.**
     A `provisioner` identity (#39) reaches every admin route except
@@ -3658,7 +3658,9 @@ suites, each at its backend's highest storable total),
     `allowed_capacity_classes` lists (`BestEffort` alone unless the operator
     lists more, #186); set an allowance no larger than its
     identity's `max_budget_allowance`; and publish only `Strict` key snapshots
-    matching one whole policy template approved for that identity.
+    matching one whole policy template approved for that identity. An explicit
+    account-limits write by a provisioner must match one template's entire
+    account-wide limits value.
     Key-snapshot generations are store-allocated: first publication is 1,
     then the locked live or revoked watermark plus one, regardless of the
     submitted generation. A repeat is a new publication; arithmetic overflow
@@ -3667,7 +3669,8 @@ suites, each at its backend's highest storable total),
     Every account-scoped route requires the account's `origin` to be
     `Provisioner` and its recorded creator to be the calling identity (#187),
     activation refuses an account whose current status an operator set, and a
-    class, budget or key-policy write refuses a value an operator set (#186).
+    capacity class, limits, budget or key-policy write respects the respective
+    operator hold.
     Every scope refusal is `403` and audited; none moves the store.
 
     Enforcement, top of the ladder first. *Unrepresentable:* a provisioner
@@ -3736,9 +3739,11 @@ suites, each at its backend's highest storable total),
     mirrored, the `ClassNotGranted` refusals in
     `provisioned_capacity_class_honours_provenance_and_operator_holds`.
 
-    **Operator holds (#186).** An account carries three flags, each set by
-    every operator write of its value, a repeat included, and never cleared:
-    `capacity_class_held`, `budget_held` and `key_policy_held`. No route
+    **Operator holds (#186, #205).** An account records
+    `capacity_class_held`, `limits_held`, `budget_held` and `key_policy_held`.
+    An explicit operator write of the class, limits or schedule sets its flag,
+    a repeat included. The credential-policy flag follows the publication and
+    withdrawal rules below. No route
     releases one, by design: an operator can still set a held value at any
     time, so an account is never stuck, only out of the provisioner's hands.
     *Component-owned:* the store reads each under the account row lock or
@@ -3746,9 +3751,10 @@ suites, each at its backend's highest storable total),
     and holds or lands second and wins. An operator's withdrawal takes the
     account row before it looks at the policy, so what it holds is decided by
     what it withdrew, and in the lock order every publication follows.
-    `set_provisioned_capacity_class` and
+    `set_provisioned_capacity_class`, `set_provisioned_account_limits` and
     `set_provisioned_budget_schedule` refuse a provisioner any value other
-    than the held one with `operator-hold`; repeating it changes nothing.
+    than the held one with `operator-hold`. Repeating held limits preserves
+    the revision and snapshots. See invariant 47 for limits authority.
     `key_policy_held` is the account's, not a credential's: any operator
     publication that writes, or withdrawal of an existing policy, sets it, and
     then `publish_provisioned_key_snapshot` refuses every publication on the
@@ -4190,17 +4196,46 @@ suites, each at its backend's highest storable total),
 
 47. **An account's limits have one writer and one order.** The two rate buckets
     and the account concurrency ceiling belong to the account, and the store
-    holds them with a revision that only increases. The first publication
-    written for an account sets them at revision one; `set_account_limits`
-    changes them, raising the revision and republishing every live snapshot of
+    holds them with a revision that only increases. The first publication for
+    an account with unset limits initializes them at revision one. An
+    explicit limits write initializes or changes the limits, raising the revision and republishing every live snapshot of
     the account at its next generation in the same transaction, so the account
     and its live snapshots cannot be observed disagreeing. A publication
     carrying different limits is refused, and every stored snapshot states the
     revision whatever was submitted. A change that any live snapshot could not
     carry, because its principal ceiling would not fit or its largest quote
     would exceed the burst, moves nothing. Closed accounts and unknown ones are
-    refused. A provisioner cannot change limits (41): its first publication
-    sets them from an approved template.
+    refused. A provisioner can change an account it owns to the entire
+    account-wide limits value of one approved template (41). The
+    authenticated handler owns this comparison and audits
+    `403 scope-forbidden` without calling the store for an unapproved value.
+    The store checks account provenance and creator, closure,
+    `limits_held` and `key_policy_held` under the same account lock as the
+    write. A different approved value on an account with either flag set is
+    `403 operator-hold`: limits are stamped into every live snapshot, so a
+    credential policy an operator published holds them as well as an explicit
+    operator limits write. A repeat leaves the revision and snapshots
+    unchanged. An explicit operator write establishes `limits_held`, a repeat
+    included. Publication and legacy adoption can initialize limits without
+    establishing it; an operator's publication holds them through
+    `key_policy_held`. Limits republication restamps only the account-wide
+    members: each snapshot keeps its own principal-specific policy, so
+    between a provisioner's limits change and its rebind of each credential a
+    snapshot can pair the new template's account limits with the previous
+    template's other fields. The account-wide members are exactly one approved
+    template's, every other field was itself approved when bound, and a bind
+    of the matching template restores one whole policy; both halves are
+    witnessed by `a_limits_change_restamps_account_limits_only_and_a_rebind_restores_the_whole_policy`.
+
+    Migration 0034 holds provisioned accounts above revision one, because only
+    an operator could increase the revision before the upgrade, and accounts
+    with limits at revision one but no snapshot ever stored, because no
+    publication or adoption can have set those. One case reads as unheld: an
+    operator's explicit write at revision one on an account with stored
+    snapshots, which `key_policy_held` covers when an operator published them.
+    A provisioner's bind needs limits equal to an approved template, so such
+    limits equal one; an operator reissues the write to hold them before
+    provisioners gain route access. The account read reports `limits_held`.
 
     Admission orders account limits by revision, never by snapshot generation,
     which counts one principal's publications: a stamped snapshot supersedes an
@@ -4223,8 +4258,22 @@ suites, each at its backend's highest storable total),
     `a_live_snapshot_never_contradicts_the_ledger`;
     `the_first_publication_sets_an_accounts_limits`,
     `changing_account_limits_republishes_every_live_snapshot`,
-    `limits_a_live_snapshot_cannot_carry_change_nothing` and
-    `limits_are_refused_for_an_unknown_or_closed_account` (both stores);
+    `limits_a_live_snapshot_cannot_carry_change_nothing`,
+    `limits_are_refused_for_an_unknown_or_closed_account`,
+    `provisioned_limits_honour_provenance_and_operator_holds`,
+    `an_operators_policy_holds_the_accounts_limits_against_a_provisioner`,
+    `a_limits_change_restamps_account_limits_only_and_a_rebind_restores_the_whole_policy` and
+    `operator_holds_and_ownership_survive_any_sequence_of_writes` (both stores);
+    `limits_backfill_holds_only_provable_operator_changes` and
+    `concurrent_limits_writes_preserve_the_operators_limits` (PostgreSQL);
+    over HTTP,
+    `unapproved_account_limits_are_audited_before_any_store_call` and
+    `a_provisioner_can_upgrade_and_downgrade_limits_until_an_operator_holds_them`
+    and `an_operators_key_policy_holds_the_accounts_limits_against_the_provisioner`.
+    The Lean model in `ControlPlane.lean` proves
+    `approved_account_limits_come_from_one_template` and
+    `an_operator_value_holds`, assuming exact comparison and atomic transitions.
+    Revision ordering also has these witnesses:
     `connecting_adopts_the_newest_snapshots_limits_for_an_account_with_none`
     (PostgreSQL); across a running and a restarted instance,
     `a_changed_account_limit_binds_running_and_restarted_instances_alike`;
