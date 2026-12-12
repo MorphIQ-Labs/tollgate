@@ -1136,7 +1136,8 @@ impl PostgresStore {
             let row = lock_row(
                 &mut tx,
                 sqlx::query(
-                    "SELECT status, account_limits, limits_revision, origin, created_by, limits_held
+                    "SELECT status, account_limits, limits_revision, origin, created_by, limits_held,
+                            key_policy_held
                      FROM tollgate_accounts WHERE account_id = $1 FOR UPDATE",
                 )
                 .bind(id_bytes(account.0)),
@@ -1162,8 +1163,11 @@ impl PostgresStore {
                 .transpose()?;
             let current_revision = decode_limits_revision(row.get::<i64, _>(2))?;
             let before_held: bool = row.get(5);
+            let policy_held: bool = row.get(6);
             let changed = current != Some(limits);
-            if scope.is_some() && before_held && changed {
+            // The account-wide limits are stamped into every live snapshot, so
+            // an operator's credential policy holds them too (#205).
+            if scope.is_some() && (before_held || policy_held) && changed {
                 return Err(SetLimitsError::OperatorHold);
             }
             let before = AdminState::AccountLimits {

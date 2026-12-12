@@ -1319,6 +1319,49 @@ async fn a_provisioner_can_upgrade_and_downgrade_limits_until_an_operator_holds_
     assert_eq!(body, json!({"republished": 0, "unreadable": 0}));
 }
 
+/// Account limits are stamped into every live snapshot, so a credential policy
+/// an operator published holds them even when the operator never called the
+/// limits route (#205). Repeating the stamped limits changes nothing and is
+/// allowed.
+#[tokio::test]
+async fn an_operators_key_policy_holds_the_accounts_limits_against_the_provisioner() {
+    let (_store, app) = app();
+    let account = AccountId(205);
+    let key = provisioned(&app, account).await;
+    let base = format!("/v1/admin/accounts/{account}");
+    let (status, body) = call(
+        &app,
+        common::OPERATOR,
+        "PUT",
+        format!("{base}/keys/{key}/snapshot"),
+        key_snapshot(account, EnforcementMode::Strict),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = call(&app, common::PROVISIONER, "GET", &base, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["key_policy_held"], true);
+    assert_eq!(body["limits_held"], false);
+
+    let path = format!("{base}/limits");
+    let capture = common::EventCapture::default();
+    let paid = common::paid_provisioner_template().limits.account_limits();
+    let (status, problem) = capture
+        .during(call(&app, common::PROVISIONER, "POST", &path, json!(paid)))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    assert_eq!(problem["code"], "operator-hold");
+    assert!(audit(&capture).iter().any(|event| {
+        event["role"] == "provisioner"
+            && event["outcome"] == "failed"
+            && event["code"] == "operator-hold"
+    }));
+    let free = common::provisioner_template().limits.account_limits();
+    let (status, body) = call(&app, common::PROVISIONER, "POST", &path, json!(free)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"republished": 0, "unreadable": 0}));
+}
+
 #[tokio::test]
 async fn template_reload_changes_future_publications_and_bad_reload_preserves_approval() {
     use tollgate_server::config::SecurityLoader;

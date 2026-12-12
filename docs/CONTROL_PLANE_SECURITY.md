@@ -147,7 +147,7 @@ provisioner's hands. The account read reports each:
 |---|---|---|
 | status | `status_set_by: Operator` | not activate it |
 | capacity class | `capacity_class_held` | repeat the operator's class, not change it |
-| account limits | `limits_held` | repeat the operator's limits if an approved template grants them |
+| account limits | `limits_held`, and `key_policy_held` | repeat the account's current limits if an approved template grants them, not change them |
 | budget schedule | `budget_held` | repeat the operator's schedule, not change or clear it |
 | credential policies | `key_policy_held` | not publish or withdraw any of the account's policies, a new credential's included |
 
@@ -679,17 +679,21 @@ disclosure defect.
 Keep provisioner access to the limits route gated during the rollout. Drain
 older limits writers, then let the upgraded server apply migration `0034`.
 The migration holds provisioned accounts with a limits revision greater than
-one, which only an operator could previously have raised. At revision one, a
-first publication and an explicit operator write leave the same ledger state.
-Use retained `confirmed` audit events with role `operator` and action
-`set_account_limits` to identify settings to preserve. Repeat the current
-limits as an operator and confirm `limits_held` on the account read before
-opening the route to provisioners.
+one, which only an operator could previously have raised, and accounts whose
+limits exist at revision one with no snapshot ever stored, which no
+publication can have set. The remaining case is an operator's explicit write at
+revision one on an account that has stored snapshots: a first publication
+leaves the same ledger state. Use retained `confirmed` audit events with role
+`operator` and action `set_account_limits` to identify those settings. Repeat
+the current limits as an operator and confirm `limits_held` on the account read
+before opening the route to provisioners. A provisioner's bind needs limits equal to an approved
+template, so an unreissued setting is at worst moved to another approved
+template.
 
-Only explicit operator limits writes establish this hold. A credential-policy
-hold governs publication and withdrawal. Limits republication can still update
-the account-wide fields on a held policy, so set the limits explicitly as an
-operator to hold those fields as well.
+Only explicit operator limits writes set `limits_held`. A credential policy an
+operator published sets `key_policy_held`, which holds the account's limits
+too: they are stamped into every live snapshot, so a provisioner's limits
+change is refused with `operator-hold` while either flag is set.
 
 The migration holds an exclusive table lock through the backfill. Older
 binaries cannot record the hold and reject the newer migration on startup.

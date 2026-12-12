@@ -753,7 +753,11 @@ could not be enforced as written.
 
 `200` with `{"republished": 2, "unreadable": 0}`; setting the limits the account
 already holds answers zeroes. An operator repeat sets `limits_held` without
-advancing the revision. The audit receipt records the role and both limits
+advancing the revision. A provisioner's change is refused with
+`403 operator-hold` while `limits_held` or `key_policy_held` is set; repeating
+the current limits succeeds. The route restamps only the account-wide members
+of each live snapshot, so rebind each credential to the matching template
+afterwards. The audit receipt records the role and both limits
 states, including the hold and revision. Here `unreadable` counts live snapshots that do
 not decode: they are left as they are, and are not part of `republished`.
 

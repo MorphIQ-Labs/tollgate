@@ -7351,6 +7351,145 @@ async fn provisioned_limits_honour_provenance_and_operator_holds() {
     );
 }
 
+fn digest_for(principal: u128, fill: u8) -> [u8; 32] {
+    let mut digest = [fill; 32];
+    digest[..16].copy_from_slice(&principal.to_be_bytes());
+    digest
+}
+
+/// The account-wide limits are stamped into every live snapshot, so an
+/// operator's credential policy holds them against a provisioner as well (#205,
+/// INVARIANTS.md 41). A repeat of the stamped limits changes nothing and is
+/// allowed.
+#[tokio::test]
+async fn an_operators_policy_holds_the_accounts_limits_against_a_provisioner() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let account = AccountId(206);
+    let scope = signup_scope();
+    AdminStore::create_provisioned_account(&*store, account, signup())
+        .await
+        .unwrap();
+    AdminStore::activate_provisioned(&*store, account, &scope)
+        .await
+        .unwrap();
+    let key = KeyId(2060);
+    KeyDirectory::insert_key(
+        &*store,
+        KeyRecord {
+            key_id: key,
+            account_id: account,
+            principal: Principal(2060),
+            digest: digest_for(2060, 0x5a),
+            not_after: None,
+        },
+    )
+    .await
+    .unwrap();
+    let first = owned_limits(10, 4);
+    let second = owned_limits(20, 4);
+    let mut snapshot = account_snapshot(account, 1, AccountStatus::Active);
+    snapshot.capacity_class = CapacityClass::BestEffort;
+    snapshot.limits = first;
+    snapshot.key_id = Some(key);
+    store
+        .publish_key_snapshot_next(account, key, publishable(Arc::new(snapshot)))
+        .await
+        .unwrap();
+    let view = AdminStore::account_view(&*store, account)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view.key_policy_held && !view.limits_held);
+
+    assert_eq!(
+        AdminStore::set_provisioned_account_limits(
+            &*store,
+            account,
+            second.account_limits(),
+            &scope
+        )
+        .await
+        .unwrap_err(),
+        SetLimitsError::OperatorHold
+    );
+    assert_eq!(stated(&*store, 2060).await, (first, 1, 1));
+    let repeat = AdminStore::set_provisioned_account_limits(
+        &*store,
+        account,
+        first.account_limits(),
+        &scope,
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeat.outcome.republished, 0);
+    assert_eq!(repeat.before, repeat.after);
+    // The operator can always move the limits, and that holds them too.
+    AdminStore::set_account_limits(&*store, account, second.account_limits())
+        .await
+        .unwrap();
+    assert_eq!(stated(&*store, 2060).await, (second, 2, 2));
+}
+
+/// A limits change restamps the account-wide limits into the live snapshots
+/// and leaves each one's other policy as it was, which no single template
+/// defines until the credential is rebound. Both halves are bounded: the
+/// restamped limits are exactly the requested ones, and a bind of the matching
+/// template restores one whole policy (#205, INVARIANTS.md 41).
+#[tokio::test]
+async fn a_limits_change_restamps_account_limits_only_and_a_rebind_restores_the_whole_policy() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let account = AccountId(207);
+    let scope = signup_scope();
+    AdminStore::create_provisioned_account(&*store, account, signup())
+        .await
+        .unwrap();
+    AdminStore::activate_provisioned(&*store, account, &scope)
+        .await
+        .unwrap();
+    let key = KeyId(2070);
+    KeyDirectory::insert_key(
+        &*store,
+        KeyRecord {
+            key_id: key,
+            account_id: account,
+            principal: Principal(2070),
+            digest: digest_for(2070, 0x5b),
+            not_after: None,
+        },
+    )
+    .await
+    .unwrap();
+    let small = owned_limits(10, 4);
+    let large = ResolvedLimits::new(500)
+        .with_weighted_rate(20, 10_000)
+        .with_concurrency(std::num::NonZeroU32::new(4).unwrap(), None)
+        .unwrap();
+    let bind = |limits: ResolvedLimits| {
+        let mut snapshot = account_snapshot(account, 0, AccountStatus::Active);
+        snapshot.capacity_class = CapacityClass::BestEffort;
+        snapshot.limits = limits;
+        snapshot.key_id = Some(key);
+        publishable(Arc::new(snapshot))
+    };
+    store
+        .publish_provisioned_key_snapshot(account, key, bind(small), &scope)
+        .await
+        .unwrap();
+    AdminStore::set_provisioned_account_limits(&*store, account, large.account_limits(), &scope)
+        .await
+        .unwrap();
+    let (mixed, revision, _) = stated(&*store, 2070).await;
+    assert_eq!(mixed.account_limits(), large.account_limits());
+    assert_eq!(mixed.max_items_per_request(), small.max_items_per_request());
+    assert_eq!(revision, 2);
+
+    store
+        .publish_provisioned_key_snapshot(account, key, bind(large), &scope)
+        .await
+        .unwrap();
+    assert_eq!(stated(&*store, 2070).await.0, large);
+}
+
 /// If one live snapshot cannot carry the new limits, none moves and neither
 /// does the account (INVARIANTS.md 47).
 #[tokio::test]

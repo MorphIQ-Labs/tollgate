@@ -230,7 +230,9 @@ fn expected(
             account.class_held |= by_operator;
         }
         Write::Limits(rate) => {
-            refuse_if(account.limits_held && account.rate != Some(rate))?;
+            // Account limits are stamped into every live snapshot, so an
+            // operator's policy holds them as well as an operator's limits.
+            refuse_if((account.limits_held || account.policy_held) && account.rate != Some(rate))?;
             account.rate = Some(rate);
             account.limits_held |= by_operator;
         }

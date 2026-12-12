@@ -1472,7 +1472,9 @@ impl MemoryStore {
                 return Err(SetLimitsError::AccountClosed);
             }
             let changed = record.limits != Some(limits);
-            if scope.is_some() && record.limits_held && changed {
+            // The account-wide limits are stamped into every live snapshot, so
+            // an operator's credential policy holds them too (#205).
+            if scope.is_some() && (record.limits_held || record.key_policy_held) && changed {
                 return Err(SetLimitsError::OperatorHold);
             }
             let before = AdminState::AccountLimits {

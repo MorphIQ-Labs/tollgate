@@ -238,8 +238,16 @@ refused in full and the error names that principal. Publish a compatible
 snapshot for that principal or revoke it, then retry.
 
 An explicit operator limits write establishes `limits_held`, even when the
-operator repeats the current value. A provisioner may repeat held limits it
-is still granted. See the [HTTP reference](HTTP_API.md).
+operator repeats the current value. A credential policy an operator published
+(`key_policy_held`) holds the limits as well, because they are stamped into
+every live snapshot. Against either hold a provisioner may repeat the current
+limits if an approved template grants them, and cannot change them.
+
+A provisioner's change restamps only the account-wide limits. Each credential
+keeps its own policy until it is rebound, so rebind every credential to the
+new plan's template immediately after the change; between the two a snapshot
+pairs the new limits with the previous template's other fields. See the
+[HTTP reference](HTTP_API.md).
 
 ## Issuing a credential
 

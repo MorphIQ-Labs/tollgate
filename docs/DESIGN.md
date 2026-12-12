@@ -10434,12 +10434,20 @@ ownership, the hold and the write at the account. Validation of all readable
 live snapshots precedes mutation. A hold-only operator repeat updates the
 account and its audit receipt without a revision or snapshot update. An
 operator's initial publication or legacy adoption can establish revision one.
-Only an explicit limits write establishes the limits hold. The capacity and
-budget siblings already serialize their own holds, and key policy publication
-and withdrawal retain their account-wide hold.
+Only an explicit limits write establishes the limits hold. Limits are stamped
+into every live snapshot, so the account-wide credential-policy hold
+(`key_policy_held`) refuses a provisioner's change as well; an operator who
+published a policy never loses its limits to a plan sync. The restamp touches
+only the account-wide members, so until a credential is rebound its snapshot
+pairs the new template's limits with the previous template's other fields. We
+accepted that window rather than require the route to carry a whole policy: the
+account-wide value is exactly one approved template's, every other field was
+approved when bound, and the rebind restores one whole policy. The capacity
+and budget siblings already serialize their own holds.
 
 PostgreSQL migration 0034 adds the hold and backfills provisioned accounts whose limits
-revision is above one. The account response field is additive with a false
+revision is above one, or whose limits exist at revision one with no snapshot
+ever stored. The account response field is additive with a false
 default when absent. The store trait, Rust error and receipt shapes change.
 The security guide defines rollout and recovery, including protection for
 revision-one settings. Account snapshots and admission use the existing

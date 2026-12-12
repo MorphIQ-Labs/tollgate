@@ -234,10 +234,17 @@ async fn limits_backfill_holds_only_provable_operator_changes() {
         .with_weighted_rate(10, 20)
         .account_limits();
     let rows = [
+        // No limits yet: nothing to hold.
         (AccountId(1), "Provisioner", 0, false),
-        (AccountId(2), "Provisioner", 1, false),
+        // Limits at revision one and no snapshot ever stored: no publication
+        // or adoption can have set them, so an operator did.
+        (AccountId(2), "Provisioner", 1, true),
+        // Above revision one only an operator could have changed them.
         (AccountId(3), "Provisioner", 2, true),
         (AccountId(4), "Operator", 2, false),
+        // Revision one with a stored snapshot: indistinguishable from a
+        // provisioner's first bind, so unheld (documented in the migration).
+        (AccountId(5), "Provisioner", 1, false),
     ];
     for (account, origin, revision, _) in rows {
         insert(&mut connection, account, origin, "BestEffort").await;
@@ -253,6 +260,17 @@ async fn limits_backfill_holds_only_provable_operator_changes() {
         .await
         .unwrap();
     }
+
+    let document = serde_json::json!({"account_id": AccountId(5).0, "key_id": 5});
+    sqlx::query(
+        "INSERT INTO tollgate_snapshots (principal, generation, snapshot, deleted)
+         VALUES ($1, 1, $2, FALSE)",
+    )
+    .bind(5_u128.to_be_bytes().to_vec())
+    .bind(document)
+    .execute(&mut connection)
+    .await
+    .unwrap();
 
     catalogue(34).run(&mut connection).await.unwrap();
     let separator = if url.contains('?') { '&' } else { '?' };
