@@ -271,17 +271,13 @@ fn credible_evidence(mut allocation: Allocation) -> Allocation {
     allocation
 }
 
-/// A share refusal in the domain vocabulary. Only the server's judgement of
-/// the claim is one; anything else — a proxy's page, a server that predates
-/// the route, a failure — is a storage error, which leaves the holder on what
-/// it already enforces.
+/// A share call the server did not accept. A claim is checked here before it
+/// is sent, in the server's own terms, so a refusal that still arrives is not
+/// a judgement this client can act on: like a proxy's page, a server that
+/// predates the route, or a failure, it is a storage error, which leaves the
+/// holder on what it already enforces.
 async fn share_failure(response: reqwest::Response) -> ShareError {
-    let status = response.status();
-    let problem = response.json::<Problem>().await.ok();
-    match problem.as_ref().map(|problem| problem.code.as_str()) {
-        Some("invalid-ttl") if status.as_u16() == 422 => ShareError::InvalidTtl,
-        _ => ShareError::Storage(StoreError(describe(status, problem.as_ref()))),
-    }
+    ShareError::Storage(StoreError(problem_detail(response).await))
 }
 
 #[async_trait]

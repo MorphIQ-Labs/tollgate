@@ -38,11 +38,11 @@ impl RateShare {
     /// one unit of capacity yields [`RateShare::ZERO`]; ask
     /// [`RateShare::least_rate`] for the smallest that does.
     #[must_use]
-    pub const fn of(rate: u64, limit_rate: u64, limit_burst: u64) -> Self {
+    pub fn of(rate: u64, limit_rate: u64, limit_burst: u64) -> Self {
         if limit_rate == 0 {
             return Self::ZERO;
         }
-        let rate = if rate > limit_rate { limit_rate } else { rate };
+        let rate = rate.min(limit_rate);
         // Widened: `limit_burst * rate` can exceed `u64`, the quotient cannot
         // exceed `limit_burst`.
         let burst = (limit_burst as u128 * rate as u128 / limit_rate as u128) as u64;
@@ -99,15 +99,13 @@ impl RateShare {
         self.rate == 0
     }
 
-    /// The smaller of two shares, by rate. Capacity follows rate, so this is
-    /// also the smaller capacity for shares cut from one bucket.
+    /// The most that both shares allow: the smaller rate with the smaller
+    /// capacity. For shares cut from one bucket that is the smaller share;
+    /// for shares cut from different buckets it exceeds neither in either
+    /// half.
     #[must_use]
-    pub const fn min(self, other: Self) -> Self {
-        if other.rate < self.rate || (other.rate == self.rate && other.burst < self.burst) {
-            other
-        } else {
-            self
-        }
+    pub fn min(self, other: Self) -> Self {
+        Self::recorded(self.rate.min(other.rate), self.burst.min(other.burst))
     }
 }
 
@@ -141,15 +139,11 @@ impl LimitShare {
 
     /// The dimension-wise smaller of two shares.
     #[must_use]
-    pub const fn min(self, other: Self) -> Self {
+    pub fn min(self, other: Self) -> Self {
         Self {
             requests: self.requests.min(other.requests),
             weighted: self.weighted.min(other.weighted),
-            concurrency: if other.concurrency < self.concurrency {
-                other.concurrency
-            } else {
-                self.concurrency
-            },
+            concurrency: self.concurrency.min(other.concurrency),
         }
     }
 
@@ -164,6 +158,78 @@ impl LimitShare {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_recorded_share_with_either_half_missing_is_no_share() {
+        assert_eq!(RateShare::recorded(5, 0), RateShare::ZERO);
+        assert_eq!(RateShare::recorded(0, 5), RateShare::ZERO);
+        let share = RateShare::recorded(5, 7);
+        assert_eq!((share.rate(), share.burst()), (5, 7));
+    }
+
+    #[test]
+    fn the_least_rate_is_refused_only_past_the_whole_bucket() {
+        // The whole capacity needs the whole rate, and is available.
+        assert_eq!(RateShare::least_rate(150, 50, 150), Some(50));
+        // One unit more than the bucket holds is not, whatever the rate.
+        assert_eq!(RateShare::least_rate(151, 50, 150), None);
+        // A bucket that does not exist carries nothing.
+        assert_eq!(RateShare::least_rate(1, 0, 150), None);
+        assert_eq!(RateShare::least_rate(0, 50, 0), None);
+    }
+
+    #[test]
+    fn the_smaller_share_exceeds_neither_in_either_half() {
+        let small = RateShare::recorded(10, 30);
+        let large = RateShare::recorded(20, 60);
+        assert_eq!(small.min(large), small);
+        assert_eq!(large.min(small), small);
+        // Cut from different buckets: neither is smaller in both halves.
+        let steep = RateShare::recorded(10, 90);
+        assert_eq!(steep.min(large), RateShare::recorded(10, 60));
+        assert_eq!(large.min(steep), RateShare::recorded(10, 60));
+        assert_eq!(small.min(RateShare::ZERO), RateShare::ZERO);
+
+        let a = LimitShare {
+            requests: small,
+            weighted: large,
+            concurrency: 3,
+        };
+        let b = LimitShare {
+            requests: large,
+            weighted: small,
+            concurrency: 7,
+        };
+        let least = LimitShare {
+            requests: small,
+            weighted: small,
+            concurrency: 3,
+        };
+        assert_eq!(a.min(b), least);
+        assert_eq!(b.min(a), least);
+    }
+
+    #[test]
+    fn a_share_is_zero_only_when_every_dimension_is() {
+        assert!(LimitShare::ZERO.is_zero());
+        let some = RateShare::recorded(1, 1);
+        for share in [
+            LimitShare {
+                requests: some,
+                ..LimitShare::ZERO
+            },
+            LimitShare {
+                weighted: some,
+                ..LimitShare::ZERO
+            },
+            LimitShare {
+                concurrency: 1,
+                ..LimitShare::ZERO
+            },
+        ] {
+            assert!(!share.is_zero(), "{share:?}");
+        }
+    }
 
     #[test]
     fn the_whole_rate_carries_the_whole_capacity() {

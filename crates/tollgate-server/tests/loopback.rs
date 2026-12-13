@@ -682,6 +682,89 @@ async fn limit_shares_are_claimed_and_released_over_http() {
     server.await.unwrap().unwrap();
 }
 
+/// An answer is paired with its claim by account. A server whose answers do
+/// not line up with the claims sent — one missing, or one for another
+/// account — has not answered: the client reports a failure and the holder
+/// stays on what it enforces, rather than enforcing a share meant for a
+/// different account.
+#[tokio::test]
+async fn share_answers_that_do_not_match_the_claims_are_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tollgate_core::{HolderId, LimitShare};
+    use tollgate_store::{
+        ShareAllocator, ShareAnswer, ShareClaim, ShareDemand, ShareError, ShareOutcome,
+    };
+
+    let drop_last = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(
+        DelegatingStore::wrapping(MemoryStore::new(GrantPolicy::default()).unwrap())
+            .on_claim_shares({
+                let drop_last = Arc::clone(&drop_last);
+                move |_, _, claims, _, _| {
+                    let drop_last = Arc::clone(&drop_last);
+                    async move {
+                        let mut outcomes: Vec<ShareOutcome> = claims
+                            .iter()
+                            .map(|claim| ShareOutcome {
+                                account: claim.account,
+                                answer: ShareAnswer::Unshared,
+                            })
+                            .collect();
+                        if drop_last.load(Ordering::SeqCst) {
+                            outcomes.pop();
+                        } else {
+                            outcomes.reverse();
+                        }
+                        Ok(outcomes)
+                    }
+                }
+            }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(
+        listener,
+        ServerState {
+            security: common::security(),
+            issuer: None,
+            store,
+            clock: Arc::new(SystemClock),
+        },
+        std::time::Duration::from_millis(200),
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+    let http = common::http(format!("http://{address}"));
+    let claims = [AccountId(1), AccountId(2)].map(|account| ShareClaim {
+        account,
+        enforcing: LimitShare::ZERO,
+        demand: ShareDemand::default(),
+    });
+
+    // Every claim answered, for the wrong accounts.
+    let misordered = http
+        .claim_shares(HolderId(1), &claims, SignedDuration::from_secs(10), at(0))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(misordered, ShareError::Storage(_)),
+        "{misordered:?}"
+    );
+    // Each answer for the right account, and one claim not answered.
+    drop_last.store(true, Ordering::SeqCst);
+    let short = http
+        .claim_shares(HolderId(1), &claims, SignedDuration::from_secs(10), at(0))
+        .await
+        .unwrap_err();
+    assert!(matches!(short, ShareError::Storage(_)), "{short:?}");
+
+    let _ = stop_tx.send(());
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_stack_over_loopback_http() {
     full_stack(common::TransportMode::LoopbackBearer).await;

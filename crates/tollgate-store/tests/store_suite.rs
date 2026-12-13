@@ -9759,6 +9759,16 @@ async fn an_account_that_is_not_fleet_scoped_is_answered_unshared() {
             .await
             .unwrap();
     assert_eq!(outcomes[0].answer, ShareAnswer::Unshared);
+
+    // That answer dropped what the holder held, so nothing of the old
+    // division is reserved when the account is scoped to the fleet again:
+    // another holder is granted the whole limit at once.
+    AdminStore::set_account_limits(&*store, ACCOUNT, fleet_limits(50, 150, 10).account_limits())
+        .await
+        .unwrap();
+    let whole = Holder::new(2).claim(&*store, 1, t(0)).await;
+    assert_eq!(whole.share.concurrency, 10);
+    assert!(!whole.pending.any());
 }
 
 /// A holder that stops claiming keeps its share reserved through the reclaim
@@ -9878,6 +9888,14 @@ async fn an_invalid_share_claim_changes_nothing() {
             .unwrap_err(),
         ShareError::DuplicateAccount(ACCOUNT)
     );
+    // A grant that would expire past the end of representable time is a
+    // failure of the store, not a judgement of the lifetime asked for.
+    assert!(matches!(
+        ShareAllocator::claim_shares(&*store, HolderId(1), &[claim], SHARE_TTL, Timestamp::MAX)
+            .await
+            .unwrap_err(),
+        ShareError::Storage(_)
+    ));
     // Nothing was reserved for the refused holder.
     assert_eq!(
         Holder::new(2)

@@ -542,8 +542,7 @@ pub fn settle_claim(
     });
     let weighted_limit = rate
         .weighted_rate()
-        .map(|limit| (limit.units_per_second(), limit.burst_units()))
-        .filter(|&(rate, burst)| rate > 0 && burst > 0);
+        .map(|limit| (limit.units_per_second(), limit.burst_units()));
     let concurrency_limit = limits
         .max_concurrent_requests()
         .map(std::num::NonZeroU32::get);
@@ -766,6 +765,150 @@ mod tests {
             weighted_needed: 0,
             concurrency: 1,
         }
+    }
+
+    #[test]
+    fn a_grant_is_pending_when_any_dimension_is() {
+        assert!(!SharePending::default().any());
+        for pending in [
+            SharePending {
+                requests: true,
+                ..SharePending::default()
+            },
+            SharePending {
+                weighted: true,
+                ..SharePending::default()
+            },
+            SharePending {
+                concurrency: true,
+                ..SharePending::default()
+            },
+        ] {
+            assert!(pending.any(), "{pending:?}");
+        }
+    }
+
+    /// A holder whose heaviest quote the whole weighted bucket cannot hold
+    /// has no usable part of it: it is given none, rather than a part that
+    /// refuses every request it has, and it keeps its part of the rest.
+    #[test]
+    fn a_holder_the_bucket_cannot_serve_takes_no_part_of_it() {
+        let mut fleet = Fleet::new(fleet_limits(50, 150, 10));
+        let answer = fleet.claim(
+            1,
+            ShareDemand {
+                weighted_needed: 1501,
+                ..hungry()
+            },
+        );
+        assert_eq!(answer.share.weighted, RateShare::ZERO);
+        assert!(!answer.pending.weighted);
+        assert_eq!(answer.share.requests, RateShare::of(50, 50, 150));
+        assert_eq!(answer.share.concurrency, 10);
+    }
+
+    /// Two holders each hold a fifth of the limit and the rest is free. One
+    /// that claims grows to its fair half, not into everything free.
+    #[test]
+    fn a_holder_grows_to_its_fair_part_and_no_further() {
+        let mut fleet = Fleet::new(fleet_limits(50, 150, 10));
+        let fifth = LimitShare {
+            requests: RateShare::of(10, 50, 150),
+            weighted: RateShare::of(100, 500, 1500),
+            concurrency: 2,
+        };
+        for holder in [1, 2] {
+            fleet.records.push(HeldShare {
+                holder: HolderId(holder),
+                limits_revision: 1,
+                granted: fifth,
+                demand: hungry(),
+            });
+            fleet.enforcing.insert(HolderId(holder), fifth);
+        }
+        let answer = fleet.claim(1, hungry());
+        assert_eq!(
+            answer.share,
+            LimitShare {
+                requests: RateShare::of(25, 50, 150),
+                weighted: RateShare::of(250, 500, 1500),
+                concurrency: 5,
+            }
+        );
+        assert!(!answer.pending.any());
+        fleet.assert_bounded();
+    }
+
+    /// Another holder's record carries more capacity than its rate would be
+    /// cut today. The claimant grows only into the capacity that is free, so
+    /// capacity never sums past the bucket, and is told more is coming.
+    #[test]
+    fn a_share_grows_only_into_the_capacity_that_is_free() {
+        let mut fleet = Fleet::new(fleet_limits(50, 150, 10));
+        fleet.records.push(HeldShare {
+            holder: HolderId(2),
+            limits_revision: 1,
+            granted: LimitShare {
+                requests: RateShare::recorded(10, 140),
+                ..LimitShare::ZERO
+            },
+            demand: ShareDemand::default(),
+        });
+        let answer = fleet.claim(1, hungry());
+        // Ten units of capacity are free: three requests a second carry nine.
+        assert_eq!(answer.share.requests, RateShare::recorded(3, 9));
+        assert!(answer.pending.requests);
+        fleet.assert_bounded();
+    }
+
+    /// Free capacity that is exactly what the free rate carries is enough:
+    /// the claimant takes all of the free rate.
+    #[test]
+    fn a_share_takes_all_the_free_rate_its_capacity_is_free_for() {
+        let mut fleet = Fleet::new(fleet_limits(150, 50, 10));
+        fleet.records.push(HeldShare {
+            holder: HolderId(2),
+            limits_revision: 1,
+            granted: LimitShare {
+                requests: RateShare::recorded(125, 42),
+                ..LimitShare::ZERO
+            },
+            demand: ShareDemand::default(),
+        });
+        let answer = fleet.claim(1, hungry());
+        // Twenty-five a second carry eight, and eight are free.
+        assert_eq!(answer.share.requests, RateShare::recorded(25, 8));
+        fleet.assert_bounded();
+    }
+
+    /// Releasing one holder leaves every other holder's reservation in
+    /// place, on that account and on others.
+    #[test]
+    fn a_release_drops_only_the_releasing_holders_records() {
+        let limits = fleet_limits(50, 150, 10);
+        let now = Timestamp::UNIX_EPOCH;
+        let expires_at = now + jiff::SignedDuration::from_secs(10);
+        let claim = |account: u128| ShareClaim {
+            account: AccountId(account),
+            enforcing: LimitShare::ZERO,
+            demand: hungry(),
+        };
+        let mut shares = Shares::default();
+        let whole = shares.claim(limits, 1, HolderId(1), &claim(7), expires_at, now);
+        assert_eq!(whole.share.concurrency, 10);
+        shares.claim(limits, 1, HolderId(2), &claim(7), expires_at, now);
+        shares.claim(limits, 1, HolderId(2), &claim(8), expires_at, now);
+
+        shares.release(HolderId(2));
+
+        // The first holder still holds all of account 7: a newcomer waits.
+        let waiting = shares.claim(limits, 1, HolderId(3), &claim(7), expires_at, now);
+        assert_eq!(waiting.share, LimitShare::ZERO);
+        assert!(waiting.pending.any());
+        // Account 8 was held only by the holder that left: it is free.
+        let free = shares.claim(limits, 1, HolderId(3), &claim(8), expires_at, now);
+        assert_eq!(free.share.concurrency, 10);
+        assert!(!free.pending.any());
     }
 
     /// A fleet of honest holders against one account: each enforces exactly
@@ -1098,6 +1241,75 @@ mod tests {
         };
         let settled = settle_claim(limits, 1, HolderId(1), Some(&own), &[other], &claim);
         assert_eq!(settled.held.granted, own.granted);
+    }
+
+    /// An attestation that does not fit the bucket the reservation was cut
+    /// from frees nothing: neither one whose rate would carry more capacity
+    /// than was reserved, nor one that still enforces more capacity than its
+    /// rate carries.
+    #[test]
+    fn an_attestation_that_does_not_fit_its_bucket_frees_nothing() {
+        let limit = Some((50, 150));
+        let reserved = RateShare::of(20, 50, 150);
+        assert_eq!(
+            attested_rate(reserved, RateShare::of(10, 50, 150), limit),
+            RateShare::of(10, 50, 150)
+        );
+        // Ten a second carries thirty; the holder still enforces sixty.
+        assert_eq!(
+            attested_rate(reserved, RateShare::recorded(10, 60), limit),
+            reserved
+        );
+        // The reservation holds less capacity than the lower rate would.
+        let shallow = RateShare::recorded(20, 5);
+        assert_eq!(
+            attested_rate(shallow, RateShare::recorded(10, 1), limit),
+            shallow
+        );
+    }
+
+    /// The record keeps the demand the holder last reported, within the
+    /// bound a backend can store, including while it still holds a share cut
+    /// from older limits.
+    #[test]
+    fn a_holders_record_carries_its_latest_demand_bounded() {
+        let mut fleet = Fleet::new(fleet_limits(50, 150, 10));
+        let greedy = ShareDemand {
+            requests: u64::MAX,
+            weighted: u64::MAX,
+            weighted_needed: 0,
+            concurrency: u64::MAX,
+        };
+        let answer = fleet.claim(1, greedy);
+        assert_eq!(answer.held.demand, greedy.bounded());
+        assert_eq!(answer.held.demand.requests, ShareDemand::MAX_WEIGHT);
+
+        fleet.revision = 2;
+        let stale = fleet.claim(1, ShareDemand::default());
+        assert!(stale.share.is_zero());
+        assert_eq!(stale.held.demand, ShareDemand::default());
+    }
+
+    /// A weighted bucket with no rate or no capacity admits nothing whoever
+    /// holds it: no part of it is granted and none is said to be coming.
+    #[test]
+    fn a_bucket_that_admits_nothing_is_never_shared() {
+        for (rate, burst) in [(0, 1500), (500, 0), (0, 0)] {
+            let limits = ResolvedLimits::new(1)
+                .with_request_rate(nz(50), nz(150))
+                .with_weighted_rate(rate, burst)
+                .with_limit_scope(LimitScope::Fleet)
+                .account_limits();
+            let claim = ShareClaim {
+                account: AccountId(7),
+                enforcing: LimitShare::ZERO,
+                demand: hungry(),
+            };
+            let settled = settle_claim(limits, 1, HolderId(1), None, &[], &claim);
+            assert_eq!(settled.share.weighted, RateShare::ZERO, "{rate}/{burst}");
+            assert!(!settled.pending.weighted, "{rate}/{burst}");
+            assert_eq!(settled.share.requests, RateShare::of(50, 50, 150));
+        }
     }
 
     #[test]
