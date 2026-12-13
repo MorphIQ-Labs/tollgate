@@ -316,6 +316,28 @@ impl From<AllocateError> for ApiError {
     }
 }
 
+impl From<tollgate_store::ShareError> for ApiError {
+    fn from(e: tollgate_store::ShareError) -> Self {
+        use tollgate_store::ShareError;
+        // All three are malformed requests: nothing about the ledger refuses
+        // a share claim.
+        let code = match e {
+            ShareError::InvalidTtl => "invalid-ttl",
+            ShareError::TooManyClaims { .. } => "too-many-share-claims",
+            ShareError::DuplicateAccount(_) => "duplicate-share-claim",
+            ShareError::Storage(inner) => return ApiError::from(inner),
+        };
+        ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            title: e.to_string(),
+            generation: None,
+            balance_exhaustion: None,
+            balance_shortfall: None,
+        }
+    }
+}
+
 impl From<CreditError> for ApiError {
     fn from(e: CreditError) -> Self {
         let (status, code) = match e {

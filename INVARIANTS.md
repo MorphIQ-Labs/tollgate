@@ -4409,3 +4409,92 @@ suites, each at its backend's highest storable total),
     `lease_restoration_schema_refuses_what_no_restoration_may_record`
     (PostgreSQL); over HTTP,
     `forfeited_units_are_restored_over_http_under_the_operator_identity`.
+
+50. **A fleet-scoped account's limits are divided, never copied, between the
+    instances that hold a share of them.** An account's rate buckets and
+    in-flight ceiling carry a scope. `Instance`, the default and the meaning
+    every limit had before the scope existed, bounds each instance separately
+    (25). Under `Fleet` the control plane divides each limit between the
+    instances serving the account: an instance claims for the accounts it
+    serves, naming itself by an id it drew at start, attesting the share it
+    enforces and reporting its demand, and is answered the share it may
+    enforce.
+
+    **The sum.** In every dimension, the shares reserved for an account's live
+    holders never sum past the limit, under any interleaving of claims. A
+    grant grows only out of what no live holder has reserved, and a rate
+    share's capacity is the same proportion of the bucket's as its rate,
+    rounded down, so capacities sum within the bucket whenever rates do.
+
+    **Shrink before grow.** A claim changes only the claimant's record. Share
+    leaves a holder by its own attestation and no other way while it is alive:
+    it is answered a smaller share, its reservation stands, and the difference
+    becomes grantable when its next claim attests it enforces no more. No
+    clock is trusted on that path.
+
+    **Pending is reported.** A claimant whose fair part exceeds what could be
+    granted is told so, per dimension, and a pending answer means the limit is
+    fully reserved. A lone holder is granted the whole limit in one claim.
+
+    **Fair parts.** A limit is divided in proportion to reported demand among
+    the holders it can give a usable part: at least one in-flight slot, at
+    least one unit of bucket capacity, and for the weighted bucket at least the
+    heaviest quote the holder reports needing. A holder with no demand is
+    answered no share. When the limit cannot give every demanding holder a
+    usable part, the heaviest demand is seated first and an incumbent before a
+    newcomer of equal weight, so an indivisible limit stays with the holder
+    using it. Under steady demand the division settles within three rounds of
+    claims and hands out the whole limit.
+
+    **The dead are waited out, not deferred to.** A holder that stops claiming
+    keeps its reservation until `expires_at + reclaim_grace`, the timing a
+    lease has (8). From `expires_at` it takes no part in the division, so the
+    survivors are answered pending for what it holds rather than left on what
+    they had. A release frees everything a holder holds at once.
+
+    **A limits change divides again from nothing.** A holder of a share cut
+    from an older limits revision (47) is answered no share and everything
+    pending until it attests holding nothing; shares cut from different limits
+    are never mixed, and an older reservation still counts against the new
+    limit until it is given up or expires.
+
+    This is the allocator's contract. No instance enforces a share yet: every
+    instance still enforces the limits its snapshot states, per instance,
+    whatever their scope. The elastic overage cap (1) and the execution
+    capacity reserve (30) are per instance by design and are not divided.
+
+    Enforcement: `settle_claim` is the one sizing rule both backends call, and
+    it is the only writer of a reservation. `MemoryStore` settles under its
+    mutex; PostgreSQL settles a claim batch in one transaction, serialising
+    claims on an account with a transaction advisory lock taken in key order,
+    because a newcomer has no row to lock. *Proof:*
+    `formal/lean/Tollgate/LimitShares.lean`:
+    `reservations_stay_within_the_limit`, `share_is_within_the_reservation`,
+    `nothing_is_taken_without_attestation`,
+    `a_shrink_is_told_before_it_is_taken`,
+    `an_attested_shrink_frees_the_difference`, `a_grant_takes_what_is_free`,
+    `pending_is_exactly_a_short_grant`, `pending_means_nothing_is_free`,
+    `a_lone_holder_is_granted_the_limit`, `enforcement_stays_within_the_limit`
+    and `an_expiry_keeps_the_bound`. The model is one scalar limit seen from
+    the claimant; fair parts, the coupling of capacity to rate, lifetimes and
+    SQL are test evidence. *Tests:* the properties
+    `reservations_never_sum_past_the_limit`,
+    `steady_demand_settles_within_three_rounds`,
+    `fair_parts_sum_to_the_limit_and_respect_every_least`,
+    `shares_of_one_bucket_never_sum_past_it` and
+    `least_rate_is_the_smallest_rate_with_that_capacity`;
+    `share_moves_only_after_its_holder_attests_the_smaller_share`,
+    `a_limit_smaller_than_the_fleet_stays_with_its_holder`,
+    `share_follows_demand_and_a_dead_holders_share_returns_at_expiry`,
+    `a_share_is_sized_to_hold_the_heaviest_quote_its_holder_needs`,
+    `a_holder_of_an_older_revision_gives_it_up_before_it_is_divided_again`,
+    `an_attestation_never_frees_more_than_was_reserved` and
+    `a_malformed_batch_is_refused_whole`; mirrored in both store suites,
+    `fleet_limits_are_divided_between_holders_and_sum_to_the_limit`,
+    `an_account_that_is_not_fleet_scoped_is_answered_unshared`,
+    `a_dead_holders_share_is_pending_at_lapse_and_granted_after_the_grace`,
+    `released_shares_are_grantable_at_once`,
+    `a_limits_change_is_divided_again_from_nothing` and
+    `an_invalid_share_claim_changes_nothing`;
+    `holders_arriving_together_are_never_granted_past_the_limit` (PostgreSQL);
+    over HTTP, `limit_shares_are_claimed_and_released_over_http`.

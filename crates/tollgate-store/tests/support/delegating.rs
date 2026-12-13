@@ -578,6 +578,30 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     }
 }
 
+// Share claims carry no hook yet: nothing substitutes them, so they delegate.
+#[async_trait]
+impl<S> tollgate_store::ShareAllocator for DelegatingStore<S>
+where
+    S: tollgate_store::ShareAllocator + Send + Sync + 'static,
+{
+    async fn claim_shares(
+        &self,
+        holder: tollgate_core::HolderId,
+        claims: &[tollgate_store::ShareClaim],
+        ttl: SignedDuration,
+        now: Timestamp,
+    ) -> Result<Vec<tollgate_store::ShareOutcome>, tollgate_store::ShareError> {
+        self.inner.claim_shares(holder, claims, ttl, now).await
+    }
+
+    async fn release_shares(
+        &self,
+        holder: tollgate_core::HolderId,
+    ) -> Result<(), tollgate_store::ShareError> {
+        self.inner.release_shares(holder).await
+    }
+}
+
 #[async_trait]
 impl<S> LeaseAllocator for DelegatingStore<S>
 where
@@ -1186,6 +1210,26 @@ impl RejectingStore {
 /// A double that rejects every store call it is not explicitly given.
 pub fn rejecting(reason: &'static str) -> DelegatingStore<RejectingStore> {
     DelegatingStore::wrapping(Arc::new(RejectingStore::new(reason)))
+}
+
+#[async_trait]
+impl tollgate_store::ShareAllocator for RejectingStore {
+    async fn claim_shares(
+        &self,
+        _holder: tollgate_core::HolderId,
+        _claims: &[tollgate_store::ShareClaim],
+        _ttl: SignedDuration,
+        _now: Timestamp,
+    ) -> Result<Vec<tollgate_store::ShareOutcome>, tollgate_store::ShareError> {
+        unreachable!("{}: ShareAllocator::claim_shares", self.reason)
+    }
+
+    async fn release_shares(
+        &self,
+        _holder: tollgate_core::HolderId,
+    ) -> Result<(), tollgate_store::ShareError> {
+        unreachable!("{}: ShareAllocator::release_shares", self.reason)
+    }
 }
 
 #[async_trait]

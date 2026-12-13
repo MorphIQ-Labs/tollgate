@@ -19,17 +19,18 @@ use jiff::{SignedDuration, Timestamp};
 use tokio::sync::broadcast;
 
 use tollgate_core::{
-    AccountId, AccountSnapshot, CostUnits, FencingToken, Generation, LeaseId, Principal,
+    AccountId, AccountSnapshot, CostUnits, FencingToken, Generation, HolderId, LeaseId, Principal,
     PublishableSnapshot, UsageEvent,
 };
 use tollgate_store::wire::{
-    API_PREFIX, AcquireRequest, ConsolidateRequest, IngestRequestRef, IngestResponse, LeaseTtl,
-    PrincipalsResponse, Problem, ReleaseRequest, USAGE_BATCH_REFUSALS,
+    API_PREFIX, AcquireRequest, ClaimSharesRequest, ClaimSharesResponse, ConsolidateRequest,
+    IngestRequestRef, IngestResponse, LeaseTtl, PrincipalsResponse, Problem, ReleaseRequest,
+    ReleaseSharesRequest, USAGE_BATCH_REFUSALS,
 };
 use tollgate_store::{
     AllocateError, Allocation, IngestError, IngestOutcome, IngestReport, LeaseAllocator,
-    ReclaimBatch, ReclaimError, SnapshotPush, SnapshotResolution, SnapshotSource, StoreError,
-    UsageSink,
+    ReclaimBatch, ReclaimError, ShareAllocator, ShareClaim, ShareError, ShareOutcome, SnapshotPush,
+    SnapshotResolution, SnapshotSource, StoreError, UsageSink,
 };
 
 /// A `tollgate-server` client implementing [`LeaseAllocator`],
@@ -268,6 +269,78 @@ fn credible_evidence(mut allocation: Allocation) -> Allocation {
         allocation.funding = None;
     }
     allocation
+}
+
+/// A share refusal in the domain vocabulary. Only the server's judgement of
+/// the claim is one; anything else — a proxy's page, a server that predates
+/// the route, a failure — is a storage error, which leaves the holder on what
+/// it already enforces.
+async fn share_failure(response: reqwest::Response) -> ShareError {
+    let status = response.status();
+    let problem = response.json::<Problem>().await.ok();
+    match problem.as_ref().map(|problem| problem.code.as_str()) {
+        Some("invalid-ttl") if status.as_u16() == 422 => ShareError::InvalidTtl,
+        _ => ShareError::Storage(StoreError(describe(status, problem.as_ref()))),
+    }
+}
+
+#[async_trait]
+impl ShareAllocator for HttpStore {
+    async fn claim_shares(
+        &self,
+        holder: HolderId,
+        claims: &[ShareClaim],
+        ttl: SignedDuration,
+        _now: Timestamp,
+    ) -> Result<Vec<ShareOutcome>, ShareError> {
+        // The server stamps its own clock; `now` stays local-only. The batch
+        // is checked here as the server would, so a malformed one is refused
+        // in the same words whichever side sees it first.
+        tollgate_store::validate_claims(claims)?;
+        let ttl = LeaseTtl::try_from(ttl).map_err(|_| ShareError::InvalidTtl)?;
+        let response = self
+            .request(reqwest::Method::POST, "/shares/claim")
+            .json(&ClaimSharesRequest {
+                holder_id: holder,
+                claims: claims.to_vec(),
+                ttl,
+            })
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(share_failure(response).await);
+        }
+        let answer: ClaimSharesResponse = require_complete(response)?
+            .json()
+            .await
+            .map_err(|e| StoreError(format!("http: {}", e.without_url())))?;
+        // An answer is paired with its claim by account, never by trust in
+        // the order: one that does not line up is no answer at all.
+        if answer.outcomes.len() != claims.len()
+            || answer
+                .outcomes
+                .iter()
+                .zip(claims)
+                .any(|(outcome, claim)| outcome.account != claim.account)
+        {
+            return Err(ShareError::Storage(StoreError(
+                "share answers do not match the claims sent".into(),
+            )));
+        }
+        Ok(answer.outcomes)
+    }
+
+    async fn release_shares(&self, holder: HolderId) -> Result<(), ShareError> {
+        let response = self
+            .request(reqwest::Method::POST, "/shares/release")
+            .json(&ReleaseSharesRequest { holder_id: holder })
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(share_failure(response).await);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
