@@ -60,6 +60,7 @@ async fn http_store_runtime_executes_from_local_state_and_drains_committed_usage
     let (runtime, handle) = InstanceRuntime::spawn(
         backend.clone(),
         backend.clone(),
+        backend.clone(),
         backend,
         clock.clone(),
         runtime_config(8),

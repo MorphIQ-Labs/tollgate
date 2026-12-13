@@ -10632,12 +10632,14 @@ another, and a new bucket is full. A share is resized every time traffic moves
 between instances, so each move would hand the instance a fresh burst. The
 share's bucket is the same algorithm over one atomic, the theoretical arrival
 time, with the rate and capacity beside it, so a resize converts what was spent
-into the new share's terms and carries it over. Spending more than a smaller
-share's capacity is left owed rather than forgiven: forgiving it would let a
-share that shrinks and grows again admit the same burst twice, once per round
-trip to the allocator. The emission interval is the rate's reciprocal rounded
-up to a nanosecond, so a share never refills faster than its rate, and a
-share's rates never sum past the limit's.
+into the new share's terms and carries it over, up to the new capacity. A
+shrink leaves the bucket empty at worst. Leaving it in debt was tried and
+rejected: an instance that had served against the published limit while its
+share was on its way then owed that burst from a smaller share, and refused for
+seconds an account that was under its limit, which is the one thing the
+contract rules out. The emission interval is the rate's reciprocal rounded up
+to a nanosecond, so a share never refills faster than its rate, and a fleet's
+shares never refill faster than the limit.
 
 **Why the published limit is the waiting state.** An instance that has no
 answer, or one that says more is coming, has to enforce something. Enforcing
@@ -10661,4 +10663,34 @@ tally per dimension: about 5 ns on a 101 ns admission, uncontended. The tallies
 exist because the allocator divides by demand and nothing else on the instance
 counts what an account was offered; they are kept only for fleet-scoped
 accounts, on lines of their own.
+
+**Why waiting uses the share's bucket too.** The first runtime enforced the
+published limit, while share was on its way, through the bucket the published
+limit already had. Under two processes and a ten-a-second limit each instance
+then served about nineteen a second: every claim interval moved a little share,
+every move put one instance into the waiting state, and every change of state
+switched buckets, so the instance drew on the published bucket's refill and a
+fresh share bucket by turns. The waiting state is now the whole published
+limit as a share, in the share's own bucket, so what was spent stays spent
+whichever way the answer changes. Only an instance with no share at all, one
+that traffic has not reached, uses the published limit's own bucket.
+
+**Why demand is reported for a reason.** That run exposed the larger fault:
+share was moving every interval under steady, symmetric traffic. One
+interval's count of requests is a noisy reading, at a hundred milliseconds two
+or three requests, and dividing in proportion to it divides in proportion to
+noise. Averaging alone lowers the noise without ending the moves. The rule
+that ends them is that a division nobody is refused under is good enough: an
+instance reports more only when its share refused work, reports less only when
+it is offered a quarter of what it reported, and otherwise repeats itself. The
+figure it reports is a power of two, so two instances under about the same
+load report the same figure and are divided equal parts instead of parts that
+differ by this interval's count. Reports ratchet up and step down, which makes
+the settled division stable and the response to a real shift a matter of two
+claim intervals.
+
+**Why one task, not one per account.** A lease manager per account suits
+leases, whose refill is urgent per account. A claim is cheap, periodic and the
+same for every account, and the allocator's cost is per call, so one task
+sends one batch for the instance.
 

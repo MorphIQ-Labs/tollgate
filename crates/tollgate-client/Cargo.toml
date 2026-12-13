@@ -29,6 +29,10 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# The holder id an instance claims limit shares under (#208): random, drawn
+# once per runtime, so a restart is a new holder. Already in the workspace's
+# graph; the standard library has no source of randomness to draw it from.
+uuid = { workspace = true }
 
 [dev-dependencies]
 # Path only, so `cargo publish` strips it: tests damage stored credentials.
@@ -45,7 +49,6 @@ tracing-subscriber = { workspace = true }
 tollgate-alloc-count = { workspace = true }
 # Self-signed certificates for the TLS handshake tests (#195).
 rcgen = { workspace = true }
-uuid = { workspace = true }
 
 [features]
 # HTTP transport implementing the store traits against a tollgate-server —

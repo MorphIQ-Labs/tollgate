@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwapOption;
 use governor::clock::{Clock, DefaultClock, Reference};
-use tollgate_core::RateShare;
+use tollgate_core::{LimitShare, RateShare};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
@@ -68,6 +68,9 @@ pub struct ShareTally {
 pub struct ShareReport {
     /// The limits revision installed.
     pub limits_revision: u32,
+    /// The published limits, whole, in a share's terms: what a share of
+    /// everything would be. A dimension the account does not limit is zero.
+    pub published: LimitShare,
     /// Requests in flight on the account now.
     pub in_flight: u32,
     /// The least weighted capacity a share must carry to be usable, in cost
@@ -122,10 +125,11 @@ impl ShareBucket {
     }
 
     /// A bucket for `share` that has spent what `self` has spent and not yet
-    /// refilled at `now`. More capacity is usable at once. Less leaves the
-    /// difference owed: what was spent from the larger share is refilled at
-    /// the new rate before anything more is admitted, so shrinking a share
-    /// and growing it again admits nothing twice.
+    /// refilled at `now`, up to its own capacity. More capacity is usable at
+    /// once. Less leaves the bucket empty at worst, never in debt: an
+    /// instance told to shrink refills at its new rate from the moment it is
+    /// told, so a share that moves never leaves its holder refusing for
+    /// longer than an empty bucket of that share would.
     pub(crate) fn resized(&self, share: RateShare, now: u64) -> Self {
         let next = Self::new(share);
         if self.interval == 0 || next.interval == 0 {
@@ -134,7 +138,7 @@ impl ShareBucket {
         let debt = self.arrival.load(Ordering::Relaxed).saturating_sub(now);
         // Whole units, rounded up: a unit partly refilled is still spent.
         let spent = debt.div_ceil(self.interval);
-        let debt = spent.saturating_mul(next.interval).min(MAX_CAPACITY_NANOS);
+        let debt = spent.saturating_mul(next.interval).min(next.capacity);
         next.arrival
             .store(now.saturating_add(debt), Ordering::Relaxed);
         next
@@ -381,18 +385,13 @@ mod tests {
     }
 
     #[test]
-    fn a_smaller_share_owes_what_was_spent_from_the_larger() {
+    fn a_smaller_share_is_empty_at_worst_and_never_in_debt() {
         let bucket = ShareBucket::new(share(20, 60));
         assert!(bucket.try_take(50, 0));
         let shrunk = bucket.resized(share(10, 30), 0);
-        // Fifty spent of a capacity of thirty: twenty are owed, at ten a
-        // second, before the first unit is available.
+        // Fifty spent of a capacity of thirty: empty, and refilling at once.
         assert_eq!(shrunk.available(0), 0);
-        assert_eq!(shrunk.available(2 * SECOND), 0);
-        assert!(!shrunk.try_take(1, 2 * SECOND));
-        assert_eq!(shrunk.available(2 * SECOND + SECOND / 10), 1);
-        // Growing back admits nothing a second time.
-        assert_eq!(shrunk.resized(share(20, 60), 0).available(0), 10);
+        assert_eq!(shrunk.available(SECOND / 10), 1);
         // Ten spent of thirty leaves twenty.
         let bucket = ShareBucket::new(share(20, 60));
         assert!(bucket.try_take(10, 0));
@@ -528,8 +527,9 @@ mod tests {
 
     proptest! {
         /// Whatever is taken, and however the share is resized, a bucket
-        /// never admits more than the largest capacity it ever had plus what
-        /// the largest rate it ever had refills in the time that passed.
+        /// never admits more than the capacity it started with, plus every
+        /// increase of capacity a resize gave it, plus what the largest rate
+        /// it ever had refills in the time that passed.
         #[test]
         fn a_bucket_never_admits_past_its_capacity_and_refill(
             rate in 1u64..200,
@@ -538,7 +538,7 @@ mod tests {
         ) {
             let mut bucket = ShareBucket::new(share(rate, burst));
             let (mut now, mut admitted) = (0u64, 0u64);
-            let (mut most_rate, mut most_burst) = (rate, burst);
+            let (mut most_rate, mut granted, mut capacity) = (rate, burst, burst);
             for step in steps {
                 match step {
                     Step::Take { after, weight } => {
@@ -551,12 +551,13 @@ mod tests {
                         now += after;
                         bucket = bucket.resized(share(rate, burst), now);
                         most_rate = most_rate.max(rate);
-                        most_burst = most_burst.max(burst);
+                        granted += burst.saturating_sub(capacity);
+                        capacity = burst;
                     }
                 }
                 let refilled = u128::from(now) * u128::from(most_rate) / u128::from(SECOND);
                 prop_assert!(
-                    u128::from(admitted) <= u128::from(most_burst) + refilled,
+                    u128::from(admitted) <= u128::from(granted) + refilled,
                     "admitted {admitted} by {now} ns"
                 );
             }

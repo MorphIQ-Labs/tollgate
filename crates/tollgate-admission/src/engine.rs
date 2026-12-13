@@ -5159,6 +5159,14 @@ mod tests {
 
         let report = state.share_report().expect("the limits are fleet-scoped");
         assert_eq!(report.limits_revision, FLEET_REVISION);
+        assert_eq!(
+            report.published,
+            tollgate_core::LimitShare {
+                requests: tollgate_core::RateShare::recorded(1, 2),
+                weighted: tollgate_core::RateShare::recorded(1_000_000, 1_000_000),
+                concurrency: 0,
+            }
+        );
         assert_eq!(report.asked.requests, 3);
         assert_eq!(report.asked.weighted, 2 * 51);
         assert_eq!(report.refused, crate::ShareTally::default());

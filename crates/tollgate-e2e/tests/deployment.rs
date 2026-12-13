@@ -111,6 +111,137 @@ async fn traffic_across_instances_is_billed_to_the_ledger() {
     drain_and_reconcile(&plane, vec![first, second], &customer, charged).await;
 }
 
+/// Requests the two instances served between them in `window`, each driven as
+/// fast as it answers. Every refusal must be the request-rate limit's.
+async fn served_under_pressure(apps: [&App; 2], customer: &Customer, window: Duration) -> u64 {
+    async fn drive(app: &App, secret: &str, window: Duration) -> u64 {
+        let until = tokio::time::Instant::now() + window;
+        let mut served = 0u64;
+        while tokio::time::Instant::now() < until {
+            match app.price(secret).await {
+                Ok(_) => served += 1,
+                Err(refused) => assert_eq!(
+                    refused.status,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "only the rate limit refuses: {refused:?}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        served
+    }
+    let (first, second) = tokio::join!(
+        drive(apps[0], &customer.secret, window),
+        drive(apps[1], &customer.secret, window)
+    );
+    first + second
+}
+
+/// A fleet-scoped limit is served once across the deployment, not once per
+/// instance (#208, INVARIANTS.md 50). Two application processes, the server
+/// and PostgreSQL; nothing but requests and time.
+///
+/// Ten requests a second with a burst of ten. Under sustained pressure on
+/// both instances for five seconds a deployment that copied the limit would
+/// serve about a hundred; one that divides it serves about fifty. The bounds
+/// leave room for the burst, for the intervals in which share is moving, and
+/// for a slow runner, and still separate the two.
+#[tokio::test]
+async fn a_fleet_scoped_rate_limit_is_served_once_across_the_deployment() {
+    let Some(settings) = Settings::from_env() else {
+        return;
+    };
+    let plane = ControlPlane::start(settings).await;
+    let customer = plane.onboard(1, BALANCE).await;
+    let first = plane.start_app("app-a", AppOptions::default()).await;
+    let second = plane.start_app("app-b", AppOptions::default()).await;
+    spend(&first, &customer, 1).await;
+    spend(&second, &customer, 1).await;
+
+    plane.set_fleet_request_rate(&customer, 10, 10).await;
+    // Both instances see the limit, claim, and settle on their shares.
+    served_under_pressure([&first, &second], &customer, Duration::from_secs(3)).await;
+
+    let window = Duration::from_secs(5);
+    let served = served_under_pressure([&first, &second], &customer, window).await;
+    assert!(
+        (35..=80).contains(&served),
+        "{served} requests served in {window:?} against a fleet limit of 10/s"
+    );
+
+    // Pinned to one instance, the same account is served the whole limit
+    // there: the share follows the traffic.
+    let idle = Duration::from_secs(2);
+    served_under_pressure([&first, &first], &customer, idle).await;
+    let pinned = served_under_pressure([&first, &first], &customer, window).await;
+    assert!(
+        (35..=80).contains(&pinned),
+        "{pinned} requests served in {window:?} by the one instance taking traffic"
+    );
+
+    first.terminate().await;
+    second.terminate().await;
+}
+
+/// A fleet-scoped limit through the two failures a deployment has: the
+/// control plane goes away, and an instance dies without releasing its share
+/// (#208, INVARIANTS.md 50).
+///
+/// With the server down, each instance keeps enforcing the share it last
+/// applied, so the deployment goes on serving about the limit: not twice it,
+/// as it would if the instances fell back to the published limit, and not
+/// nothing. When an instance is killed, the survivor is served the whole
+/// limit once the dead instance's grant has lapsed.
+#[tokio::test]
+async fn a_fleet_scoped_limit_holds_through_a_server_outage_and_a_killed_instance() {
+    let Some(settings) = Settings::from_env() else {
+        return;
+    };
+    let mut plane = ControlPlane::start(settings).await;
+    let customer = plane.onboard(1, BALANCE).await;
+    let first = plane.start_app("app-a", AppOptions::default()).await;
+    let second = plane.start_app("app-b", AppOptions::default()).await;
+    spend(&first, &customer, 1).await;
+    spend(&second, &customer, 1).await;
+    plane.set_fleet_request_rate(&customer, 10, 10).await;
+    served_under_pressure([&first, &second], &customer, Duration::from_secs(3)).await;
+
+    let window = Duration::from_secs(5);
+    plane.kill_server();
+    let stranded = served_under_pressure([&first, &second], &customer, window).await;
+    assert!(
+        (35..=80).contains(&stranded),
+        "{stranded} requests served in {window:?} with the control plane down"
+    );
+    for app in [&first, &second] {
+        assert!(app.counter("/shares/claim_failures").await > 0);
+    }
+
+    plane.start_server().await;
+    for app in [&first, &second] {
+        eventually("claims to be answered again", DEADLINE, || async {
+            match app.counter("/shares/consecutive_claim_failures").await {
+                0 => Ok(()),
+                failing => Err(format!("{failing} consecutive failures")),
+            }
+        })
+        .await;
+    }
+    served_under_pressure([&first, &second], &customer, Duration::from_secs(3)).await;
+
+    // Killed, not drained: nothing is released. The survivor is told share
+    // is coming once the dead instance's grant lapses, and then holds it all.
+    second.kill();
+    served_under_pressure([&first, &first], &customer, Duration::from_secs(3)).await;
+    let alone = served_under_pressure([&first, &first], &customer, window).await;
+    assert!(
+        (35..=80).contains(&alone),
+        "{alone} requests served in {window:?} by the surviving instance"
+    );
+
+    first.terminate().await;
+}
+
 /// Spend on one instance reaches every instance's estimate through ordinary
 /// refresh (GL-77, INVARIANTS.md GL-28).
 #[tokio::test]

@@ -12,8 +12,8 @@ use jiff::Timestamp;
 
 use tollgate_core::{
     AccountId, AccountOverage, AccountRatePolicy, AccountSnapshot, BudgetView, CostUnits,
-    Generation, LimitScope, LocalLease, LocalSharding, Locality, PublishableSnapshot,
-    ResolvedLimits,
+    Generation, LimitScope, LimitShare, LocalLease, LocalSharding, Locality, PublishableSnapshot,
+    RateShare, ResolvedLimits,
 };
 
 use crate::counters::AdmissionCounters;
@@ -1385,8 +1385,29 @@ impl AccountAdmissionState {
             return None;
         }
         let fleet = self.limiter.fleet()?;
+        let whole = |rate: u64, burst: u64| RateShare::of(rate, rate, burst);
         Some(ShareReport {
             limits_revision: config.order.revision,
+            published: LimitShare {
+                requests: config
+                    .policy
+                    .request_rate()
+                    .map_or(RateShare::ZERO, |limit| {
+                        whole(
+                            u64::from(limit.requests_per_second().get()),
+                            u64::from(limit.burst_requests().get()),
+                        )
+                    }),
+                weighted: config
+                    .policy
+                    .weighted_rate()
+                    .map_or(RateShare::ZERO, |limit| {
+                        whole(limit.units_per_second(), limit.burst_units())
+                    }),
+                concurrency: config
+                    .max_concurrent_requests
+                    .map_or(0, std::num::NonZeroU32::get),
+            },
             in_flight: self.limiter.concurrency.in_flight(),
             // A quote past the published burst is unpriceable whatever the
             // share, so the burst is the most a share is ever asked to hold.
