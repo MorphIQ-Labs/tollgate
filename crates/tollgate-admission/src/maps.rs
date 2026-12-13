@@ -2081,7 +2081,7 @@ mod tests {
             )
             .unwrap_err()
             .0,
-            DenyReason::ConcurrencyLimited
+            crate::state::ConcurrencyRefusal::Principal
         );
 
         drop(held);

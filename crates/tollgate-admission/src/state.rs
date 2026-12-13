@@ -12,11 +12,12 @@ use jiff::Timestamp;
 
 use tollgate_core::{
     AccountId, AccountOverage, AccountRatePolicy, AccountSnapshot, BudgetView, CostUnits,
-    DenyReason, Generation, LocalLease, LocalSharding, Locality, PublishableSnapshot,
+    Generation, LimitScope, LocalLease, LocalSharding, Locality, PublishableSnapshot,
     ResolvedLimits,
 };
 
 use crate::counters::AdmissionCounters;
+use crate::share::{EnforcedShare, FleetState, ShareReport};
 
 pub use tollgate_core::Principal;
 
@@ -659,9 +660,23 @@ struct ConfiguredBuckets {
 pub(crate) struct AccountPolicyState {
     rate: Arc<RateState>,
     max_concurrent_requests: Option<std::num::NonZeroU32>,
+    /// Whether these limits bound the fleet, so that a share of them may be
+    /// enforced in their place.
+    fleet: bool,
+    /// The store revision these limits were installed at; a share is
+    /// enforced only when it was cut from the same one.
+    limits_revision: u32,
 }
 
 impl AccountPolicyState {
+    pub(crate) fn is_fleet(&self) -> bool {
+        self.fleet
+    }
+
+    pub(crate) fn limits_revision(&self) -> u32 {
+        self.limits_revision
+    }
+
     pub(crate) fn rate(&self) -> &RateState {
         &self.rate
     }
@@ -961,7 +976,8 @@ impl ConcurrencyGauge {
         }
     }
 
-    #[cfg(test)]
+    /// Outstanding permits. Read off the request path only: it scans every
+    /// shard.
     fn in_flight(&self) -> u32 {
         self.shards.total().saturating_add(self.central.load())
     }
@@ -988,6 +1004,9 @@ pub(crate) struct AccountLimiter {
     current: ArcSwap<AccountPolicyState>,
     config: std::sync::Mutex<LimiterConfig>,
     concurrency: ConcurrencyGauge,
+    /// Share state, created when fleet-scoped limits are first installed and
+    /// kept from then on: an account that never is fleet-scoped carries none.
+    fleet: std::sync::OnceLock<Box<FleetState>>,
 }
 
 /// Where a snapshot's account limits stand among the account's others.
@@ -1037,6 +1056,8 @@ struct LimiterConfig {
     policy: AccountRatePolicy,
     /// Exact account-wide concurrency ceiling represented by `current`.
     max_concurrent_requests: Option<std::num::NonZeroU32>,
+    /// Whether the installed limits bound the fleet.
+    fleet: bool,
     installed: RateParams,
     /// Finest split every principal of this account can still spend in.
     ///
@@ -1079,20 +1100,31 @@ impl AccountLimiter {
         let policy = limits.account_rate_policy();
         let rate = Arc::new(build_rate_state(policy, params));
         let max_concurrent_requests = limits.max_concurrent_requests();
+        let order = order.into();
+        let fleet = limits.limit_scope() == LimitScope::Fleet;
+        let state = if fleet {
+            std::sync::OnceLock::from(Box::new(FleetState::new()))
+        } else {
+            std::sync::OnceLock::new()
+        };
         Self {
             current: ArcSwap::from_pointee(AccountPolicyState {
                 rate,
                 max_concurrent_requests,
+                fleet,
+                limits_revision: order.revision,
             }),
             config: std::sync::Mutex::new(LimiterConfig {
-                order: order.into(),
+                order,
                 policy,
                 max_concurrent_requests,
+                fleet,
                 installed: params,
                 shard_ceiling,
                 heaviest_quote: quote_weight(maximum_quote),
             }),
             concurrency: ConcurrencyGauge::new(sharding, max_concurrent_requests.is_some()),
+            fleet: state,
         }
     }
 
@@ -1129,11 +1161,12 @@ impl AccountLimiter {
         // limits; unstamped principals that differ at a generation get one
         // stable answer rather than one that follows install order. Every
         // request loads that answer below.
-        let (policy, max_concurrent_requests, params) = if newer {
+        let (policy, max_concurrent_requests, fleet, params) = if newer {
             config.order = order;
             (
                 limits.account_rate_policy(),
                 limits.max_concurrent_requests(),
+                limits.limit_scope() == LimitScope::Fleet,
                 rate_params(limits, sharding, config.shard_ceiling),
             )
         } else {
@@ -1143,6 +1176,7 @@ impl AccountLimiter {
             (
                 config.policy,
                 config.max_concurrent_requests,
+                config.fleet,
                 RateParams {
                     weighted: config.installed.weighted.map(|params| BucketParams {
                         shards: shard_count(params.rate, sharding, config.shard_ceiling),
@@ -1152,10 +1186,20 @@ impl AccountLimiter {
                 },
             )
         };
+        // A share is cut from one revision of the limits, so the revision is
+        // part of what request threads must see change, even when a newer
+        // revision states the same limits.
+        let limits_revision = config.order.revision;
         if policy != config.policy
             || max_concurrent_requests != config.max_concurrent_requests
             || params != config.installed
+            || fleet != config.fleet
+            || limits_revision != self.current.load().limits_revision
         {
+            if fleet {
+                // Before the policy that tells request threads to look for it.
+                self.fleet.get_or_init(|| Box::new(FleetState::new()));
+            }
             if max_concurrent_requests != config.max_concurrent_requests {
                 // Close or relax the stable occupancy state before publishing
                 // the policy that asks request threads to enforce it.
@@ -1171,10 +1215,13 @@ impl AccountLimiter {
             let next = Arc::new(AccountPolicyState {
                 rate,
                 max_concurrent_requests,
+                fleet,
+                limits_revision,
             });
             self.current.store(Arc::clone(&next));
             config.policy = policy;
             config.max_concurrent_requests = max_concurrent_requests;
+            config.fleet = fleet;
             config.installed = params;
             return next;
         }
@@ -1183,6 +1230,13 @@ impl AccountLimiter {
 
     pub(crate) fn load(&self) -> Guard<Arc<AccountPolicyState>> {
         self.current.load()
+    }
+
+    /// The account's share state, once fleet-scoped limits have been
+    /// installed. Present whenever the loaded policy says the limits are
+    /// fleet-scoped.
+    pub(crate) fn fleet(&self) -> Option<&FleetState> {
+        self.fleet.get().map(|state| &**state)
     }
 
     #[cfg(test)]
@@ -1284,7 +1338,7 @@ impl AccountAdmissionState {
         state: Arc<Self>,
         account_limit: Option<std::num::NonZeroU32>,
         locality: Locality,
-    ) -> Result<ConcurrencyGuard, (DenyReason, Arc<Self>)> {
+    ) -> Result<ConcurrencyGuard, (ConcurrencyRefusal, Arc<Self>)> {
         let principal_limit = state.snapshot.limits.principal_max_concurrent_requests();
         // Lost exchanges on either gauge are the account's contention (GL-139),
         // recorded on its slot once, and only when there were any.
@@ -1297,7 +1351,7 @@ impl AccountAdmissionState {
                 .try_acquire(principal_limit, locality, &mut lost)
         else {
             state.lease.note_contention(lost);
-            return Err((DenyReason::ConcurrencyLimited, state));
+            return Err((ConcurrencyRefusal::Principal, state));
         };
         let Some(account_permit) =
             state
@@ -1307,7 +1361,7 @@ impl AccountAdmissionState {
         else {
             state.lease.note_contention(lost);
             state.principal_gauge.0.release(principal_permit);
-            return Err((DenyReason::ConcurrencyLimited, state));
+            return Err((ConcurrencyRefusal::Account, state));
         };
         state.lease.note_contention(lost);
 
@@ -1320,10 +1374,73 @@ impl AccountAdmissionState {
         })
     }
 
+    /// What this instance observes of the account's fleet-scoped limits, or
+    /// `None` while the limits installed are not fleet-scoped.
+    ///
+    /// Control-plane only: it scans the account's occupancy.
+    #[must_use]
+    pub fn share_report(&self) -> Option<ShareReport> {
+        let config = self.limiter.config.lock().expect("limiter config poisoned");
+        if !config.fleet {
+            return None;
+        }
+        let fleet = self.limiter.fleet()?;
+        Some(ShareReport {
+            limits_revision: config.order.revision,
+            in_flight: self.limiter.concurrency.in_flight(),
+            // A quote past the published burst is unpriceable whatever the
+            // share, so the burst is the most a share is ever asked to hold.
+            heaviest_quote: config.policy.weighted_rate().map_or(0, |weighted| {
+                u64::from(config.heaviest_quote.get()).min(weighted.burst_units())
+            }),
+            asked: fleet.asked(),
+            refused: fleet.refused(),
+        })
+    }
+
+    /// The share this instance enforces for the account, whether or not the
+    /// limits it was cut from are still installed.
+    #[must_use]
+    pub fn enforced_share(&self) -> Option<EnforcedShare> {
+        self.limiter.fleet()?.enforced()
+    }
+
+    /// Enforce `share` of the account's limits from now on, in place of the
+    /// published limit in every dimension it states.
+    ///
+    /// It takes effect only while the limits installed are fleet-scoped and
+    /// at the revision the share names; otherwise the published limit is
+    /// enforced, as it is in a dimension the share leaves out. Returns whether
+    /// the share was recorded: `false` when no fleet-scoped limits have ever
+    /// been installed for the account.
+    ///
+    /// Control-plane only. A bucket whose share changes keeps what it had
+    /// spent; see [`EnforcedShare`].
+    pub fn enforce_share(&self, share: EnforcedShare) -> bool {
+        // Writers are serialised with publication, which creates the state.
+        let _config = self.limiter.config.lock().expect("limiter config poisoned");
+        match self.limiter.fleet() {
+            Some(fleet) => {
+                fleet.enforce(share);
+                true
+            }
+            None => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn account_concurrency_in_flight(&self) -> u32 {
         self.limiter.concurrency.in_flight()
     }
+}
+
+/// Which ceiling refused an acquisition. Both deny the request as
+/// [`DenyReason::ConcurrencyLimited`]; only the account's is something a
+/// larger share of the account ceiling would have admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConcurrencyRefusal {
+    Principal,
+    Account,
 }
 
 /// RAII proof that this admission owns any configured concurrency slots.

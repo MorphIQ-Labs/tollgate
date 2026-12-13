@@ -10626,3 +10626,39 @@ size, serialised per account by an advisory lock so it never waits behind a
 lease allocation on the account row. Load on the allocator is one batch per
 instance per claim interval; it has not been measured at a consumer's scale.
 
+**Why a share has its own bucket.** The published limit's buckets are
+governor's, whose quota is fixed at construction: resizing one means building
+another, and a new bucket is full. A share is resized every time traffic moves
+between instances, so each move would hand the instance a fresh burst. The
+share's bucket is the same algorithm over one atomic, the theoretical arrival
+time, with the rate and capacity beside it, so a resize converts what was spent
+into the new share's terms and carries it over. Spending more than a smaller
+share's capacity is left owed rather than forgiven: forgiving it would let a
+share that shrinks and grows again admit the same burst twice, once per round
+trip to the allocator. The emission interval is the rate's reciprocal rounded
+up to a nanosecond, so a share never refills faster than its rate, and a
+share's rates never sum past the limit's.
+
+**Why the published limit is the waiting state.** An instance that has no
+answer, or one that says more is coming, has to enforce something. Enforcing
+the published limit needs no new state at all: it is the bucket and the ceiling
+the instance already has, so the state a fleet over-admits in is exactly the
+per-instance behaviour that preceded the scope, bounded the same way, and an
+instance that never hears from the allocator degrades to it.
+
+**Why the share is one cell.** The published limit's bucket can be split by
+locality so threads on one account do not share a line. A share is not: a
+split would have to be re-cut on every resize and a share is often too small to
+split. Under eight threads on one account the single cell measured no slower
+than the unsplit published bucket, because the lease counter and the in-flight
+gauge are what those threads wait on.
+
+**What it costs the request path.** An account whose limits bound one
+instance reads one flag on the policy state it already loaded. A fleet-scoped
+account adds a load of the share state, one monotonic clock read shared by both
+buckets, a compare-exchange per bucket in place of governor's, and a demand
+tally per dimension: about 5 ns on a 101 ns admission, uncontended. The tallies
+exist because the allocator divides by demand and nothing else on the instance
+counts what an account was offered; they are kept only for fleet-scoped
+accounts, on lines of their own.
+
