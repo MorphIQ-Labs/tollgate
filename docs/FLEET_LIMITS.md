@@ -5,7 +5,7 @@ each instance with its own local state. By default that state is all there is,
 so a deployment of `N` instances serves up to `N` times each limit. Scoping an
 account's limits to the fleet makes the deployment serve each limit once.
 
-The contract is [invariant 50](site/invariants.md); the reasoning behind the
+The contract is [invariant 50](../INVARIANTS.md); the reasoning behind the
 design is in the [design record](DESIGN.md#fleet-scoped-limits-208).
 
 ## What you get
