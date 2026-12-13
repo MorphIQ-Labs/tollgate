@@ -57,6 +57,15 @@ exclude_re = [
   # path off an O(shards) scan — and cost is what the performance gates
   # measure, not what a mutation test can observe.
   "replace && with \\|\\| in ConcurrencyGauge::release_shard",
+  # `share_lock_key` picks which advisory lock a share claim takes for an
+  # account. Any function of the account serialises that account's claims,
+  # which is the whole correctness contract; a constant is such a function,
+  # and merely makes every account take turns on one lock. The outcome of
+  # every claim is the same, so no test of behaviour separates the spellings.
+  # Which accounts wait on each other is a cost, and cost is what load
+  # measurement observes. That claims on one account are serialised at all is
+  # witnessed by `holders_arriving_together_are_never_granted_past_the_limit`.
+  "replace share_lock_key -> i32 with ",
   # Whole entry-point replacement is outside this gate's generated mutations.
   # Operational logic lives in tested helpers; binary integration tests
   # separately witness startup, feature selection and diagnostic failures.

@@ -57,20 +57,21 @@ use tollgate_core::{
 };
 use tollgate_store::wire::{
     API_PREFIX, AccountKeyResponse, AccountKeysResponse, AccountResponse, AcquireRequest,
-    AcquireResponse, ConsolidateRequest, ConsolidateResponse, CreateAccountRequest, CreditRequest,
-    CreditResponse, DepositRequest, IngestRequest, IngestResponse, IssueKeyRequest,
-    IssuedKeyResponse, MAX_INGEST_BODY_BYTES, MAX_SNAPSHOT_BODY_BYTES, PrincipalsResponse,
-    PublishSnapshotRequest, ReleaseRequest, RestoreExpiredRequest, RestoreLeaseRequest,
-    RestoreResponse, RevokeKeyResponse, SetBudgetRequest, SetBudgetResponse,
-    SetCapacityClassRequest, SetStatusRequest, SetStatusResponse, StartBillingPeriodRequest,
-    StartBillingPeriodResponse, UsageResponse,
+    AcquireResponse, ClaimSharesRequest, ClaimSharesResponse, ConsolidateRequest,
+    ConsolidateResponse, CreateAccountRequest, CreditRequest, CreditResponse, DepositRequest,
+    IngestRequest, IngestResponse, IssueKeyRequest, IssuedKeyResponse, MAX_INGEST_BODY_BYTES,
+    MAX_SNAPSHOT_BODY_BYTES, PrincipalsResponse, PublishSnapshotRequest, ReleaseRequest,
+    ReleaseSharesRequest, RestoreExpiredRequest, RestoreLeaseRequest, RestoreResponse,
+    RevokeKeyResponse, SetBudgetRequest, SetBudgetResponse, SetCapacityClassRequest,
+    SetStatusRequest, SetStatusResponse, StartBillingPeriodRequest, StartBillingPeriodResponse,
+    UsageResponse,
 };
 use tollgate_store::{
     AccountConfig, AdminState, AdminStore, Clock, CreditNote, DEFAULT_KEY_PAGE_LIMIT,
     DEFAULT_RECLAIM_BATCH_LIMIT, DEFAULT_RESTORE_BATCH_LIMIT, DEFAULT_ROLLOVER_BATCH_LIMIT,
     ForfeitScope, KeyDirectory, KeyRecord, KeySource, LeaseAllocator, ReclaimBatch, ReclaimedLease,
-    Reporter, RolloverBatch, SnapshotResolution, SnapshotSource, StoreError, StoreHealth,
-    UsageSink,
+    Reporter, RolloverBatch, ShareAllocator, SnapshotResolution, SnapshotSource, StoreError,
+    StoreHealth, UsageSink,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
@@ -116,6 +117,7 @@ impl<S> Clone for ServerState<S> {
 /// The full store bound the server needs from a backend.
 pub trait Backend:
     LeaseAllocator
+    + ShareAllocator
     + SnapshotSource
     + UsageSink
     + AdminStore
@@ -133,6 +135,7 @@ pub trait Backend:
 }
 impl<T> Backend for T where
     T: LeaseAllocator
+        + ShareAllocator
         + SnapshotSource
         + UsageSink
         + AdminStore
@@ -165,6 +168,8 @@ fn router_with_maintenance<S: Backend>(
         .route("/leases/release", post(release::<S>))
         .route("/leases/consolidate", post(consolidate::<S>))
         .route("/leases/reclaim", post(reclaim::<S>))
+        .route("/shares/claim", post(claim_shares::<S>))
+        .route("/shares/release", post(release_shares::<S>))
         .route("/snapshots", get(list_principals::<S>))
         .route("/keys", get(active_keys::<S>))
         .route("/snapshots/{principal}", get(fetch_snapshot::<S>))
@@ -691,6 +696,34 @@ async fn acquire<S: Backend>(
         )
         .await?;
     Ok(Json(grant))
+}
+
+/// Claim an instance's share of each fleet-scoped account it is serving
+/// (#208). The holder names itself: the id distinguishes processes behind one
+/// instance identity, and authenticates nothing.
+async fn claim_shares<S: Backend>(
+    _identity: InstanceIdentity,
+    State(state): State<ServerState<S>>,
+    ApiJson(request): ApiJson<ClaimSharesRequest>,
+) -> Result<Json<ClaimSharesResponse>, ApiError> {
+    let ttl = request
+        .ttl
+        .duration()
+        .map_err(|_| tollgate_store::ShareError::InvalidTtl)?;
+    let outcomes = state
+        .store
+        .claim_shares(request.holder_id, &request.claims, ttl, state.clock.now())
+        .await?;
+    Ok(Json(ClaimSharesResponse { outcomes }))
+}
+
+async fn release_shares<S: Backend>(
+    _identity: InstanceIdentity,
+    State(state): State<ServerState<S>>,
+    ApiJson(request): ApiJson<ReleaseSharesRequest>,
+) -> Result<StatusCode, ApiError> {
+    state.store.release_shares(request.holder_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn release<S: Backend>(

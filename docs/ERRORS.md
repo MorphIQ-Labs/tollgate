@@ -67,6 +67,16 @@ name. See [`LeaseAllocator`](../crates/tollgate-store/src/traits.rs).
 | `lease-not-active` | 409 | the lease was already released, expired or reclaimed | no — acquire a new lease |
 | `invalid-release` | 422 | the release claims more unspent units than the lease can still hold: a client accounting fault | no — investigate the caller |
 
+### Limit shares
+
+See [`ShareAllocator`](../crates/tollgate-store/src/shares.rs). A share claim
+is refused only for its shape; `invalid-ttl` above applies to it as to a lease.
+
+| code | status | meaning | retry |
+| --- | --- | --- | --- |
+| `too-many-share-claims` | 422 | one call claims for more than 1024 accounts | no — split the batch |
+| `duplicate-share-claim` | 422 | one call names an account twice | no — fix the batch |
+
 ### Snapshots and principals
 
 | code | status | meaning | retry |

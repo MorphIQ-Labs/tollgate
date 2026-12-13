@@ -257,6 +257,38 @@ pub struct ConsolidateRequest {
 /// funding evidence, shaped exactly as [`AcquireResponse`].
 pub type ConsolidateResponse = crate::Allocation;
 
+/// Body of `POST /v1/shares/claim`:
+/// [`ShareAllocator::claim_shares`](crate::ShareAllocator::claim_shares) over
+/// HTTP (#208).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimSharesRequest {
+    /// The claiming instance, as it named itself at start.
+    pub holder_id: tollgate_core::HolderId,
+    /// One claim per fleet-scoped account the instance is serving, at most
+    /// [`MAX_SHARE_CLAIMS`](crate::MAX_SHARE_CLAIMS).
+    pub claims: Vec<crate::ShareClaim>,
+    /// Requested share lifetime, flattened into this object. The server
+    /// clamps it to its policy's `max_ttl`.
+    #[serde(flatten)]
+    pub ttl: LeaseTtl,
+}
+
+/// Response to `POST /v1/shares/claim`: one answer per claim, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimSharesResponse {
+    /// The answers.
+    pub outcomes: Vec<crate::ShareOutcome>,
+}
+
+/// Body of `POST /v1/shares/release`:
+/// [`ShareAllocator::release_shares`](crate::ShareAllocator::release_shares)
+/// over HTTP.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ReleaseSharesRequest {
+    /// The instance giving up everything it holds.
+    pub holder_id: tollgate_core::HolderId,
+}
+
 // Serde passes a reference; `CostUnits::is_zero` takes the value.
 #[allow(
     clippy::trivially_copy_pass_by_ref,

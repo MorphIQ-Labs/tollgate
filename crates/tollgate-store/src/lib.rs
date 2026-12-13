@@ -31,6 +31,7 @@ pub mod credit;
 pub mod forfeit;
 mod leases;
 pub mod memory;
+pub mod shares;
 pub mod traits;
 #[cfg(feature = "wire")]
 pub mod wire;
@@ -60,6 +61,10 @@ pub use forfeit::{
     RestoredAmounts, RestoredLease,
 };
 pub use memory::{MemoryStore, StoredRecords};
+pub use shares::{
+    HeldShare, MAX_SHARE_CLAIMS, SettledClaim, ShareAllocator, ShareAnswer, ShareClaim,
+    ShareDemand, ShareError, ShareGrant, ShareOutcome, SharePending, settle_claim, validate_claims,
+};
 pub use traits::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminStore, AllocateError, Allocation,
     BudgetError, Conservation, CreateAccountError, CredentialActivity, CredentialActivityState,

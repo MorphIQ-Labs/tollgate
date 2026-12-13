@@ -4154,7 +4154,10 @@ in `docs/SNAPSHOT_OPERATIONS.md`.
 - Operator key issuance/revocation over HTTP. Returning a minted customer secret
   requires its own durable-before-disclosure protocol and retry semantics;
   issuance and retirement remain direct-store operations.
-- Fleet-aggregated rate limiting (limits are per instance by design today).
+- Enforcement of fleet-scoped limit shares by instances. The allocator divides
+  a fleet-scoped account's limits (#208, *Fleet-scoped limits* below); the
+  instance side that claims and enforces a share is not built, so every limit
+  is still enforced per instance.
 - Per-principal request-rate narrowing. GL-91 adds a stable principal concurrency
   gauge, but a bucket per credential has a different state, eviction, and
   multiplication contract; policy compilers reject that restriction rather
@@ -10573,4 +10576,53 @@ in front of admission (190ns against 103ns) but no longer by a factor of eight,
 so the figures the documents quoted are corrected. The absolute thresholds of
 the `managed_credential` rows, which sat at 2,000-3,000ns, would have accepted
 a return to the software backend at about 800ns; they are now 500-1,100ns.
+
+## Fleet-scoped limits (#208)
+
+Rate buckets and the in-flight ceiling were local to an instance, so a fleet of
+`N` admitted up to `N` times an account's published limit, and the multiple
+moved with the fleet. A consumer publishing plan limits could only publish them
+as per-instance figures. Spend never had this problem, because spend is
+allocated centrally and enforced locally; the same shape is applied to limits.
+
+**The contract chosen.** The published limit is the least a fleet serves, and
+it is exceeded only while shares are moving. The alternative, a hard ceiling,
+was designed first and rejected: with no coordination on the request path, an
+instance holding no share must either refuse or admit, and a consumer whose load
+balancer pins a connection to an instance sees every reconnect and every second
+connection as a move. Refusing there makes a client under its limit see
+refusals, on every plan, and a one-slot limit used from two connections refuse
+on each switch. A small fixed floor per instance was also rejected: it makes a
+one-slot limit two on two instances for good, where the chosen contract makes
+it two only while the slot moves.
+
+**Why claims, not a membership list.** The control plane knows no instances:
+no lease call names a holder and an instance identity is a deployment's, shared
+by its replicas. A holder id drawn at start and carried on the claim gives the
+allocator exactly the set it needs, per account, with nothing to register,
+heartbeat or expire separately. A restart is a new holder and the old one's
+reservation lapses like a lease.
+
+**Why attestation.** HTTP instances only pull, so the allocator cannot take
+share from a holder; it can only answer it. Granting what it has told a holder
+to give up, before the holder has, would let both enforce it. So the answer
+shrinks the holder and the reservation waits for the holder's word. The cost is
+one more round trip per move, and none of it rests on a clock.
+
+**Why demand is a weight.** A pinned connection must be able to use the whole
+limit, so an equal split is wrong, and the allocator has no view of traffic
+except what holders report. Dividing in proportion to what each holder was
+offered follows the traffic without the allocator knowing what a request is.
+A holder that stops reporting is the one case where its last word is wrong
+indefinitely, which is why a lapsed grant stops counting in the division while
+its reservation still stands.
+
+**An indivisible limit.** One slot cannot be divided between two instances.
+It stays with the holder using it, the other is answered nothing and not
+pending, and it moves when the incumbent reports no demand.
+
+**Cost.** A claim batch is one transaction of five statements whatever its
+size, serialised per account by an advisory lock so it never waits behind a
+lease allocation on the account row. Load on the allocator is one batch per
+instance per claim interval; it has not been measured at a consumer's scale.
 

@@ -97,6 +97,8 @@ A provisioner's argument and account limits are listed under
 | POST | /v1/leases/release | instance |
 | POST | /v1/leases/consolidate | instance |
 | POST | /v1/leases/reclaim | instance |
+| POST | /v1/shares/claim | instance |
+| POST | /v1/shares/release | instance |
 | GET | /v1/snapshots | instance |
 | GET | /v1/snapshots/{principal} | instance |
 | GET | /v1/keys | instance |
@@ -221,6 +223,62 @@ settlement loss, not credited back.
 Errors: only the common ones. A `503 storage` after some settlements
 committed leaves them committed. The response does not list them; the server
 logs a warning with `reclaimed_leases` and `forfeited_units`.
+
+
+### `POST /v1/shares/claim`
+
+Role `instance`. Claim the calling instance's share of the limits of each
+fleet-scoped account it is serving, one batch per call. An account's limits are
+fleet-scoped when they carry `"limit_scope": "fleet"`; any other account is
+answered `unshared` and is enforced per instance, as its snapshot states.
+
+Request `ClaimSharesRequest`: `holder_id`, the 32-hex-digit id the instance
+drew when it started; `claims`, at most 1024, each naming an `account`, the
+share the instance is `enforcing` as it sends, and its `demand`; and the TTL
+fields as for acquire. `enforcing` is an attestation: what it gives up against
+the instance's last grant becomes grantable to other instances, so it must not
+understate what the instance still admits. `demand` is a weight per limit, in
+proportion to which the limit is divided between instances; zero gives the
+share up. `weighted_needed` is the largest single quote the weighted share must
+hold.
+
+```json
+{"holder_id": "…", "ttl_seconds": 10, "claims": [
+  {"account": "…",
+   "enforcing": {"requests": {"rate": 25, "burst": 75},
+                 "weighted": {"rate": 0, "burst": 0}, "concurrency": 5},
+   "demand": {"requests": 40, "weighted": 0, "weighted_needed": 0,
+              "concurrency": 3}}]}
+```
+
+`200` with `ClaimSharesResponse`: `outcomes`, one per claim in order, each
+naming its `account` and an `answer` of `"unshared"` or `{"granted": …}`. A
+grant carries the `limits_revision` it was cut from, the `share` the instance
+may enforce from now on, `pending`, and `expires_at`. A `share` smaller than
+what the instance attested tells it to shrink; the difference is granted to
+others only after its next claim attests the smaller share. `pending` names the
+limits in which the instance's part exceeds what could be granted yet, because
+another instance has still to give its share up.
+
+```json
+{"outcomes": [{"account": "…", "answer": {"granted": {
+  "limits_revision": 3,
+  "share": {"requests": {"rate": 25, "burst": 75},
+            "weighted": {"rate": 0, "burst": 0}, "concurrency": 5},
+  "pending": {"requests": false, "weighted": false, "concurrency": false},
+  "expires_at": "2026-01-01T00:00:10Z"}}}]}
+```
+
+Errors: `422 invalid-ttl`, `422 too-many-share-claims`,
+`422 duplicate-share-claim`. An error changes nothing.
+
+### `POST /v1/shares/release`
+
+Role `instance`. Give up everything the instance holds, on every account. An
+instance calls it once it has stopped admitting. Request
+`ReleaseSharesRequest`: `holder_id`.
+
+`204` with no body. Releasing nothing is not an error.
 
 ## Snapshots
 

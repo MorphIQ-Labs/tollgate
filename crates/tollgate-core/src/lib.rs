@@ -32,6 +32,7 @@ pub mod ids;
 pub mod lease;
 pub mod reservation;
 pub mod sharding;
+pub mod share;
 pub mod snapshot;
 pub mod units;
 pub mod usage;
@@ -42,19 +43,20 @@ pub use budget::{
 pub use cost_table::{CostQuote, CostTable, CostTableBuilder, OpIndex, QuoteError};
 pub use deny::{DenyReason, Retry};
 pub use ids::{
-    AccountId, FencingToken, Generation, KeyId, LeaseId, ParseIdError, PolicyRevision, Principal,
-    RequestId,
+    AccountId, FencingToken, Generation, HolderId, KeyId, LeaseId, ParseIdError, PolicyRevision,
+    Principal, RequestId,
 };
 pub use lease::{AccountOverage, LeaseGrant, LocalLease, Quiesced, RefillSignal, RefillVerdict};
 pub use reservation::{
     CancelHandle, CancelOutcome, CommitError, CommitFunding, Reservation, SharedCharge,
 };
 pub use sharding::{LocalSharding, Locality, ShardOccupancy};
+pub use share::{LimitShare, RateShare};
 pub use snapshot::{
     AccountLimits, AccountRatePolicy, AccountSnapshot, AccountSnapshotBuilder, AccountStatus,
-    CapacityClass, EnforcementMode, MAX_RATE_PER_SECOND, PermissionBits, PublishableSnapshot,
-    RelimitError, RequestRateLimit, ResolvedLimits, ResolvedLimitsError, SnapshotValidationError,
-    WeightedRateLimit,
+    CapacityClass, EnforcementMode, LimitScope, MAX_RATE_PER_SECOND, PermissionBits,
+    PublishableSnapshot, RelimitError, RequestRateLimit, ResolvedLimits, ResolvedLimitsError,
+    SnapshotValidationError, WeightedRateLimit,
 };
 pub use units::CostUnits;
 pub use usage::{

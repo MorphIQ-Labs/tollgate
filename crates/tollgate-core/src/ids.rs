@@ -166,6 +166,15 @@ id128!(
     RequestId
 );
 id128!(
+    /// One running service instance, as the holder of limit shares (#208).
+    ///
+    /// Drawn at random when an instance's runtime starts and never
+    /// configured: it distinguishes processes, it does not authenticate them.
+    /// A restarted process is a new holder, and whatever the old one held
+    /// expires rather than being inherited.
+    HolderId
+);
+id128!(
     /// The request path's lookup key: an opaque fingerprint of an
     /// already-verified credential. How it is derived (API-key HMAC,
     /// capability subject, session id) is the embedding service's concern —

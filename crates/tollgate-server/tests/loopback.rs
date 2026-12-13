@@ -544,6 +544,227 @@ async fn a_consolidation_folds_the_tail_grant_over_http() {
     server.await.unwrap().unwrap();
 }
 
+/// Limit shares cross the wire whole (#208): a claim's attestation and
+/// demand reach the allocator, its share, pending flags and expiry come back,
+/// share moves between two holders only after the first attests giving it up,
+/// and a release frees what a holder held. Pinned here because it is a wire
+/// contract: a transport that dropped the attestation would free nothing, and
+/// one that dropped the pending flag would leave a waiting instance refusing.
+#[tokio::test]
+async fn limit_shares_are_claimed_and_released_over_http() {
+    use tollgate_core::{HolderId, LimitScope, LimitShare, RateShare};
+    use tollgate_store::{
+        AdminStore, ShareAllocator, ShareAnswer, ShareClaim, ShareDemand, ShareError, ShareGrant,
+    };
+
+    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    store.create_account(AccountConfig {
+        account_id: ACCOUNT,
+        initial_balance: CostUnits(100),
+        status: AccountStatus::Active,
+        capacity_class: CapacityClass::Assured,
+    });
+    let limits = ResolvedLimits::new(64)
+        .with_request_rate(
+            std::num::NonZeroU32::new(50).unwrap(),
+            std::num::NonZeroU32::new(150).unwrap(),
+        )
+        .with_concurrency(std::num::NonZeroU32::new(10).unwrap(), None)
+        .unwrap()
+        .with_limit_scope(LimitScope::Fleet)
+        .account_limits();
+    AdminStore::set_account_limits(&*store, ACCOUNT, limits)
+        .await
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(
+        listener,
+        ServerState {
+            security: common::security(),
+            issuer: None,
+            store: Arc::clone(&store),
+            clock: Arc::new(SystemClock),
+        },
+        std::time::Duration::from_millis(200),
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+    let http = common::http(format!("http://{address}"));
+    let ttl = SignedDuration::from_secs(10);
+
+    async fn claim(
+        http: &impl ShareAllocator,
+        holder: u128,
+        enforcing: LimitShare,
+        ttl: SignedDuration,
+    ) -> ShareGrant {
+        let claim = ShareClaim {
+            account: ACCOUNT,
+            enforcing,
+            demand: ShareDemand {
+                requests: 1,
+                concurrency: 1,
+                ..ShareDemand::default()
+            },
+        };
+        let outcomes = http
+            .claim_shares(HolderId(holder), &[claim], ttl, at(0))
+            .await
+            .unwrap();
+        match outcomes.as_slice() {
+            [outcome] if outcome.account == ACCOUNT => match outcome.answer {
+                ShareAnswer::Granted(grant) => grant,
+                ShareAnswer::Unshared => panic!("the account is fleet-scoped"),
+            },
+            other => panic!("one answer for one claim, got {other:?}"),
+        }
+    }
+
+    let whole = claim(&*http, 1, LimitShare::ZERO, ttl).await;
+    assert_eq!(whole.share.concurrency, 10);
+    assert_eq!(whole.share.requests, RateShare::of(50, 50, 150));
+    assert_eq!(whole.limits_revision, 1);
+    assert!(!whole.pending.any());
+
+    // Everything is held, and the wire says more is coming.
+    let waiting = claim(&*http, 2, LimitShare::ZERO, ttl).await;
+    assert!(waiting.share.is_zero());
+    assert!(waiting.pending.concurrency && waiting.pending.requests);
+    assert!(!waiting.pending.weighted, "the account limits no cost rate");
+
+    // The first holder is told to shrink; its attestation is what frees it.
+    let shrunk = claim(&*http, 1, whole.share, ttl).await;
+    assert_eq!(shrunk.share.concurrency, 5);
+    assert!(
+        claim(&*http, 2, LimitShare::ZERO, ttl)
+            .await
+            .share
+            .is_zero()
+    );
+    claim(&*http, 1, shrunk.share, ttl).await;
+    let granted = claim(&*http, 2, LimitShare::ZERO, ttl).await;
+    assert_eq!(granted.share.concurrency, 5);
+    assert_eq!(granted.share.requests.rate(), 25);
+
+    // A release frees everything the holder held.
+    http.release_shares(HolderId(1)).await.unwrap();
+    let alone = claim(&*http, 2, granted.share, ttl).await;
+    assert_eq!(alone.share.concurrency, 10);
+
+    // A refusal arrives in the domain's words, and an account that is not
+    // fleet-scoped is answered as such.
+    let malformed = ShareClaim {
+        account: ACCOUNT,
+        enforcing: LimitShare::ZERO,
+        demand: ShareDemand::default(),
+    };
+    assert_eq!(
+        http.claim_shares(HolderId(3), &[malformed], SignedDuration::ZERO, at(0))
+            .await
+            .unwrap_err(),
+        ShareError::InvalidTtl
+    );
+    let unknown = ShareClaim {
+        account: AccountId(404),
+        ..malformed
+    };
+    let outcomes = http
+        .claim_shares(HolderId(3), &[unknown], ttl, at(0))
+        .await
+        .unwrap();
+    assert_eq!(outcomes[0].answer, ShareAnswer::Unshared);
+
+    let _ = stop_tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// An answer is paired with its claim by account. A server whose answers do
+/// not line up with the claims sent — one missing, or one for another
+/// account — has not answered: the client reports a failure and the holder
+/// stays on what it enforces, rather than enforcing a share meant for a
+/// different account.
+#[tokio::test]
+async fn share_answers_that_do_not_match_the_claims_are_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tollgate_core::{HolderId, LimitShare};
+    use tollgate_store::{
+        ShareAllocator, ShareAnswer, ShareClaim, ShareDemand, ShareError, ShareOutcome,
+    };
+
+    let drop_last = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(
+        DelegatingStore::wrapping(MemoryStore::new(GrantPolicy::default()).unwrap())
+            .on_claim_shares({
+                let drop_last = Arc::clone(&drop_last);
+                move |_, _, claims, _, _| {
+                    let drop_last = Arc::clone(&drop_last);
+                    async move {
+                        let mut outcomes: Vec<ShareOutcome> = claims
+                            .iter()
+                            .map(|claim| ShareOutcome {
+                                account: claim.account,
+                                answer: ShareAnswer::Unshared,
+                            })
+                            .collect();
+                        if drop_last.load(Ordering::SeqCst) {
+                            outcomes.pop();
+                        } else {
+                            outcomes.reverse();
+                        }
+                        Ok(outcomes)
+                    }
+                }
+            }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(
+        listener,
+        ServerState {
+            security: common::security(),
+            issuer: None,
+            store,
+            clock: Arc::new(SystemClock),
+        },
+        std::time::Duration::from_millis(200),
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+    let http = common::http(format!("http://{address}"));
+    let claims = [AccountId(1), AccountId(2)].map(|account| ShareClaim {
+        account,
+        enforcing: LimitShare::ZERO,
+        demand: ShareDemand::default(),
+    });
+
+    // Every claim answered, for the wrong accounts.
+    let misordered = http
+        .claim_shares(HolderId(1), &claims, SignedDuration::from_secs(10), at(0))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(misordered, ShareError::Storage(_)),
+        "{misordered:?}"
+    );
+    // Each answer for the right account, and one claim not answered.
+    drop_last.store(true, Ordering::SeqCst);
+    let short = http
+        .claim_shares(HolderId(1), &claims, SignedDuration::from_secs(10), at(0))
+        .await
+        .unwrap_err();
+    assert!(matches!(short, ShareError::Storage(_)), "{short:?}");
+
+    let _ = stop_tx.send(());
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_stack_over_loopback_http() {
     full_stack(common::TransportMode::LoopbackBearer).await;
