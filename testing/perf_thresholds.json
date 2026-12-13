@@ -227,6 +227,30 @@
       "threshold_ns": 10000.0
     },
     {
+      "_comment": "#208 the default weighted bucket enforced through this instance's share of a fleet-scoped limit: one policy flag, one load of the share state, one monotonic clock read, one compare-exchange on the share's bucket and one demand tally, in place of governor's bucket. Measured 106.08ns against admission/full_check's 101.19ns in the same run on mistral-apple-m1-pro. The absolute backstop matches the full admission path; the ratio below is the portable bound.",
+      "id": "admission/full_check_fleet_share",
+      "target_ns": 110.0,
+      "threshold_ns": 230.0
+    },
+    {
+      "_comment": "#208 the share's bucket is one cell per account where the published limit's can be split by locality, so this row prices it under the sustained eight-thread harness of admission/full_check_contended_8, on the default topology. Measured 3.47us against that row's 3.61us in the same run: the lease counter and the gauge, not the share, are what eight threads wait on.",
+      "id": "admission/full_check_fleet_share_contended_8",
+      "target_ns": 4000.0,
+      "threshold_ns": 10000.0
+    },
+    {
+      "_comment": "#208 admission/request_rate_token with the request-count limit enforced through a share: the same fixture and limits. Measured 105.99ns against 101.45ns in the same run.",
+      "id": "admission/request_rate_token_fleet",
+      "target_ns": 110.0,
+      "threshold_ns": 230.0
+    },
+    {
+      "_comment": "#208 admission/concurrency_acquire with the account ceiling enforced through a share: the same gauge and harness, plus the demand tally every one of the eight threads writes. Measured 3.78us against 3.51us in the same run.",
+      "id": "admission/concurrency_acquire_fleet",
+      "target_ns": 4000.0,
+      "threshold_ns": 10000.0
+    },
+    {
       "_comment": "#99 leg two of the disabled-gate proof. This is `admission/full_check` plus one call to `acquire_capacity`, on the same engine and the same fixture; `full_check` never reaches the gate, so it is a genuine denominator rather than a second measurement of the same path (the trap #102 removed). Measured 123.61ns against that benchmark's same-run 122.47ns \u2014 a ratio of 1.01. The portable claim is the ratio below; this absolute is a backstop.",
       "id": "capacity/disabled",
       "target_ns": 125.0,
@@ -621,6 +645,30 @@
       "numerator": "admission/full_check_contended_8_distinct_accounts_rotating",
       "denominator": "admission/full_check_contended_8_distinct_accounts",
       "max_ratio": 15.0
+    },
+    {
+      "_comment": "#208: what enforcing a share costs over enforcing the published limit, uncontended. Measured x1.05 (about 5ns: the share load, and a demand tally the per-instance path does not keep). x1.25 leaves room for run-to-run noise on a 100ns row and rejects a lock, an allocation or a second clock read.",
+      "numerator": "admission/full_check_fleet_share",
+      "denominator": "admission/full_check",
+      "max_ratio": 1.25
+    },
+    {
+      "_comment": "#208: the same bound for the request-count bucket, on one fixture. Measured x1.04.",
+      "numerator": "admission/request_rate_token_fleet",
+      "denominator": "admission/request_rate_token",
+      "max_ratio": 1.25
+    },
+    {
+      "_comment": "#208: the share's single cell against the published limit's bucket under eight threads on one account. Measured x0.96; both rows are contended-scheduling measurements whose own spread is 20%, so x1.5 is the bound that still rejects the share becoming the thing the threads serialise on.",
+      "numerator": "admission/full_check_fleet_share_contended_8",
+      "denominator": "admission/full_check_contended_8",
+      "max_ratio": 1.5
+    },
+    {
+      "_comment": "#208: the in-flight ceiling through a share, same harness. Measured x1.08: the demand tally is a line all eight threads write. x1.5 for the same reason as the row above.",
+      "numerator": "admission/concurrency_acquire_fleet",
+      "denominator": "admission/concurrency_acquire",
+      "max_ratio": 1.5
     }
   ]
 }
