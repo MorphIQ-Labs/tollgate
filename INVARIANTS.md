@@ -4458,8 +4458,40 @@ suites, each at its backend's highest storable total),
     are never mixed, and an older reservation still counts against the new
     limit until it is given up or expires.
 
-    This is the allocator's contract. No instance enforces a share yet: every
-    instance still enforces the limits its snapshot states, per instance,
+    **Enforced locally.** In each dimension an instance enforces either the
+    share it was last told or the whole published limit, and nothing between.
+    It enforces the published limit before it has been told any share, in a
+    dimension its share leaves out because more is coming, and whenever the
+    share names a revision other than the limits installed (47), including a
+    newer revision that states the same limits. So the published limit is the
+    least a fleet serves, and a fleet admits past it only through instances
+    in that state. A share of nothing admits nothing. No request reads
+    anything but the instance's own state.
+
+    **A share's bucket keeps what was spent.** Replacing a share within one
+    limits revision carries over what was taken and not yet refilled: more
+    capacity is usable at once, and less leaves the difference owed, refilled
+    at the new rate before anything more is admitted, so shrinking a share and
+    growing it again admits nothing twice. Over any sequence of takes and
+    resizes a bucket admits at most the largest capacity it ever had plus what
+    the largest rate it ever had refills in the time elapsed; left idle for
+    its refill time it admits its whole capacity. A take that races the
+    replacement may be forgotten: at most one per request thread per change.
+
+    **A share of the ceiling bounds occupancy and revokes nothing.** Lowering
+    it below what is in flight refuses new work until that drains. A weighted
+    quote the published burst holds and the share does not is throttled
+    (`RateLimited`); one the published burst cannot hold is
+    `UnpriceableUnderLimits` whatever the share (GL-40).
+
+    **What an instance reports.** For a fleet-scoped account an instance
+    counts, per dimension, everything that reached the limit and everything a
+    share refused. A refusal by a principal's own ceiling is not counted as
+    the share's. An account whose limits bound one instance carries none of
+    this state and its admission reads none of it.
+
+    No runtime claims a share on an instance's behalf yet, so no instance is
+    told one: every instance still enforces the limits its snapshot states,
     whatever their scope. The elastic overage cap (1) and the execution
     capacity reserve (30) are per instance by design and are not divided.
 
@@ -4497,4 +4529,22 @@ suites, each at its backend's highest storable total),
     `a_limits_change_is_divided_again_from_nothing` and
     `an_invalid_share_claim_changes_nothing`;
     `holders_arriving_together_are_never_granted_past_the_limit` (PostgreSQL);
-    over HTTP, `limit_shares_are_claimed_and_released_over_http`.
+    over HTTP, `limit_shares_are_claimed_and_released_over_http`. On the
+    instance, share state lives only in `FleetState`, which `admit_priced`
+    reads once per request for a fleet-scoped account and
+    `AccountAdmissionState::enforce_share` alone writes, under the lock
+    publication holds: the properties
+    `a_bucket_never_admits_past_its_capacity_and_refill`,
+    `an_idle_bucket_admits_its_whole_capacity` and
+    `a_resize_keeps_what_was_spent`;
+    `a_smaller_share_owes_what_was_spent_from_the_larger`,
+    `a_larger_share_is_usable_at_once_and_keeps_what_was_spent`,
+    `a_fleet_account_with_no_share_enforces_the_published_limit`,
+    `a_request_share_is_enforced_in_place_of_the_published_limit`,
+    `a_zero_share_refuses_in_its_own_dimension`,
+    `a_quote_past_the_weighted_share_is_throttled_not_unpriceable`,
+    `a_concurrency_share_bounds_occupancy_and_revokes_nothing`,
+    `a_principal_ceiling_refusal_is_not_counted_against_the_share`,
+    `a_share_cut_from_other_limits_is_not_enforced`,
+    `an_instance_scoped_account_has_no_share_until_it_is_fleet_scoped` and
+    `admission_through_a_limit_share_allocates_nothing`.

@@ -268,6 +268,92 @@ fn admission_allocates_nothing_on_the_arc_swap_default() {
     });
 }
 
+/// Enforcing a fleet-scoped limit through this instance's share of it (#208)
+/// is the request path too: admitting through a share, and being refused by
+/// one in each dimension, allocates nothing.
+#[test]
+fn admission_through_a_limit_share_allocates_nothing() {
+    use tollgate_admission::{EnforcedShare, MapEntry};
+    use tollgate_core::{DenyReason, LimitScope, RateShare};
+
+    black_box(Locality::current());
+    let limits = ResolvedLimits::new(64)
+        .with_weighted_rate(1_000_000, 1_000_000)
+        .with_request_rate(
+            NonZeroU32::new(1_000_000).unwrap(),
+            NonZeroU32::new(1_000_000).unwrap(),
+        )
+        .with_concurrency(NonZeroU32::new(1_000).unwrap(), None)
+        .unwrap()
+        .with_limit_scope(LimitScope::Fleet);
+    let whole = EnforcedShare {
+        limits_revision: 0,
+        requests: Some(RateShare::of(1_000_000, 1_000_000, 1_000_000)),
+        weighted: Some(RateShare::of(1_000_000, 1_000_000, 1_000_000)),
+        concurrency: Some(1_000),
+    };
+    let sharing = |share: EnforcedShare| {
+        let engine = engine_with_limits(limits);
+        let MapEntry::Present(state) = engine.map().get(&Principal(1)).unwrap() else {
+            unreachable!("the fixture installs the principal");
+        };
+        assert!(state.enforce_share(share));
+        engine
+    };
+    let refuse = |engine: &AdmissionEngine<ArcSwapSnapshotMap>| {
+        black_box(
+            engine
+                .begin(Principal(1), PermissionBits::bit(0), now())
+                .unwrap()
+                .admit(&[(PriceOp, 64)], AllocationSlot, now())
+                .unwrap_err(),
+        )
+    };
+
+    let admitted = sharing(whole);
+    let refused = [
+        (
+            "admission/limit_share_refused_requests",
+            DenyReason::RequestRateLimited,
+            sharing(EnforcedShare {
+                requests: Some(RateShare::ZERO),
+                ..whole
+            }),
+        ),
+        (
+            "admission/limit_share_refused_weighted",
+            DenyReason::RateLimited,
+            sharing(EnforcedShare {
+                weighted: Some(RateShare::ZERO),
+                ..whole
+            }),
+        ),
+        (
+            "admission/limit_share_refused_concurrency",
+            DenyReason::ConcurrencyLimited,
+            sharing(EnforcedShare {
+                concurrency: Some(0),
+                ..whole
+            }),
+        ),
+    ];
+
+    // Warm each dependency-owned thread-local path before attribution.
+    admit_and_cancel(&admitted, Principal(1));
+    for (_, reason, engine) in &refused {
+        assert_eq!(refuse(engine), *reason);
+    }
+
+    assert_zero("admission/limit_share_admitted", || {
+        admit_and_cancel(&admitted, Principal(1));
+    });
+    for (scope, _, engine) in &refused {
+        assert_zero(scope, || {
+            refuse(engine);
+        });
+    }
+}
+
 /// The first leg of GL-99's three-part disabled proof, and the same claim for
 /// every enabled mode: acquiring or refusing execution capacity allocates
 /// nothing.
