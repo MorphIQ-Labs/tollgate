@@ -359,13 +359,11 @@ fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
         parts[index] = parties[index].least + extra;
         handed += extra;
     }
-    let mut left = rest - handed;
-    for &index in seated.iter().cycle() {
-        if left == 0 {
-            break;
-        }
+    // What the floors left over: fewer units than there are seated, one to
+    // each from the front.
+    let left = usize::try_from(rest - handed).unwrap_or(usize::MAX);
+    for &index in seated.iter().cycle().take(left) {
         parts[index] += 1;
-        left -= 1;
     }
     parts
 }
