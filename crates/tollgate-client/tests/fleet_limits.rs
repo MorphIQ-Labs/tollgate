@@ -610,8 +610,8 @@ async fn three_busy_instances_serve_a_fleet_rate_limit_once() {
     let mut c = Instance::start(&store, &clock).await;
 
     // Shares settle while every instance is already under pressure.
-    served(&mut [&mut a, &mut b, &mut c], Duration::from_millis(1_500)).await;
-    let window = Duration::from_secs(2);
+    served(&mut [&mut a, &mut b, &mut c], Duration::from_millis(1_000)).await;
+    let window = Duration::from_millis(1_500);
     let changes = |fleet: [&Instance; 3]| -> u64 {
         fleet
             .iter()
@@ -657,8 +657,8 @@ async fn a_fleet_rate_limit_is_served_whole_by_the_one_busy_instance() {
     let b = Instance::start(&store, &clock).await;
     let c = Instance::start(&store, &clock).await;
 
-    served(&mut [&mut a], Duration::from_millis(1_000)).await;
-    let window = Duration::from_secs(2);
+    served(&mut [&mut a], Duration::from_millis(800)).await;
+    let window = Duration::from_millis(1_500);
     let alone = served(&mut [&mut a], window).await;
     let limit = limit_over(window);
     assert!(
@@ -682,10 +682,10 @@ async fn a_fleet_rate_limit_keeps_being_served_while_traffic_moves() {
     let mut a = Instance::start(&store, &clock).await;
     let mut b = Instance::start(&store, &clock).await;
     let mut c = Instance::start(&store, &clock).await;
-    served(&mut [&mut a, &mut b], Duration::from_millis(1_500)).await;
+    served(&mut [&mut a, &mut b], Duration::from_millis(1_000)).await;
 
     // All of it arrives at the instance that held no share.
-    let window = Duration::from_secs(2);
+    let window = Duration::from_millis(1_200);
     let moving = served(&mut [&mut c], window).await;
     let limit = limit_over(window);
     assert!(
@@ -738,14 +738,14 @@ async fn unequal_traffic_under_a_fleet_rate_limit_is_not_refused() {
 
     paced(
         &mut [(&mut heavy, most), (&mut light, some), (&mut idle, 0)],
-        Duration::from_millis(1_500),
+        Duration::from_millis(1_000),
     )
     .await;
     let settled = [&heavy, &light, &idle]
         .map(|instance| instance.handle.report().shares.share_changes)
         .iter()
         .sum::<u64>();
-    let window = Duration::from_secs(3);
+    let window = Duration::from_secs(2);
     let tally = paced(
         &mut [(&mut heavy, most), (&mut light, some), (&mut idle, 0)],
         window,
@@ -834,8 +834,8 @@ async fn six_busy_instances_serve_a_fleet_rate_limit_once() {
         fleet.push(Instance::start(&store, &clock).await);
     }
     let mut busy: Vec<&mut Instance> = fleet.iter_mut().collect();
-    served(&mut busy, Duration::from_millis(2_000)).await;
-    let window = Duration::from_secs(2);
+    served(&mut busy, Duration::from_millis(1_500)).await;
+    let window = Duration::from_millis(1_500);
     let total = served(&mut busy, window).await;
     let limit = limit_over(window);
     assert!(

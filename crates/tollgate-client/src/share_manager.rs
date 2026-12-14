@@ -1213,6 +1213,35 @@ mod tests {
             granted
         );
 
+        // Exactly seven eighths, and more than a unit short, is most: the
+        // boundary is on the side of keeping to the share.
+        let mut held = needing(32, 320, 16);
+        let at_the_line = LimitShare {
+            requests: RateShare::of(28, 50, 150),
+            weighted: RateShare::of(280, 500, 1500),
+            concurrency: 14,
+        };
+        assert_eq!(
+            apply(&mut held, &grant(7, at_the_line, all), published()).0,
+            EnforcedShare {
+                limits_revision: 7,
+                requests: Some(at_the_line.requests),
+                weighted: Some(at_the_line.weighted),
+                concurrency: Some(14),
+            }
+        );
+        // One under the line, in each dimension, is waiting.
+        let mut held = needing(33, 321, 17);
+        assert_eq!(
+            apply(&mut held, &grant(7, at_the_line, all), published()).0,
+            EnforcedShare {
+                limits_revision: 7,
+                requests: Some(published().requests),
+                weighted: Some(published().weighted),
+                concurrency: None,
+            }
+        );
+
         // One unit short is rounding, whatever fraction it is.
         let mut held = needing(26, 251, 6);
         let two_slots = LimitShare {
@@ -1619,7 +1648,10 @@ mod tests {
         const WINDOW: u64 = 300;
 
         proptest! {
-            #![proptest_config(ProptestConfig::with_cases(256))]
+            // Each case replays hundreds of rounds of a fleet, and the
+            // mutation gate runs every test against every mutant, so the
+            // default is small. A campaign is `PROPTEST_CASES=20000`.
+            #![proptest_config(ProptestConfig::with_cases(32))]
 
             /// The limit is the least a fleet serves. Traffic that holds
             /// its level and adds up to the limit less the margin instances
