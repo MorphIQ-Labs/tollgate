@@ -1003,12 +1003,17 @@ async fn an_account_that_is_suspended_and_returns_is_measured_from_where_it_left
     let store = store_with(4, LimitScope::Fleet);
     let clock = clock();
     let wanted = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let numbers = Arc::new(Mutex::new(Vec::<u64>::new()));
     let recording: Arc<dyn ShareAllocator> = Arc::new(
         DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
-            let wanted = Arc::clone(&wanted);
+            let (wanted, numbers) = (Arc::clone(&wanted), Arc::clone(&numbers));
             move |store, holder, claims, ttl, now| {
-                let wanted = Arc::clone(&wanted);
+                let (wanted, numbers) = (Arc::clone(&wanted), Arc::clone(&numbers));
                 async move {
+                    numbers
+                        .lock()
+                        .unwrap()
+                        .extend(claims.iter().map(|claim| claim.sequence));
                     wanted
                         .lock()
                         .unwrap()
@@ -1056,6 +1061,14 @@ async fn an_account_that_is_suspended_and_returns_is_measured_from_where_it_left
         instance.handle.report().shares.refused,
         before.refused,
         "refusals are counted once"
+    );
+    // Every round of claims is numbered after the one before, so the
+    // allocator can tell a delayed claim from the holder's latest.
+    let numbers = numbers.lock().unwrap().clone();
+    assert!(numbers[0] >= 1);
+    assert!(
+        numbers.windows(2).all(|pair| pair[1] > pair[0]),
+        "{numbers:?}"
     );
 
     instance.runtime.shutdown().await.unwrap();

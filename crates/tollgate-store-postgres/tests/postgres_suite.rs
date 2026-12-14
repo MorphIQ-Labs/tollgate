@@ -17382,6 +17382,8 @@ fn fleet_limits(rate: u32, burst: u32, ceiling: u32) -> ResolvedLimits {
 struct Holder {
     id: HolderId,
     enforcing: LimitShare,
+    /// The number its claims carry. A test of ordering sets it.
+    sequence: u64,
 }
 
 impl Holder {
@@ -17389,6 +17391,7 @@ impl Holder {
         Holder {
             id: HolderId(id),
             enforcing: LimitShare::ZERO,
+            sequence: 0,
         }
     }
 
@@ -17400,6 +17403,7 @@ impl Holder {
     ) -> ShareGrant {
         let claim = ShareClaim {
             account: ACCOUNT,
+            sequence: self.sequence,
             enforcing: self.enforcing,
             demand: ShareDemand {
                 requests: concurrency,
@@ -17484,6 +17488,7 @@ async fn an_account_that_is_not_fleet_scoped_is_answered_unshared() {
         .unwrap();
     let claim = |account| ShareClaim {
         account,
+        sequence: 0,
         enforcing: LimitShare::ZERO,
         demand: ShareDemand {
             concurrency: 1,
@@ -17634,9 +17639,11 @@ async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
         leaving.claim(&*store, 5, t(0)).await;
     }
     assert_eq!(holder.enforcing.concurrency, 5);
-    // The claim that will be delayed: made at one second, enforcing five.
+    // The claim that will be delayed: the holder's seventh, enforcing five.
+    holder.sequence = 7;
     let delayed = ShareClaim {
         account: ACCOUNT,
+        sequence: holder.sequence,
         enforcing: holder.enforcing,
         demand: ShareDemand {
             requests: 5,
@@ -17650,12 +17657,15 @@ async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
     ShareAllocator::release_shares(&*store, leaving.id)
         .await
         .unwrap();
+    holder.sequence = 8;
     let grown = holder.claim(&*store, 10, t(2)).await;
     assert_eq!(grown.share.concurrency, 10);
 
-    // The delayed claim arrives. It is answered with what stands, and frees
-    // nothing of what the holder now enforces.
-    let outcomes = ShareAllocator::claim_shares(&*store, holder.id, &[delayed], SHARE_TTL, t(1))
+    // The delayed claim arrives, after its successor and stamped later than
+    // it: the allocator stamps arrival, and it is the number that orders
+    // them. It is answered with what stands, and frees nothing of what the
+    // holder now enforces.
+    let outcomes = ShareAllocator::claim_shares(&*store, holder.id, &[delayed], SHARE_TTL, t(3))
         .await
         .unwrap();
     let ShareAnswer::Granted(standing) = outcomes[0].answer else {
@@ -17667,8 +17677,8 @@ async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
     let newcomer = arriving.claim(&*store, 5, t(2)).await;
     assert!(newcomer.share.is_zero(), "{newcomer:?}");
 
-    // A claim made at the same instant as the one on record is not delayed:
-    // it is the holder's latest, and is settled.
+    // A claim numbered as the one on record is not delayed: it is the
+    // holder's latest again, and is settled.
     holder.enforcing.concurrency = 4;
     let attested = holder.claim(&*store, 4, t(2)).await;
     assert_eq!(attested.share.concurrency, 4);
@@ -17715,6 +17725,7 @@ async fn an_invalid_share_claim_changes_nothing() {
         .unwrap();
     let claim = ShareClaim {
         account: ACCOUNT,
+        sequence: 0,
         enforcing: LimitShare::ZERO,
         demand: ShareDemand {
             concurrency: 1,

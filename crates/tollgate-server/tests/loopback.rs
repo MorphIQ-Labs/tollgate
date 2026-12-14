@@ -609,6 +609,7 @@ async fn limit_shares_are_claimed_and_released_over_http() {
     ) -> ShareGrant {
         let claim = ShareClaim {
             account: ACCOUNT,
+            sequence: 0,
             enforcing,
             demand: ShareDemand {
                 requests: 1,
@@ -660,10 +661,46 @@ async fn limit_shares_are_claimed_and_released_over_http() {
     let alone = claim(&*http, 2, granted.share, ttl).await;
     assert_eq!(alone.share.concurrency, 10);
 
+    // A claim's number crosses the wire, and orders a holder's claims: one
+    // numbered below the record was overtaken on its way. It would free
+    // everything if it were settled; it is answered with what stands.
+    let numbered = |sequence: u64, enforcing: LimitShare| ShareClaim {
+        account: ACCOUNT,
+        sequence,
+        enforcing,
+        demand: ShareDemand {
+            requests: 1,
+            concurrency: 1,
+            ..ShareDemand::default()
+        },
+    };
+    let share_of = |outcomes: Vec<tollgate_store::ShareOutcome>| match outcomes[0].answer {
+        ShareAnswer::Granted(grant) => grant.share,
+        ShareAnswer::Unshared => panic!("the account is fleet-scoped"),
+    };
+    let latest = http
+        .claim_shares(HolderId(2), &[numbered(9, alone.share)], ttl, at(0))
+        .await
+        .unwrap();
+    assert_eq!(share_of(latest), alone.share);
+    let overtaken = http
+        .claim_shares(HolderId(2), &[numbered(3, LimitShare::ZERO)], ttl, at(0))
+        .await
+        .unwrap();
+    assert_eq!(share_of(overtaken), alone.share);
+    assert!(
+        claim(&*http, 1, LimitShare::ZERO, ttl)
+            .await
+            .share
+            .is_zero(),
+        "nothing was freed"
+    );
+
     // A refusal arrives in the domain's words, and an account that is not
     // fleet-scoped is answered as such.
     let malformed = ShareClaim {
         account: ACCOUNT,
+        sequence: 0,
         enforcing: LimitShare::ZERO,
         demand: ShareDemand::default(),
     };
@@ -675,6 +712,7 @@ async fn limit_shares_are_claimed_and_released_over_http() {
     );
     let unknown = ShareClaim {
         account: AccountId(404),
+        sequence: 0,
         ..malformed
     };
     let outcomes = http
@@ -745,6 +783,7 @@ async fn share_answers_that_do_not_match_the_claims_are_refused() {
     let http = common::http(format!("http://{address}"));
     let claims = [AccountId(1), AccountId(2)].map(|account| ShareClaim {
         account,
+        sequence: 0,
         enforcing: LimitShare::ZERO,
         demand: ShareDemand::default(),
     });

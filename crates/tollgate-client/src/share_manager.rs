@@ -515,6 +515,9 @@ struct Task {
     /// How long to wait before the next claim: the configured interval, or
     /// less where the allocator grants a shorter lifetime than was asked.
     wait: Duration,
+    /// The number of the last round of claims sent. The allocator settles a
+    /// holder's claims in this order whatever order they arrive in.
+    sequence: u64,
 }
 
 impl Task {
@@ -547,6 +550,9 @@ impl Task {
         self.held
             .retain(|account, _| states.contains_key(account) || self.slots.knows(*account));
 
+        // Numbered before anything is sent: a round abandoned at shutdown or
+        // past its timeout has used its number, and the next is later.
+        self.sequence += 1;
         let mut claims = Vec::with_capacity(states.len());
         let mut planned = BTreeMap::new();
         for (&account, (state, report)) in &states {
@@ -588,6 +594,7 @@ impl Task {
             next.refused = report.refused;
             claims.push(ShareClaim {
                 account,
+                sequence: self.sequence,
                 enforcing,
                 demand,
             });
@@ -742,6 +749,7 @@ impl ShareManager {
             counters: Arc::clone(&counters),
             held: BTreeMap::new(),
             wait: config.claim_interval,
+            sequence: 0,
         };
         let task = tokio::spawn(async move {
             let _health = health;
@@ -1772,6 +1780,7 @@ mod tests {
                     &others,
                     &ShareClaim {
                         account: AccountId(1),
+                        sequence: 0,
                         enforcing,
                         demand,
                     },

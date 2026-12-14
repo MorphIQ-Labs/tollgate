@@ -63,6 +63,7 @@ fn decode_share(
     let held = HeldShare {
         holder: HolderId(stored_id(row.get::<&[u8], _>(1), "share holder_id")?),
         limits_revision: decode_limits_revision(row.get(2))?,
+        sequence: stored_amount(row.get(14), "claim_sequence")?,
         granted: LimitShare {
             requests: RateShare::recorded(
                 stored_amount(row.get(3), "request_rate")?,
@@ -163,7 +164,7 @@ impl PostgresStore {
             "SELECT account_id, holder_id, limits_revision, request_rate, request_burst,
                     weighted_rate, weighted_burst, concurrency, demand_requests,
                     demand_weighted, demand_weighted_needed, demand_concurrency,
-                    expires_at_us, expires_at_submicro_ns
+                    expires_at_us, expires_at_submicro_ns, claim_sequence
              FROM tollgate_limit_shares WHERE account_id = ANY($1::bytea[])",
         )
         .bind(&accounts)
@@ -206,7 +207,7 @@ impl PostgresStore {
             }
             if let Some(standing) = own
                 .as_ref()
-                .and_then(|(own, lapses_at)| overtaken(own, *lapses_at, expires_at))
+                .and_then(|(own, lapses_at)| overtaken(own, *lapses_at, claim))
             {
                 outcomes.push(ShareOutcome {
                     account: claim.account,
@@ -253,16 +254,18 @@ impl PostgresStore {
                      (account_id, holder_id, limits_revision, request_rate, request_burst,
                       weighted_rate, weighted_burst, concurrency, demand_requests,
                       demand_weighted, demand_weighted_needed, demand_concurrency,
-                      expires_at_us, expires_at_submicro_ns)
+                      expires_at_us, expires_at_submicro_ns, claim_sequence)
                  SELECT account_id, $1, limits_revision, request_rate, request_burst,
                         weighted_rate, weighted_burst, concurrency, demand_requests,
-                        demand_weighted, demand_weighted_needed, demand_concurrency, $2, $3
+                        demand_weighted, demand_weighted_needed, demand_concurrency, $2, $3,
+                        claim_sequence
                  FROM UNNEST($4::bytea[], $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[],
                              $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[],
-                             $13::bigint[], $14::bigint[])
+                             $13::bigint[], $14::bigint[], $15::bigint[])
                       AS claimed(account_id, limits_revision, request_rate, request_burst,
                                  weighted_rate, weighted_burst, concurrency, demand_requests,
-                                 demand_weighted, demand_weighted_needed, demand_concurrency)
+                                 demand_weighted, demand_weighted_needed, demand_concurrency,
+                                 claim_sequence)
                  ON CONFLICT (account_id, holder_id) DO UPDATE SET
                      limits_revision = EXCLUDED.limits_revision,
                      request_rate = EXCLUDED.request_rate,
@@ -275,7 +278,8 @@ impl PostgresStore {
                      demand_weighted_needed = EXCLUDED.demand_weighted_needed,
                      demand_concurrency = EXCLUDED.demand_concurrency,
                      expires_at_us = EXCLUDED.expires_at_us,
-                     expires_at_submicro_ns = EXCLUDED.expires_at_submicro_ns",
+                     expires_at_submicro_ns = EXCLUDED.expires_at_submicro_ns,
+                     claim_sequence = EXCLUDED.claim_sequence",
             )
             .bind(id_bytes(holder.0))
             .bind(stored.micros)
@@ -315,6 +319,7 @@ impl PostgresStore {
                 |share| share.demand.concurrency,
                 "demand_concurrency",
             )?)
+            .bind(column(|share| share.sequence, "claim_sequence")?)
             .execute(&mut **tx)
             .await
             .map_err(storage)?;

@@ -102,6 +102,12 @@ impl ShareDemand {
 pub struct ShareClaim {
     /// The account claimed for.
     pub account: AccountId,
+    /// Where this claim stands among its holder's: each claim a holder sends
+    /// carries a number no smaller than the one before. A claim numbered
+    /// below the holder's record was overtaken on its way and changes
+    /// nothing; see [`overtaken`].
+    #[cfg_attr(feature = "wire", serde(default))]
+    pub sequence: u64,
     /// The share the holder enforces as it sends this. It is an attestation:
     /// what it gives up relative to its last grant becomes grantable to
     /// others, so it must never understate what the holder still admits.
@@ -274,6 +280,8 @@ pub struct HeldShare {
     pub holder: HolderId,
     /// The limits revision `granted` was cut from.
     pub limits_revision: u32,
+    /// The number of the claim that wrote this record.
+    pub sequence: u64,
     /// What is reserved for the holder: the most it may be enforcing.
     pub granted: LimitShare,
     /// The demand it last reported.
@@ -296,21 +304,16 @@ impl HeldShare {
 /// The answer to a claim that a later one from the same holder has overtaken,
 /// or `None` for a claim that is the holder's latest.
 ///
-/// `lapses_at` is when the holder's record lapses and `expires_at` when this
-/// claim's grant would. A holder's grants all have one lifetime, so a claim
-/// that would move the lapse backward was made before the one on record: it
-/// was delayed past its sender's patience and arrives after the claim that
-/// followed it. What it attests is what the holder enforced then. Applied
-/// now, it would free share the holder has since been granted and enforces.
-/// It changes nothing, and is answered with what stands. Both backends ask
-/// this before settling.
+/// `own` is the holder's record and `lapses_at` when it lapses. A claim that
+/// timed out at its sender is still on its way, and can arrive after the
+/// claim that followed it. What it attests is what the holder enforced when
+/// it was sent. Applied late, it would free share the holder has since been
+/// granted and enforces. A holder numbers its claims, so one numbered below
+/// the record is that claim: it changes nothing, and is answered with what
+/// stands. Both backends ask this before settling.
 #[must_use]
-pub fn overtaken(
-    own: &HeldShare,
-    lapses_at: Timestamp,
-    expires_at: Timestamp,
-) -> Option<ShareGrant> {
-    (expires_at < lapses_at).then_some(ShareGrant {
+pub fn overtaken(own: &HeldShare, lapses_at: Timestamp, claim: &ShareClaim) -> Option<ShareGrant> {
+    (claim.sequence < own.sequence).then_some(ShareGrant {
         limits_revision: own.limits_revision,
         share: own.granted,
         pending: SharePending::default(),
@@ -649,6 +652,7 @@ pub fn settle_claim(
         if !claim.enforcing.is_zero() {
             return SettledClaim {
                 held: HeldShare {
+                    sequence: claim.sequence,
                     demand: claim.demand,
                     ..*own
                 },
@@ -730,6 +734,7 @@ pub fn settle_claim(
         held: HeldShare {
             holder,
             limits_revision,
+            sequence: claim.sequence,
             granted: LimitShare {
                 requests,
                 weighted,
@@ -776,7 +781,7 @@ impl Shares {
         let records = self.accounts.entry(claim.account).or_default();
         let own = records.iter().position(|(held, _)| held.holder == holder);
         if let Some(standing) =
-            own.and_then(|index| overtaken(&records[index].0, records[index].1, expires_at))
+            own.and_then(|index| overtaken(&records[index].0, records[index].1, claim))
         {
             return standing;
         }
@@ -918,6 +923,7 @@ mod tests {
         };
         for holder in [1, 2] {
             fleet.records.push(HeldShare {
+                sequence: 0,
                 holder: HolderId(holder),
                 limits_revision: 1,
                 granted: fifth,
@@ -945,6 +951,7 @@ mod tests {
     fn a_share_grows_only_into_the_capacity_that_is_free() {
         let mut fleet = Fleet::new(fleet_limits(50, 150, 10));
         fleet.records.push(HeldShare {
+            sequence: 0,
             holder: HolderId(2),
             limits_revision: 1,
             granted: LimitShare {
@@ -975,6 +982,7 @@ mod tests {
     fn a_share_takes_all_the_free_rate_its_capacity_is_free_for() {
         let mut fleet = Fleet::new(fleet_limits(150, 50, 10));
         fleet.records.push(HeldShare {
+            sequence: 0,
             holder: HolderId(2),
             limits_revision: 1,
             granted: LimitShare {
@@ -998,6 +1006,7 @@ mod tests {
         let expires_at = now + jiff::SignedDuration::from_secs(10);
         let claim = |account: u128| ShareClaim {
             account: AccountId(account),
+            sequence: 0,
             enforcing: LimitShare::ZERO,
             demand: hungry(),
         };
@@ -1049,6 +1058,7 @@ mod tests {
                 .map(|index| self.records.swap_remove(index));
             let claim = ShareClaim {
                 account: AccountId(7),
+                sequence: 0,
                 enforcing: self.enforcing.get(&holder).copied().unwrap_or_default(),
                 demand,
             };
@@ -1325,6 +1335,7 @@ mod tests {
     fn an_attestation_never_frees_more_than_was_reserved() {
         let limits = fleet_limits(50, 150, 10);
         let own = HeldShare {
+            sequence: 0,
             holder: HolderId(1),
             limits_revision: 1,
             granted: LimitShare {
@@ -1337,6 +1348,7 @@ mod tests {
         // The holder claims to enforce far more than it was granted.
         let claim = ShareClaim {
             account: AccountId(7),
+            sequence: 0,
             enforcing: LimitShare {
                 requests: RateShare::of(50, 50, 150),
                 weighted: RateShare::of(500, 500, 1500),
@@ -1345,6 +1357,7 @@ mod tests {
             demand: ShareDemand::default(),
         };
         let other = HeldShare {
+            sequence: 0,
             holder: HolderId(2),
             limits_revision: 1,
             granted: LimitShare {
@@ -1417,6 +1430,7 @@ mod tests {
                 .account_limits();
             let claim = ShareClaim {
                 account: AccountId(7),
+                sequence: 0,
                 enforcing: LimitShare::ZERO,
                 demand: hungry(),
             };
@@ -1431,6 +1445,7 @@ mod tests {
     fn a_malformed_batch_is_refused_whole() {
         let claim = |account| ShareClaim {
             account: AccountId(account),
+            sequence: 0,
             enforcing: LimitShare::ZERO,
             demand: hungry(),
         };
@@ -1513,6 +1528,7 @@ mod tests {
         let limits = fleet_limits(50, 150, 10);
         let holding =
             |holder: u128, rate: u64, slots: u32, need: u64, slots_needed: u64| HeldShare {
+                sequence: 0,
                 holder: HolderId(holder),
                 limits_revision: 1,
                 granted: LimitShare {
@@ -1529,6 +1545,7 @@ mod tests {
             };
         let claim = |held: &HeldShare, need: u64, slots_needed: u64| ShareClaim {
             account: AccountId(7),
+            sequence: 0,
             enforcing: held.granted,
             demand: ShareDemand {
                 requests: need,
@@ -1590,6 +1607,7 @@ mod tests {
         // The other holds forty a second and eight slots, more than the
         // thirty and six it needs; ten and two are free.
         let other = HeldShare {
+            sequence: 0,
             holder: HolderId(2),
             limits_revision: 1,
             granted: LimitShare {
@@ -1606,6 +1624,7 @@ mod tests {
         };
         let needing = |requests: u64, concurrency: u64| ShareClaim {
             account: AccountId(7),
+            sequence: 0,
             enforcing: LimitShare::ZERO,
             demand: ShareDemand {
                 requests,
@@ -1630,6 +1649,7 @@ mod tests {
         // granted its equal part out of what is free, and though that is
         // less than it needs, nothing more is coming: the limit is short.
         let contender = HeldShare {
+            sequence: 0,
             granted: LimitShare {
                 concurrency: 5,
                 ..LimitShare::ZERO

@@ -3,7 +3,9 @@
 -- An account whose limits are scoped to the fleet has its rate buckets and
 -- in-flight ceiling divided between the instances serving it. Each row is one
 -- instance's standing on one account: what is reserved for it, the demand it
--- last reported, and when its grant lapses. The allocator keeps the reserved
+-- last reported, when its grant lapses, and the number of the claim that
+-- wrote it, which orders one instance's claims so that a delayed one arriving
+-- after its successor changes nothing. The allocator keeps the reserved
 -- amounts of an account's live rows within the account's limits, serialising
 -- claims on one account with a transaction advisory lock rather than the
 -- account row, so dividing limits never waits behind a lease allocation.
@@ -34,6 +36,7 @@ CREATE TABLE tollgate_limit_shares (
     demand_weighted BIGINT NOT NULL CHECK (demand_weighted >= 0),
     demand_weighted_needed BIGINT NOT NULL CHECK (demand_weighted_needed >= 0),
     demand_concurrency BIGINT NOT NULL CHECK (demand_concurrency >= 0),
+    claim_sequence BIGINT NOT NULL CHECK (claim_sequence >= 0),
     expires_at_us BIGINT NOT NULL,
     expires_at_submicro_ns SMALLINT NOT NULL
         CHECK (expires_at_submicro_ns >= 0 AND expires_at_submicro_ns < 1000),

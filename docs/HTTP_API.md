@@ -233,19 +233,22 @@ fleet-scoped when they carry `"limit_scope": "fleet"`; any other account is
 answered `unshared` and is enforced per instance, as its snapshot states.
 
 Request `ClaimSharesRequest`: `holder_id`, the 32-hex-digit id the instance
-drew when it started; `claims`, at most 1024, each naming an `account`, the
-share the instance is `enforcing` as it sends, and its `demand`; and the TTL
-fields as for acquire. `enforcing` is an attestation: what it gives up against
+drew when it started; `claims`, at most 1024, each naming an `account`, its
+`sequence`, the share the instance is `enforcing` as it sends, and its
+`demand`; and the TTL fields as for acquire. `sequence` numbers the instance's
+claims: each carries a number no smaller than the one before. A claim numbered
+below the instance's last settled one was delayed and overtaken; it changes
+nothing and is answered with the share that stands. Left out, it is zero. `enforcing` is an attestation: what it gives up against
 the instance's last grant becomes grantable to other instances, so it must not
 understate what the instance still admits. `demand` is what the instance
 needs of each limit, in the limit's own units: requests a second, cost units a
 second, and in-flight slots. Each instance is given its need where the limit
 allows and an equal part where it does not; zero gives the share up. `weighted_needed` is the largest single quote the weighted share must
-hold.
+hold: the heaviest the instance has been presented lately.
 
 ```json
 {"holder_id": "…", "ttl_seconds": 10, "claims": [
-  {"account": "…",
+  {"account": "…", "sequence": 41,
    "enforcing": {"requests": {"rate": 25, "burst": 75},
                  "weighted": {"rate": 0, "burst": 0}, "concurrency": 5},
    "demand": {"requests": 40, "weighted": 0, "weighted_needed": 0,

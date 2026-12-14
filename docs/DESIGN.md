@@ -10637,11 +10637,20 @@ instance per claim interval; it has not been measured at a consumer's scale.
 governor's, whose quota is fixed at construction: resizing one means building
 another, and a new bucket is full. A share is resized every time traffic moves
 between instances, so each move would hand the instance a fresh burst. The
-share's bucket is the same algorithm over one atomic, the theoretical arrival
-time, with the rate and capacity beside it, so a resize converts what was spent
-into the new share's terms and carries it over. The emission interval is the
-rate's reciprocal rounded up to a nanosecond, so a share never refills faster
-than its rate, and a fleet's shares never refill faster than the limit.
+share's bucket is one atomic, the units taken, with the rate, the capacity and
+the moment it began beside it, so a resize reads what is held and starts the
+next bucket holding that.
+
+**Why the bucket counts units.** It first kept time: the theoretical arrival
+time, moved forward by the rate's reciprocal for each unit, with the
+reciprocal rounded up to a nanosecond so that a share never refilled faster
+than its rate. Rounded up, 1.67 ns is 2: at six hundred million units a
+second the bucket refilled at five sixths of its rate, and near the highest
+rate a limit may state at half, so scoping an account to the fleet lowered a
+high weighted limit. Review found it. What has refilled is now the time
+passed multiplied by the rate and divided by a second, rounded down to a
+unit, in whole seconds and the nanoseconds over so that the product fits:
+exact at every rate, and never faster than the rate because it is the rate.
 
 **Why the published limit is the waiting state.** An instance that has no
 answer, or one that says more is coming, has to enforce something. Enforcing
@@ -10727,9 +10736,11 @@ arriving where there was none, serves against the published limit.
 made added capacity usable at once handed out a little burst on every growth:
 about one percent over the limit under steady traffic, with no instance
 waiting. A resize now carries over what the bucket held and nothing more. It
-carries it to the nanosecond, because rounding a partly refilled unit away on
-each resize stopped a slow share refilling at all: two processes sharing ten
-requests a second served twenty where fifty was right.
+carries the part of a unit that was refilling, as the time that part takes at
+the new rate, because rounding a partly refilled unit away on each resize
+stopped a slow share refilling at all: two processes sharing ten requests a
+second served twenty where fifty was right. A full bucket was refilling
+nothing and carries no part.
 
 **Why measurement uses the time that passed.** A claim that fails leaves the
 tallies where they were, so the next one measures several intervals' traffic.
@@ -10747,3 +10758,56 @@ leases, whose refill is urgent per account. A claim is cheap, periodic and the
 same for every account, and the allocator's cost is per call, so one task
 sends one batch for the instance.
 
+**What review of the whole found.** The pieces were reviewed as they landed;
+the first review of all of them together found ten faults, each at a join.
+
+- *The published limit had two buckets.* An instance with no need and no share
+  enforced the published limit through governor, and a share that then
+  arrived began a full bucket beside it: a burst served twice, again after
+  every quiet spell. Once answered, an instance now enforces a rate through
+  the share's bucket whatever it is a share of, the whole limit included.
+- *A revision could be stamped on another's limit.* The published limit an
+  instance substitutes while waiting was read from the limits installed, and
+  stamped with the revision of the answer, which may be newer. Lowering a
+  limit could leave an instance enforcing the old one under the new stamp. It
+  is substituted only when the two revisions are one.
+- *A returning account was measured from its beginning.* The task dropped
+  what it had read of an account the moment the account was not served, and
+  the tallies it reads from are never dropped, so a suspension or a lapsed
+  snapshot reported the account's whole history as one interval's traffic.
+- *A delayed claim could undo the next one.* A claim that timed out is still
+  on its way. Settled after its successor it lowered a reservation the
+  successor had grown. The time of a claim cannot order them: over HTTP the
+  server stamps a claim when it arrives, and the delayed one arrives last. A
+  holder numbers its rounds of claims, the record keeps the number that wrote
+  it, and a claim numbered below the record is answered with what stands.
+- *A shortened lifetime went unread.* Both backends clamp a share's lifetime
+  to the grant policy's, and the task validated only what it asked for. With
+  the lifetime under the claim interval every record lapsed between claims
+  and every instance was granted the whole limit, with nothing pending and
+  nothing reported.
+- *A weighted share was sized for what could be presented.* That is the whole
+  burst where a principal states no bound, and a capacity that must hold the
+  whole burst seats one instance. The second refused 117 requests of 119 in
+  the test that now witnesses the fix. A share is sized for the heaviest
+  quote presented lately; the price is one throttled request the first time
+  a heavier one comes.
+- *Releasing shares could spend the leases' time.* The release at shutdown
+  ran before lease release under the whole deadline.
+- *The bucket's rate*, above; *the fleet's bound*, which did not say that an
+  instance whose claims fail past its grant enforces a share the allocator
+  has given to others; and *rollback*, below.
+
+**What an older control plane cannot read.** Stored account limits are decoded
+strictly, so a server from before the scope refuses a stored `limit_scope`.
+An instance from before it reads a snapshot's scope as nothing and is
+unaffected. Rolling the control plane back therefore needs every account set
+back to `instance` first; the operator page says so.
+
+**Still open.** An instance that needs part of an indivisible limit and is
+not seated, one slot wanted on two instances or a weighted quote the
+remaining capacity cannot hold, is answered nothing with nothing coming and
+refuses, while the seated instance may be using less than it holds. Answering
+it pending instead would serve it against the published limit for as long as
+both are busy. Which of the two an account should get is a contract
+question, not a defect in either.

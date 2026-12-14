@@ -52,6 +52,21 @@ lasts:
 
 An instance that shuts down cleanly returns its share at once.
 
+**One instance that cannot claim.** An instance whose own claims fail while
+the control plane answers the others keeps enforcing its last share. Once its
+grant and the reclaim grace have passed, the control plane gives that share to
+the instances that can claim, so the deployment serves the limit plus the
+failing instance's last share until its claims are answered again. Watch
+`consecutive_claim_failures`.
+
+**Weighted limits and heavy requests.** A share of a weighted limit is sized
+to hold the heaviest request the instance has been presented in the last
+sixty-four claim intervals. The first request heavier than that is throttled
+once, and the next claim sizes the share to hold it. A weighted bucket seats
+only as many instances as its burst holds of the heaviest request in use: an
+account whose requests cost more than half its burst is served by one
+instance at a time, and the others report it under `accounts_without_share`.
+
 **What is not divided.** The elastic overage cap is per instance: it is a
 cumulative allowance, not a rate, and bringing it under a fleet-wide bound
 means funding it from the ledger the way a lease is funded. The execution
@@ -91,7 +106,8 @@ instance serves up to the limit again through it.
 | Field | What it decides |
 |---|---|
 | `claim_interval` | How often the instance reports what it was offered and is told its share. It is how quickly share follows traffic: a move takes about two intervals. One claim is one request to the control plane per instance, whatever the number of accounts. |
-| `share_ttl` | How long a share stands if the instance stops claiming. It is how long the rest of the deployment waits before it is told the share of an instance that died is coming. At least twice `claim_interval`; a small multiple is right. |
+| `share_ttl` | How long a share stands if the instance stops claiming. It is how long the rest of the deployment waits before it is told the share of an instance that died is coming. At least twice `claim_interval`; a small multiple is right. The control plane grants no more than its grant policy's maximum lifetime: if that is under twice `claim_interval` the instance claims at half the lifetime it was granted and reports `accounts_short_lived`. |
+| `claim_timeout` (at shutdown) | Also the most that returning shares at shutdown may take, so that a control plane that does not answer cannot use the time lease release has. Shares not returned lapse. |
 | `claim_timeout` | How long one claim may take before it counts as failed. |
 
 For a deployment that tolerates a few seconds of transient, a one-second
@@ -155,3 +171,9 @@ scope accounts to the fleet.
 
 To go back, set the account's `limit_scope` to `instance`. Instances stop
 claiming for it at their next refresh.
+
+Set every account back to `instance` **before** rolling the control plane
+itself back to a release from before the scope. Such a server reads stored
+account limits strictly and refuses one that states a scope: it could then
+neither republish that account's snapshots nor change its limits, and the
+account would have to be repaired with the newer server.
