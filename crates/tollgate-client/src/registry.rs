@@ -387,6 +387,15 @@ impl SlotRegistry {
         accounts
     }
 
+    /// Whether any principal of `account` is published here, served or not.
+    pub(crate) fn knows(&self, account: AccountId) -> bool {
+        self.inner
+            .lock()
+            .expect("slot registry poisoned")
+            .members
+            .contains_key(&account)
+    }
+
     pub(crate) fn retained_slots(&self) -> usize {
         self.inner
             .lock()
@@ -583,6 +592,13 @@ mod tests {
                 (AccountId(7), Principal(73)),
             ]
         );
+        // An account is known while any principal of it is published here,
+        // whether or not it is served, and not otherwise.
+        for account in [1, 3, 4, 5, 6, 7] {
+            assert!(registry.knows(AccountId(account)), "account {account}");
+        }
+        assert!(!registry.knows(AccountId(2)));
+        assert!(!registry.knows(AccountId(8)));
         // One instant earlier the expiring member is still served.
         let before = Timestamp::from_second(99).unwrap();
         assert!(

@@ -136,6 +136,10 @@ The runtime report's `shares` section, published by the example under
 - `share_changes`: how often an account's share changed on this instance.
   It should stand still under steady traffic and step when traffic moves. A
   count that climbs with every claim means share is moving back and forth.
+- `accounts_short_lived`: accounts whose grant the allocator gave a shorter
+  lifetime than twice the claim interval. The instance claims sooner to keep
+  them; above zero, the configured `shares.claim_interval` is not the one in
+  effect.
 - `refused_requests`, `refused_units`, `refused_concurrency`: what shares
   refused. These rise whenever an account is at its limit, which is the limit
   working; they are the place to look when a customer reports refusals below

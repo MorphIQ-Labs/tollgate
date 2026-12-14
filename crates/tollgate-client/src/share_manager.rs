@@ -109,6 +109,12 @@ pub struct ShareStats {
     /// means share is being moved back and forth, and each move leaves an
     /// instance serving against the published limit for a moment.
     pub share_changes: u64,
+    /// Of the accounts in the last batch, those whose grant lapses in less
+    /// than twice the claim interval: the allocator allows a shorter lifetime
+    /// than this instance asked for. The manager claims often enough to keep
+    /// them, so the configured interval is not the one in effect; above
+    /// zero, lower `shares.share_ttl` or raise the allocator's maximum.
+    pub accounts_short_lived: u64,
     /// Requests and cost units a share refused, summed over every
     /// fleet-scoped account since the runtime started.
     pub refused: ShareTally,
@@ -123,6 +129,7 @@ pub(crate) struct ShareCounters {
     accounts_pending: AtomicU64,
     accounts_without_share: AtomicU64,
     share_changes: AtomicU64,
+    accounts_short_lived: AtomicU64,
     refused_requests: AtomicU64,
     refused_weighted: AtomicU64,
     refused_concurrency: AtomicU64,
@@ -139,6 +146,7 @@ impl ShareCounters {
             accounts_pending: load(&self.accounts_pending),
             accounts_without_share: load(&self.accounts_without_share),
             share_changes: load(&self.share_changes),
+            accounts_short_lived: load(&self.accounts_short_lived),
             refused: ShareTally {
                 requests: load(&self.refused_requests),
                 weighted: load(&self.refused_weighted),
@@ -279,21 +287,20 @@ fn per_second(count: u64, interval: Duration) -> u64 {
     u64::try_from(u128::from(count) * 1_000_000_000 / nanos).unwrap_or(u64::MAX)
 }
 
+/// How far a running total has moved since it was last read as `before`.
+///
+/// A total only grows while the state that keeps it lives. One that reads
+/// lower than it did was started again, and everything it holds is new.
+fn since(total: u64, before: u64) -> u64 {
+    total.checked_sub(before).unwrap_or(total)
+}
+
 /// What the account's share refused since the last claim was planned.
 fn refused_since(held: &Held, report: &ShareReport) -> ShareTally {
     ShareTally {
-        requests: report
-            .refused
-            .requests
-            .saturating_sub(held.refused.requests),
-        weighted: report
-            .refused
-            .weighted
-            .saturating_sub(held.refused.weighted),
-        concurrency: report
-            .refused
-            .concurrency
-            .saturating_sub(held.refused.concurrency),
+        requests: since(report.refused.requests, held.refused.requests),
+        weighted: since(report.refused.weighted, held.refused.weighted),
+        concurrency: since(report.refused.concurrency, held.refused.concurrency),
     }
 }
 
@@ -332,7 +339,6 @@ fn attest(held: &Held, report: &ShareReport) -> LimitShare {
 /// The claim for one account, and the record it will be answered against.
 /// `interval` is the time since the last claim was planned.
 fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, ShareDemand, Held) {
-    let since = |now: u64, before: u64| now.saturating_sub(before);
     let refused = refused_since(held, report);
     let (requests, quiet_requests) = track(
         held.level.requests,
@@ -349,7 +355,9 @@ fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, S
     // already finished.
     let wanted = u64::from(report.in_flight)
         .saturating_add(refused.concurrency)
-        .max(u64::from(report.asked.concurrency > held.asked.concurrency));
+        .max(u64::from(
+            since(report.asked.concurrency, held.asked.concurrency) > 0,
+        ));
     let (concurrency, quiet_concurrency) =
         track_peak(held.level.concurrency, held.quiet.concurrency, wanted);
     let level = ShareTally {
@@ -386,8 +394,20 @@ fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, S
 /// The whole published limit of a rate bucket is enforced as a share of
 /// everything: through the share's own bucket, so what the instance has spent
 /// stays spent when the answer changes and a share that moves back and forth
-/// admits nothing twice.
-fn apply(held: &mut Held, grant: &ShareGrant, published: LimitShare) -> (EnforcedShare, bool) {
+/// admits nothing twice. That holds for an instance with no need and no
+/// share as it does for one waiting: within one revision of the limits a
+/// rate is enforced through one bucket, whatever it is a share of.
+///
+/// `published` is the limit installed here, if it is the revision the grant
+/// was cut from. A grant from another revision is not enforced until those
+/// limits are installed, and then nothing read from these may stand in for
+/// them: where the published limit would be enforced, the dimension is left
+/// to the limits installed.
+fn apply(
+    held: &mut Held,
+    grant: &ShareGrant,
+    published: Option<LimitShare>,
+) -> (EnforcedShare, bool) {
     let same = held.limits_revision == grant.limits_revision;
     let shrank = same
         && (grant.share.requests.rate() < held.share.requests.rate()
@@ -408,11 +428,15 @@ fn apply(held: &mut Held, grant: &ShareGrant, published: LimitShare) -> (Enforce
             && (share == 0
                 || (u128::from(share) * 8 < u128::from(wanted) * 7 && wanted - share > 1))
     };
-    let rate = |pending: bool, share: tollgate_core::RateShare, whole, wanted: u64| {
-        if starved(pending, share.rate(), wanted) {
-            Some(whole)
+    let rate = |pending: bool,
+                share: tollgate_core::RateShare,
+                whole: Option<tollgate_core::RateShare>,
+                wanted: u64| {
+        if starved(pending, share.rate(), wanted) || (share.is_zero() && wanted == 0) {
+            // A dimension the account does not limit has no bucket.
+            whole.filter(|whole| !whole.is_zero())
         } else {
-            (!share.is_zero() || wanted > 0).then_some(share)
+            Some(share)
         }
     };
     let enforced = EnforcedShare {
@@ -420,13 +444,13 @@ fn apply(held: &mut Held, grant: &ShareGrant, published: LimitShare) -> (Enforce
         requests: rate(
             grant.pending.requests,
             grant.share.requests,
-            published.requests,
+            published.map(|published| published.requests),
             demand.requests,
         ),
         weighted: rate(
             grant.pending.weighted,
             grant.share.weighted,
-            published.weighted,
+            published.map(|published| published.weighted),
             demand.weighted,
         ),
         concurrency: (!starved(
@@ -458,6 +482,9 @@ struct Task {
     config: ShareClaimConfig,
     counters: Arc<ShareCounters>,
     held: BTreeMap<AccountId, Held>,
+    /// How long to wait before the next claim: the configured interval, or
+    /// less where the allocator grants a shorter lifetime than was asked.
+    wait: Duration,
 }
 
 impl Task {
@@ -478,12 +505,17 @@ impl Task {
             }
         }
         // An account this instance no longer serves as fleet-scoped is
-        // claimed for no longer; what the allocator reserved lapses.
+        // claimed for no longer; what the allocator reserved lapses. What was
+        // read of it is kept while the instance knows the account at all,
+        // because the tallies it was read from are: an account that is
+        // suspended, or whose snapshot lapses for a round, comes back
+        // measured from where it left off and not from the beginning.
         #[allow(
             clippy::disallowed_methods,
             reason = "pure, total predicate over an ordered map"
         )]
-        self.held.retain(|account, _| states.contains_key(account));
+        self.held
+            .retain(|account, _| states.contains_key(account) || self.slots.knows(*account));
 
         let mut claims = Vec::with_capacity(states.len());
         let mut planned = BTreeMap::new();
@@ -571,6 +603,7 @@ impl Task {
             .store(0, Ordering::Relaxed);
 
         let (mut pending, mut without, mut shrank) = (0u64, 0u64, false);
+        let (mut short_lived, mut wait) = (0u64, self.config.claim_interval);
         for outcome in outcomes {
             let Some((state, report)) = states.get(&outcome.account) else {
                 continue;
@@ -581,8 +614,19 @@ impl Task {
             let enforced = match outcome.answer {
                 ShareAnswer::Granted(grant) => {
                     let mut held = *next;
-                    let (enforced, told_to_shrink) = apply(&mut held, &grant, report.published);
+                    let published = (report.limits_revision == grant.limits_revision)
+                        .then_some(report.published);
+                    let (enforced, told_to_shrink) = apply(&mut held, &grant, published);
                     shrank |= told_to_shrink;
+                    // The allocator may allow less than the lifetime asked
+                    // for. A grant must be claimed again before it lapses, or
+                    // the next claim finds nothing reserved for anyone.
+                    let lifetime = Duration::try_from(grant.expires_at.duration_since(now))
+                        .unwrap_or_default();
+                    if lifetime < self.config.claim_interval.saturating_mul(2) {
+                        short_lived += 1;
+                        wait = wait.min(lifetime / 2);
+                    }
                     self.held.insert(outcome.account, held);
                     pending += u64::from(grant.pending.any());
                     without += u64::from(without_share(&enforced));
@@ -607,6 +651,18 @@ impl Task {
         self.counters
             .accounts_without_share
             .store(without, Ordering::Relaxed);
+        if short_lived > 0 && self.counters.accounts_short_lived.load(Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                accounts = short_lived,
+                claim_interval_ms = self.config.claim_interval.as_millis(),
+                claiming_every_ms = wait.as_millis(),
+                "the allocator grants limit shares a shorter lifetime than twice shares.claim_interval; claiming sooner to keep them"
+            );
+        }
+        self.counters
+            .accounts_short_lived
+            .store(short_lived, Ordering::Relaxed);
+        self.wait = wait.max(Duration::from_millis(1));
         shrank
     }
 
@@ -624,6 +680,8 @@ pub(crate) struct ShareManager {
     stop: watch::Sender<Option<Instant>>,
     health: watch::Receiver<bool>,
     counters: Arc<ShareCounters>,
+    /// The most the release at shutdown may take: one claim's allowance.
+    release_timeout: Duration,
 }
 
 impl ShareManager {
@@ -648,6 +706,7 @@ impl ShareManager {
             config,
             counters: Arc::clone(&counters),
             held: BTreeMap::new(),
+            wait: config.claim_interval,
         };
         let task = tokio::spawn(async move {
             let _health = health;
@@ -655,19 +714,25 @@ impl ShareManager {
                 if let Some(deadline) = *stopping.borrow() {
                     break deadline;
                 }
-                // An answer that shrinks this instance frees nothing until
-                // the next claim attests it, so that claim does not wait.
-                // Once: a second shrink in a row waits for the interval.
-                if task.round(false).await {
-                    task.round(true).await;
-                }
+                let cycle = async {
+                    // An answer that shrinks this instance frees nothing
+                    // until the next claim attests it, so that claim does not
+                    // wait. Once: a second shrink in a row waits.
+                    if task.round(false).await {
+                        task.round(true).await;
+                    }
+                    tokio::time::sleep(task.wait).await;
+                };
+                // A claim in flight when the runtime stops is abandoned: its
+                // answer would be applied to an instance that is leaving, and
+                // waiting for it would spend the time the release has.
                 tokio::select! {
                     changed = stopping.changed() => {
                         if changed.is_err() {
                             return;
                         }
                     }
-                    () = tokio::time::sleep(task.config.claim_interval) => {}
+                    () = cycle => {}
                 }
             };
             // Give everything back, so the rest of the fleet does not wait
@@ -684,6 +749,7 @@ impl ShareManager {
             stop,
             health: alive,
             counters,
+            release_timeout: config.claim_timeout,
         }
     }
 
@@ -695,8 +761,14 @@ impl ShareManager {
         Arc::clone(&self.counters)
     }
 
-    /// Stop claiming, release what is held, and finish by `deadline`.
+    /// Stop claiming, release what is held, and finish by `deadline` or
+    /// within one claim's allowance, whichever is sooner.
+    ///
+    /// Releasing is a courtesy to the rest of the fleet: a share not released
+    /// lapses. It is bounded so that an allocator that does not answer cannot
+    /// spend the time the runtime's other shutdown phases were given.
     pub(crate) async fn shutdown(mut self, deadline: Instant) {
+        let deadline = deadline.min(Instant::now() + self.release_timeout);
         self.stop.send_replace(Some(deadline));
         if tokio::time::timeout_at(deadline, &mut self.task)
             .await
@@ -1083,7 +1155,7 @@ mod tests {
         apply(
             &mut held,
             &grant(7, half(), SharePending::default()),
-            published(),
+            Some(published()),
         );
         let (_, _, held) = plan(&held, &report(7, 1, 12, 2), SECOND);
         let after = released(&held);
@@ -1151,7 +1223,7 @@ mod tests {
         apply(
             &mut held,
             &grant(7, half(), SharePending::default()),
-            published(),
+            Some(published()),
         );
         for report in [
             report(7, 2, 30, 1),
@@ -1168,7 +1240,7 @@ mod tests {
         let (enforced, shrank) = apply(
             &mut held,
             &grant(7, half(), SharePending::default()),
-            published(),
+            Some(published()),
         );
         assert!(!shrank);
         assert_eq!(enforced.limits_revision, 7);
@@ -1217,7 +1289,7 @@ mod tests {
         let (enforced, _) = apply(
             &mut held,
             &grant(7, half(), SharePending::default()),
-            published(),
+            Some(published()),
         );
         assert_eq!(enforced, granted);
 
@@ -1225,7 +1297,7 @@ mod tests {
         // share, while the rest arrives. Seven eighths is most.
         let mut held = needing(28, 285, 5);
         assert_eq!(
-            apply(&mut held, &grant(7, half(), all), published()).0,
+            apply(&mut held, &grant(7, half(), all), Some(published())).0,
             granted
         );
 
@@ -1238,7 +1310,7 @@ mod tests {
             concurrency: 14,
         };
         assert_eq!(
-            apply(&mut held, &grant(7, at_the_line, all), published()).0,
+            apply(&mut held, &grant(7, at_the_line, all), Some(published())).0,
             EnforcedShare {
                 limits_revision: 7,
                 requests: Some(at_the_line.requests),
@@ -1249,7 +1321,7 @@ mod tests {
         // One under the line, in each dimension, is waiting.
         let mut held = needing(33, 321, 17);
         assert_eq!(
-            apply(&mut held, &grant(7, at_the_line, all), published()).0,
+            apply(&mut held, &grant(7, at_the_line, all), Some(published())).0,
             EnforcedShare {
                 limits_revision: 7,
                 requests: Some(published().requests),
@@ -1265,13 +1337,18 @@ mod tests {
             ..half()
         };
         assert_eq!(
-            apply(&mut held, &grant(7, two_slots, all), published()).0,
+            apply(&mut held, &grant(7, two_slots, all), Some(published())).0,
             granted
         );
         // Holding nothing while more is coming is always waiting.
         let mut held = needing(1, 1, 1);
         assert_eq!(
-            apply(&mut held, &grant(7, LimitShare::ZERO, all), published()).0,
+            apply(
+                &mut held,
+                &grant(7, LimitShare::ZERO, all),
+                Some(published())
+            )
+            .0,
             EnforcedShare {
                 limits_revision: 7,
                 requests: Some(published().requests),
@@ -1285,7 +1362,7 @@ mod tests {
         // for the ceiling.
         let mut held = needing(29, 286, 7);
         assert_eq!(
-            apply(&mut held, &grant(7, half(), all), published()).0,
+            apply(&mut held, &grant(7, half(), all), Some(published())).0,
             EnforcedShare {
                 limits_revision: 7,
                 requests: Some(published().requests),
@@ -1310,7 +1387,7 @@ mod tests {
             },
         ] {
             let mut held = needing(1_000, 10_000, 100);
-            let (enforced, _) = apply(&mut held, &grant(7, half(), pending), published());
+            let (enforced, _) = apply(&mut held, &grant(7, half(), pending), Some(published()));
             assert_eq!(
                 enforced.requests == Some(published().requests),
                 pending.requests
@@ -1330,7 +1407,7 @@ mod tests {
         let (enforced, _) = apply(
             &mut asked,
             &grant(7, LimitShare::ZERO, SharePending::default()),
-            published(),
+            Some(published()),
         );
         assert_eq!(enforced.requests, Some(RateShare::ZERO));
         assert_eq!(enforced.weighted, Some(RateShare::ZERO));
@@ -1342,9 +1419,77 @@ mod tests {
         let (enforced, _) = apply(
             &mut idle,
             &grant(7, LimitShare::ZERO, SharePending::default()),
-            published(),
+            Some(published()),
         );
-        assert_eq!(enforced, unshared(7));
+        // Through the share's own bucket, as a share of everything, so that
+        // what it serves now is not served again when a share arrives.
+        assert_eq!(
+            enforced,
+            EnforcedShare {
+                limits_revision: 7,
+                requests: Some(published().requests),
+                weighted: Some(published().weighted),
+                concurrency: None,
+            }
+        );
+
+        // A dimension the account does not limit has nothing to enforce.
+        let unlimited = LimitShare {
+            weighted: RateShare::ZERO,
+            ..published()
+        };
+        let (enforced, _) = apply(
+            &mut idle,
+            &grant(7, LimitShare::ZERO, SharePending::default()),
+            Some(unlimited),
+        );
+        assert_eq!(enforced.weighted, None);
+    }
+
+    #[test]
+    fn a_grant_cut_from_other_limits_never_enforces_the_limit_installed_here() {
+        let all = SharePending {
+            requests: true,
+            weighted: true,
+            concurrency: true,
+        };
+        // The allocator answers for revision 8 while revision 7 is installed
+        // here: waiting, with nothing. The published limit read from 7 must
+        // not be stamped 8, or it would be enforced when 8 is installed.
+        let (_, _, mut held) = plan(&Held::default(), &report(7, 1, 4, 0), SECOND);
+        let (enforced, _) = apply(&mut held, &grant(8, LimitShare::ZERO, all), None);
+        assert_eq!(enforced, unshared(8));
+        // The same answer for the revision installed is the published limit.
+        let (_, _, mut held) = plan(&Held::default(), &report(7, 1, 4, 0), SECOND);
+        let (enforced, _) = apply(
+            &mut held,
+            &grant(7, LimitShare::ZERO, all),
+            Some(published()),
+        );
+        assert_eq!(enforced.requests, Some(published().requests));
+        // A share cut from the newer limits is its own, and is enforced.
+        let (enforced, _) = apply(&mut held, &grant(8, half(), SharePending::default()), None);
+        assert_eq!(enforced.requests, Some(half().requests));
+    }
+
+    #[test]
+    fn a_tally_that_started_again_is_read_from_its_beginning() {
+        assert_eq!(since(12, 4), 8);
+        assert_eq!(since(4, 4), 0);
+        // Lower than it was read: the state that kept it was replaced.
+        assert_eq!(since(3, 4), 3);
+        let held = Held {
+            refused: ShareTally {
+                requests: 1000,
+                weighted: 1000,
+                concurrency: 1000,
+            },
+            ..Held::default()
+        };
+        assert_eq!(
+            refused_since(&held, &report(7, 0, 0, 2)),
+            report(7, 0, 0, 2).refused
+        );
     }
 
     #[test]
@@ -1353,7 +1498,7 @@ mod tests {
         apply(
             &mut held,
             &grant(7, half(), SharePending::default()),
-            published(),
+            Some(published()),
         );
         for smaller in [
             LimitShare {
@@ -1373,7 +1518,7 @@ mod tests {
             let (_, shrank) = apply(
                 &mut held,
                 &grant(7, smaller, SharePending::default()),
-                published(),
+                Some(published()),
             );
             assert!(shrank, "{smaller:?}");
             assert_eq!(held.share, smaller);
@@ -1384,7 +1529,7 @@ mod tests {
             !apply(
                 &mut same,
                 &grant(7, half(), SharePending::default()),
-                published()
+                Some(published())
             )
             .1
         );
@@ -1392,7 +1537,7 @@ mod tests {
         let (_, shrank) = apply(
             &mut other,
             &grant(8, LimitShare::ZERO, SharePending::default()),
-            published(),
+            Some(published()),
         );
         assert!(!shrank);
         assert_eq!(other.limits_revision, 8);
@@ -1569,7 +1714,7 @@ mod tests {
                     pending: settled.pending,
                     expires_at: jiff::Timestamp::UNIX_EPOCH,
                 };
-                let (enforced, shrank) = apply(&mut next, &grant, published());
+                let (enforced, shrank) = apply(&mut next, &grant, Some(published()));
                 let instance = &mut self.instances[index];
                 instance.record = Some(settled.held);
                 instance.held = next;

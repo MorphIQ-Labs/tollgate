@@ -12,6 +12,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -21,14 +22,15 @@ use tollgate_client::{
     AccountLeaseConfig, InstanceRuntime, InstanceRuntimeConfig, ManualClock, RuntimeHandle,
     ShareClaimConfig, SnapshotManagerConfig, TrackedPrincipals, UsagePermit, UsageWriterConfig,
 };
+use tollgate_core::HolderId;
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, CapacityClass, CostTable, CostUnits, DenyReason,
     Generation, LimitScope, OpIndex, PermissionBits, Principal, PublishableSnapshot,
     ResolvedLimits,
 };
 use tollgate_store::{
-    AccountConfig, AdminStore, Clock, GrantPolicy, MemoryStore, ShareAllocator, ShareError,
-    StoreError,
+    AccountConfig, AdminStore, Clock, GrantPolicy, MemoryStore, ShareAllocator, ShareClaim,
+    ShareError, ShareOutcome, StoreError,
 };
 
 #[path = "../../tollgate-store/tests/support/delegating.rs"]
@@ -108,7 +110,12 @@ fn store_with(ceiling: u32, scope: LimitScope) -> Arc<MemoryStore> {
 
 /// A store holding one account with `limits`.
 fn store_limited(limits: ResolvedLimits) -> Arc<MemoryStore> {
-    let store = MemoryStore::new(GrantPolicy::default()).unwrap();
+    store_under(GrantPolicy::default(), limits)
+}
+
+/// A store holding one account with `limits`, granting under `policy`.
+fn store_under(policy: GrantPolicy, limits: ResolvedLimits) -> Arc<MemoryStore> {
+    let store = MemoryStore::new(policy).unwrap();
     store.create_account(AccountConfig {
         account_id: ACCOUNT,
         initial_balance: CostUnits(1_000_000),
@@ -155,13 +162,22 @@ impl Instance {
         shares: Arc<dyn ShareAllocator>,
         clock: &Arc<ManualClock>,
     ) -> Self {
+        Self::start_with(store, shares, clock, config()).await
+    }
+
+    async fn start_with(
+        store: &Arc<MemoryStore>,
+        shares: Arc<dyn ShareAllocator>,
+        clock: &Arc<ManualClock>,
+        config: InstanceRuntimeConfig,
+    ) -> Self {
         let (runtime, handle) = InstanceRuntime::spawn(
             store.clone(),
             store.clone(),
             shares,
             store.clone(),
             clock.clone(),
-            config(),
+            config,
         )
         .unwrap();
         let instance = Instance {
@@ -976,4 +992,165 @@ async fn traffic_that_goes_quiet_and_returns_is_served_every_time() {
 
     busy.runtime.shutdown().await.unwrap();
     sometimes.runtime.shutdown().await.unwrap();
+}
+
+/// An account that stops being served and comes back is measured from where
+/// it left off. What the instance observed of it is kept with the tallies it
+/// was read from, so its return is not claimed for as if everything the
+/// account ever did here had happened in one interval.
+#[tokio::test(start_paused = true)]
+async fn an_account_that_is_suspended_and_returns_is_measured_from_where_it_left_off() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let wanted = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let recording: Arc<dyn ShareAllocator> = Arc::new(
+        DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+            let wanted = Arc::clone(&wanted);
+            move |store, holder, claims, ttl, now| {
+                let wanted = Arc::clone(&wanted);
+                async move {
+                    wanted
+                        .lock()
+                        .unwrap()
+                        .extend(claims.iter().map(|claim| claim.demand.concurrency));
+                    store.claim_shares(holder, &claims, ttl, now).await
+                }
+            }
+        }),
+    );
+    let mut instance = Instance::start_claiming(&store, recording, &clock).await;
+    // Busy for a while: every round, requests past the ceiling are refused.
+    for _ in 0..30 {
+        assert_eq!(instance.saturate(), 4);
+        instance.rounds(1).await;
+    }
+    instance.finish();
+    instance.rounds(1).await;
+    let before = instance.handle.report().shares;
+    assert!(
+        before.refused.concurrency >= 20,
+        "the scenario refuses: {before:?}"
+    );
+
+    store
+        .set_account_status(ACCOUNT, AccountStatus::Suspended)
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.accounts == 0).await;
+    tokio::time::sleep(CLAIM_INTERVAL * 5).await;
+    wanted.lock().unwrap().clear();
+    store
+        .set_account_status(ACCOUNT, AccountStatus::Active)
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.accounts == 1).await;
+    instance.rounds(3).await;
+
+    let wanted = wanted.lock().unwrap().clone();
+    assert!(!wanted.is_empty());
+    assert!(
+        wanted.iter().all(|&slots| slots <= 5),
+        "nothing is in flight and nothing new was refused: {wanted:?}"
+    );
+    assert_eq!(
+        instance.handle.report().shares.refused,
+        before.refused,
+        "refusals are counted once"
+    );
+
+    instance.runtime.shutdown().await.unwrap();
+}
+
+/// An allocator may allow a shorter lifetime than an instance asks for. The
+/// instance notices from the grant, reports it, and claims often enough to
+/// keep what it holds, whatever interval it was configured with.
+#[tokio::test(start_paused = true)]
+async fn a_lifetime_the_allocator_shortens_is_claimed_for_before_it_lapses() {
+    let policy = GrantPolicy {
+        max_ttl: SignedDuration::from_secs(5),
+        ..GrantPolicy::default()
+    };
+    let store = store_under(policy, limits(4, LimitScope::Fleet));
+    let clock = clock();
+    // Asked for ten seconds and claimed every four: sound, were ten granted.
+    let config = InstanceRuntimeConfig {
+        shares: ShareClaimConfig {
+            claim_interval: Duration::from_secs(4),
+            share_ttl: Duration::from_secs(10),
+            claim_timeout: Duration::from_millis(100),
+        },
+        ..config()
+    };
+    let mut instance = Instance::start_with(&store, store.clone(), &clock, config).await;
+    assert_eq!(instance.request(), Ok(()));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(instance.handle.report().shares.accounts_short_lived, 1);
+
+    // Five are granted, so it claims every two and a half.
+    let claims = instance.claims();
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    let claimed = instance.claims() - claims;
+    assert!(
+        (35..=45).contains(&claimed),
+        "{claimed} claims in a hundred seconds"
+    );
+
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+}
+
+/// An allocator that answers until `stalled` is set and never after.
+struct Stalling {
+    store: Arc<MemoryStore>,
+    stalled: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ShareAllocator for Stalling {
+    async fn claim_shares(
+        &self,
+        holder: HolderId,
+        claims: &[ShareClaim],
+        ttl: SignedDuration,
+        now: Timestamp,
+    ) -> Result<Vec<ShareOutcome>, ShareError> {
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.store.claim_shares(holder, claims, ttl, now).await
+    }
+
+    async fn release_shares(&self, holder: HolderId) -> Result<(), ShareError> {
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.store.release_shares(holder).await
+    }
+}
+
+/// Giving shares back at shutdown is bounded by one claim's allowance. An
+/// allocator that does not answer costs the fleet a wait for the grant to
+/// lapse; it does not cost this instance the time its leases are returned in.
+#[tokio::test(start_paused = true)]
+async fn an_allocator_that_hangs_at_shutdown_does_not_strand_the_leases() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let stalled = Arc::new(AtomicBool::new(false));
+    let stalling: Arc<dyn ShareAllocator> = Arc::new(Stalling {
+        store: Arc::clone(&store),
+        stalled: Arc::clone(&stalled),
+    });
+    let mut instance = Instance::start_claiming(&store, stalling, &clock).await;
+    assert!(instance.serve());
+    instance.rounds(2).await;
+
+    stalled.store(true, Ordering::SeqCst);
+    // Long enough for a claim to be in flight when the runtime stops.
+    tokio::time::sleep(CLAIM_INTERVAL * 2).await;
+    let report = instance.runtime.shutdown().await.unwrap();
+    assert!(!report.deadline_expired, "{report:?}");
+    assert!(report.unfinished_accounts.is_empty(), "{report:?}");
+    let leases = report.accounts[&ACCOUNT];
+    assert_eq!((leases.abandoned, leases.task_died), (0, false));
+    assert!(leases.released >= 1, "{leases:?}");
 }
