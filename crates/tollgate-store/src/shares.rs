@@ -49,19 +49,22 @@ use crate::traits::StoreError;
 /// bounds one allocator transaction, not what an instance may serve.
 pub const MAX_SHARE_CLAIMS: usize = 1024;
 
-/// How much of each limit a holder wants, as weights.
+/// How much of each limit a holder needs, in the limit's own units.
 ///
-/// The allocator divides a limit between holders in proportion to these, so
-/// only their ratio matters: a holder reports what its traffic offered over
-/// the last interval, admitted or refused, in the dimension's own units. Zero
-/// means the holder wants nothing and gives up what it holds.
+/// The allocator gives each holder what it needs where the limit can, and
+/// an equal level where it cannot, so a holder that needs little is never
+/// short because another needs a lot. What is left once every need is met is
+/// spread in proportion to need, as headroom. A holder therefore reports what
+/// its traffic is using, not a weight: requests a second, cost units a
+/// second, and slots. Zero means the holder wants nothing and gives up what
+/// it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShareDemand {
-    /// Requests offered to the request-count bucket.
+    /// Requests a second the holder needs of the request-count bucket.
     #[cfg_attr(feature = "wire", serde(default))]
     pub requests: u64,
-    /// Cost units offered to the weighted bucket.
+    /// Cost units a second the holder needs of the weighted bucket.
     #[cfg_attr(feature = "wire", serde(default))]
     pub weighted: u64,
     /// The largest single quote the holder's weighted share must be able to
@@ -69,16 +72,16 @@ pub struct ShareDemand {
     /// is throttled rather than refused as unpriceable.
     #[cfg_attr(feature = "wire", serde(default))]
     pub weighted_needed: u64,
-    /// Requests in flight at once, at the interval's peak, plus any refused
-    /// for want of a slot.
+    /// In-flight slots the holder needs: what it has open at once, plus what
+    /// it refused for want of a slot.
     #[cfg_attr(feature = "wire", serde(default))]
     pub concurrency: u64,
 }
 
 impl ShareDemand {
-    /// The largest weight a backend records. Only the ratio between holders'
-    /// weights matters, so a weight past this is this: every backend stores
-    /// the same number, whatever its integer width.
+    /// The largest need a backend records. No limit is this large, so a need
+    /// past it is this: every backend stores the same number, whatever its
+    /// integer width.
     pub const MAX_WEIGHT: u64 = i64::MAX as u64;
 
     /// This demand with every weight within [`Self::MAX_WEIGHT`].
@@ -315,13 +318,16 @@ struct Party {
 
 /// Each party's fair part of `limit`, in the order given.
 ///
-/// Parties with demand are seated heaviest first — an incumbent before a
-/// newcomer of equal weight, then by holder — while the limit can still give
-/// each its least. The seated each take their least, and the remainder is
-/// divided in proportion to demand, with what division leaves over handed out
-/// one unit at a time in seating order. So the parts of the seated sum to
-/// exactly `limit`, a lone party takes all of it, and nobody is handed a part
-/// too small to use.
+/// Parties with demand are seated neediest first — an incumbent before a
+/// newcomer of equal need, then by holder — while the limit can still give
+/// each its least. The seated each take their least. What remains is divided
+/// max-min: every seated party is given what it needs beyond its least where
+/// the remainder allows, and those that need more than an equal part of
+/// what is left are given that equal part. If every need is met, the rest is
+/// spread in proportion to need, as headroom. So the parts of the seated sum
+/// to exactly `limit`, a lone party takes all of it, nobody is handed a part
+/// too small to use, and no party is short of its need while another holds
+/// more than its own.
 fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
     let mut order: Vec<usize> = (0..parties.len())
         .filter(|&index| parties[index].demand > 0 && parties[index].least > 0)
@@ -344,7 +350,52 @@ fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
         }
     }
 
+    // Max-min: the highest level at which giving every seated party the
+    // level, but no less than its least and no more than its need, stays
+    // within the limit. A party that needs less than the level takes its
+    // need and leaves more for the rest; the parties that need more all stand
+    // at the level, so none is short while another holds more than it needs.
+    let need = |index: usize| parties[index].demand.max(parties[index].least);
+    let at = |level: u64, index: usize| level.clamp(parties[index].least, need(index));
+    let used = |level: u64| -> u128 {
+        seated
+            .iter()
+            .map(|&index| u128::from(at(level, index)))
+            .sum()
+    };
+    // The seated leasts fit the limit, so level zero does. What a level uses
+    // never falls as the level rises, so the highest that fits is built one
+    // bit at a time from the top: a fixed number of steps, whatever the limit.
+    let mut level = 0u64;
+    for bit in (0..u64::BITS).rev() {
+        // The bit is not yet set, so this cannot overflow.
+        let higher = level + (1 << bit);
+        if used(higher) <= u128::from(limit) {
+            level = higher;
+        }
+    }
     let mut parts = vec![0u64; parties.len()];
+    for &index in &seated {
+        parts[index] = at(level, index);
+    }
+    // The level is whole, so it can leave units over: fewer than there are
+    // parties standing at it. They go to those parties, first seated first,
+    // so they stay with the incumbent instead of changing hands every round.
+    let mut rest = limit - used(level) as u64;
+    let standing: Vec<usize> = seated
+        .iter()
+        .copied()
+        .filter(|&index| at(level.saturating_add(1), index) != parts[index])
+        .collect();
+    let left = usize::try_from(rest).unwrap_or(usize::MAX);
+    for &index in standing.iter().take(left) {
+        parts[index] += 1;
+        rest -= 1;
+    }
+
+    // Every need is met and some of the limit is still left. Headroom
+    // follows need; what that division leaves over is handed out one unit at
+    // a time in seating order.
     let weight: u128 = seated
         .iter()
         .map(|&index| u128::from(parties[index].demand))
@@ -356,11 +407,9 @@ fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
     for &index in &seated {
         // Floor of a proportion of `rest`: at most `rest`, so it fits.
         let extra = (u128::from(rest) * u128::from(parties[index].demand) / weight) as u64;
-        parts[index] = parties[index].least + extra;
+        parts[index] += extra;
         handed += extra;
     }
-    // What the floors left over: fewer units than there are seated, one to
-    // each from the front.
     let left = usize::try_from(rest - handed).unwrap_or(usize::MAX);
     for &index in seated.iter().cycle().take(left) {
         parts[index] += 1;
@@ -406,10 +455,19 @@ fn settle_rate(
         }),
     );
 
+    // A share that covers its holder's need is left where it is unless
+    // another holder is short. Headroom is spread by need, so without this
+    // every wobble in one holder's report would shift every holder's share,
+    // and a share would be given up to nobody who needed it.
+    let wanted = |demand: u64, needed: u64| demand.max(least(needed));
+    let met = demand > 0 && own.rate() >= wanted(demand, needed);
+    let another_is_short = others
+        .iter()
+        .any(|&(_, share, demand, needed)| demand > 0 && share.rate() < wanted(demand, needed));
     if target <= own.rate() {
         // Told to shrink, or to stay. The reservation stands until the
         // claimant attests the smaller share.
-        let share = if target == own.rate() {
+        let share = if target == own.rate() || (met && !another_is_short) {
             own
         } else {
             RateShare::of(target, limit_rate, limit_burst).min(own)
@@ -439,10 +497,14 @@ fn settle_rate(
             .min(u128::from(grown.rate())) as u64;
         grown = RateShare::of(rate, limit_rate, limit_burst);
     }
+    // More is coming only to a holder still short of what it needs: one
+    // whose need is covered and whose headroom is held elsewhere waits for
+    // nothing.
     if grown.rate() <= own.rate() {
-        return (own, own, true);
+        return (own, own, !met);
     }
-    (grown, grown, grown.rate() < target)
+    let short = grown.rate() < wanted(demand, needed);
+    (grown, grown, grown.rate() < target && short)
 }
 
 /// Settle the in-flight ceiling. `own` is what the claimant attests it holds.
@@ -473,14 +535,25 @@ fn settle_concurrency(
     );
     // A part of a `u32` limit.
     let target = u32::try_from(target).unwrap_or(limit);
+    // As for a rate: a ceiling that covers its holder's need stays where it
+    // is unless another holder is short.
+    let met = demand > 0 && u64::from(own) >= demand;
+    let another_is_short = others
+        .iter()
+        .any(|&(_, granted, demand)| u64::from(granted) < demand);
     if target <= own {
-        return (own, target, false);
+        let share = if met && !another_is_short {
+            own
+        } else {
+            target
+        };
+        return (own, share, false);
     }
     let held = others
         .iter()
         .fold(own, |sum, other| sum.saturating_add(other.1));
     let grown = own + (target - own).min(limit.saturating_sub(held));
-    (grown, grown, grown < target)
+    (grown, grown, grown < target && u64::from(grown) < demand)
 }
 
 /// What the claimant still holds after its attestation: no more than was
@@ -852,7 +925,16 @@ mod tests {
             },
             demand: ShareDemand::default(),
         });
-        let answer = fleet.claim(1, hungry());
+        // It needs the whole limit, and only ten units of capacity are free.
+        let answer = fleet.claim(
+            1,
+            ShareDemand {
+                requests: 50,
+                weighted: 500,
+                weighted_needed: 0,
+                concurrency: 10,
+            },
+        );
         // Ten units of capacity are free: three requests a second carry nine.
         assert_eq!(answer.share.requests, RateShare::recorded(3, 9));
         assert!(answer.pending.requests);
@@ -1141,21 +1223,28 @@ mod tests {
             fleet.claim(1, heavy);
             fleet.claim(2, light);
         }
-        assert_eq!(fleet.enforcing[&HolderId(1)].requests.rate(), 45);
-        assert_eq!(fleet.enforcing[&HolderId(2)].requests.rate(), 5);
+        // The light holder is given all it needs; the heavy one, which needs
+        // more than is left, takes the rest.
+        assert_eq!(fleet.enforcing[&HolderId(1)].requests.rate(), 40);
+        assert_eq!(fleet.enforcing[&HolderId(2)].requests.rate(), 10);
         assert_eq!(fleet.enforcing[&HolderId(1)].concurrency, 9);
         assert_eq!(fleet.enforced(), fleet.limit());
 
-        // The heavy holder dies. Once its grant lapses the survivor's part is
+        // The heavy holder dies. While the survivor needs no more than it
+        // holds, it waits for nothing.
+        fleet.lapse(1);
+        let content = fleet.claim(2, light);
+        assert_eq!(content.share.concurrency, 1);
+        assert!(!content.pending.any());
+        // The dead holder's traffic reaches the survivor. Its part is now
         // the whole limit, which is still reserved: it is told the rest is
         // coming. When the grace runs out it holds everything.
-        fleet.lapse(1);
-        let waiting = fleet.claim(2, light);
+        let waiting = fleet.claim(2, heavy);
         assert_eq!(waiting.share.concurrency, 1);
         assert!(waiting.pending.requests && waiting.pending.concurrency);
         fleet.assert_bounded();
         fleet.expire(1);
-        let alone = fleet.claim(2, light);
+        let alone = fleet.claim(2, heavy);
         assert_eq!(alone.share.concurrency, 10);
         assert!(!alone.pending.any());
         assert_eq!(fleet.enforced(), fleet.limit());
@@ -1342,6 +1431,211 @@ mod tests {
         )
     }
 
+    fn party(holder: u128, granted: u64, demand: u64, least: u64) -> Party {
+        Party {
+            holder: HolderId(holder),
+            granted,
+            demand,
+            least,
+        }
+    }
+
+    #[test]
+    fn a_need_is_met_before_headroom_and_the_short_share_equally() {
+        // Everyone's need fits: each has it, and the rest follows need.
+        assert_eq!(
+            fair_parts(100, &[party(1, 0, 30, 1), party(2, 0, 10, 1)]),
+            vec![75, 25]
+        );
+        // The small need is met whole; the two that need more than is left
+        // share the rest equally.
+        assert_eq!(
+            fair_parts(
+                100,
+                &[party(1, 0, 500, 1), party(2, 0, 10, 1), party(3, 0, 90, 1)]
+            ),
+            vec![45, 10, 45]
+        );
+        // An uneven division leaves its odd unit with the incumbent.
+        assert_eq!(
+            fair_parts(3, &[party(1, 1, 4, 1), party(2, 2, 4, 1)]),
+            vec![1, 2]
+        );
+        assert_eq!(
+            fair_parts(3, &[party(1, 2, 4, 1), party(2, 1, 4, 1)]),
+            vec![2, 1]
+        );
+    }
+
+    #[test]
+    fn a_party_with_no_need_takes_no_part() {
+        assert_eq!(
+            fair_parts(100, &[party(1, 40, 30, 1), party(2, 60, 0, 1)]),
+            vec![100, 0]
+        );
+        assert_eq!(fair_parts(100, &[party(1, 40, 0, 1)]), vec![0]);
+    }
+
+    /// A share that covers its holder's need is left where it is while no
+    /// other holder is short, however the headroom would otherwise be
+    /// spread; it is given up when another holder is short, and when its
+    /// own holder needs nothing.
+    #[test]
+    fn a_share_that_covers_its_need_is_left_alone_unless_another_is_short() {
+        let limits = fleet_limits(50, 150, 10);
+        let holding =
+            |holder: u128, rate: u64, slots: u32, need: u64, slots_needed: u64| HeldShare {
+                holder: HolderId(holder),
+                limits_revision: 1,
+                granted: LimitShare {
+                    requests: RateShare::of(rate, 50, 150),
+                    weighted: RateShare::ZERO,
+                    concurrency: slots,
+                },
+                demand: ShareDemand {
+                    requests: need,
+                    weighted: 0,
+                    weighted_needed: 0,
+                    concurrency: slots_needed,
+                },
+            };
+        let claim = |held: &HeldShare, need: u64, slots_needed: u64| ShareClaim {
+            account: AccountId(7),
+            enforcing: held.granted,
+            demand: ShareDemand {
+                requests: need,
+                weighted: 0,
+                weighted_needed: 0,
+                concurrency: slots_needed,
+            },
+        };
+        // The claimant holds thirty a second and six slots and needs ten and
+        // two. Spread by need its part would be smaller.
+        let own = holding(1, 30, 6, 10, 2);
+        let settle = |others: &[HeldShare], need: u64, slots_needed: u64| {
+            settle_claim(
+                limits,
+                1,
+                HolderId(1),
+                Some(&own),
+                others,
+                &claim(&own, need, slots_needed),
+            )
+        };
+
+        // The other holds exactly what it needs: nobody is short, and the
+        // claimant's share stands, with nothing pending.
+        let content = holding(2, 20, 4, 20, 4);
+        let idle = holding(3, 0, 0, 0, 0);
+        for others in [vec![content], vec![content, idle]] {
+            let left = settle(&others, 10, 2);
+            assert_eq!(left.share, own.granted);
+            assert_eq!(left.held.granted, own.granted);
+            assert!(!left.pending.any());
+        }
+
+        // The other needs more than it holds: the claimant gives way, in
+        // each dimension the other is short in.
+        let short_of_rate = holding(2, 20, 4, 30, 4);
+        let gave = settle(&[short_of_rate], 10, 2);
+        assert!(gave.share.requests.rate() < 30, "{gave:?}");
+        assert_eq!(gave.share.concurrency, 6);
+        let short_of_slots = holding(2, 20, 4, 20, 7);
+        let gave = settle(&[short_of_slots], 10, 2);
+        assert_eq!(gave.share.requests.rate(), 30);
+        assert!(gave.share.concurrency < 6, "{gave:?}");
+        // What it gives is told, and stays reserved until it attests it.
+        assert_eq!(gave.held.granted, own.granted);
+
+        // The claimant needs nothing: it gives everything up, short or not.
+        let gone = settle(&[content], 0, 0);
+        assert_eq!(gone.share.requests, RateShare::ZERO);
+        assert_eq!(gone.share.concurrency, 0);
+    }
+
+    /// More is coming only to a holder still short of what it needs. One
+    /// that has grown to exactly its need, with its headroom held elsewhere,
+    /// waits for nothing.
+    #[test]
+    fn a_holder_given_exactly_its_need_waits_for_nothing() {
+        let limits = fleet_limits(50, 150, 10);
+        // The other holds forty a second and eight slots, more than the
+        // thirty and six it needs; ten and two are free.
+        let other = HeldShare {
+            holder: HolderId(2),
+            limits_revision: 1,
+            granted: LimitShare {
+                requests: RateShare::of(40, 50, 150),
+                weighted: RateShare::ZERO,
+                concurrency: 8,
+            },
+            demand: ShareDemand {
+                requests: 30,
+                weighted: 0,
+                weighted_needed: 0,
+                concurrency: 6,
+            },
+        };
+        let needing = |requests: u64, concurrency: u64| ShareClaim {
+            account: AccountId(7),
+            enforcing: LimitShare::ZERO,
+            demand: ShareDemand {
+                requests,
+                weighted: 0,
+                weighted_needed: 0,
+                concurrency,
+            },
+        };
+        // It needs exactly what is free: its part with headroom would be
+        // more, and it is not told to wait for that.
+        let exact = settle_claim(limits, 1, HolderId(1), None, &[other], &needing(10, 2));
+        assert_eq!(exact.share.requests.rate(), 10);
+        assert_eq!(exact.share.concurrency, 2);
+        assert!(!exact.pending.any());
+        // It needs one more than is free: it is told the rest is coming.
+        let short = settle_claim(limits, 1, HolderId(1), None, &[other], &needing(11, 3));
+        assert_eq!(short.share.requests.rate(), 10);
+        assert_eq!(short.share.concurrency, 2);
+        assert!(short.pending.requests && short.pending.concurrency);
+
+        // Two holders that each need eight slots of ten. The claimant is
+        // granted its equal part out of what is free, and though that is
+        // less than it needs, nothing more is coming: the limit is short.
+        let contender = HeldShare {
+            granted: LimitShare {
+                concurrency: 5,
+                ..LimitShare::ZERO
+            },
+            demand: ShareDemand {
+                concurrency: 8,
+                ..ShareDemand::default()
+            },
+            ..other
+        };
+        let equal = settle_claim(limits, 1, HolderId(1), None, &[contender], &needing(0, 8));
+        assert_eq!(equal.share.concurrency, 5);
+        assert!(!equal.pending.concurrency);
+    }
+
+    /// A party whose least is more than an equal part takes its least first,
+    /// so a small need beside it is given what is left and no more.
+    #[test]
+    fn a_large_least_is_honoured_before_a_small_need_is_met() {
+        assert_eq!(
+            fair_parts(10, &[party(1, 0, 5, 1), party(2, 0, 9, 9)]),
+            vec![1, 9]
+        );
+        assert_eq!(
+            fair_parts(10, &[party(1, 0, 9, 9), party(2, 0, 5, 1)]),
+            vec![9, 1]
+        );
+        // The limit cannot seat both leasts: the needier is seated alone.
+        assert_eq!(
+            fair_parts(10, &[party(1, 0, 5, 2), party(2, 0, 9, 9)]),
+            vec![0, 10]
+        );
+    }
+
     proptest! {
         /// The parts of one limit sum to exactly it whenever anyone is
         /// seated, and nobody is handed a part too small to use.
@@ -1372,6 +1666,51 @@ mod tests {
             }
             if parties.iter().any(|party| party.demand > 0 && party.least <= limit) {
                 prop_assert_eq!(total, limit);
+            }
+        }
+
+        /// The division is max-min. When the limit covers every seated
+        /// party's need, each is given at least its need. When it does not,
+        /// nobody is given more than it needs, and a party left short of its
+        /// need holds at least as much as every other party, to within the
+        /// unit an uneven division leaves over, unless that other holds only
+        /// its own need or its own least.
+        #[test]
+        fn nobody_is_short_while_another_holds_more_than_it_needs(
+            limit in 1u64..10_000,
+            parties in proptest::collection::vec((0u64..1000, 1u64..4000, 1u64..3000), 1..8),
+        ) {
+            let parties: Vec<Party> = parties
+                .into_iter()
+                .enumerate()
+                .map(|(index, (granted, demand, least))| Party {
+                    holder: HolderId(index as u128),
+                    granted,
+                    demand,
+                    least,
+                })
+                .collect();
+            let parts = fair_parts(limit, &parties);
+            prop_assert!(parts.iter().sum::<u64>() <= limit);
+            let seated: Vec<usize> = (0..parties.len()).filter(|&index| parts[index] > 0).collect();
+            let wanted: u64 = seated
+                .iter()
+                .map(|&index| parties[index].demand.max(parties[index].least))
+                .sum();
+            for &index in &seated {
+                let need = parties[index].demand.max(parties[index].least);
+                if wanted <= limit {
+                    prop_assert!(parts[index] >= need, "{parts:?} of {limit} for {parties:?}");
+                    continue;
+                }
+                prop_assert!(parts[index] <= need, "{parts:?} of {limit} for {parties:?}");
+                if parts[index] < need {
+                    for &other in &seated {
+                        let fair = parts[other] <= parts[index] + 1
+                            || parts[other] <= parties[other].least;
+                        prop_assert!(fair, "{parts:?} of {limit} for {parties:?}");
+                    }
+                }
             }
         }
 

@@ -124,21 +124,28 @@ impl ShareBucket {
         }
     }
 
-    /// A bucket for `share` that has spent what `self` has spent and not yet
-    /// refilled at `now`, up to its own capacity. More capacity is usable at
-    /// once. Less leaves the bucket empty at worst, never in debt: an
-    /// instance told to shrink refills at its new rate from the moment it is
-    /// told, so a share that moves never leaves its holder refusing for
-    /// longer than an empty bucket of that share would.
+    /// A bucket for `share` holding what `self` holds at `now`, up to its own
+    /// capacity.
+    ///
+    /// A resize hands out nothing. A larger share refills faster from the
+    /// moment it is applied and fills to its larger capacity in its own
+    /// time; a smaller one keeps what it held, truncated to what it can hold.
+    /// So a share that is adjusted often, or moves away and back, admits
+    /// nothing it would not have admitted standing still at its largest.
     pub(crate) fn resized(&self, share: RateShare, now: u64) -> Self {
         let next = Self::new(share);
-        if self.interval == 0 || next.interval == 0 {
-            return next;
-        }
+        // What is held, as refill time, in the old share's terms.
         let debt = self.arrival.load(Ordering::Relaxed).saturating_sub(now);
-        // Whole units, rounded up: a unit partly refilled is still spent.
-        let spent = debt.div_ceil(self.interval);
-        let debt = spent.saturating_mul(next.interval).min(next.capacity);
+        let held = self.capacity.saturating_sub(debt);
+        // The same number of units in the new share's terms, to the
+        // nanosecond: a unit partly refilled is carried as the part it is,
+        // or a share adjusted more often than it refills a unit would never
+        // refill one. Rounded down, so nothing is handed out.
+        let held = u128::from(held)
+            .checked_mul(u128::from(next.interval))
+            .and_then(|scaled| scaled.checked_div(u128::from(self.interval)))
+            .map_or(0, |scaled| u64::try_from(scaled).unwrap_or(u64::MAX));
+        let debt = next.capacity.saturating_sub(held);
         next.arrival
             .store(now.saturating_add(debt), Ordering::Relaxed);
         next
@@ -375,48 +382,64 @@ mod tests {
     }
 
     #[test]
-    fn a_larger_share_is_usable_at_once_and_keeps_what_was_spent() {
+    fn a_larger_share_is_handed_nothing_and_refills_at_its_new_rate() {
         let bucket = ShareBucket::new(share(10, 30));
         assert!(bucket.try_take(20, 0));
         let grown = bucket.resized(share(20, 60), 0);
-        assert_eq!(grown.available(0), 40);
+        // The ten it held, and no more for having grown.
+        assert_eq!(grown.available(0), 10);
+        // Twenty a second from here, up to its larger capacity.
+        assert_eq!(grown.available(SECOND), 30);
+        assert_eq!(grown.available(10 * SECOND), 60);
         // The same share again changes nothing.
-        assert_eq!(grown.resized(share(20, 60), 0).available(0), 40);
+        assert_eq!(grown.resized(share(20, 60), 0).available(0), 10);
     }
 
     #[test]
-    fn a_smaller_share_is_empty_at_worst_and_never_in_debt() {
+    fn a_smaller_share_keeps_what_it_held_up_to_what_it_can_hold() {
+        // Fifty held of sixty: a capacity of thirty holds thirty of them.
+        let bucket = ShareBucket::new(share(20, 60));
+        assert!(bucket.try_take(10, 0));
+        assert_eq!(bucket.resized(share(10, 30), 0).available(0), 30);
+        // Ten held: ten.
         let bucket = ShareBucket::new(share(20, 60));
         assert!(bucket.try_take(50, 0));
         let shrunk = bucket.resized(share(10, 30), 0);
-        // Fifty spent of a capacity of thirty: empty, and refilling at once.
-        assert_eq!(shrunk.available(0), 0);
-        assert_eq!(shrunk.available(SECOND / 10), 1);
-        // Ten spent of thirty leaves twenty.
-        let bucket = ShareBucket::new(share(20, 60));
-        assert!(bucket.try_take(10, 0));
-        assert_eq!(bucket.resized(share(10, 30), 0).available(0), 20);
+        assert_eq!(shrunk.available(0), 10);
+        assert_eq!(shrunk.available(SECOND / 10), 11);
+        // Shrinking and growing back hands out nothing.
+        assert_eq!(shrunk.resized(share(20, 60), 0).available(0), 10);
     }
 
     #[test]
-    fn a_share_from_nothing_and_to_nothing_starts_whole() {
+    fn a_share_from_nothing_starts_empty_and_to_nothing_holds_nothing() {
         let none = ShareBucket::new(RateShare::ZERO);
-        assert_eq!(
-            none.resized(share(10, 30), 5 * SECOND)
-                .available(5 * SECOND),
-            30
-        );
+        let grown = none.resized(share(10, 30), 5 * SECOND);
+        assert_eq!(grown.available(5 * SECOND), 0);
+        assert_eq!(grown.available(6 * SECOND), 10);
         let some = ShareBucket::new(share(10, 30));
         assert_eq!(some.resized(RateShare::ZERO, 0).available(0), 0);
     }
 
+    /// A share adjusted more often than it refills a unit still refills:
+    /// the part of a unit that has refilled is carried across each resize.
     #[test]
-    fn a_partly_refilled_unit_is_still_spent_across_a_resize() {
-        let bucket = ShareBucket::new(share(10, 30));
+    fn a_partly_refilled_unit_is_carried_across_a_resize() {
+        let mut bucket = ShareBucket::new(share(10, 30));
         assert!(bucket.try_take(30, 0));
-        // Half a unit has refilled: twenty-nine and a half are still spent.
-        let resized = bucket.resized(share(10, 30), SECOND / 20);
-        assert_eq!(resized.available(SECOND / 20), 0);
+        // Half a unit has refilled: none is whole yet, and the half is kept.
+        bucket = bucket.resized(share(10, 31), SECOND / 20);
+        assert_eq!(bucket.available(SECOND / 20), 0);
+        assert_eq!(bucket.available(SECOND / 10), 1);
+        // Resized every twentieth of a second, twice as often as a unit
+        // refills, it has refilled ten units by the end of a second.
+        let mut bucket = ShareBucket::new(share(10, 30));
+        assert!(bucket.try_take(30, 0));
+        for tick in 1..=20 {
+            let burst = if tick % 2 == 0 { 30 } else { 31 };
+            bucket = bucket.resized(share(10, burst), tick * SECOND / 20);
+        }
+        assert_eq!(bucket.available(SECOND), 10);
     }
 
     #[test]
@@ -457,14 +480,15 @@ mod tests {
             &fleet.load().clone().expect("a share is enforced")
         ));
 
-        // A larger one within the revision keeps what was spent.
+        // A larger one within the revision is handed nothing for growing:
+        // the thirty it held were taken above, so it holds only what has
+        // refilled since, far short of its new capacity.
         fleet.enforce(EnforcedShare {
             requests: Some(share(20, 60)),
             ..first
         });
         let grown = fleet.load().clone().expect("a share is enforced");
         let now = fleet.now();
-        assert!(grown.requests().expect("enforced").try_take(30, now));
         assert!(!grown.requests().expect("enforced").try_take(30, now));
 
         // One cut from other limits starts whole.
@@ -527,9 +551,9 @@ mod tests {
 
     proptest! {
         /// Whatever is taken, and however the share is resized, a bucket
-        /// never admits more than the capacity it started with, plus every
-        /// increase of capacity a resize gave it, plus what the largest rate
-        /// it ever had refills in the time that passed.
+        /// never admits more than the capacity it started with plus what
+        /// the largest rate it ever had refills in the time that passed: a
+        /// resize hands out nothing.
         #[test]
         fn a_bucket_never_admits_past_its_capacity_and_refill(
             rate in 1u64..200,
@@ -538,7 +562,7 @@ mod tests {
         ) {
             let mut bucket = ShareBucket::new(share(rate, burst));
             let (mut now, mut admitted) = (0u64, 0u64);
-            let (mut most_rate, mut granted, mut capacity) = (rate, burst, burst);
+            let mut most_rate = rate;
             for step in steps {
                 match step {
                     Step::Take { after, weight } => {
@@ -551,13 +575,11 @@ mod tests {
                         now += after;
                         bucket = bucket.resized(share(rate, burst), now);
                         most_rate = most_rate.max(rate);
-                        granted += burst.saturating_sub(capacity);
-                        capacity = burst;
                     }
                 }
                 let refilled = u128::from(now) * u128::from(most_rate) / u128::from(SECOND);
                 prop_assert!(
-                    u128::from(admitted) <= u128::from(granted) + refilled,
+                    u128::from(admitted) <= u128::from(burst) + refilled,
                     "admitted {admitted} by {now} ns"
                 );
             }
@@ -577,9 +599,9 @@ mod tests {
             prop_assert!(bucket.try_take(burst, refill));
         }
 
-        /// A resize keeps exactly what was spent, up to the new capacity.
+        /// A resize keeps exactly what was held, up to the new capacity.
         #[test]
-        fn a_resize_keeps_what_was_spent(
+        fn a_resize_keeps_what_was_held(
             rate in 1u64..200,
             burst in 1u64..200,
             spent in 0u64..200,
@@ -590,7 +612,7 @@ mod tests {
             let spent = spent.min(burst);
             prop_assume!(spent == 0 || bucket.try_take(spent, 0));
             let resized = bucket.resized(share(next_rate, next_burst), 0);
-            prop_assert_eq!(resized.available(0), next_burst.saturating_sub(spent));
+            prop_assert_eq!(resized.available(0), (burst - spent).min(next_burst));
         }
     }
 }

@@ -4439,19 +4439,30 @@ suites, each at its backend's highest storable total),
     becomes grantable when its next claim attests it enforces no more. No
     clock is trusted on that path.
 
-    **Pending is reported.** A claimant whose fair part exceeds what could be
-    granted is told so, per dimension, and a pending answer means the limit is
-    fully reserved. A lone holder is granted the whole limit in one claim.
+    **Pending is reported.** A claimant still short of what it needs, whose
+    fair part exceeds what could be granted, is told so, per dimension, and a
+    pending answer means the limit is fully reserved. A lone holder is granted the whole limit in one claim.
 
-    **Fair parts.** A limit is divided in proportion to reported demand among
-    the holders it can give a usable part: at least one in-flight slot, at
-    least one unit of bucket capacity, and for the weighted bucket at least the
-    heaviest quote the holder reports needing. A holder with no demand is
-    answered no share. When the limit cannot give every demanding holder a
-    usable part, the heaviest demand is seated first and an incumbent before a
-    newcomer of equal weight, so an indivisible limit stays with the holder
-    using it. Under steady demand the division settles within three rounds of
-    claims and hands out the whole limit.
+    **Fair parts.** A holder reports what it needs of each limit, in the
+    limit's own units, and the limit is divided max-min among the holders it
+    can give a usable part: at least one in-flight slot, at least one unit of
+    bucket capacity, and for the weighted bucket at least the heaviest quote
+    the holder reports needing. Every holder is given its need where the limit
+    allows; the holders that need more than an equal part of what is left each
+    stand at that equal part. So no holder is short of its need while another
+    holds more than its own, and a holder that needs little is never short
+    because another needs a lot. When every need is met, what is left is
+    spread in proportion to need, as headroom, so the parts always sum to the
+    limit. A holder with no need is answered no share. When the limit cannot
+    give every holder with a need a usable part, the greatest need is seated
+    first and an incumbent before a newcomer of equal need, and the unit an
+    uneven division leaves over stays with the incumbent, so an indivisible
+    limit stays with the holder using it. A share that covers its holder's
+    need is left where it is unless another holder is short: headroom is not
+    taken from one holder to be handed to another that has no use for it, so
+    a change in one holder's report moves no share that nobody needed moved.
+    Under steady need the division
+    settles within three rounds of claims and hands out the whole limit.
 
     **The dead are waited out, not deferred to.** A holder that stops claiming
     keeps its reservation until `expires_at + reclaim_grace`, the timing a
@@ -4475,17 +4486,17 @@ suites, each at its backend's highest storable total),
     in that state. A share of nothing admits nothing. No request reads
     anything but the instance's own state.
 
-    **A share's bucket keeps what was spent.** Replacing a share within one
-    limits revision carries over what was taken and not yet refilled, up to
-    the new capacity: more capacity is usable at once, and less leaves the
-    bucket empty at worst, never in debt, so an instance told to shrink is
-    never refusing for longer than an empty bucket of its new share would.
-    Over any sequence of takes and resizes a bucket admits at most the
-    capacity it started with, plus every increase of capacity a resize gave
-    it, plus what the largest rate it ever had refills in the time elapsed;
-    left idle for its refill time it admits its whole capacity. A take that
-    races the replacement may be forgotten: at most one per request thread per
-    change.
+    **A resize hands out nothing.** Replacing a share within one limits
+    revision carries over what the bucket held, to the nanosecond, up to the
+    new capacity. A larger share refills faster from the moment it is applied
+    and fills to its larger capacity in its own time; a smaller one keeps
+    what it held, truncated to what it can hold. So over any sequence of takes
+    and resizes a bucket admits at most the capacity it started with plus what
+    the largest rate it ever had refills in the time elapsed, however often
+    its share is adjusted or moved away and back; and a share adjusted more
+    often than it refills one unit still refills. Left idle for its refill
+    time a bucket admits its whole capacity. A take that races the replacement
+    may be forgotten: at most one per request thread per change.
 
     **A share of the ceiling bounds occupancy and revokes nothing.** Lowering
     it below what is in flight refuses new work until that drains. A weighted
@@ -4502,34 +4513,71 @@ suites, each at its backend's highest storable total),
     **Claimed by the runtime.** One task per runtime claims for every
     fleet-scoped account the instance serves, once per `claim_interval`, under
     a holder id drawn when the runtime starts. It applies each answer per
-    dimension: the granted share when nothing more is coming; the whole
-    published limit, through the share's own bucket, while more is coming; and
-    the published limit, with no share at all, on an instance that asked for
-    nothing and was granted nothing, so the first request traffic brings to an
-    instance is served. An instance that asked for some and was granted none
-    enforces none: the limit is in use elsewhere. An answer that shrinks the
-    instance is attested by a claim sent at once, and a ceiling lowered below
-    what is in flight is attested only as that drains.
+    dimension. With nothing more coming, it enforces the granted share. With
+    more coming, it goes on enforcing the share it holds if that is most of
+    what it needs, seven eighths or all but a unit, and is short by that
+    little until the rest arrives; if it holds less, or nothing, it enforces
+    the whole published limit, through the share's own bucket for a rate, so
+    that work the account is entitled to is not refused while share moves. An
+    instance that needs nothing and was granted nothing enforces the
+    published limit with no share at all, so the first request traffic brings
+    to an instance is served. One that needs some and was granted none, with
+    none coming, enforces none: the limit is in use elsewhere. An answer that
+    shrinks the instance is attested by a claim sent at once, which measures
+    nothing, and a ceiling lowered below what is in flight is attested only
+    as that drains.
 
-    **Demand is reported for a reason.** What an instance reports is a running
-    average of what it was offered, as the power of two at or above it, and
-    the report changes only when the instance had reported nothing, when its
-    share refused work and it is offered more, or when it is offered a quarter
-    of its report or less, in which case the report halves. So steady traffic
-    moves no share, two instances under about the same load are divided equal
-    parts, and a quiet instance gives its share up over a few intervals.
+    **Need follows use, in a band.** What an instance reports is what it is
+    using, measured over the time that actually passed since its last
+    answered claim. For a rate that is a running average of what it was
+    offered each second, and the report is a sixteenth over it: it changes
+    when use rises past what was reported, when use falls far enough that a
+    sixteenth over it is under seven eighths of the report, and when nothing
+    has reached the limit for four claim intervals, after which it is nothing.
+    So a report is never under what the instance uses and at most about a
+    fifth over it. For the ceiling it is the most slots wanted at once, held
+    as a peak that is let go an eighth an interval, with no margin: it rises
+    with the peak and follows it down once the peak has fallen by more than a
+    quarter.
 
     **The fleet's bound.** With every instance enforcing a share, a fleet
     admits at most the limit in each dimension. It admits more only through
     instances enforcing the published limit, and then at most the limit once
-    more for each such instance. Under sustained traffic the fleet settles on
-    shares that sum to the limit, and serves it.
+    more for each such instance. Once shares have settled under traffic that
+    holds its level within a fifth:
+
+    - traffic that adds up to the limit less a sixteenth, the margin an
+      instance reports over what it uses, is served on every instance, however
+      unequally it is spread, but for the few intervals in which an instance's
+      use rises past its report;
+    - traffic past the limit is served the limit less at most the margin held
+      by instances using less than an equal part: never less than seven
+      eighths of it, and all of it when the traffic is on one instance or
+      every instance is at its part;
+    - an instance is all but never left serving the published limit, and a
+      share is adjusted at most a tenth as often as it is claimed.
+
+    When traffic moves, the instance it reaches is served what the limit
+    allows from its first claim, and holds the share as its own within a few
+    claim intervals. Traffic with pauses in it is served the same way while an
+    instance is busy at least twice as long as it pauses.
+
+    **What is not promised.** A share's capacity is divided with its rate, and
+    its rate follows the average. An instance that is idle most of the time
+    and then offered a burst holds its part of the account's burst when the
+    burst comes, not the whole of it, unless the account's traffic is on that
+    instance alone.
 
     **An unreachable allocator changes nothing.** An instance whose claim
-    fails keeps enforcing what it last applied, neither the published limit
-    nor nothing, and reports the failure; its next answered claim restores
-    the division. Shutting down releases everything the instance holds, so
-    the survivors are granted it at their next claim.
+    fails keeps enforcing exactly what it last applied, neither the published
+    limit nor nothing, wherever the account's traffic goes meanwhile, and
+    reports the failure. That is the bound on serving too little: an instance
+    the traffic moves to during an outage serves its last share of it, for as
+    long as the outage lasts, and an instance that had no share serves against
+    the published limit. The next answered claim measures everything since the
+    last one over all the time since, and the division is restored within a
+    few claim intervals. Shutting down releases everything the instance holds,
+    so the survivors are granted it at their next claim.
 
     The elastic overage cap (1) and the execution capacity reserve (30) are
     per instance by design and are not divided.
@@ -4575,9 +4623,10 @@ suites, each at its backend's highest storable total),
     publication holds: the properties
     `a_bucket_never_admits_past_its_capacity_and_refill`,
     `an_idle_bucket_admits_its_whole_capacity` and
-    `a_resize_keeps_what_was_spent`;
-    `a_smaller_share_is_empty_at_worst_and_never_in_debt`,
-    `a_larger_share_is_usable_at_once_and_keeps_what_was_spent`,
+    `a_resize_keeps_what_was_held`;
+    `a_smaller_share_keeps_what_it_held_up_to_what_it_can_hold`,
+    `a_larger_share_is_handed_nothing_and_refills_at_its_new_rate`,
+    `a_partly_refilled_unit_is_carried_across_a_resize`,
     `a_fleet_account_with_no_share_enforces_the_published_limit`,
     `a_request_share_is_enforced_in_place_of_the_published_limit`,
     `a_zero_share_refuses_in_its_own_dimension`,
@@ -4589,14 +4638,33 @@ suites, each at its backend's highest storable total),
     `a_share_refills_as_time_passes` and
     `admission_through_a_limit_share_allocates_nothing`. The claiming task is
     `ShareManager`, the only caller of `enforce_share`:
-    `a_claim_reports_traffic_and_attests_nothing_before_any_grant`,
-    `a_report_changes_only_for_a_reason`,
-    `a_refusing_share_reports_the_traffic_it_is_offered`,
-    `a_quiet_account_gives_its_demand_up_by_halves`,
+    `a_claim_reports_what_is_used_and_attests_nothing_before_any_grant`,
+    `a_report_is_a_sixteenth_over_use_and_changes_only_outside_its_band`,
+    `a_report_stays_within_its_band_of_use`,
+    `a_report_follows_use_up_and_down`,
+    `slots_are_reported_at_their_peak_and_given_up_past_a_quarter`,
+    `a_peak_is_held_and_let_go_slowly`, `a_refused_slot_is_a_slot_wanted`,
+    `a_quiet_account_gives_its_need_up_within_a_few_intervals`,
+    `an_attestation_is_the_plans_and_measures_nothing`,
     `the_attestation_is_what_is_enforced_and_never_less_than_in_flight`,
-    `a_granted_share_is_enforced_and_a_pending_one_is_the_published_limit`,
+    `a_granted_share_is_enforced_and_a_starved_one_is_the_published_limit`,
     `no_share_is_enforced_only_on_an_instance_that_asked_for_some` and
-    `a_smaller_answer_within_one_revision_is_a_shrink`. The fleet's behaviour
+    `a_smaller_answer_within_one_revision_is_a_shrink`. The settled bounds are
+    properties of the real claim planning and the real division in a closed
+    loop, over generated fleets and traffic:
+    `steady_traffic_under_the_limit_is_never_refused`,
+    `steady_traffic_past_the_limit_is_served_the_limit`,
+    `steady_traffic_moves_no_share`,
+    `traffic_that_moves_takes_the_limit_with_it`,
+    `an_outage_holds_every_share_where_it_was_and_ends`,
+    `traffic_that_comes_and_goes_stays_bounded` and
+    `traffic_with_short_pauses_is_served`; the division's own are
+    `nobody_is_short_while_another_holds_more_than_it_needs`,
+    `a_need_is_met_before_headroom_and_the_short_share_equally`,
+    `a_large_least_is_honoured_before_a_small_need_is_met`,
+    `a_party_with_no_need_takes_no_part`,
+    `a_share_that_covers_its_need_is_left_alone_unless_another_is_short` and
+    `a_holder_given_exactly_its_need_waits_for_nothing`. The fleet's behaviour
     is witnessed by production components alone, whole runtimes over one
     store with nothing stepped by hand:
     `two_busy_instances_settle_on_exactly_the_account_ceiling`,
@@ -4610,6 +4678,10 @@ suites, each at its backend's highest storable total),
     `an_unreachable_allocator_leaves_the_last_share_enforced`,
     `a_limits_change_is_divided_again_across_the_fleet`,
     `three_busy_instances_serve_a_fleet_rate_limit_once`,
+    `unequal_traffic_under_a_fleet_rate_limit_is_not_refused`,
+    `six_busy_instances_serve_a_fleet_rate_limit_once`,
+    `traffic_that_moves_during_an_outage_is_served_the_last_share_until_it_ends`,
+    `traffic_that_goes_quiet_and_returns_is_served_every_time`,
     `a_fleet_rate_limit_is_served_whole_by_the_one_busy_instance` and
     `a_fleet_rate_limit_keeps_being_served_while_traffic_moves`; and as
     separate processes over HTTP and PostgreSQL,

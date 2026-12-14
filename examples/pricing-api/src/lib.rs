@@ -1055,6 +1055,9 @@ pub struct Shares {
     /// Of those, accounts refused in some dimension because the limit is in
     /// use on other instances.
     pub accounts_without_share: u64,
+    /// Times an account's enforced share changed here. It stands still
+    /// under steady traffic.
+    pub share_changes: u64,
     /// Requests a share of a request-count limit refused.
     pub refused_requests: u64,
     /// Cost units a share of a weighted limit refused.
@@ -1258,6 +1261,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
                 accounts: stats.accounts,
                 accounts_pending: stats.accounts_pending,
                 accounts_without_share: stats.accounts_without_share,
+                share_changes: stats.share_changes,
                 refused_requests: stats.refused.requests,
                 refused_units: stats.refused.weighted,
                 refused_concurrency: stats.refused.concurrency,

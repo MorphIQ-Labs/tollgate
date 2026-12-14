@@ -17571,13 +17571,19 @@ async fn a_dead_holders_share_is_pending_at_lapse_and_granted_after_the_grace() 
     assert_eq!(before.share.concurrency, 1);
     assert!(!before.pending.any());
 
-    // Lapsed, inside the grace: reserved, and no longer deferred to.
-    let lapsed = survivor.claim(&*store, 1, t(10)).await;
+    // Lapsed, inside the grace. A survivor that needs no more than it holds
+    // waits for nothing.
+    let content = survivor.claim(&*store, 1, t(10)).await;
+    assert_eq!(content.share.concurrency, 1);
+    assert!(!content.pending.any());
+    // The dead holder's traffic reaches it: what it now needs is reserved,
+    // and no longer deferred to.
+    let lapsed = survivor.claim(&*store, 10, t(10)).await;
     assert_eq!(lapsed.share.concurrency, 1);
     assert!(lapsed.pending.concurrency && lapsed.pending.requests);
 
     // The grace has run out.
-    let after = survivor.claim(&*store, 1, t(40)).await;
+    let after = survivor.claim(&*store, 10, t(40)).await;
     assert_eq!(after.share.concurrency, 10);
     assert_eq!(after.share.requests, RateShare::of(50, 50, 150));
     assert!(!after.pending.any());

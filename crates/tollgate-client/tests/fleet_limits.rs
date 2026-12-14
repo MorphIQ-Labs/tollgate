@@ -612,7 +612,23 @@ async fn three_busy_instances_serve_a_fleet_rate_limit_once() {
     // Shares settle while every instance is already under pressure.
     served(&mut [&mut a, &mut b, &mut c], Duration::from_millis(1_500)).await;
     let window = Duration::from_secs(2);
+    let changes = |fleet: [&Instance; 3]| -> u64 {
+        fleet
+            .iter()
+            .map(|instance| instance.handle.report().shares.share_changes)
+            .sum()
+    };
+    let settled = changes([&a, &b, &c]);
     let fleet = served(&mut [&mut a, &mut b, &mut c], window).await;
+    // Steady traffic: a share is adjusted within its band now and then, a
+    // tenth as often as it is claimed at the very most, where a rule that
+    // followed each interval's count would change it with every claim.
+    let moved = changes([&a, &b, &c]) - settled;
+    let claims = 3 * (window.as_millis() / CLAIM_INTERVAL.as_millis()) as u64;
+    assert!(
+        moved <= claims / 10,
+        "shares changed {moved} times in {claims} claims under steady traffic"
+    );
     let limit = limit_over(window);
     assert!(
         fleet >= limit * 7 / 10,
@@ -687,6 +703,77 @@ async fn a_fleet_rate_limit_keeps_being_served_while_traffic_moves() {
     }
 }
 
+/// Offer each instance its own steady rate, in requests a second, for
+/// `window`; returns what each was offered and what it was refused.
+async fn paced(fleet: &mut [(&mut Instance, u64)], window: Duration) -> Vec<(u64, u64)> {
+    let started = std::time::Instant::now();
+    let mut tally = vec![(0u64, 0u64); fleet.len()];
+    while started.elapsed() < window {
+        let due = started.elapsed().as_micros() as u64;
+        for ((instance, rate), (offered, refused)) in fleet.iter_mut().zip(tally.iter_mut()) {
+            // As many as the rate has made due by now.
+            while *offered < due * *rate / 1_000_000 {
+                *offered += 1;
+                *refused += u64::from(!instance.serve());
+            }
+        }
+        tokio::time::sleep(Duration::from_micros(500)).await;
+    }
+    tally
+}
+
+/// The limit is the least a fleet serves. Unequal traffic that adds up to
+/// well under the limit is served in full on every instance: an instance
+/// taking a fifth of the limit is not refused because another is taking
+/// three fifths of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unequal_traffic_under_a_fleet_rate_limit_is_not_refused() {
+    let store = store_limited(rate_limited());
+    let clock = clock();
+    let mut heavy = Instance::start(&store, &clock).await;
+    let mut light = Instance::start(&store, &clock).await;
+    let mut idle = Instance::start(&store, &clock).await;
+    // Three fifths, a fifth and nothing: four fifths of the limit in all.
+    let (most, some) = (u64::from(RATE) * 3 / 5, u64::from(RATE) / 5);
+
+    paced(
+        &mut [(&mut heavy, most), (&mut light, some), (&mut idle, 0)],
+        Duration::from_millis(1_500),
+    )
+    .await;
+    let settled = [&heavy, &light, &idle]
+        .map(|instance| instance.handle.report().shares.share_changes)
+        .iter()
+        .sum::<u64>();
+    let window = Duration::from_secs(3);
+    let tally = paced(
+        &mut [(&mut heavy, most), (&mut light, some), (&mut idle, 0)],
+        window,
+    )
+    .await;
+    for (name, (offered, refused)) in ["heavy", "light"].iter().zip(&tally) {
+        assert!(*offered > 0, "the {name} instance was offered traffic");
+        assert!(
+            refused * 50 <= *offered,
+            "the {name} instance was refused {refused} of {offered} under the limit"
+        );
+    }
+    let moved = [&heavy, &light, &idle]
+        .map(|instance| instance.handle.report().shares.share_changes)
+        .iter()
+        .sum::<u64>()
+        - settled;
+    let claims = 3 * (window.as_millis() / CLAIM_INTERVAL.as_millis()) as u64;
+    assert!(
+        moved <= claims / 10,
+        "shares changed {moved} times in {claims} claims under steady traffic"
+    );
+
+    for instance in [heavy, light, idle] {
+        instance.runtime.shutdown().await.unwrap();
+    }
+}
+
 /// Three busy instances and an in-flight ceiling: the shares sum to it.
 #[tokio::test(start_paused = true)]
 async fn three_busy_instances_settle_on_exactly_the_account_ceiling() {
@@ -734,4 +821,159 @@ async fn three_busy_instances_settle_on_exactly_the_account_ceiling() {
 
     second.runtime.shutdown().await.unwrap();
     third.runtime.shutdown().await.unwrap();
+}
+
+/// Six busy instances serve a fleet rate limit once between them: a sixth of
+/// what copying it would serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn six_busy_instances_serve_a_fleet_rate_limit_once() {
+    let store = store_limited(rate_limited());
+    let clock = clock();
+    let mut fleet = Vec::new();
+    for _ in 0..6 {
+        fleet.push(Instance::start(&store, &clock).await);
+    }
+    let mut busy: Vec<&mut Instance> = fleet.iter_mut().collect();
+    served(&mut busy, Duration::from_millis(2_000)).await;
+    let window = Duration::from_secs(2);
+    let total = served(&mut busy, window).await;
+    let limit = limit_over(window);
+    assert!(
+        total >= limit * 7 / 10,
+        "six instances served {total}, under the {limit} the limit allows"
+    );
+    assert!(
+        total <= limit * 3 / 2,
+        "six instances served {total}, well past the {limit} the limit allows"
+    );
+
+    for instance in fleet {
+        instance.runtime.shutdown().await.unwrap();
+    }
+}
+
+/// The worst case for serving too little, witnessed with whole runtimes and
+/// bounded in both directions. The allocator becomes unreachable and then
+/// the traffic moves.
+///
+/// - The instance the traffic moves to goes on enforcing the share it last
+///   applied: it serves that much, not the whole ceiling and not nothing.
+/// - An instance that starts during the outage has never been answered, so
+///   it serves against the published ceiling.
+/// - When the allocator returns, the instance now taking the traffic is
+///   granted the whole ceiling.
+#[tokio::test(start_paused = true)]
+async fn traffic_that_moves_during_an_outage_is_served_the_last_share_until_it_ends() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let flaky = || -> Arc<dyn ShareAllocator> {
+        let down = Arc::clone(&down);
+        Arc::new(
+            DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares(
+                move |store, holder, claims, ttl, now| {
+                    let down = Arc::clone(&down);
+                    async move {
+                        if down.load(Ordering::SeqCst) {
+                            return Err(ShareError::Storage(StoreError("partitioned".into())));
+                        }
+                        store.claim_shares(holder, &claims, ttl, now).await
+                    }
+                },
+            ),
+        )
+    };
+    let mut first = Instance::start_claiming(&store, flaky(), &clock).await;
+    let mut second = Instance::start_claiming(&store, flaky(), &clock).await;
+    let (a, b) = settle(&mut first, &mut second).await;
+    assert_eq!(a + b, 4);
+    assert!(b < 4, "the second instance holds only part of the ceiling");
+
+    down.store(true, Ordering::SeqCst);
+    // All of the traffic moves to the second instance.
+    first.finish();
+    let failures = second.handle.report().shares.claim_failures;
+    for _ in 0..5 {
+        wait(|| second.handle.report().shares.claim_failures > failures).await;
+        assert_eq!(
+            second.saturate(),
+            b,
+            "it serves the share it last applied, no more and no less"
+        );
+    }
+    assert!(second.handle.report().shares.consecutive_claim_failures >= 1);
+
+    // An instance that starts now has no share and no answer.
+    let mut newcomer = Instance::start_claiming(&store, flaky(), &clock).await;
+    assert_eq!(
+        newcomer.saturate(),
+        4,
+        "it serves against the published ceiling"
+    );
+    newcomer.finish();
+
+    // The allocator returns: the traffic is where it is, and so is the limit.
+    down.store(false, Ordering::SeqCst);
+    let mut served = 0;
+    for _ in 0..60 {
+        first.rounds(1).await;
+        second.rounds(1).await;
+        newcomer.rounds(1).await;
+        served = second.saturate();
+        if served == 4 && second.handle.report().shares.accounts_pending == 0 {
+            break;
+        }
+    }
+    assert_eq!(served, 4, "the whole ceiling followed the traffic");
+    assert_eq!(second.handle.report().shares.consecutive_claim_failures, 0);
+
+    for instance in [first, second, newcomer] {
+        instance.runtime.shutdown().await.unwrap();
+    }
+}
+
+/// Traffic that goes quiet on an instance and comes back, again and again,
+/// while another instance stays busy. Every return is served, the busy
+/// instance is never left with less than it held, and once the returning
+/// instance has gone quiet again the busy one holds the whole ceiling.
+#[tokio::test(start_paused = true)]
+async fn traffic_that_goes_quiet_and_returns_is_served_every_time() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let mut busy = Instance::start(&store, &clock).await;
+    let mut sometimes = Instance::start(&store, &clock).await;
+
+    for cycle in 0..5 {
+        // Quiet for long enough to be taken as quiet: the busy instance
+        // ends up holding the whole ceiling.
+        let mut alone = 0;
+        for _ in 0..40 {
+            alone = busy.saturate();
+            busy.rounds(1).await;
+            sometimes.rounds(1).await;
+            if alone == 4 && busy.handle.report().shares.accounts_pending == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            alone, 4,
+            "cycle {cycle}: the busy instance holds the ceiling"
+        );
+
+        // It comes back: the first request is served, not refused.
+        assert_eq!(
+            sometimes.request(),
+            Ok(()),
+            "cycle {cycle}: the return is served"
+        );
+        // And while it stays, the two settle on shares that sum to the
+        // ceiling, each with part of it.
+        let (a, b) = settle(&mut busy, &mut sometimes).await;
+        assert_eq!(a + b, 4, "cycle {cycle}");
+        assert!(a >= 1 && b >= 1, "cycle {cycle}: {a} and {b}");
+        sometimes.finish();
+    }
+
+    busy.runtime.shutdown().await.unwrap();
+    sometimes.runtime.shutdown().await.unwrap();
 }

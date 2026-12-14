@@ -237,9 +237,10 @@ drew when it started; `claims`, at most 1024, each naming an `account`, the
 share the instance is `enforcing` as it sends, and its `demand`; and the TTL
 fields as for acquire. `enforcing` is an attestation: what it gives up against
 the instance's last grant becomes grantable to other instances, so it must not
-understate what the instance still admits. `demand` is a weight per limit, in
-proportion to which the limit is divided between instances; zero gives the
-share up. `weighted_needed` is the largest single quote the weighted share must
+understate what the instance still admits. `demand` is what the instance
+needs of each limit, in the limit's own units: requests a second, cost units a
+second, and in-flight slots. Each instance is given its need where the limit
+allows and an equal part where it does not; zero gives the share up. `weighted_needed` is the largest single quote the weighted share must
 hold.
 
 ```json

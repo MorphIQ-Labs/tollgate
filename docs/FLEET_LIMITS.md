@@ -16,10 +16,28 @@ are sized to the traffic each instance is taking and sum to the limit, so
 traffic pinned to one instance is served the whole limit there, and traffic
 spread across instances is served the limit between them.
 
+**How close to the limit.** Each instance reports a little over what it uses,
+a sixteenth, so that ordinary variation does not keep moving share. Once shares
+have settled under traffic that holds its level:
+
+- Traffic that adds up to fifteen sixteenths of the limit or less is served on
+  every instance, however unequally it is spread.
+- At the limit, a deployment serves all of it when the traffic is on one
+  instance or every instance is at an equal part. When some instances use less
+  than an equal part, the margin they hold is unused: the deployment serves
+  the limit less at most that margin, and never less than seven eighths of it.
+
+**Bursts.** A share's burst capacity is divided along with its rate, and its
+rate follows average use. Traffic on one instance has the account's whole
+burst. Instances that are idle most of the time and burst at different moments
+each hold part of it.
+
 **A deployment serves more than the limit only while share is moving.** An
-instance that is waiting for share, because traffic has just reached it or
-has grown, serves against the whole published limit until the share arrives.
-It does not refuse work the account is entitled to. While it waits, the
+instance that holds much less than it needs, because traffic has just reached
+it or has grown sharply, serves against the whole published limit until its
+share arrives. It does not refuse work the account is entitled to. An instance
+that already holds most of what it needs, seven eighths, keeps to its share
+while the rest arrives. While it waits, the
 deployment can serve up to the limit once for every instance in that state on
 top of what the others serve. The states that cause it, and how long each
 lasts:
@@ -27,8 +45,9 @@ lasts:
 | Situation | The instance serves the published limit for |
 |---|---|
 | Traffic reaches an instance that had none | one claim, then until the instances that hold the limit have given part of it up: about two claim intervals |
-| An instance's traffic grows past what its share admits | the same |
-| An instance died without shutting down | from `share_ttl` after its last claim until the store's reclaim grace has passed |
+| An instance's traffic grows by more than an eighth past its share while the limit is held elsewhere | the same |
+| An instance's traffic grows by less than that | not at all: it keeps to its share and is short by the difference for a claim or two |
+| An instance died without shutting down, and its traffic reaches a survivor | from `share_ttl` after the dead instance's last claim until the store's reclaim grace has passed |
 | The account's limits were changed | about two claim intervals, on every instance |
 
 An instance that shuts down cleanly returns its share at once.
@@ -87,6 +106,12 @@ instances for the length of the outage, and it does not stop serving. Traffic
 that moves between instances during the outage is served by the share the
 receiving instance already had.
 
+This is the case in which a deployment can serve less than the limit for
+longer than a moment. If an account's traffic moves during the outage to an
+instance that held a small share of it, that instance serves its small share
+until the control plane returns. An instance that held no share of the account
+serves against the published limit.
+
 If the outage outlasts `share_ttl`, the control plane treats the shares as
 lapsed when it returns and divides the limit again from the first claims it
 receives; the deployment settles within a few claim intervals.
@@ -108,6 +133,9 @@ The runtime report's `shares` section, published by the example under
   limit is in use on other instances. Expected for a limit smaller than the
   number of instances taking the account's traffic, such as an in-flight
   ceiling of one.
+- `share_changes`: how often an account's share changed on this instance.
+  It should stand still under steady traffic and step when traffic moves. A
+  count that climbs with every claim means share is moving back and forth.
 - `refused_requests`, `refused_units`, `refused_concurrency`: what shares
   refused. These rise whenever an account is at its limit, which is the limit
   working; they are the place to look when a customer reports refusals below
