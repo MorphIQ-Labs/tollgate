@@ -163,10 +163,22 @@ async fn a_fleet_scoped_rate_limit_is_served_once_across_the_deployment() {
     served_under_pressure([&first, &second], &customer, Duration::from_secs(3)).await;
 
     let window = Duration::from_secs(5);
+    let settled = first.counter("/shares/share_changes").await
+        + second.counter("/shares/share_changes").await;
     let served = served_under_pressure([&first, &second], &customer, window).await;
     assert!(
         (35..=80).contains(&served),
         "{served} requests served in {window:?} against a fleet limit of 10/s"
+    );
+    // Fifty claims by each instance in the window, and steady traffic: a
+    // share is adjusted within its band now and then, a tenth as often as it
+    // is claimed at the very most.
+    let moved = first.counter("/shares/share_changes").await
+        + second.counter("/shares/share_changes").await
+        - settled;
+    assert!(
+        moved <= 10,
+        "shares changed {moved} times in a hundred claims under steady traffic"
     );
 
     // Pinned to one instance, the same account is served the whole limit

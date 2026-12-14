@@ -104,6 +104,11 @@ pub struct ShareStats {
     /// Of those, accounts in which this instance enforces a share of nothing
     /// in some dimension it asked for: the limit is in use elsewhere.
     pub accounts_without_share: u64,
+    /// Times an account's enforced share changed on this instance. Under
+    /// steady traffic it stands still; a count that climbs with every claim
+    /// means share is being moved back and forth, and each move leaves an
+    /// instance serving against the published limit for a moment.
+    pub share_changes: u64,
     /// Requests and cost units a share refused, summed over every
     /// fleet-scoped account since the runtime started.
     pub refused: ShareTally,
@@ -117,6 +122,7 @@ pub(crate) struct ShareCounters {
     accounts: AtomicU64,
     accounts_pending: AtomicU64,
     accounts_without_share: AtomicU64,
+    share_changes: AtomicU64,
     refused_requests: AtomicU64,
     refused_weighted: AtomicU64,
     refused_concurrency: AtomicU64,
@@ -132,6 +138,7 @@ impl ShareCounters {
             accounts: load(&self.accounts),
             accounts_pending: load(&self.accounts_pending),
             accounts_without_share: load(&self.accounts_without_share),
+            share_changes: load(&self.share_changes),
             refused: ShareTally {
                 requests: load(&self.refused_requests),
                 weighted: load(&self.refused_weighted),
@@ -153,63 +160,123 @@ struct Held {
     refused: ShareTally,
     /// The demand last sent.
     demand: ShareDemand,
-    /// The running level of what each interval measured, in 256ths.
+    /// The running level of what each interval measured, in 256ths: of a
+    /// unit a second for the two rates, and of a slot for the ceiling.
     level: ShareTally,
+    /// Intervals in a row in which nothing at all reached each limit.
+    quiet: ShareTally,
+    /// When the tallies above were read. A claim that fails leaves them, so
+    /// the next one measures everything since, over all the time since.
+    measured: Option<Instant>,
 }
 
 /// Fixed point for [`Held::level`].
 const LEVEL_ONE: u64 = 256;
 
-/// The running level after an interval that measured `measured`.
+/// Intervals with nothing offered after which an account is taken to have
+/// gone quiet on this instance, and its need to be none.
+const QUIET_INTERVALS: u64 = 4;
+
+/// The running level after an interval that measured `measured`, and the
+/// count of quiet intervals after it.
 ///
 /// One interval's count is a noisy reading of the traffic: at a short claim
-/// interval a steady ten requests a second arrives as eight, then thirteen.
+/// interval a steady twenty requests a second arrives as one, then three.
 /// The level is an average with a memory of about eight intervals. Traffic
 /// reaching an instance that had none is not averaged in from nothing: the
-/// first reading is the level.
-fn track(level: u64, measured: u64) -> u64 {
+/// first reading is the level. Traffic that stops is not averaged out
+/// forever either: after [`QUIET_INTERVALS`] with nothing, the level is
+/// nothing.
+fn track(level: u64, quiet: u64, measured: u64) -> (u64, u64) {
+    if measured == 0 {
+        let quiet = quiet.saturating_add(1);
+        if quiet >= QUIET_INTERVALS {
+            return (0, quiet);
+        }
+        return (level - level / 8, quiet);
+    }
     let reading = measured.saturating_mul(LEVEL_ONE);
     if level == 0 {
-        reading
+        (reading, 0)
     } else {
-        // At least one 256th leaves each interval, so a level that stops
-        // being fed reaches zero.
-        level - (level / 8).max(1) + reading / 8
+        (level - level / 8 + reading / 8, 0)
     }
 }
 
-/// A level as demand: the power of two at or above it, so two instances
-/// under about the same load report the same figure and are divided an equal
-/// part, rather than parts that follow each interval's count.
-fn demand_of(level: u64) -> u64 {
-    match level.saturating_add(LEVEL_ONE / 2) / LEVEL_ONE {
-        0 => 0,
-        units => units.checked_next_power_of_two().unwrap_or(u64::MAX),
+/// The running level of slots wanted, after an interval in which `wanted`
+/// were wanted at once.
+///
+/// A ceiling has no burst to ride out a peak, so what it must hold is the
+/// most that is wanted at once, not the average: the level rises to a new
+/// peak at once and falls from an old one by an eighth an interval.
+fn track_peak(level: u64, quiet: u64, wanted: u64) -> (u64, u64) {
+    let (_, quiet) = track(level, quiet, wanted);
+    if quiet >= QUIET_INTERVALS {
+        return (0, quiet);
     }
+    let reading = wanted.saturating_mul(LEVEL_ONE);
+    (reading.max(level - level / 8), quiet)
 }
 
-/// The demand to report, given this interval's figure, what was reported
-/// last, and whether the instance's share refused anything in the interval.
+/// A level as a whole number of units: rounded up, so traffic there is any
+/// of is a need of at least one.
+const fn units(level: u64) -> u64 {
+    level.div_ceil(LEVEL_ONE)
+}
+
+/// The need to report, given what the instance is using and what it
+/// reported last.
 ///
-/// Share moves whenever reported demand does, and every move leaves the
-/// instance that gains waiting on the one that gives, serving against the
-/// published limit meanwhile. So a report changes only for a reason:
+/// The allocator gives an instance what it says it needs where the limit
+/// allows, so a report that is too low leaves the instance short and one
+/// that is too high holds share a neighbour may be refused for want of. A
+/// report that followed every change in use would move share every interval.
+/// So the report is a sixteenth over what is used, and it changes only when
+/// use has left the band that margin makes:
 ///
-/// - an instance reporting nothing reports its traffic when it has some;
-/// - an instance whose share refused work reports more when it is offered
-///   more, and otherwise stands: a share that refuses nothing is enough;
-/// - an instance offered a quarter of what it reported or less reports half,
-///   which is how a quiet account gives its share up over a few intervals.
-fn steady(offered: u64, last: u64, refused: bool) -> u64 {
-    if last == 0 {
-        offered
-    } else if offered <= last / 4 {
-        last / 2
-    } else if refused {
-        offered.max(last)
+/// - use has risen past what was reported;
+/// - use has fallen far enough that a sixteenth over it is under seven
+///   eighths of what was reported, and under it by two units at least;
+/// - nothing was reported, or the account has gone quiet and nothing is
+///   used.
+///
+/// A report is therefore never under what the instance uses, and at most
+/// about a fifth over it.
+fn need(using: u64, last: u64) -> u64 {
+    let target = if using == 0 {
+        0
+    } else {
+        using.saturating_add((using / 16).max(1))
+    };
+    // Two units at least, so a report of a handful does not flip with every
+    // request more or fewer.
+    let band = (last / 8).max(2).min(last);
+    if last == 0 || using == 0 || using > last || target < last - band {
+        target
     } else {
         last
     }
+}
+
+/// The slots to report needing, given the peak held and what was reported
+/// last.
+///
+/// A slot count is exact, so there is no margin: the report is the peak. It
+/// rises with the peak at once, and follows it down only once the peak has
+/// fallen by more than a quarter, so a ceiling that is used in bursts is not
+/// given up between them.
+fn need_slots(peak: u64, last: u64) -> u64 {
+    if last == 0 || peak > last || u128::from(peak) * 4 < u128::from(last) * 3 {
+        peak
+    } else {
+        last
+    }
+}
+
+/// `count` in an interval, as a rate a second.
+fn per_second(count: u64, interval: Duration) -> u64 {
+    let nanos = interval.as_nanos().max(1);
+    u64::try_from(u128::from(count) * 1_000_000_000 / nanos).unwrap_or(u64::MAX)
 }
 
 /// What the account's share refused since the last claim was planned.
@@ -247,63 +314,67 @@ fn released(next: &Held) -> Held {
     }
 }
 
-/// The claim for one account, and the record it will be answered against.
-fn plan(held: &Held, report: &ShareReport) -> (LimitShare, ShareDemand, Held) {
-    let since = |now: u64, before: u64| now.saturating_sub(before);
-    let refused = refused_since(held, report);
-    let level = ShareTally {
-        requests: track(
-            held.level.requests,
-            since(report.asked.requests, held.asked.requests),
-        ),
-        weighted: track(
-            held.level.weighted,
-            since(report.asked.weighted, held.asked.weighted),
-        ),
-        // What is in flight is wanted now and what was refused was wanted
-        // too; one request in the interval is demand for a slot even if it
-        // has already finished.
-        concurrency: track(
-            held.level.concurrency,
-            u64::from(report.in_flight)
-                .saturating_add(refused.concurrency)
-                .max(u64::from(report.asked.concurrency > held.asked.concurrency)),
-        ),
-    };
-    let demand = ShareDemand {
-        requests: steady(
-            demand_of(level.requests),
-            held.demand.requests,
-            refused.requests > 0,
-        ),
-        weighted: steady(
-            demand_of(level.weighted),
-            held.demand.weighted,
-            refused.weighted > 0,
-        ),
-        weighted_needed: report.heaviest_quote,
-        concurrency: steady(
-            demand_of(level.concurrency),
-            held.demand.concurrency,
-            refused.concurrency > 0,
-        ),
-    };
-    // The attestation. A share cut from limits no longer installed is not
-    // enforced at all. Otherwise it is what was last applied, and a ceiling
-    // lowered below what is in flight is not given up until that drains.
-    let enforcing = if held.limits_revision == report.limits_revision {
+/// The attestation for one account: what the instance enforces of the
+/// share it was last granted. A share cut from limits no longer installed is
+/// not enforced at all, and a ceiling lowered below what is in flight is not
+/// given up until that drains.
+fn attest(held: &Held, report: &ShareReport) -> LimitShare {
+    if held.limits_revision == report.limits_revision {
         LimitShare {
             concurrency: held.share.concurrency.max(report.in_flight),
             ..held.share
         }
     } else {
         LimitShare::ZERO
+    }
+}
+
+/// The claim for one account, and the record it will be answered against.
+/// `interval` is the time since the last claim was planned.
+fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, ShareDemand, Held) {
+    let since = |now: u64, before: u64| now.saturating_sub(before);
+    let refused = refused_since(held, report);
+    let (requests, quiet_requests) = track(
+        held.level.requests,
+        held.quiet.requests,
+        per_second(since(report.asked.requests, held.asked.requests), interval),
+    );
+    let (weighted, quiet_weighted) = track(
+        held.level.weighted,
+        held.quiet.weighted,
+        per_second(since(report.asked.weighted, held.asked.weighted), interval),
+    );
+    // Slots wanted now: what is in flight, what was refused for want of
+    // one, and at least one if anything arrived at all, even if it has
+    // already finished.
+    let wanted = u64::from(report.in_flight)
+        .saturating_add(refused.concurrency)
+        .max(u64::from(report.asked.concurrency > held.asked.concurrency));
+    let (concurrency, quiet_concurrency) =
+        track_peak(held.level.concurrency, held.quiet.concurrency, wanted);
+    let level = ShareTally {
+        requests,
+        weighted,
+        concurrency,
     };
+    let quiet = ShareTally {
+        requests: quiet_requests,
+        weighted: quiet_weighted,
+        concurrency: quiet_concurrency,
+    };
+    let demand = ShareDemand {
+        requests: need(units(requests), held.demand.requests),
+        weighted: need(units(weighted), held.demand.weighted),
+        weighted_needed: report.heaviest_quote,
+        concurrency: need_slots(units(concurrency), held.demand.concurrency),
+    };
+    let enforcing = attest(held, report);
     let next = Held {
         asked: report.asked,
         refused: report.refused,
         demand,
         level,
+        quiet,
         ..*held
     };
     (enforcing, demand, next)
@@ -312,10 +383,10 @@ fn plan(held: &Held, report: &ShareReport) -> (LimitShare, ShareDemand, Held) {
 /// What admission is told to enforce for one answer, and whether the
 /// instance was told to give some of its share up.
 ///
-/// While more of a rate bucket is coming the instance enforces the whole
-/// published limit, as a share of everything: through the share's own bucket,
-/// so what it has spent stays spent when the answer changes and a share that
-/// moves back and forth admits nothing twice.
+/// The whole published limit of a rate bucket is enforced as a share of
+/// everything: through the share's own bucket, so what the instance has spent
+/// stays spent when the answer changes and a share that moves back and forth
+/// admits nothing twice.
 fn apply(held: &mut Held, grant: &ShareGrant, published: LimitShare) -> (EnforcedShare, bool) {
     let same = held.limits_revision == grant.limits_revision;
     let shrank = same
@@ -325,8 +396,20 @@ fn apply(held: &mut Held, grant: &ShareGrant, published: LimitShare) -> (Enforce
     held.limits_revision = grant.limits_revision;
     held.share = grant.share;
     let demand = held.demand;
+    // More is coming. An instance that holds most of what it needs goes on
+    // enforcing its share while the rest arrives: it is short by less than an
+    // eighth for a claim or two, and nothing is over-admitted. One that holds
+    // less than that would refuse work the account is entitled to, so it
+    // serves against the whole published limit until its share arrives.
+    // Short by one unit is not starved either, whatever fraction that is:
+    // a need of three with two in hand is rounding, not a move.
+    let starved = |pending: bool, share: u64, wanted: u64| {
+        pending
+            && (share == 0
+                || (u128::from(share) * 8 < u128::from(wanted) * 7 && wanted - share > 1))
+    };
     let rate = |pending: bool, share: tollgate_core::RateShare, whole, wanted: u64| {
-        if pending {
+        if starved(pending, share.rate(), wanted) {
             Some(whole)
         } else {
             (!share.is_zero() || wanted > 0).then_some(share)
@@ -346,8 +429,11 @@ fn apply(held: &mut Held, grant: &ShareGrant, published: LimitShare) -> (Enforce
             published.weighted,
             demand.weighted,
         ),
-        concurrency: (!grant.pending.concurrency
-            && (grant.share.concurrency > 0 || demand.concurrency > 0))
+        concurrency: (!starved(
+            grant.pending.concurrency,
+            u64::from(grant.share.concurrency),
+            demand.concurrency,
+        ) && (grant.share.concurrency > 0 || demand.concurrency > 0))
             .then_some(grant.share.concurrency),
     };
     (enforced, shrank)
@@ -377,8 +463,9 @@ struct Task {
 impl Task {
     /// One round: read, claim, apply. Returns whether any answer told this
     /// instance to shrink, which its next claim must attest without waiting.
-    async fn round(&mut self) -> bool {
+    async fn round(&mut self, attesting: bool) -> bool {
         let now = self.clock.now();
+        let measuring = Instant::now();
         let mut states: BTreeMap<AccountId, (Arc<AccountAdmissionState>, ShareReport)> =
             BTreeMap::new();
         for (account, principal) in self.slots.fleet_accounts(now) {
@@ -402,7 +489,22 @@ impl Task {
         let mut planned = BTreeMap::new();
         for (&account, (_, report)) in &states {
             let held = self.held.entry(account).or_default();
-            let (enforcing, demand, next) = plan(held, report);
+            // A claim sent only to attest a shrink follows the last one at
+            // once: no interval has passed to measure, so it repeats the
+            // need already reported and leaves the measurement where it was.
+            let (enforcing, demand, mut next) = if attesting {
+                (attest(held, report), held.demand, *held)
+            } else {
+                // Over the time that actually passed: a claim that failed
+                // left the tallies where they were, so this one measures
+                // several intervals' traffic over several intervals.
+                let elapsed = held.measured.map_or(self.config.claim_interval, |at| {
+                    measuring.duration_since(at)
+                });
+                let mut next = plan(held, report, elapsed.max(Duration::from_millis(1)));
+                next.2.measured = Some(measuring);
+                next
+            };
             // Counted here, once, whether or not the claim that reports the
             // refusals is answered.
             let refused = refused_since(held, report);
@@ -416,6 +518,7 @@ impl Task {
                 .refused_concurrency
                 .fetch_add(refused.concurrency, Ordering::Relaxed);
             held.refused = report.refused;
+            next.refused = report.refused;
             claims.push(ShareClaim {
                 account,
                 enforcing,
@@ -493,6 +596,9 @@ impl Task {
                     unshared(report.limits_revision)
                 }
             };
+            if state.enforced_share() != Some(enforced) {
+                self.counters.share_changes.fetch_add(1, Ordering::Relaxed);
+            }
             state.enforce_share(enforced);
         }
         self.counters
@@ -552,8 +658,8 @@ impl ShareManager {
                 // An answer that shrinks this instance frees nothing until
                 // the next claim attests it, so that claim does not wait.
                 // Once: a second shrink in a row waits for the interval.
-                if task.round().await {
-                    task.round().await;
+                if task.round(false).await {
+                    task.round(true).await;
                 }
                 tokio::select! {
                     changed = stopping.changed() => {
@@ -685,128 +791,218 @@ mod tests {
         }
     }
 
+    const SECOND: Duration = Duration::from_secs(1);
+
     #[test]
     fn the_first_reading_is_the_level_and_later_ones_are_averaged_in() {
-        assert_eq!(track(0, 10), 10 * LEVEL_ONE);
-        assert_eq!(track(0, 0), 0);
+        assert_eq!(track(0, 0, 10), (10 * LEVEL_ONE, 0));
+        assert_eq!(track(0, 0, 0), (0, 1));
         // An eighth of the way from eight toward sixteen.
-        assert_eq!(track(8 * LEVEL_ONE, 16), 9 * LEVEL_ONE);
-        assert_eq!(track(8 * LEVEL_ONE, 8), 8 * LEVEL_ONE);
-        // Unfed, it falls by an eighth an interval, and reaches nothing.
-        assert_eq!(track(8 * LEVEL_ONE, 0), 7 * LEVEL_ONE);
-        let mut level = 8 * LEVEL_ONE;
-        for _ in 0..2_100 {
-            level = track(level, 0);
+        assert_eq!(track(8 * LEVEL_ONE, 0, 16), (9 * LEVEL_ONE, 0));
+        assert_eq!(track(8 * LEVEL_ONE, 3, 8), (8 * LEVEL_ONE, 0));
+        // Unfed, it falls by an eighth an interval, and is nothing once the
+        // account has been quiet for four.
+        assert_eq!(track(8 * LEVEL_ONE, 0, 0), (7 * LEVEL_ONE, 1));
+        assert_eq!(track(8 * LEVEL_ONE, 2, 0), (7 * LEVEL_ONE, 3));
+        assert_eq!(track(8 * LEVEL_ONE, 3, 0), (0, 4));
+        assert_eq!(track(8 * LEVEL_ONE, u64::MAX, 0), (0, u64::MAX));
+    }
+
+    #[test]
+    fn a_level_is_a_need_of_at_least_one_unit_while_there_is_any() {
+        assert_eq!(units(0), 0);
+        assert_eq!(units(1), 1);
+        assert_eq!(units(LEVEL_ONE), 1);
+        assert_eq!(units(LEVEL_ONE + 1), 2);
+        assert_eq!(units(5 * LEVEL_ONE), 5);
+    }
+
+    #[test]
+    fn a_count_in_an_interval_is_a_rate_a_second() {
+        assert_eq!(per_second(7, SECOND), 7);
+        assert_eq!(per_second(2, Duration::from_millis(100)), 20);
+        assert_eq!(per_second(3, Duration::from_secs(2)), 1);
+        assert_eq!(per_second(0, SECOND), 0);
+        assert_eq!(per_second(u64::MAX, Duration::from_nanos(1)), u64::MAX);
+        assert_eq!(per_second(5, Duration::ZERO), 5_000_000_000);
+    }
+
+    #[test]
+    fn a_peak_is_held_and_let_go_slowly() {
+        // A new peak is the level at once.
+        assert_eq!(track_peak(2 * LEVEL_ONE, 0, 8), (8 * LEVEL_ONE, 0));
+        assert_eq!(track_peak(0, 3, 1), (LEVEL_ONE, 0));
+        // An interval that wanted fewer lets an eighth of it go.
+        assert_eq!(track_peak(8 * LEVEL_ONE, 0, 1), (7 * LEVEL_ONE, 0));
+        assert_eq!(track_peak(8 * LEVEL_ONE, 0, 0), (7 * LEVEL_ONE, 1));
+        // Quiet for four intervals: nothing.
+        assert_eq!(track_peak(8 * LEVEL_ONE, 3, 0), (0, 4));
+    }
+
+    #[test]
+    fn slots_are_reported_at_their_peak_and_given_up_past_a_quarter() {
+        assert_eq!(need_slots(0, 0), 0);
+        assert_eq!(need_slots(1, 0), 1);
+        assert_eq!(need_slots(5, 4), 5);
+        assert_eq!(need_slots(8, 8), 8);
+        // Down to three quarters of the report: it stands.
+        assert_eq!(need_slots(6, 8), 8);
+        // Under three quarters: the peak.
+        assert_eq!(need_slots(5, 8), 5);
+        assert_eq!(need_slots(0, 8), 0);
+        assert_eq!(need_slots(0, 1), 0);
+        assert_eq!(need_slots(u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn a_report_is_a_sixteenth_over_use_and_changes_only_outside_its_band() {
+        // Nothing was reported: a sixteenth over what is used, at least one.
+        assert_eq!(need(64, 0), 68);
+        assert_eq!(need(8, 0), 9);
+        assert_eq!(need(1, 0), 2);
+        assert_eq!(need(0, 0), 0);
+        // Use at or under the report, and not far under: it stands.
+        assert_eq!(need(64, 68), 68);
+        assert_eq!(need(68, 68), 68);
+        assert_eq!(need(57, 68), 68);
+        // Use past the report: a sixteenth over the new use.
+        assert_eq!(need(69, 68), 73);
+        assert_eq!(need(640, 68), 680);
+        // Use fallen so far that a sixteenth over it is under seven eighths
+        // of the report: a sixteenth over the new use. 68 - 68 / 8 = 60, and
+        // a sixteenth over 56 is 59.
+        assert_eq!(need(56, 68), 59);
+        assert_eq!(need(10, 68), 11);
+        assert_eq!(need(0, 68), 0);
+        assert_eq!(need(0, 1), 0);
+        assert_eq!(need(u64::MAX, 1), u64::MAX);
+        // A handful does not flip with one request more or fewer: nine was
+        // reported for eight, and seven or six still stand under it.
+        assert_eq!(need(7, 9), 9);
+        assert_eq!(need(6, 9), 9);
+        assert_eq!(need(5, 9), 6);
+        assert_eq!(need(1, 2), 2);
+    }
+
+    proptest::proptest! {
+        /// A report is never under what the instance uses, and never more
+        /// than a fifth and a unit over it once use has been reported.
+        #[test]
+        fn a_report_stays_within_its_band_of_use(
+            uses in proptest::collection::vec(0u64..100_000, 1..50),
+        ) {
+            let mut report = 0;
+            for using in uses {
+                report = need(using, report);
+                proptest::prop_assert!(report >= using, "{report} under {using}");
+                if using > 0 {
+                    // A sixteenth over, held until that is under seven
+                    // eighths: at most 17/16 * 8/7 of use, and a unit.
+                    proptest::prop_assert!(
+                        u128::from(report) * 14 <= u128::from(using) * 17 + 14 * 4,
+                        "{report} over {using}"
+                    );
+                } else {
+                    proptest::prop_assert_eq!(report, 0);
+                }
+            }
         }
-        assert_eq!(level, 0);
-        assert_eq!(track(1, 0), 0);
-        assert_eq!(track(7, 0), 6);
     }
 
     #[test]
-    fn demand_is_the_power_of_two_at_or_above_the_level() {
-        assert_eq!(demand_of(0), 0);
-        assert_eq!(demand_of(LEVEL_ONE / 2 - 1), 0);
-        assert_eq!(demand_of(LEVEL_ONE / 2), 1);
-        assert_eq!(demand_of(LEVEL_ONE), 1);
-        assert_eq!(demand_of(2 * LEVEL_ONE), 2);
-        assert_eq!(demand_of(5 * LEVEL_ONE), 8);
-        assert_eq!(demand_of(8 * LEVEL_ONE), 8);
-        assert_eq!(demand_of(9 * LEVEL_ONE), 16);
-        assert_eq!(demand_of(u64::MAX), 72_057_594_037_927_936);
-    }
-
-    #[test]
-    fn a_report_changes_only_for_a_reason() {
-        // Nothing was reported: traffic is.
-        assert_eq!(steady(8, 0, false), 8);
-        assert_eq!(steady(0, 0, false), 0);
-        // A share that refuses nothing is enough, whatever is offered.
-        assert_eq!(steady(64, 8, false), 8);
-        // One that refuses reports more when offered more, and only then.
-        assert_eq!(steady(64, 8, true), 64);
-        assert_eq!(steady(8, 8, true), 8);
-        assert_eq!(steady(4, 8, true), 8);
-        // Offered a quarter or less: half. More than a quarter: it stands.
-        assert_eq!(steady(2, 8, false), 4);
-        assert_eq!(steady(0, 8, true), 4);
-        assert_eq!(steady(3, 8, false), 8);
-        assert_eq!(steady(0, 1, false), 0);
-    }
-
-    #[test]
-    fn a_claim_reports_traffic_and_attests_nothing_before_any_grant() {
-        let (enforcing, demand, next) = plan(&Held::default(), &report(7, 2, 10, 0));
+    fn a_claim_reports_what_is_used_and_attests_nothing_before_any_grant() {
+        let (enforcing, demand, next) = plan(&Held::default(), &report(7, 2, 16, 0), SECOND);
         assert_eq!(enforcing, LimitShare::ZERO);
         assert_eq!(
             demand,
             ShareDemand {
-                requests: 16,
-                weighted: 512,
+                requests: 17,
+                weighted: 867,
                 weighted_needed: 114,
                 concurrency: 2,
             }
         );
-        // Steady traffic, nothing refused: the report stands, whatever the
-        // next interval happened to count.
-        for asked in [18, 21, 33] {
-            let (_, again, _) = plan(&next, &report(7, 2, asked, 0));
+        // The same traffic over a tenth of the time is ten times the rate.
+        let (_, fast, _) = plan(
+            &Held::default(),
+            &report(7, 2, 16, 0),
+            Duration::from_millis(100),
+        );
+        assert_eq!((fast.requests, fast.weighted), (170, 8_670));
+        assert_eq!(fast.concurrency, 2);
+        // Traffic that holds its level, give or take: the report stands.
+        let mut held = next;
+        for asked in [31, 48, 63, 80] {
+            let (_, again, next) = plan(&held, &report(7, 2, asked, 0), SECOND);
             assert_eq!(again, demand, "{asked}");
-        }
-    }
-
-    /// However much more arrives, in every dimension, a share that refused
-    /// none of it is not asked to grow.
-    #[test]
-    fn a_share_that_refuses_nothing_is_not_asked_to_grow() {
-        let (_, first, held) = plan(&Held::default(), &report(7, 1, 4, 0));
-        for _ in 0..20 {
-            let (_, demand, _) = plan(&held, &report(7, 90, 4_004, 0));
-            assert_eq!(demand, first);
-        }
-        let mut held = held;
-        for round in 1..=20 {
-            let (_, demand, next) = plan(&held, &report(7, 90, 4 + round * 4_000, 0));
-            assert_eq!(demand, first, "round {round}");
             held = next;
         }
     }
 
     #[test]
-    fn a_refusing_share_reports_the_traffic_it_is_offered() {
-        let (_, first, held) = plan(&Held::default(), &report(7, 0, 4, 0));
-        assert_eq!(first.requests, 4);
-        // Sixty more arrive and the share refuses some: the level is still
-        // an average, so the report follows it up, not the one reading.
-        let (_, demand, held) = plan(&held, &report(7, 0, 64, 5));
-        assert_eq!(demand.requests, 16);
-        assert_eq!(demand.weighted, 1024);
-        // Refused requests wanted a slot each, averaged in the same way.
-        assert_eq!(demand.concurrency, 2);
-        // Refusals in one dimension say nothing about another.
-        let mut only_slots = report(7, 0, 124, 5);
-        only_slots.refused.concurrency = 9;
-        let (_, demand, _) = plan(&held, &only_slots);
-        assert_eq!(demand.requests, 16);
+    fn a_report_follows_use_up_and_down() {
+        let (_, first, held) = plan(&Held::default(), &report(7, 0, 16, 0), SECOND);
+        assert_eq!(first.requests, 17);
+        // Much more arrives. The level is an average, so the report follows
+        // it, not the one reading: 16 + (160 - 16) / 8 = 34, and a
+        // sixteenth more is 36.
+        let (_, more, mut held) = plan(&held, &report(7, 0, 176, 0), SECOND);
+        assert_eq!(more.requests, 36);
+        // It keeps arriving, and the report keeps rising toward it.
+        let mut asked = 176;
+        let mut last = more.requests;
+        for _ in 0..40 {
+            asked += 160;
+            let (_, demand, next) = plan(&held, &report(7, 0, asked, 0), SECOND);
+            assert!(demand.requests >= last);
+            last = demand.requests;
+            held = next;
+        }
+        // It settles at or just over what is used: 160 a second.
+        assert!((160..=170).contains(&last), "{last}");
+        // It falls back to a tenth, and the report follows it down.
+        for _ in 0..60 {
+            asked += 16;
+            let (_, demand, next) = plan(&held, &report(7, 0, asked, 0), SECOND);
+            assert!(demand.requests <= last);
+            last = demand.requests;
+            held = next;
+        }
+        assert!((17..=21).contains(&last), "{last}");
     }
 
     #[test]
-    fn a_quiet_account_gives_its_demand_up_by_halves() {
-        let (_, first, mut held) = plan(&Held::default(), &report(7, 0, 8, 0));
-        assert_eq!(first.requests, 8);
+    fn a_refused_slot_is_a_slot_wanted() {
+        let (_, first, held) = plan(&Held::default(), &report(7, 2, 4, 0), SECOND);
+        assert_eq!(first.concurrency, 2);
+        // Five refused for want of a slot, two in flight: seven wanted.
+        let (_, demand, held) = plan(&held, &report(7, 2, 9, 5), SECOND);
+        assert_eq!(demand.concurrency, 7);
+        // Refusals of slots say nothing about the rate.
+        assert_eq!(demand.requests, first.requests);
+        // A lull of an interval does not give the peak up.
+        let (_, lull, _) = plan(&held, &report(7, 1, 10, 5), SECOND);
+        assert_eq!(lull.concurrency, 7);
+    }
+
+    #[test]
+    fn a_quiet_account_gives_its_need_up_within_a_few_intervals() {
+        let (_, first, mut held) = plan(&Held::default(), &report(7, 0, 8, 0), SECOND);
+        assert_eq!(first.requests, 9);
         let quiet = report(7, 0, 8, 0);
         let mut reports = Vec::new();
-        for _ in 0..40 {
-            let (_, demand, next) = plan(&held, &quiet);
-            reports.push(demand.requests);
+        for _ in 0..QUIET_INTERVALS {
+            let (_, demand, next) = plan(&held, &quiet, SECOND);
+            reports.push((demand.requests, demand.weighted, demand.concurrency));
             held = next;
         }
-        // It never rises, it passes through every half, and it ends at none.
+        // It only falls, and is nothing once the account has been quiet for
+        // long enough.
         assert!(reports.windows(2).all(|pair| pair[1] <= pair[0]));
-        for level in [4, 2, 1, 0] {
-            assert!(reports.contains(&level), "{level} in {reports:?}");
-        }
-        assert_eq!(reports.last(), Some(&0));
+        assert_eq!(reports.last(), Some(&(0, 0, 0)));
+        // Traffic that returns is reported at once.
+        let (_, back, _) = plan(&held, &report(7, 1, 20, 0), SECOND);
+        assert_eq!((back.requests, back.concurrency), (13, 1));
     }
 
     #[test]
@@ -873,7 +1069,7 @@ mod tests {
             &grant(7, half(), SharePending::default()),
             published(),
         );
-        let (_, _, held) = plan(&held, &report(7, 1, 12, 2));
+        let (_, _, held) = plan(&held, &report(7, 1, 12, 2), SECOND);
         let after = released(&held);
         assert_eq!(after.share, LimitShare::ZERO);
         // What it observed of the account is kept: the next claim measures
@@ -882,7 +1078,7 @@ mod tests {
         assert_eq!(after.refused, held.refused);
         assert_eq!(after.demand, held.demand);
         assert_eq!(after.level, held.level);
-        let (enforcing, _, _) = plan(&after, &report(7, 0, 0, 0));
+        let (enforcing, _, _) = plan(&after, &report(7, 0, 0, 0), SECOND);
         assert_eq!(enforcing, LimitShare::ZERO);
     }
 
@@ -924,11 +1120,30 @@ mod tests {
     }
 
     #[test]
-    fn one_request_in_an_interval_is_demand_for_a_slot() {
-        let (_, quiet, held) = plan(&Held::default(), &report(7, 0, 0, 0));
+    fn one_request_in_an_interval_is_need_of_a_slot() {
+        let (_, quiet, held) = plan(&Held::default(), &report(7, 0, 0, 0), SECOND);
         assert_eq!(quiet.concurrency, 0);
-        let (_, demand, _) = plan(&held, &report(7, 0, 1, 0));
+        let (_, demand, _) = plan(&held, &report(7, 0, 1, 0), SECOND);
         assert_eq!(demand.concurrency, 1);
+    }
+
+    /// A claim sent only to attest a shrink measures nothing: attesting is
+    /// the same as the plan's attestation, and nothing else moves.
+    #[test]
+    fn an_attestation_is_the_plans_and_measures_nothing() {
+        let mut held = Held::default();
+        apply(
+            &mut held,
+            &grant(7, half(), SharePending::default()),
+            published(),
+        );
+        for report in [
+            report(7, 2, 30, 1),
+            report(7, 8, 30, 1),
+            report(8, 8, 30, 1),
+        ] {
+            assert_eq!(attest(&held, &report), plan(&held, &report, SECOND).0);
+        }
     }
 
     #[test]
@@ -947,45 +1162,71 @@ mod tests {
         assert_eq!(enforced.weighted, Some(half().weighted));
         assert_eq!(enforced.concurrency, Some(5));
 
-        let (enforcing, _, _) = plan(&held, &report(7, 2, 0, 0));
+        let (enforcing, _, _) = plan(&held, &report(7, 2, 0, 0), SECOND);
         assert_eq!(enforcing, half());
         // Eight in flight under a ceiling of five: eight are still held.
-        let (enforcing, _, _) = plan(&held, &report(7, 8, 0, 0));
+        let (enforcing, _, _) = plan(&held, &report(7, 8, 0, 0), SECOND);
         assert_eq!(enforcing.concurrency, 8);
         assert_eq!(enforcing.requests, half().requests);
         // The limits changed here: the old share is not enforced at all.
-        let (enforcing, _, _) = plan(&held, &report(8, 8, 0, 0));
+        let (enforcing, _, _) = plan(&held, &report(8, 8, 0, 0), SECOND);
         assert_eq!(enforcing, LimitShare::ZERO);
     }
 
     #[test]
-    fn a_granted_share_is_enforced_and_a_pending_one_is_the_published_limit() {
-        let (_, _, mut held) = plan(&Held::default(), &report(7, 1, 4, 0));
-        let (enforced, _) = apply(
-            &mut held,
-            &grant(7, half(), SharePending::default()),
-            published(),
-        );
-        assert_eq!(
-            enforced,
-            EnforcedShare {
-                limits_revision: 7,
-                requests: Some(half().requests),
-                weighted: Some(half().weighted),
-                concurrency: Some(5),
-            }
-        );
-
-        // More is coming: the whole published limit, through the share's
-        // own bucket for the rates and the published ceiling for slots.
+    fn a_granted_share_is_enforced_and_a_starved_one_is_the_published_limit() {
         let all = SharePending {
             requests: true,
             weighted: true,
             concurrency: true,
         };
-        let (enforced, _) = apply(&mut held, &grant(7, half(), all), published());
+        let needing = |requests: u64, weighted: u64, concurrency: u64| Held {
+            demand: ShareDemand {
+                requests,
+                weighted,
+                weighted_needed: 0,
+                concurrency,
+            },
+            ..Held::default()
+        };
+        let granted = EnforcedShare {
+            limits_revision: 7,
+            requests: Some(half().requests),
+            weighted: Some(half().weighted),
+            concurrency: Some(5),
+        };
+
+        // Nothing more is coming: the share, whatever is needed.
+        let mut held = needing(1_000, 10_000, 100);
+        let (enforced, _) = apply(
+            &mut held,
+            &grant(7, half(), SharePending::default()),
+            published(),
+        );
+        assert_eq!(enforced, granted);
+
+        // More is coming and the instance holds most of what it needs: the
+        // share, while the rest arrives. Seven eighths is most.
+        let mut held = needing(28, 285, 5);
         assert_eq!(
-            enforced,
+            apply(&mut held, &grant(7, half(), all), published()).0,
+            granted
+        );
+
+        // One unit short is rounding, whatever fraction it is.
+        let mut held = needing(26, 251, 6);
+        let two_slots = LimitShare {
+            concurrency: 5,
+            ..half()
+        };
+        assert_eq!(
+            apply(&mut held, &grant(7, two_slots, all), published()).0,
+            granted
+        );
+        // Holding nothing while more is coming is always waiting.
+        let mut held = needing(1, 1, 1);
+        assert_eq!(
+            apply(&mut held, &grant(7, LimitShare::ZERO, all), published()).0,
             EnforcedShare {
                 limits_revision: 7,
                 requests: Some(published().requests),
@@ -993,6 +1234,21 @@ mod tests {
                 concurrency: None,
             }
         );
+
+        // More is coming and it holds less than that: the whole published
+        // limit, through the share's bucket for the rates and with no share
+        // for the ceiling.
+        let mut held = needing(29, 286, 7);
+        assert_eq!(
+            apply(&mut held, &grant(7, half(), all), published()).0,
+            EnforcedShare {
+                limits_revision: 7,
+                requests: Some(published().requests),
+                weighted: Some(published().weighted),
+                concurrency: None,
+            }
+        );
+
         // Each dimension on its own.
         for pending in [
             SharePending {
@@ -1008,6 +1264,7 @@ mod tests {
                 ..SharePending::default()
             },
         ] {
+            let mut held = needing(1_000, 10_000, 100);
             let (enforced, _) = apply(&mut held, &grant(7, half(), pending), published());
             assert_eq!(
                 enforced.requests == Some(published().requests),
@@ -1024,7 +1281,7 @@ mod tests {
     #[test]
     fn no_share_is_enforced_only_on_an_instance_that_asked_for_some() {
         // It asked, and the limit is in use elsewhere: it enforces nothing.
-        let (_, _, mut asked) = plan(&Held::default(), &report(7, 1, 4, 0));
+        let (_, _, mut asked) = plan(&Held::default(), &report(7, 1, 4, 0), SECOND);
         let (enforced, _) = apply(
             &mut asked,
             &grant(7, LimitShare::ZERO, SharePending::default()),
@@ -1036,7 +1293,7 @@ mod tests {
 
         // It asked for nothing: the first request is served against the
         // published limit, not refused.
-        let (_, _, mut idle) = plan(&Held::default(), &report(7, 0, 0, 0));
+        let (_, _, mut idle) = plan(&Held::default(), &report(7, 0, 0, 0), SECOND);
         let (enforced, _) = apply(
             &mut idle,
             &grant(7, LimitShare::ZERO, SharePending::default()),
@@ -1094,5 +1351,573 @@ mod tests {
         );
         assert!(!shrank);
         assert_eq!(other.limits_revision, 8);
+    }
+
+    // --- The rule in a closed loop ----------------------------------------
+    //
+    // A model fleet: each instance runs the real `plan`, `attest` and
+    // `apply`, the real `settle_claim` divides the limit between them, and a
+    // traffic model stands in for admission. One round is one claim interval
+    // of one second. A share is a token bucket: it refills by its rate each
+    // round, holds at most its capacity, and keeps what was spent when it is
+    // resized, as the real one does. Only the request-count bucket is
+    // modelled; the other dimensions take the same code.
+
+    mod fleet {
+        use std::num::NonZeroU32;
+
+        use proptest::prelude::*;
+        use tollgate_core::{AccountLimits, LimitScope, RateShare, ResolvedLimits};
+        use tollgate_store::{HeldShare, settle_claim};
+
+        use super::super::*;
+
+        pub(super) const LIMIT: u64 = 1_000;
+
+        fn limits() -> AccountLimits {
+            let limit = NonZeroU32::new(LIMIT as u32).expect("positive");
+            ResolvedLimits::new(1)
+                .with_request_rate(limit, limit)
+                .with_limit_scope(LimitScope::Fleet)
+                .account_limits()
+        }
+
+        fn published() -> LimitShare {
+            LimitShare {
+                requests: RateShare::of(LIMIT, LIMIT, LIMIT),
+                ..LimitShare::ZERO
+            }
+        }
+
+        #[derive(Default)]
+        struct Instance {
+            held: Held,
+            record: Option<HeldShare>,
+            enforced: Option<EnforcedShare>,
+            /// The share the bucket below was last sized to, and what has
+            /// been spent from it and not yet refilled.
+            bucket: Option<RateShare>,
+            spent: u64,
+            /// Told more of the limit is coming, and serving against all of
+            /// it meanwhile.
+            waiting: bool,
+            /// Claim intervals that passed with no claim answered.
+            missed: u32,
+            asked: u64,
+            refused: u64,
+        }
+
+        impl Instance {
+            /// Offer `offered` requests for one round; returns what was
+            /// admitted, and whether a share refused the rest.
+            fn offer(&mut self, offered: u64) -> (u64, bool) {
+                let share = self.enforced.and_then(|enforced| enforced.requests);
+                self.asked += offered;
+                let Some(share) = share else {
+                    // No share: the published limit's own bucket, which the
+                    // model does not carry between rounds.
+                    self.bucket = None;
+                    self.spent = 0;
+                    return (offered.min(LIMIT), false);
+                };
+                if self.bucket != Some(share) {
+                    // Resized: what was held is still held, up to the new
+                    // capacity, and nothing is handed out for growing. A
+                    // share applied where there was none starts full.
+                    let held = self
+                        .bucket
+                        .map_or(share.burst(), |before| before.burst() - self.spent);
+                    self.spent = share.burst() - held.min(share.burst());
+                    self.bucket = Some(share);
+                }
+                // A round's traffic arrives across the round, so it draws on
+                // what the bucket held and on what refills meanwhile.
+                let available = share.burst() - self.spent + share.rate();
+                let admitted = offered.min(available);
+                self.spent = (self.spent + admitted).saturating_sub(share.rate());
+                self.refused += offered - admitted;
+                (admitted, true)
+            }
+        }
+
+        /// What one round did, fleet-wide.
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub(super) struct Round {
+            pub offered: u64,
+            pub admitted: u64,
+            /// Requests refused by a share.
+            pub refused: u64,
+            /// Instances serving against the whole published limit: waiting
+            /// for share, or holding none.
+            pub unbounded: u64,
+            /// Instances whose enforced share changed this round.
+            pub moved: u64,
+            /// The most the fleet's shares could have admitted this round:
+            /// what each held and what refilled, and the whole limit for an
+            /// instance serving against it.
+            pub allowed: u64,
+        }
+
+        pub(super) struct Fleet {
+            instances: Vec<Instance>,
+        }
+
+        impl Fleet {
+            pub(super) fn new(size: usize) -> Self {
+                Fleet {
+                    instances: (0..size).map(|_| Instance::default()).collect(),
+                }
+            }
+
+            fn claim(&mut self, index: usize, attesting: bool) -> bool {
+                let instance = &self.instances[index];
+                let report = ShareReport {
+                    limits_revision: 1,
+                    published: published(),
+                    in_flight: 0,
+                    heaviest_quote: 0,
+                    asked: ShareTally {
+                        requests: instance.asked,
+                        ..ShareTally::default()
+                    },
+                    refused: ShareTally {
+                        requests: instance.refused,
+                        ..ShareTally::default()
+                    },
+                };
+                let (enforcing, demand, mut next) = if attesting {
+                    (
+                        attest(&instance.held, &report),
+                        instance.held.demand,
+                        instance.held,
+                    )
+                } else {
+                    // Over the time since the last claim that was answered.
+                    plan(
+                        &instance.held,
+                        &report,
+                        Duration::from_secs(1) * (instance.missed + 1),
+                    )
+                };
+                let others: Vec<HeldShare> = self
+                    .instances
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .filter_map(|(_, instance)| instance.record)
+                    .collect();
+                let settled = settle_claim(
+                    limits(),
+                    1,
+                    HolderId(index as u128 + 1),
+                    self.instances[index].record.as_ref(),
+                    &others,
+                    &ShareClaim {
+                        account: AccountId(1),
+                        enforcing,
+                        demand,
+                    },
+                );
+                let grant = ShareGrant {
+                    limits_revision: 1,
+                    share: settled.share,
+                    pending: settled.pending,
+                    expires_at: jiff::Timestamp::UNIX_EPOCH,
+                };
+                let (enforced, shrank) = apply(&mut next, &grant, published());
+                let instance = &mut self.instances[index];
+                instance.record = Some(settled.held);
+                instance.held = next;
+                instance.enforced = Some(enforced);
+                instance.waiting =
+                    settled.pending.requests && enforced.requests == Some(published().requests);
+                instance.missed = 0;
+                shrank
+            }
+
+            /// One claim interval: every instance is offered its traffic,
+            /// then claims, attesting a shrink at once as the task does.
+            pub(super) fn round(&mut self, offered: &[u64]) -> Round {
+                self.step(offered, true)
+            }
+
+            /// A round in which the allocator cannot be reached: traffic is
+            /// served by whatever each instance last applied, and no claim
+            /// is answered.
+            pub(super) fn stranded(&mut self, offered: &[u64]) -> Round {
+                self.step(offered, false)
+            }
+
+            /// What instance `index` enforces of the request-count bucket.
+            pub(super) fn share(&self, index: usize) -> Option<RateShare> {
+                self.instances[index]
+                    .enforced
+                    .and_then(|enforced| enforced.requests)
+            }
+
+            fn step(&mut self, offered: &[u64], reachable: bool) -> Round {
+                let mut round = Round::default();
+                for (instance, &offered) in self.instances.iter_mut().zip(offered) {
+                    let unbounded = instance.waiting
+                        || (offered > 0
+                            && instance
+                                .enforced
+                                .is_none_or(|enforced| enforced.requests.is_none()));
+                    round.allowed += match instance.enforced.and_then(|e| e.requests) {
+                        Some(share) => share.burst() + share.rate(),
+                        None => LIMIT * u64::from(offered > 0),
+                    };
+                    let (admitted, by_share) = instance.offer(offered);
+                    round.unbounded += u64::from(unbounded);
+                    round.offered += offered;
+                    round.admitted += admitted;
+                    if by_share {
+                        round.refused += offered - admitted;
+                    }
+                }
+                for index in 0..self.instances.len() {
+                    if !reachable {
+                        self.instances[index].missed += 1;
+                        continue;
+                    }
+                    let before = self.instances[index].enforced;
+                    if self.claim(index, false) {
+                        self.claim(index, true);
+                    }
+                    round.moved += u64::from(self.instances[index].enforced != before);
+                }
+                round
+            }
+        }
+
+        /// Traffic that holds a level: each instance is offered its `base`
+        /// give or take `noise` percent, round after round.
+        fn noisy(base: &[u64], noise: u64, salt: u64, round: u64) -> Vec<u64> {
+            base.iter()
+                .enumerate()
+                .map(|(index, &base)| {
+                    // A fixed, well-mixed sequence: the property is about
+                    // every such sequence, and a failure names its inputs.
+                    let mut x =
+                        salt ^ (round << 20) ^ ((index as u64) << 40) ^ 0x9e37_79b9_7f4a_7c15;
+                    x ^= x >> 33;
+                    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+                    x ^= x >> 33;
+                    let swing = base * noise / 100;
+                    base - swing + x % (2 * swing + 1)
+                })
+                .collect()
+        }
+
+        /// Up to a dozen instances, so a limit of a thousand is divided
+        /// into parts from the whole of it down to a few tens.
+        fn loads(most: u64) -> impl Strategy<Value = Vec<u64>> {
+            proptest::collection::vec(0..=most, 1..=12)
+        }
+
+        const WARM: u64 = 100;
+        const WINDOW: u64 = 300;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            /// The limit is the least a fleet serves. Traffic that holds
+            /// its level and adds up to the limit less the margin instances
+            /// report over what they use is, once the shares have settled,
+            /// served: all of it, but for the few intervals in which an
+            /// instance finds its share has become too small and says so.
+            #[test]
+            fn steady_traffic_under_the_limit_is_never_refused(
+                base in loads(LIMIT),
+                salt in any::<u64>(),
+                noise in 0u64..=20,
+            ) {
+                // Under the limit with room for the noise, and for the
+                // sixteenth an instance reports over what it uses: loads
+                // that add up to more are scaled down to fit.
+                let budget = LIMIT * 16 / 17 * 100 / (100 + noise) - 10;
+                let total: u64 = base.iter().sum();
+                let base: Vec<u64> = base
+                    .iter()
+                    .map(|load| load * budget / total.max(budget))
+                    .collect();
+                let mut fleet = Fleet::new(base.len());
+                for round in 0..WARM {
+                    fleet.round(&noisy(&base, noise, salt, round));
+                }
+                // A refusal is how an instance learns that its share has
+                // become too small, so a late rise within the noise costs
+                // one: the interval it happens in, and no more. Steady
+                // traffic allows few of them, and they refuse next to
+                // nothing.
+                let (mut offered, mut refused, mut rounds) = (0, 0, 0);
+                for round in WARM..WARM + WINDOW {
+                    let outcome = fleet.round(&noisy(&base, noise, salt, round));
+                    offered += outcome.offered;
+                    refused += outcome.refused;
+                    rounds += u64::from(outcome.refused > 0);
+                }
+                prop_assert!(
+                    rounds <= 2 * base.len() as u64,
+                    "refused in {} of {} rounds", rounds, WINDOW
+                );
+                prop_assert!(
+                    refused * 500 <= offered,
+                    "{} refused of {} offered", refused, offered
+                );
+            }
+
+            /// Traffic past the limit is served the limit. Once settled, and
+            /// over any long run, the fleet admits no more than the limit
+            /// refills plus one burst, and no less than the limit less the
+            /// margin its instances hold over what they use: an eighth.
+            #[test]
+            fn steady_traffic_past_the_limit_is_served_the_limit(
+                base in loads(4 * LIMIT),
+                salt in any::<u64>(),
+                noise in 0u64..=20,
+            ) {
+                // Past the limit even at the bottom of the noise: loads that
+                // add up to less have the difference put on the first.
+                let floor = LIMIT * 100 / (100 - noise) + 1;
+                let total: u64 = base.iter().sum();
+                let mut base = base;
+                base[0] += floor.saturating_sub(total);
+                let mut fleet = Fleet::new(base.len());
+                for round in 0..WARM {
+                    fleet.round(&noisy(&base, noise, salt, round));
+                }
+                let (mut admitted, mut unbounded) = (0, 0);
+                for round in WARM..WARM + WINDOW {
+                    let outcome = fleet.round(&noisy(&base, noise, salt, round));
+                    admitted += outcome.admitted;
+                    unbounded += outcome.unbounded;
+                }
+                prop_assert!(
+                    admitted >= WINDOW * LIMIT * 7 / 8,
+                    "{} admitted in {} rounds", admitted, WINDOW
+                );
+                // A late raise leaves the instances it takes from waiting for
+                // a round or two; steady traffic allows few of them.
+                prop_assert!(
+                    unbounded <= 4 * base.len() as u64,
+                    "instances waited {} times in {} rounds", unbounded, WINDOW
+                );
+                // No more than the limit refills plus a burst, and the limit
+                // once more for each round an instance spent waiting.
+                prop_assert!(
+                    admitted <= WINDOW * LIMIT + LIMIT + unbounded * LIMIT,
+                    "{} admitted in {} rounds", admitted, WINDOW
+                );
+            }
+
+            /// Steady traffic leaves share where it is. Whatever the loads
+            /// and whatever the noise within a fifth, once the shares have
+            /// settled an instance is all but never left waiting; what
+            /// remains is the occasional small adjustment of a report within
+            /// its band, which an instance makes while it goes on enforcing
+            /// its share. A rule that followed each interval's count would
+            /// adjust every instance every round.
+            #[test]
+            fn steady_traffic_moves_no_share(
+                base in loads(4 * LIMIT),
+                salt in any::<u64>(),
+                noise in 0u64..=20,
+            ) {
+                let mut fleet = Fleet::new(base.len());
+                for round in 0..WARM {
+                    fleet.round(&noisy(&base, noise, salt, round));
+                }
+                let (mut moved, mut waited) = (0, 0);
+                for round in WARM..WARM + WINDOW {
+                    let outcome = fleet.round(&noisy(&base, noise, salt, round));
+                    moved += outcome.moved;
+                    waited += outcome.unbounded;
+                }
+                // An instance taking a request or two a second can find
+                // itself more than a unit short of a need of three, which is
+                // waiting by the rule though it is offered almost nothing.
+                prop_assert!(
+                    waited <= 4 * base.len() as u64,
+                    "instances waited {} times in {} rounds", waited, WINDOW
+                );
+                // A tenth as often as every round, at the very most: the
+                // worst is an instance taking one or two requests a second,
+                // whose need is a whole number that noise can move.
+                prop_assert!(
+                    moved <= WINDOW * base.len() as u64 / 10,
+                    "shares were adjusted {} times in {} rounds", moved, WINDOW
+                );
+            }
+
+            /// Share follows traffic. When all of it moves to one instance,
+            /// that instance is served what the limit allows from the first
+            /// round, while the share is on its way, and within a few rounds
+            /// holds the whole limit as its own and nothing moves again.
+            #[test]
+            fn traffic_that_moves_takes_the_limit_with_it(
+                base in loads(2 * LIMIT),
+                to in 0usize..5,
+                load in 1u64..=4 * LIMIT,
+            ) {
+                let size = base.len().max(2);
+                let mut base = base;
+                base.resize(size, 0);
+                let to = to % size;
+                let mut fleet = Fleet::new(size);
+                for _ in 0..WARM {
+                    fleet.round(&base);
+                }
+                let mut moved = vec![0; size];
+                moved[to] = load;
+                let mut admitted = 0;
+                for _ in 0..40 {
+                    admitted += fleet.round(&moved).admitted;
+                }
+                prop_assert!(
+                    admitted >= 40 * load.min(LIMIT) * 7 / 8,
+                    "{} admitted of {} offered a round", admitted, load
+                );
+                let mut settled = Round::default();
+                for _ in 0..20 {
+                    settled = fleet.round(&moved);
+                    prop_assert_eq!(settled.moved, 0, "{:?}", settled);
+                }
+                // All it can be served: the limit, and while a load just past
+                // it is still drawing the burst down, what the burst adds.
+                prop_assert!(
+                    settled.admitted >= load.min(LIMIT) && settled.admitted <= load,
+                    "{:?}", settled
+                );
+            }
+
+            /// The worst case for serving too little, stated and bounded.
+            /// While the allocator cannot be reached nothing moves: every
+            /// instance goes on serving exactly the share it last applied,
+            /// wherever the traffic goes. An instance holding a share serves
+            /// at least that share of what it is offered, and never more
+            /// than the share allows; one that traffic had not reached
+            /// serves against the whole limit. When the allocator returns,
+            /// the traffic is served what the limit allows again within a
+            /// few rounds.
+            #[test]
+            fn an_outage_holds_every_share_where_it_was_and_ends(
+                before in loads(2 * LIMIT),
+                during in loads(2 * LIMIT),
+                rounds in 1u64..60,
+            ) {
+                let size = before.len().max(during.len());
+                let (mut before, mut during) = (before, during);
+                before.resize(size, 0);
+                during.resize(size, 0);
+                let mut fleet = Fleet::new(size);
+                for _ in 0..WARM {
+                    fleet.round(&before);
+                }
+                let held: Vec<_> = (0..size).map(|index| fleet.share(index)).collect();
+
+                let mut admitted = 0u64;
+                for _ in 0..rounds {
+                    let outcome = fleet.stranded(&during);
+                    prop_assert_eq!(outcome.moved, 0);
+                    prop_assert!(outcome.admitted <= outcome.allowed, "{:?}", outcome);
+                    for (index, held) in held.iter().enumerate() {
+                        prop_assert_eq!(fleet.share(index), *held);
+                    }
+                    admitted += outcome.admitted;
+                }
+                // Served at least what the held shares refill, of what was
+                // offered, over the whole outage.
+                let floor: u64 = (0..size)
+                    .map(|index| match held[index] {
+                        Some(share) => during[index].min(share.rate()),
+                        None => during[index].min(LIMIT),
+                    })
+                    .sum();
+                prop_assert!(
+                    admitted >= rounds * floor,
+                    "{} admitted in {} rounds against a floor of {} a round",
+                    admitted, rounds, floor
+                );
+
+                // The allocator returns.
+                let total: u64 = during.iter().sum();
+                for _ in 0..40 {
+                    fleet.round(&during);
+                }
+                let mut restored = 0;
+                for _ in 0..40 {
+                    restored += fleet.round(&during).admitted;
+                }
+                prop_assert!(
+                    restored >= 40 * total.min(LIMIT) * 7 / 8,
+                    "{} admitted in 40 rounds of {} offered", restored, total
+                );
+            }
+
+            /// Traffic that goes quiet and comes back. Each instance is
+            /// offered its load for a while and nothing for a while, on its
+            /// own cycle; some gaps are long enough for the account to be
+            /// taken as quiet there and some are not. However the cycles
+            /// fall, the fleet never admits more in a round than its shares
+            /// allow, counting the whole limit for an instance the traffic
+            /// has just returned to.
+            #[test]
+            fn traffic_that_comes_and_goes_stays_bounded(
+                cycles in proptest::collection::vec((0..=4 * LIMIT, 1u64..12, 0u64..12), 1..=8),
+            ) {
+                let mut fleet = Fleet::new(cycles.len());
+                for round in 0..600 {
+                    let offered: Vec<u64> = cycles
+                        .iter()
+                        .map(|&(load, on, off)| if round % (on + off) < on { load } else { 0 })
+                        .collect();
+                    let outcome = fleet.round(&offered);
+                    prop_assert!(
+                        outcome.admitted <= outcome.allowed,
+                        "round {}: {:?}", round, outcome
+                    );
+                }
+            }
+
+            /// Traffic with pauses in it is served. Each instance is busy at
+            /// least twice as long as it pauses, and the loads fit the limit
+            /// together; then nearly all of it is served, pauses and all.
+            ///
+            /// The condition is the bound. A share's capacity is divided with
+            /// its rate, and its rate follows the average, so an instance
+            /// that is idle most of the time and then offered a burst holds
+            /// only its part of the account's burst when the burst comes.
+            #[test]
+            fn traffic_with_short_pauses_is_served(
+                cycles in proptest::collection::vec((0..=LIMIT, 1u64..12, 0u64..6), 1..=8),
+            ) {
+                let budget = LIMIT * 16 / 17 - 10;
+                let total: u64 = cycles.iter().map(|cycle| cycle.0).sum();
+                let cycles: Vec<(u64, u64, u64)> = cycles
+                    .iter()
+                    .map(|&(load, on, off)| {
+                        (load * budget / total.max(budget), on.max(2 * off), off)
+                    })
+                    .collect();
+                let mut fleet = Fleet::new(cycles.len());
+                let (mut offered, mut refused) = (0u64, 0u64);
+                for round in 0..600 {
+                    let now: Vec<u64> = cycles
+                        .iter()
+                        .map(|&(load, on, off)| if round % (on + off) < on { load } else { 0 })
+                        .collect();
+                    let outcome = fleet.round(&now);
+                    if round >= WARM {
+                        offered += outcome.offered;
+                        refused += outcome.refused;
+                    }
+                }
+                prop_assert!(
+                    refused * 20 <= offered,
+                    "{} refused of {} offered", refused, offered
+                );
+            }
+        }
     }
 }

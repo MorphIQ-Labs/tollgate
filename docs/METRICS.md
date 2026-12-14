@@ -204,6 +204,7 @@ instance that serves no fleet-scoped account.
 | `accounts` | gauge | accounts | Fleet-scoped accounts claimed for in the last batch. | — |
 | `accounts_pending` | gauge | accounts | Accounts served against the published limit in some dimension while share is on its way. | Expected for a few claim intervals after traffic moves. A value that stays up means another instance is not giving share up. |
 | `accounts_without_share` | gauge | accounts | Accounts refused in some dimension because the limit is in use on other instances. | Expected for a limit smaller than the number of instances taking the account's traffic. |
+| `share_changes` | counter | changes | Times an account's enforced share changed on this instance. | It should stand still under steady traffic and step when traffic moves. A count that climbs with every claim means share is moving back and forth, and each move leaves an instance serving against the published limit for a moment. |
 | `refused_requests` | counter | requests | Requests a share of a request-count limit refused. | The account is at its limit on this instance. |
 | `refused_units` | counter | cost units | Cost units a share of a weighted limit refused. | The same, for the weighted limit. |
 | `refused_concurrency` | counter | requests | Requests a share of an in-flight ceiling refused. | The same, for the in-flight ceiling. |

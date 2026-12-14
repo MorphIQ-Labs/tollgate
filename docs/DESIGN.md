@@ -10609,13 +10609,20 @@ to give up, before the holder has, would let both enforce it. So the answer
 shrinks the holder and the reservation waits for the holder's word. The cost is
 one more round trip per move, and none of it rests on a clock.
 
-**Why demand is a weight.** A pinned connection must be able to use the whole
+**Why need, and max-min.** A pinned connection must be able to use the whole
 limit, so an equal split is wrong, and the allocator has no view of traffic
-except what holders report. Dividing in proportion to what each holder was
-offered follows the traffic without the allocator knowing what a request is.
-A holder that stops reporting is the one case where its last word is wrong
-indefinitely, which is why a lapsed grant stops counting in the division while
-its reservation still stands.
+except what holders report. The first allocator divided in proportion to a
+reported weight. That hands a holder that reports a large number share it does
+not use while another goes short: two instances offered 555 and 112 requests a
+second against a limit of 1000 left one of them refused, and offered 17 and 994
+they served 986. Both were found by a property test of the claim planning and
+the division in a closed loop. The division is now max-min over needs stated in
+the limit's own units: every holder gets what it needs where the limit allows,
+the holders that need more than an equal part stand at that part, and only
+what is left once every need is met is spread as headroom. A holder that stops
+reporting is the one case where its last word is wrong indefinitely, which is
+why a lapsed grant stops counting in the division while its reservation still
+stands.
 
 **An indivisible limit.** One slot cannot be divided between two instances.
 It stays with the holder using it, the other is answered nothing and not
@@ -10632,14 +10639,9 @@ another, and a new bucket is full. A share is resized every time traffic moves
 between instances, so each move would hand the instance a fresh burst. The
 share's bucket is the same algorithm over one atomic, the theoretical arrival
 time, with the rate and capacity beside it, so a resize converts what was spent
-into the new share's terms and carries it over, up to the new capacity. A
-shrink leaves the bucket empty at worst. Leaving it in debt was tried and
-rejected: an instance that had served against the published limit while its
-share was on its way then owed that burst from a smaller share, and refused for
-seconds an account that was under its limit, which is the one thing the
-contract rules out. The emission interval is the rate's reciprocal rounded up
-to a nanosecond, so a share never refills faster than its rate, and a fleet's
-shares never refill faster than the limit.
+into the new share's terms and carries it over. The emission interval is the
+rate's reciprocal rounded up to a nanosecond, so a share never refills faster
+than its rate, and a fleet's shares never refill faster than the limit.
 
 **Why the published limit is the waiting state.** An instance that has no
 answer, or one that says more is coming, has to enforce something. Enforcing
@@ -10675,19 +10677,70 @@ limit as a share, in the share's own bucket, so what was spent stays spent
 whichever way the answer changes. Only an instance with no share at all, one
 that traffic has not reached, uses the published limit's own bucket.
 
-**Why demand is reported for a reason.** That run exposed the larger fault:
-share was moving every interval under steady, symmetric traffic. One
-interval's count of requests is a noisy reading, at a hundred milliseconds two
-or three requests, and dividing in proportion to it divides in proportion to
-noise. Averaging alone lowers the noise without ending the moves. The rule
-that ends them is that a division nobody is refused under is good enough: an
-instance reports more only when its share refused work, reports less only when
-it is offered a quarter of what it reported, and otherwise repeats itself. The
-figure it reports is a power of two, so two instances under about the same
-load report the same figure and are divided equal parts instead of parts that
-differ by this interval's count. Reports ratchet up and step down, which makes
-the settled division stable and the response to a real shift a matter of two
-claim intervals.
+**Why need follows use in a band.** That run exposed the larger fault: share
+was moving every interval under steady, symmetric traffic. One interval's count
+of requests is a noisy reading, at a hundred milliseconds two or three
+requests, and a division that follows it follows noise. Averaging alone lowers
+the noise without ending the moves.
+
+Three rules were tried and the first two were wrong, each found by a property
+test of the real claim planning and the real division in a closed loop over
+generated fleets and traffic.
+
+The first reported a power of two, so that two instances under about the same
+load would report the same figure. A power of two can be nearly twice what an
+instance uses, and the division then starved its neighbour.
+
+The second reported the need itself and changed the report only when a share
+refused work or use fell below half. Reports then stuck high: after traffic
+fell by less than half, an instance using 257 requests a second kept a reported
+need of 489, and its neighbour, using 621, was held to 511 and refused 110 a
+second with the fleet under its limit. Refusal as the only signal to raise also
+meant an instance learned its share was too small by refusing.
+
+The rule that stands reports a sixteenth over the running average of use and
+changes the report whenever use leaves the band that margin makes: up when use
+passes the report, down when a sixteenth over use is under seven eighths of it.
+A report is never under use and at most about a fifth over it. Traffic within a
+fifth of its level raises a report a few times and then leaves it alone. The
+margin is the trade: a larger one wastes more of the limit when the fleet is at
+it, since an instance below an equal part holds its margin unused, and a
+smaller one adjusts more often.
+
+**Why a share that covers its need is left alone.** Headroom is spread in
+proportion to need, so without this rule any change in one holder's report
+shifts every holder's share, though nobody is short. Two application processes
+at ten requests a second changed shares on half of all claims that way. The
+allocator now leaves a share where it is when it covers its holder's need and
+no other holder is short, and tells a holder more is coming only while the
+holder is short of what it needs.
+
+**Why small moves do not wait.** A report that follows use moves share a little
+and often. If every gain left the gainer serving the published limit until it
+arrived, following use would cost over-admission each time. An instance that
+already holds most of what it needs, seven eighths or all but a unit, goes on
+enforcing its share while the rest arrives, and is short by that little for a
+claim or two. Only an instance holding less than that, the case of traffic
+arriving where there was none, serves against the published limit.
+
+**Why a resize hands out nothing.** With small moves frequent, a resize that
+made added capacity usable at once handed out a little burst on every growth:
+about one percent over the limit under steady traffic, with no instance
+waiting. A resize now carries over what the bucket held and nothing more. It
+carries it to the nanosecond, because rounding a partly refilled unit away on
+each resize stopped a slow share refilling at all: two processes sharing ten
+requests a second served twenty where fifty was right.
+
+**Why measurement uses the time that passed.** A claim that fails leaves the
+tallies where they were, so the next one measures several intervals' traffic.
+Dividing that by one interval reported needs of several times the limit after
+an outage.
+
+**What is not solved.** A share's capacity is divided with its rate, and its
+rate follows average use. Two instances that are idle most of the time and
+burst out of phase each hold part of the account's burst, where the published
+limit would have given either the whole of it. Reporting the peak in place of
+the average would fix that and waste the difference at the limit.
 
 **Why one task, not one per account.** A lease manager per account suits
 leases, whose refill is urgent per account. A claim is cheap, periodic and the
