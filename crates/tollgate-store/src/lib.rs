@@ -63,7 +63,8 @@ pub use forfeit::{
 pub use memory::{MemoryStore, StoredRecords};
 pub use shares::{
     HeldShare, MAX_SHARE_CLAIMS, SettledClaim, ShareAllocator, ShareAnswer, ShareClaim,
-    ShareDemand, ShareError, ShareGrant, ShareOutcome, SharePending, settle_claim, validate_claims,
+    ShareDemand, ShareError, ShareGrant, ShareOutcome, SharePending, overtaken, settle_claim,
+    validate_claims,
 };
 pub use traits::{
     AccountConfig, AccountKeyPage, AccountView, ActiveKeys, AdminStore, AllocateError, Allocation,

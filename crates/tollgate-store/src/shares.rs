@@ -293,6 +293,31 @@ impl HeldShare {
     }
 }
 
+/// The answer to a claim that a later one from the same holder has overtaken,
+/// or `None` for a claim that is the holder's latest.
+///
+/// `lapses_at` is when the holder's record lapses and `expires_at` when this
+/// claim's grant would. A holder's grants all have one lifetime, so a claim
+/// that would move the lapse backward was made before the one on record: it
+/// was delayed past its sender's patience and arrives after the claim that
+/// followed it. What it attests is what the holder enforced then. Applied
+/// now, it would free share the holder has since been granted and enforces.
+/// It changes nothing, and is answered with what stands. Both backends ask
+/// this before settling.
+#[must_use]
+pub fn overtaken(
+    own: &HeldShare,
+    lapses_at: Timestamp,
+    expires_at: Timestamp,
+) -> Option<ShareGrant> {
+    (expires_at < lapses_at).then_some(ShareGrant {
+        limits_revision: own.limits_revision,
+        share: own.granted,
+        pending: SharePending::default(),
+        expires_at: lapses_at,
+    })
+}
+
 /// The result of settling one claim: the claimant's new record and its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettledClaim {
@@ -749,10 +774,13 @@ impl Shares {
         now: Timestamp,
     ) -> ShareGrant {
         let records = self.accounts.entry(claim.account).or_default();
-        let own = records
-            .iter()
-            .position(|(held, _)| held.holder == holder)
-            .map(|index| records.swap_remove(index).0);
+        let own = records.iter().position(|(held, _)| held.holder == holder);
+        if let Some(standing) =
+            own.and_then(|index| overtaken(&records[index].0, records[index].1, expires_at))
+        {
+            return standing;
+        }
+        let own = own.map(|index| records.swap_remove(index).0);
         let others: Vec<HeldShare> = records
             .iter()
             .map(|(held, expires_at)| held.as_of(*expires_at, now))

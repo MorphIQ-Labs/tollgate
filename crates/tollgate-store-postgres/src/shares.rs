@@ -22,7 +22,7 @@ use tollgate_core::{
 };
 use tollgate_store::{
     AllocateError, HeldShare, ShareAllocator, ShareAnswer, ShareClaim, ShareDemand, ShareError,
-    ShareGrant, ShareOutcome, StoreError, settle_claim, validate_claims,
+    ShareGrant, ShareOutcome, StoreError, overtaken, settle_claim, validate_claims,
 };
 
 use super::instant::StoredInstant;
@@ -199,11 +199,22 @@ impl PostgresStore {
                     continue;
                 }
                 if share.holder == holder {
-                    own = Some(share);
+                    own = Some((share, share_expires_at));
                 } else {
                     others.push(share.as_of(share_expires_at, now));
                 }
             }
+            if let Some(standing) = own
+                .as_ref()
+                .and_then(|(own, lapses_at)| overtaken(own, *lapses_at, expires_at))
+            {
+                outcomes.push(ShareOutcome {
+                    account: claim.account,
+                    answer: ShareAnswer::Granted(standing),
+                });
+                continue;
+            }
+            let own = own.map(|(own, _)| own);
             let settled = settle_claim(stated, revision, holder, own.as_ref(), &others, claim);
             recorded.push(settled.held);
             recorded_accounts.push(id_bytes(claim.account.0));

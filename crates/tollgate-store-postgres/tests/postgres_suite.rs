@@ -17615,6 +17615,66 @@ async fn released_shares_are_grantable_at_once() {
         .unwrap();
 }
 
+/// A claim delayed past its sender's patience can arrive after the claim that
+/// followed it. It attests what the holder enforced then; applied late it
+/// would free share the holder has since been granted and is enforcing. It
+/// changes nothing.
+#[tokio::test]
+async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 10)))
+        .await
+        .unwrap();
+    let (mut holder, mut leaving, mut arriving) = (Holder::new(1), Holder::new(2), Holder::new(3));
+    for _ in 0..3 {
+        holder.claim(&*store, 5, t(0)).await;
+        leaving.claim(&*store, 5, t(0)).await;
+    }
+    assert_eq!(holder.enforcing.concurrency, 5);
+    // The claim that will be delayed: made at one second, enforcing five.
+    let delayed = ShareClaim {
+        account: ACCOUNT,
+        enforcing: holder.enforcing,
+        demand: ShareDemand {
+            requests: 5,
+            weighted: 5,
+            weighted_needed: 0,
+            concurrency: 5,
+        },
+    };
+    // Meanwhile the other holder leaves, and the claim after the delayed one
+    // is granted everything.
+    ShareAllocator::release_shares(&*store, leaving.id)
+        .await
+        .unwrap();
+    let grown = holder.claim(&*store, 10, t(2)).await;
+    assert_eq!(grown.share.concurrency, 10);
+
+    // The delayed claim arrives. It is answered with what stands, and frees
+    // nothing of what the holder now enforces.
+    let outcomes = ShareAllocator::claim_shares(&*store, holder.id, &[delayed], SHARE_TTL, t(1))
+        .await
+        .unwrap();
+    let ShareAnswer::Granted(standing) = outcomes[0].answer else {
+        panic!("a fleet-scoped account is granted a share");
+    };
+    assert_eq!(standing.share, grown.share);
+    assert_eq!(standing.expires_at, grown.expires_at);
+    assert!(!standing.pending.any());
+    let newcomer = arriving.claim(&*store, 5, t(2)).await;
+    assert!(newcomer.share.is_zero(), "{newcomer:?}");
+
+    // A claim made at the same instant as the one on record is not delayed:
+    // it is the holder's latest, and is settled.
+    holder.enforcing.concurrency = 4;
+    let attested = holder.claim(&*store, 4, t(2)).await;
+    assert_eq!(attested.share.concurrency, 4);
+    assert!(!arriving.claim(&*store, 5, t(2)).await.share.is_zero());
+}
+
 /// Changing an account's limits starts the division again: a holder gives up
 /// the share cut from the old limits before it is granted any of the new.
 #[tokio::test]
