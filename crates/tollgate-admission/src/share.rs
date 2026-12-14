@@ -284,6 +284,9 @@ pub(crate) struct FleetState {
     origin: <DefaultClock as Clock>::Instant,
     asked: Tallies,
     refused: Tallies,
+    /// The most slots known to be wanted at once since it was last taken:
+    /// written only when a share of the ceiling refuses.
+    wanted: AtomicU64,
     /// The heaviest quote presented since it was last taken. On no line of
     /// its own: it is read by every weighted request beside `asked`, which
     /// that request writes, and written only by a quote heavier than any
@@ -301,6 +304,7 @@ impl FleetState {
             origin,
             asked: Tallies::default(),
             refused: Tallies::default(),
+            wanted: AtomicU64::new(0),
             heaviest: AtomicU64::new(0),
         }
     }
@@ -322,6 +326,35 @@ impl FleetState {
         {
             self.heaviest.fetch_max(units, Ordering::Relaxed);
         }
+    }
+
+    /// A share of the ceiling that allows `ceiling` slots refused a request:
+    /// that many were held, and one more was wanted.
+    ///
+    /// What is in flight when a claim is planned says nothing of this. Two
+    /// requests that arrive together at a share of one slot, and are both
+    /// gone before the next claim, wanted two.
+    pub(crate) fn refuse_slot(&self, ceiling: u32) {
+        Self::tally(&self.refused, Dimension::Concurrency, 1);
+        let wanted = u64::from(ceiling) + 1;
+        if wanted > self.wanted.load(Ordering::Relaxed) {
+            self.wanted.fetch_max(wanted, Ordering::Relaxed);
+        }
+    }
+
+    /// The most slots known to be wanted at once since this was last called,
+    /// and start again from nothing. One reader owns the reading.
+    pub(crate) fn take_wanted(&self) -> u64 {
+        self.wanted.swap(0, Ordering::Relaxed)
+    }
+
+    /// Whether the share of the ceiling enforced now, cut from limits
+    /// `revision`, allows fewer than `ceiling` slots.
+    pub(crate) fn ceiling_is_below(&self, revision: u32, ceiling: u32) -> bool {
+        self.share.load().as_deref().is_some_and(|state| {
+            state.enforced.limits_revision == revision
+                && state.enforced.concurrency.is_some_and(|now| now < ceiling)
+        })
     }
 
     /// The heaviest quote that reached the weighted limit since this was last
@@ -353,6 +386,40 @@ impl FleetState {
 
     pub(crate) fn enforced(&self) -> Option<EnforcedShare> {
         self.share.load().as_deref().map(|state| state.enforced)
+    }
+
+    /// Begin enforcing the whole published limit of each rate through a
+    /// bucket of its own, for limits `revision`, unless a share cut from that
+    /// revision is already enforced. The caller serialises writers.
+    ///
+    /// This is what gives a rate one bucket for as long as its limits stand:
+    /// the published limit an instance serves before it is told a share is
+    /// spent from the bucket the share will be cut from, so nothing spent
+    /// before the answer can be spent again after it.
+    pub(crate) fn begin(
+        &self,
+        revision: u32,
+        requests: Option<RateShare>,
+        weighted: Option<RateShare>,
+    ) {
+        if self
+            .share
+            .load()
+            .as_deref()
+            .is_some_and(|state| state.enforced.limits_revision == revision)
+        {
+            return;
+        }
+        self.share.store(Some(Arc::new(ShareState {
+            enforced: EnforcedShare {
+                limits_revision: revision,
+                requests,
+                weighted,
+                concurrency: None,
+            },
+            requests: requests.map(ShareBucket::new),
+            weighted: weighted.map(ShareBucket::new),
+        })));
     }
 
     /// Enforce `share` from now on. The caller serialises writers.

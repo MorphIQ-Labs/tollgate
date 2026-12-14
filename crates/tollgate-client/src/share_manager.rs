@@ -180,6 +180,9 @@ struct Held {
     /// since one that heavy was.
     heaviest: u64,
     lighter: u64,
+    /// The most slots known to be wanted at once in the interval being
+    /// planned: one more than the share that refused a request.
+    slots: u64,
 }
 
 /// Intervals for which the heaviest quote presented is remembered after the
@@ -224,15 +227,14 @@ const QUIET_INTERVALS: u64 = 4;
 /// first reading is the level. Traffic that stops is not averaged out
 /// forever either: after [`QUIET_INTERVALS`] with nothing, the level is
 /// nothing.
-fn track(level: u64, quiet: u64, measured: u64) -> (u64, u64) {
-    if measured == 0 {
+fn track(level: u64, quiet: u64, reading: u64) -> (u64, u64) {
+    if reading == 0 {
         let quiet = quiet.saturating_add(1);
         if quiet >= QUIET_INTERVALS {
             return (0, quiet);
         }
         return (level - level / 8, quiet);
     }
-    let reading = measured.saturating_mul(LEVEL_ONE);
     if level == 0 {
         (reading, 0)
     } else {
@@ -247,11 +249,11 @@ fn track(level: u64, quiet: u64, measured: u64) -> (u64, u64) {
 /// most that is wanted at once, not the average: the level rises to a new
 /// peak at once and falls from an old one by an eighth an interval.
 fn track_peak(level: u64, quiet: u64, wanted: u64) -> (u64, u64) {
-    let (_, quiet) = track(level, quiet, wanted);
+    let reading = wanted.saturating_mul(LEVEL_ONE);
+    let (_, quiet) = track(level, quiet, reading);
     if quiet >= QUIET_INTERVALS {
         return (0, quiet);
     }
-    let reading = wanted.saturating_mul(LEVEL_ONE);
     (reading.max(level - level / 8), quiet)
 }
 
@@ -310,10 +312,19 @@ fn need_slots(peak: u64, last: u64) -> u64 {
     }
 }
 
-/// `count` in an interval, as a rate a second.
+/// `count` in an interval as a rate a second, in 256ths of a unit: a reading
+/// for [`track`].
+///
+/// In 256ths because a rate under one a second is still traffic: one request
+/// every two seconds, claimed for every two seconds, is half a request a
+/// second and not none. Whatever arrived reads as something, so an interval
+/// with traffic is never taken for a quiet one.
 fn per_second(count: u64, interval: Duration) -> u64 {
     let nanos = interval.as_nanos().max(1);
-    u64::try_from(u128::from(count) * 1_000_000_000 / nanos).unwrap_or(u64::MAX)
+    let level = u128::from(count) * u128::from(LEVEL_ONE) * 1_000_000_000 / nanos;
+    u64::try_from(level)
+        .unwrap_or(u64::MAX)
+        .max(u64::from(count > 0))
 }
 
 /// How far a running total has moved since it was last read as `before`.
@@ -384,6 +395,9 @@ fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, S
     // already finished.
     let wanted = u64::from(report.in_flight)
         .saturating_add(refused.concurrency)
+        // Requests that came together and are gone left nothing in flight:
+        // a share of one slot that refused one of two was wanted twice.
+        .max(held.slots)
         .max(u64::from(
             since(report.asked.concurrency, held.asked.concurrency) > 0,
         ));
@@ -518,6 +532,9 @@ struct Task {
     /// The number of the last round of claims sent. The allocator settles a
     /// holder's claims in this order whatever order they arrive in.
     sequence: u64,
+    /// Whether any claim was ever sent. An instance that serves no
+    /// fleet-scoped account holds nothing, and has nothing to give back.
+    claimed: bool,
 }
 
 impl Task {
@@ -574,6 +591,7 @@ impl Task {
                 // is answered.
                 (held.heaviest, held.lighter) =
                     weigh(held.heaviest, held.lighter, state.take_heaviest_quote());
+                held.slots = state.take_slots_wanted();
                 let mut next = plan(held, report, elapsed.max(Duration::from_millis(1)));
                 next.2.measured = Some(measuring);
                 next
@@ -617,6 +635,9 @@ impl Task {
         let ttl = SignedDuration::try_from(self.config.share_ttl)
             .expect("the configuration was validated before the task started");
         let mut outcomes = Vec::with_capacity(claims.len());
+        // Set before the first batch is sent: one that times out may still
+        // have been settled.
+        self.claimed = true;
         for batch in claims.chunks(MAX_SHARE_CLAIMS) {
             let answered = tokio::time::timeout(
                 self.config.claim_timeout,
@@ -682,10 +703,13 @@ impl Task {
                     unshared(report.limits_revision)
                 }
             };
-            if state.enforced_share() != Some(enforced) {
+            // Compared as admission holds it: a rate left to the published
+            // limit is held there as a share of all of it.
+            let before = state.enforced_share();
+            state.enforce_share(enforced);
+            if state.enforced_share() != before {
                 self.counters.share_changes.fetch_add(1, Ordering::Relaxed);
             }
-            state.enforce_share(enforced);
         }
         self.counters
             .accounts_pending
@@ -750,6 +774,7 @@ impl ShareManager {
             held: BTreeMap::new(),
             wait: config.claim_interval,
             sequence: 0,
+            claimed: false,
         };
         let task = tokio::spawn(async move {
             let _health = health;
@@ -778,6 +803,9 @@ impl ShareManager {
                     () = cycle => {}
                 }
             };
+            if !task.claimed {
+                return;
+            }
             // Give everything back, so the rest of the fleet does not wait
             // out the grant. A release that does not arrive lapses instead.
             let released =
@@ -804,20 +832,36 @@ impl ShareManager {
         Arc::clone(&self.counters)
     }
 
-    /// Stop claiming, release what is held, and finish by `deadline` or
-    /// within one claim's allowance, whichever is sooner.
+    /// Stop claiming and start releasing what is held, to finish by
+    /// `deadline` or within one claim's allowance, whichever is sooner.
     ///
-    /// Releasing is a courtesy to the rest of the fleet: a share not released
-    /// lapses. It is bounded so that an allocator that does not answer cannot
-    /// spend the time the runtime's other shutdown phases were given.
-    pub(crate) async fn shutdown(mut self, deadline: Instant) {
+    /// Returns at once. The release runs on the manager's task while the
+    /// caller goes on with its own shutdown; [`Stopping::joined`] waits for
+    /// it. A share not released lapses.
+    pub(crate) fn stop(self, deadline: Instant) -> Stopping {
         let deadline = deadline.min(Instant::now() + self.release_timeout);
         self.stop.send_replace(Some(deadline));
-        if tokio::time::timeout_at(deadline, &mut self.task)
+        Stopping {
+            task: self.task,
+            deadline,
+        }
+    }
+}
+
+/// A share manager that has been told to stop.
+pub(crate) struct Stopping {
+    task: JoinHandle<()>,
+    deadline: Instant,
+}
+
+impl Stopping {
+    /// Wait for the release to finish, no longer than it was given.
+    pub(crate) async fn joined(mut self) {
+        if tokio::time::timeout_at(self.deadline, &mut self.task)
             .await
             .is_err()
         {
-            // Past the deadline; what was not released lapses.
+            // Past its allowance; what was not released lapses.
             self.task.abort();
         }
     }
@@ -910,11 +954,13 @@ mod tests {
 
     #[test]
     fn the_first_reading_is_the_level_and_later_ones_are_averaged_in() {
-        assert_eq!(track(0, 0, 10), (10 * LEVEL_ONE, 0));
+        assert_eq!(track(0, 0, 10 * LEVEL_ONE), (10 * LEVEL_ONE, 0));
         assert_eq!(track(0, 0, 0), (0, 1));
         // An eighth of the way from eight toward sixteen.
-        assert_eq!(track(8 * LEVEL_ONE, 0, 16), (9 * LEVEL_ONE, 0));
-        assert_eq!(track(8 * LEVEL_ONE, 3, 8), (8 * LEVEL_ONE, 0));
+        assert_eq!(track(8 * LEVEL_ONE, 0, 16 * LEVEL_ONE), (9 * LEVEL_ONE, 0));
+        assert_eq!(track(8 * LEVEL_ONE, 3, 8 * LEVEL_ONE), (8 * LEVEL_ONE, 0));
+        // A reading of less than a unit is still a reading.
+        assert_eq!(track(0, 3, 1), (1, 0));
         // Unfed, it falls by an eighth an interval, and is nothing once the
         // account has been quiet for four.
         assert_eq!(track(8 * LEVEL_ONE, 0, 0), (7 * LEVEL_ONE, 1));
@@ -934,12 +980,32 @@ mod tests {
 
     #[test]
     fn a_count_in_an_interval_is_a_rate_a_second() {
-        assert_eq!(per_second(7, SECOND), 7);
-        assert_eq!(per_second(2, Duration::from_millis(100)), 20);
-        assert_eq!(per_second(3, Duration::from_secs(2)), 1);
+        assert_eq!(per_second(7, SECOND), 7 * LEVEL_ONE);
+        assert_eq!(per_second(2, Duration::from_millis(100)), 20 * LEVEL_ONE);
+        // A rate under one a second is kept as the part of one it is.
+        assert_eq!(per_second(3, Duration::from_secs(2)), LEVEL_ONE * 3 / 2);
+        assert_eq!(per_second(1, Duration::from_secs(2)), LEVEL_ONE / 2);
         assert_eq!(per_second(0, SECOND), 0);
+        // Too slow to count in 256ths, and still not nothing.
+        assert_eq!(per_second(1, Duration::from_secs(1_000)), 1);
         assert_eq!(per_second(u64::MAX, Duration::from_nanos(1)), u64::MAX);
-        assert_eq!(per_second(5, Duration::ZERO), 5_000_000_000);
+        assert_eq!(per_second(5, Duration::ZERO), 5_000_000_000 * LEVEL_ONE);
+    }
+
+    /// One request in every claim interval of two seconds is traffic, not
+    /// quiet: the instance reports a need and is not taken for idle.
+    #[test]
+    fn traffic_slower_than_one_a_second_is_still_a_need() {
+        let two = Duration::from_secs(2);
+        let (mut held, mut asked) = (Held::default(), 0);
+        for _ in 0..12 {
+            asked += 1;
+            let (_, demand, next) = plan(&held, &report(7, 0, asked, 0), two);
+            // The unit it uses part of, and the margin over it.
+            assert_eq!(demand.requests, 2);
+            assert_eq!(next.quiet.requests, 0);
+            held = next;
+        }
     }
 
     #[test]
@@ -1117,6 +1183,23 @@ mod tests {
             held = next;
         }
         assert!((17..=21).contains(&last), "{last}");
+    }
+
+    /// Two requests arrive together at a share of one slot, one is refused,
+    /// and both are gone before the claim: nothing is in flight and one was
+    /// refused, and two slots were wanted.
+    #[test]
+    fn slots_wanted_together_between_claims_are_wanted() {
+        let (_, _, held) = plan(&Held::default(), &report(7, 0, 0, 0), SECOND);
+        let together = Held { slots: 2, ..held };
+        let (_, demand, _) = plan(&together, &report(7, 0, 2, 1), SECOND);
+        assert_eq!(demand.concurrency, 2);
+        // Without the reading it is the one refusal.
+        let (_, demand, _) = plan(&held, &report(7, 0, 2, 1), SECOND);
+        assert_eq!(demand.concurrency, 1);
+        // What is in flight with what was refused is more: that is wanted.
+        let (_, demand, _) = plan(&together, &report(7, 3, 5, 1), SECOND);
+        assert_eq!(demand.concurrency, 4);
     }
 
     #[test]

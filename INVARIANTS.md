@@ -4491,6 +4491,15 @@ suites, each at its backend's highest storable total),
     in that state. A share of nothing admits nothing. No request reads
     anything but the instance's own state.
 
+    **One bucket to a rate.** From the moment fleet-scoped limits are
+    installed, each rate they state is enforced through one bucket for as
+    long as those limits stand. It begins as a share of the whole published
+    limit, and every share told afterwards, the whole limit included, resizes
+    it. So what an instance spends before its first answer, or while it
+    waits, or while it has no share, is spent from the bucket its share is
+    cut from, and is never served a second time. A new revision of the
+    limits begins a new bucket, full, as new limits always have.
+
     **A bucket refills at its rate.** What a share's bucket has refilled is
     the time passed multiplied by its rate, rounded down to a whole unit, at
     every rate a limit may state: scoping a limit to the fleet does not change
@@ -4509,14 +4518,24 @@ suites, each at its backend's highest storable total),
     may be forgotten: at most one per request thread per change.
 
     **A share of the ceiling bounds occupancy and revokes nothing.** Lowering
-    it below what is in flight refuses new work until that drains. A weighted
+    it below what is in flight refuses new work until that drains. A request
+    reads the share again once it has taken its slot, and gives the slot back
+    and is refused if the share has been lowered below the one it read: a
+    lower share is in force before the control plane reads what is in flight
+    to attest it, so a slot is either counted in that attestation or taken
+    under the lower share. At most one request a thread is refused this way
+    for each time a share is lowered. A weighted
     quote the published burst holds and the share does not is throttled
     (`RateLimited`); one the published burst cannot hold is
     `UnpriceableUnderLimits` whatever the share (GL-40).
 
     **What an instance reports.** For a fleet-scoped account an instance
     counts, per dimension, everything that reached the limit and everything a
-    share refused. A refusal by a principal's own ceiling is not counted as
+    share refused, including what the published limit refuses while it is
+    enforced as a share of everything. It also keeps, until the control plane
+    takes them, the heaviest quote presented and the most slots known to be
+    wanted at once: one more than the share of the ceiling that refused a
+    request. A refusal by a principal's own ceiling is not counted as
     the share's. An account whose limits bound one instance carries none of
     this state and its admission reads none of it.
 
@@ -4548,8 +4567,10 @@ suites, each at its backend's highest storable total),
     claim interval, because the allocator allows a shorter lifetime than was
     asked, is reported (`accounts_short_lived`) and claimed for again at half
     its lifetime. At shutdown the task abandons a claim in flight and releases
-    what it holds within one claim's allowance, so an allocator that does not
-    answer cannot spend the time the leases are returned in.
+    what it holds within one claim's allowance, beside the usage drain and
+    the lease release and not ahead of them, so an allocator that does not
+    answer takes none of the time the leases are returned in. A task that
+    never claimed releases nothing.
 
     **A weighted share holds the quotes presented.** The capacity a weighted
     share is asked to hold is the heaviest quote presented to the instance in
@@ -4562,12 +4583,17 @@ suites, each at its backend's highest storable total),
     **Need follows use, in a band.** What an instance reports is what it is
     using, measured over the time that actually passed since its last
     answered claim. For a rate that is a running average of what it was
-    offered each second, and the report is a sixteenth over it: it changes
+    offered each second, kept in 256ths of a unit so that traffic slower than
+    one a second is still traffic and never read as quiet, and the report is
+    a sixteenth over it: it changes
     when use rises past what was reported, when use falls far enough that a
     sixteenth over it is under seven eighths of the report, and when nothing
     has reached the limit for four claim intervals, after which it is nothing.
     So a report is never under what the instance uses and at most about a
-    fifth over it. For the ceiling it is the most slots wanted at once, held
+    fifth over it. For the ceiling it is the most slots wanted at once: what
+    is in flight with what was refused, or one more than the share that
+    refused a request if that is more, since requests that came together and
+    are gone leave nothing in flight. It is held
     as a peak that is let go an eighth an interval, with no margin: it rises
     with the peak and follows it down once the peak has fallen by more than a
     quarter.
@@ -4673,6 +4699,9 @@ suites, each at its backend's highest storable total),
     `a_zero_share_refuses_in_its_own_dimension`,
     `a_quote_past_the_weighted_share_is_throttled_not_unpriceable`,
     `a_concurrency_share_bounds_occupancy_and_revokes_nothing`,
+    `a_slot_taken_under_a_ceiling_since_lowered_is_given_back`,
+    `a_refused_slot_records_how_many_were_wanted_at_once`,
+    `the_burst_spent_before_a_share_arrives_is_not_served_again_after`,
     `a_principal_ceiling_refusal_is_not_counted_against_the_share`,
     `a_share_cut_from_other_limits_is_not_enforced`,
     `an_instance_scoped_account_has_no_share_until_it_is_fleet_scoped`,
@@ -4692,7 +4721,9 @@ suites, each at its backend's highest storable total),
     `no_share_is_enforced_only_on_an_instance_that_asked_for_some`,
     `a_grant_cut_from_other_limits_never_enforces_the_limit_installed_here`,
     `a_tally_that_started_again_is_read_from_its_beginning`,
-    `a_share_is_sized_for_the_heaviest_quote_presented_lately` and
+    `a_share_is_sized_for_the_heaviest_quote_presented_lately`,
+    `traffic_slower_than_one_a_second_is_still_a_need`,
+    `slots_wanted_together_between_claims_are_wanted` and
     `a_smaller_answer_within_one_revision_is_a_shrink`. The settled bounds are
     properties of the real claim planning and the real division in a closed
     loop, over generated fleets and traffic:

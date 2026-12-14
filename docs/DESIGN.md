@@ -10798,6 +10798,30 @@ the first review of all of them together found ten faults, each at a join.
   instance whose claims fail past its grant enforces a share the allocator
   has given to others; and *rollback*, below.
 
+**What a second review found.** A second review of the same branch repeated
+five of those and added four.
+
+- *The first share still began a second bucket.* Enforcing the published
+  limit through the share's bucket once answered left the time before the
+  first answer on governor. Limits scoped to the fleet now begin their bucket
+  when they are installed, and admission turns a rate left to the published
+  limit into a share of all of it, so governor never serves a fleet-scoped
+  rate at the revision installed.
+- *A slot could be taken under a ceiling already attested away.* A request
+  reads its share, and takes its slot later. The share is read again after
+  the slot is taken. The order that makes this sound is the control plane's:
+  it lowers a share in one claim and reads what is in flight for the next,
+  a network round trip apart.
+- *Slots wanted together left no trace.* What is in flight when a claim is
+  planned is a sample. A share of one slot that refused one of two requests
+  arriving together reported a need of one, for ever. A refusal now records
+  one more than the share that refused.
+- *A rate under one a second was no rate.* The count was divided into whole
+  units a second before it was averaged.
+- *Share release ran ahead of lease release.* Bounding it was not enough: it
+  now runs beside the other shutdown phases, and a task that never claimed
+  does not call the allocator at all.
+
 **What an older control plane cannot read.** Stored account limits are decoded
 strictly, so a server from before the scope refuses a stored `limit_scope`.
 An instance from before it reads a snapshot's scope as nothing and is

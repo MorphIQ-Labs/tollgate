@@ -2052,6 +2052,7 @@ mod tests {
         let held = AccountAdmissionState::acquire_concurrency(
             Arc::clone(&first),
             first_account.max_concurrent_requests(),
+            None,
             Locality::current(),
         )
         .unwrap();
@@ -2077,6 +2078,7 @@ mod tests {
             AccountAdmissionState::acquire_concurrency(
                 Arc::clone(&replacement),
                 replacement.limiter.current().max_concurrent_requests(),
+                None,
                 Locality::current(),
             )
             .unwrap_err()
@@ -2090,6 +2092,7 @@ mod tests {
             AccountAdmissionState::acquire_concurrency(
                 replacement,
                 replacement_account.max_concurrent_requests(),
+                None,
                 Locality::current(),
             )
             .unwrap(),

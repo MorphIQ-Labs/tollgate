@@ -1205,9 +1205,6 @@ async fn a_weighted_fleet_limit_is_divided_by_the_quotes_presented() {
             "the {name} instance was refused {refused} of {offered} under the limit"
         );
     }
-    for instance in [&first, &second] {
-        assert_eq!(instance.handle.report().shares.accounts_without_share, 0);
-    }
 
     first.runtime.shutdown().await.unwrap();
     second.runtime.shutdown().await.unwrap();

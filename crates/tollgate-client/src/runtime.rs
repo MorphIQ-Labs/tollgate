@@ -98,6 +98,8 @@ pub struct InstanceRuntimeConfig {
     /// account's lease release; a background failure that triggers shutdown
     /// starts it too. Must be at least
     /// `usage.shutdown_drain_deadline + leases.shutdown_release_deadline`.
+    /// Limit shares are returned beside those phases, not before them, and
+    /// take none of their time.
     /// Too short leaves usage unresolved and leases abandoned to TTL reclaim
     /// (INVARIANTS.md 9), reported in [`RuntimeShutdownReport`]; the value is
     /// also how long an orchestrator must allow the process to stop.
@@ -1236,9 +1238,11 @@ async fn supervise(
     let snapshot_report = tokio::time::timeout_at(deadline, snapshots.shutdown())
         .await
         .ok();
-    // After discovery stops, so no claim follows the release; before the
-    // leases, which have a phase of their own inside the same deadline.
-    shares.shutdown(deadline).await;
+    // After discovery stops, so no claim follows the release. The release
+    // runs beside the phases below and is joined after them: returning shares
+    // is a courtesy to the rest of the fleet, and an allocator that does not
+    // answer must not spend the time usage and leases were given.
+    let shares = shares.stop(deadline);
     let usage = match tokio::time::timeout_at(deadline, writer.shutdown()).await {
         Ok(Ok(stats)) => Ok(stats),
         Ok(Err(error)) => Err(RuntimeWriterError::Task(error)),
@@ -1265,6 +1269,7 @@ async fn supervise(
             }
         }
     }
+    shares.joined().await;
     let unfinished_accounts = shared
         .observations
         .lock()
