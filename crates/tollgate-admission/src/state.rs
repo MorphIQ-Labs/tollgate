@@ -1419,6 +1419,17 @@ impl AccountAdmissionState {
         })
     }
 
+    /// The heaviest quote presented against the account's weighted limit
+    /// since this was last called, in cost units; zero when none was, or when
+    /// no fleet-scoped limits have been installed.
+    ///
+    /// Control-plane only, and for one reader: reading starts the next
+    /// reading from nothing. The share manager is that reader, and sizes the
+    /// capacity it claims from what it has read lately.
+    pub fn take_heaviest_quote(&self) -> u64 {
+        self.limiter.fleet().map_or(0, FleetState::take_heaviest)
+    }
+
     /// The share this instance enforces for the account, whether or not the
     /// limits it was cut from are still installed.
     #[must_use]

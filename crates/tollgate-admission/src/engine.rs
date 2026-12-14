@@ -5294,6 +5294,11 @@ mod tests {
         let report = state.share_report().unwrap();
         assert_eq!(report.refused.weighted, 70 + 51);
         assert_eq!(report.asked.weighted, 70 + 51 + 51);
+        // The heaviest quote presented is the refused 70: what the next
+        // share is sized to hold. A quote no share could hold is not one.
+        assert_eq!(state.take_heaviest_quote(), 70);
+        assert_eq!(state.take_heaviest_quote(), 0);
+        assert_eq!(report.heaviest_quote, 100);
     }
 
     /// A share of the in-flight ceiling bounds occupancy. Lowering it below

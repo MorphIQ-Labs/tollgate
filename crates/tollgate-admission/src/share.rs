@@ -78,10 +78,13 @@ pub struct ShareReport {
     pub published: LimitShare,
     /// Requests in flight on the account now.
     pub in_flight: u32,
-    /// The least weighted capacity a share must carry to be usable, in cost
-    /// units: the heaviest quote any principal of the account can present,
-    /// or the whole published burst where a principal has not stated one.
-    /// Zero when the account limits no cost rate.
+    /// The heaviest quote any principal of the account can present, in cost
+    /// units, or the whole published burst where a principal has not stated
+    /// one: the most a share could ever be asked to hold at once. Zero when
+    /// the account limits no cost rate. What a share is sized to hold is the
+    /// heaviest quote actually presented, which
+    /// [`take_heaviest_quote`](crate::AccountAdmissionState::take_heaviest_quote)
+    /// reads; this is its bound.
     pub heaviest_quote: u64,
     /// Everything that reached each limit, admitted or not.
     pub asked: ShareTally,
@@ -281,6 +284,11 @@ pub(crate) struct FleetState {
     origin: <DefaultClock as Clock>::Instant,
     asked: Tallies,
     refused: Tallies,
+    /// The heaviest quote presented since it was last taken. On no line of
+    /// its own: it is read by every weighted request beside `asked`, which
+    /// that request writes, and written only by a quote heavier than any
+    /// since the last reading.
+    heaviest: AtomicU64,
 }
 
 impl FleetState {
@@ -293,6 +301,7 @@ impl FleetState {
             origin,
             asked: Tallies::default(),
             refused: Tallies::default(),
+            heaviest: AtomicU64::new(0),
         }
     }
 
@@ -309,6 +318,16 @@ impl FleetState {
 
     pub(crate) fn ask(&self, dimension: Dimension, units: u64) {
         Self::tally(&self.asked, dimension, units);
+        if matches!(dimension, Dimension::Weighted) && units > self.heaviest.load(Ordering::Relaxed)
+        {
+            self.heaviest.fetch_max(units, Ordering::Relaxed);
+        }
+    }
+
+    /// The heaviest quote that reached the weighted limit since this was last
+    /// called, and start again from nothing. One reader owns the reading.
+    pub(crate) fn take_heaviest(&self) -> u64 {
+        self.heaviest.swap(0, Ordering::Relaxed)
     }
 
     pub(crate) fn refuse(&self, dimension: Dimension, units: u64) {
@@ -587,19 +606,31 @@ mod tests {
         fleet.refuse(Dimension::Requests, 2);
         fleet.refuse(Dimension::Weighted, 3);
         fleet.refuse(Dimension::Concurrency, 4);
+        // The heaviest quote is the heaviest weighted one, of what was asked
+        // and not of what was refused, since it was last taken.
+        assert_eq!(fleet.take_heaviest(), 7);
+        assert_eq!(fleet.take_heaviest(), 0);
+        fleet.ask(Dimension::Requests, 9);
+        fleet.ask(Dimension::Concurrency, 9);
+        fleet.refuse(Dimension::Weighted, 9);
+        assert_eq!(fleet.take_heaviest(), 0);
+        fleet.ask(Dimension::Weighted, 0);
+        fleet.ask(Dimension::Weighted, 2);
+        fleet.ask(Dimension::Weighted, 1);
+        assert_eq!(fleet.take_heaviest(), 2);
         assert_eq!(
             fleet.asked(),
             ShareTally {
-                requests: 1,
-                weighted: 12,
-                concurrency: 1
+                requests: 10,
+                weighted: 15,
+                concurrency: 10
             }
         );
         assert_eq!(
             fleet.refused(),
             ShareTally {
                 requests: 2,
-                weighted: 3,
+                weighted: 12,
                 concurrency: 4
             }
         );

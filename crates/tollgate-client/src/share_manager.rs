@@ -176,6 +176,35 @@ struct Held {
     /// When the tallies above were read. A claim that fails leaves them, so
     /// the next one measures everything since, over all the time since.
     measured: Option<Instant>,
+    /// The heaviest quote presented lately, in cost units, and the intervals
+    /// since one that heavy was.
+    heaviest: u64,
+    lighter: u64,
+}
+
+/// Intervals for which the heaviest quote presented is remembered after the
+/// last one that heavy. A share is sized to hold it: forgotten too soon, the
+/// next quote that heavy is refused once before the share grows again.
+const QUOTE_INTERVALS: u64 = 64;
+
+/// The heaviest quote to size a share for after an interval in which the
+/// heaviest presented was `presented`, and the intervals since one that
+/// heavy.
+///
+/// A share's capacity is cut to hold what the account's principals actually
+/// present, not the most they ever could: where a principal states no bound
+/// that is the whole burst, and a capacity that must hold the whole burst
+/// can be held by one instance only.
+fn weigh(heaviest: u64, lighter: u64, presented: u64) -> (u64, u64) {
+    if presented >= heaviest {
+        return (presented, 0);
+    }
+    let lighter = lighter.saturating_add(1);
+    if lighter >= QUOTE_INTERVALS {
+        (presented, 0)
+    } else {
+        (heaviest, lighter)
+    }
 }
 
 /// Fixed point for [`Held::level`].
@@ -373,7 +402,8 @@ fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, S
     let demand = ShareDemand {
         requests: need(units(requests), held.demand.requests),
         weighted: need(units(weighted), held.demand.weighted),
-        weighted_needed: report.heaviest_quote,
+        // Never more than a share can be asked to hold, whatever was read.
+        weighted_needed: held.heaviest.min(report.heaviest_quote),
         concurrency: need_slots(units(concurrency), held.demand.concurrency),
     };
     let enforcing = attest(held, report);
@@ -519,7 +549,7 @@ impl Task {
 
         let mut claims = Vec::with_capacity(states.len());
         let mut planned = BTreeMap::new();
-        for (&account, (_, report)) in &states {
+        for (&account, (state, report)) in &states {
             let held = self.held.entry(account).or_default();
             // A claim sent only to attest a shrink follows the last one at
             // once: no interval has passed to measure, so it repeats the
@@ -533,6 +563,11 @@ impl Task {
                 let elapsed = held.measured.map_or(self.config.claim_interval, |at| {
                     measuring.duration_since(at)
                 });
+                // Read once and kept here, like the refusals below: taking
+                // the reading starts the next one, whether or not this claim
+                // is answered.
+                (held.heaviest, held.lighter) =
+                    weigh(held.heaviest, held.lighter, state.take_heaviest_quote());
                 let mut next = plan(held, report, elapsed.max(Duration::from_millis(1)));
                 next.2.measured = Some(measuring);
                 next
@@ -982,6 +1017,38 @@ mod tests {
     }
 
     #[test]
+    fn a_share_is_sized_for_the_heaviest_quote_presented_lately() {
+        assert_eq!(weigh(0, 0, 51), (51, 0));
+        assert_eq!(weigh(51, 5, 51), (51, 0));
+        assert_eq!(weigh(51, 5, 70), (70, 0));
+        assert_eq!(weigh(70, 0, 51), (70, 1));
+        // Remembered while lighter quotes come, for so many intervals and
+        // not one more; then what is presented now is what there is.
+        let (mut heaviest, mut lighter) = (70, 0);
+        for interval in 1..QUOTE_INTERVALS {
+            (heaviest, lighter) = weigh(heaviest, lighter, 51);
+            assert_eq!((heaviest, lighter), (70, interval));
+        }
+        assert_eq!(weigh(heaviest, lighter, 51), (51, 0));
+        assert_eq!(weigh(70, u64::MAX, 0), (0, 0));
+
+        // The claim asks for capacity to hold it, and never for more than
+        // the report says a share could be asked to hold: 114.
+        let needed = |heaviest: u64| {
+            let held = Held {
+                heaviest,
+                ..Held::default()
+            };
+            let (_, demand, next) = plan(&held, &report(7, 2, 16, 0), SECOND);
+            assert_eq!(next.heaviest, heaviest, "what was read is kept");
+            demand.weighted_needed
+        };
+        assert_eq!(needed(70), 70);
+        assert_eq!(needed(114), 114);
+        assert_eq!(needed(500), 114);
+    }
+
+    #[test]
     fn a_claim_reports_what_is_used_and_attests_nothing_before_any_grant() {
         let (enforcing, demand, next) = plan(&Held::default(), &report(7, 2, 16, 0), SECOND);
         assert_eq!(enforcing, LimitShare::ZERO);
@@ -990,7 +1057,8 @@ mod tests {
             ShareDemand {
                 requests: 17,
                 weighted: 867,
-                weighted_needed: 114,
+                // No quote has been read yet: the least any share can hold.
+                weighted_needed: 0,
                 concurrency: 2,
             }
         );

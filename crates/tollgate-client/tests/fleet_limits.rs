@@ -1154,3 +1154,48 @@ async fn an_allocator_that_hangs_at_shutdown_does_not_strand_the_leases() {
     assert_eq!((leases.abandoned, leases.task_died), (0, false));
     assert!(leases.released >= 1, "{leases:?}");
 }
+
+/// A weighted limit is divided by the quotes the account's principals
+/// actually present. The heaviest quote a principal could present here is
+/// more than half the bucket's capacity, so a share sized to hold that could
+/// be held by one instance only, and the other would refuse everything while
+/// the fleet used a fraction of the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_weighted_fleet_limit_is_divided_by_the_quotes_presented() {
+    // A hundred items a request could cost a hundred units of a capacity of
+    // a hundred and fifty. Every request here costs one.
+    let store = store_limited(
+        ResolvedLimits::new(100)
+            .with_weighted_rate(u64::from(RATE), 150)
+            .with_limit_scope(LimitScope::Fleet),
+    );
+    let clock = clock();
+    let mut first = Instance::start(&store, &clock).await;
+    let mut second = Instance::start(&store, &clock).await;
+    // Three tenths of the limit each.
+    let rate = u64::from(RATE) * 3 / 10;
+
+    paced(
+        &mut [(&mut first, rate), (&mut second, rate)],
+        Duration::from_millis(1_500),
+    )
+    .await;
+    let tally = paced(
+        &mut [(&mut first, rate), (&mut second, rate)],
+        Duration::from_secs(2),
+    )
+    .await;
+    for (name, (offered, refused)) in ["first", "second"].iter().zip(&tally) {
+        assert!(*offered > 0, "the {name} instance was offered traffic");
+        assert!(
+            refused * 50 <= *offered,
+            "the {name} instance was refused {refused} of {offered} under the limit"
+        );
+    }
+    for instance in [&first, &second] {
+        assert_eq!(instance.handle.report().shares.accounts_without_share, 0);
+    }
+
+    first.runtime.shutdown().await.unwrap();
+    second.runtime.shutdown().await.unwrap();
+}
