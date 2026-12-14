@@ -200,10 +200,13 @@ async fn a_fleet_scoped_rate_limit_is_served_once_across_the_deployment() {
 /// (#208, INVARIANTS.md 50).
 ///
 /// With the server down, each instance keeps enforcing the share it last
-/// applied, so the deployment goes on serving about the limit: not twice it,
-/// as it would if the instances fell back to the published limit, and not
-/// nothing. When an instance is killed, the survivor is served the whole
-/// limit once the dead instance's grant has lapsed.
+/// applied for as long as its grant stands, so a short outage changes
+/// nothing and the deployment never serves twice the limit, as it would if
+/// the instances fell back to the published limit. An outage that outlasts
+/// the grant leaves the shares backed by nothing, and each instance stops
+/// serving the account until its claims are answered again. When an instance
+/// is killed, the survivor is served the whole limit once the dead
+/// instance's grant has lapsed.
 #[tokio::test]
 async fn a_fleet_scoped_limit_holds_through_a_server_outage_and_a_killed_instance() {
     let Some(settings) = Settings::from_env() else {
@@ -221,12 +224,20 @@ async fn a_fleet_scoped_limit_holds_through_a_server_outage_and_a_killed_instanc
     let window = Duration::from_secs(5);
     plane.kill_server();
     let stranded = served_under_pressure([&first, &second], &customer, window).await;
+    // A grant stands for a second here: what is left of the burst, about a
+    // second at the rate, and then nothing. Never the limit over the whole
+    // window, and never twice it.
     assert!(
-        (35..=80).contains(&stranded),
+        (1..=30).contains(&stranded),
         "{stranded} requests served in {window:?} with the control plane down"
     );
     for app in [&first, &second] {
         assert!(app.counter("/shares/claim_failures").await > 0);
+        assert_eq!(app.counter("/shares/accounts_fenced").await, 1);
+        assert!(
+            app.price(&customer.secret).await.is_err(),
+            "a grant that has lapsed backs no share"
+        );
     }
 
     plane.start_server().await;
@@ -238,8 +249,14 @@ async fn a_fleet_scoped_limit_holds_through_a_server_outage_and_a_killed_instanc
             }
         })
         .await;
+        assert_eq!(app.counter("/shares/accounts_fenced").await, 0);
     }
     served_under_pressure([&first, &second], &customer, Duration::from_secs(3)).await;
+    let restored = served_under_pressure([&first, &second], &customer, window).await;
+    assert!(
+        (35..=80).contains(&restored),
+        "{restored} requests served in {window:?} once claims were answered again"
+    );
 
     // Killed, not drained: nothing is released. The survivor is told share
     // is coming once the dead instance's grant lapses, and then holds it all.

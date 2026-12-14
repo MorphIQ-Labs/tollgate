@@ -52,13 +52,6 @@ lasts:
 
 An instance that shuts down cleanly returns its share at once.
 
-**One instance that cannot claim.** An instance whose own claims fail while
-the control plane answers the others keeps enforcing its last share. Once its
-grant and the reclaim grace have passed, the control plane gives that share to
-the instances that can claim, so the deployment serves the limit plus the
-failing instance's last share until its claims are answered again. Watch
-`consecutive_claim_failures`.
-
 **Weighted limits and heavy requests.** A share of a weighted limit is sized
 to hold the heaviest request the instance has been presented in the last
 sixty-four claim intervals. The first request heavier than that is throttled
@@ -106,7 +99,7 @@ instance serves up to the limit again through it.
 | Field | What it decides |
 |---|---|
 | `claim_interval` | How often the instance reports what it was offered and is told its share. It is how quickly share follows traffic: a move takes about two intervals. One claim is one request to the control plane per instance, whatever the number of accounts. |
-| `share_ttl` | How long a share stands if the instance stops claiming. It is how long the rest of the deployment waits before it is told the share of an instance that died is coming. At least twice `claim_interval`; a small multiple is right. The control plane grants no more than its grant policy's maximum lifetime: if that is under twice `claim_interval` the instance claims at half the lifetime it was granted and reports `accounts_short_lived`. |
+| `share_ttl` | How long a share stands if the instance stops claiming. It is how long an instance goes on serving a fleet-scoped account when its claims fail, and how long the rest of the deployment waits before it is told the share of an instance that died is coming. At least twice `claim_interval`; a small multiple is right. The control plane grants no more than its grant policy's maximum lifetime: if that is under twice `claim_interval` the instance claims at half the lifetime it was granted and reports `accounts_short_lived`. |
 | `claim_timeout` (at shutdown) | Also the most that returning shares at shutdown may take, so that a control plane that does not answer cannot use the time lease release has. Shares not returned lapse. |
 | `claim_timeout` | How long one claim may take before it counts as failed. |
 
@@ -116,21 +109,35 @@ fleet-scoped account makes no claims.
 
 ## When the control plane cannot be reached
 
-An instance keeps enforcing the shares it last applied. It does not fall back
-to the published limit, which would multiply the limit by the number of
-instances for the length of the outage, and it does not stop serving. Traffic
-that moves between instances during the outage is served by the share the
-receiving instance already had.
+**For up to `share_ttl`, nothing changes.** An instance keeps enforcing the
+shares it last applied. It does not fall back to the published limit, which
+would multiply the limit by the number of instances, and it does not stop
+serving. Traffic that moves between instances meanwhile is served by the
+share the receiving instance already had, so an instance that held a small
+share of an account serves that small share.
 
-This is the case in which a deployment can serve less than the limit for
-longer than a moment. If an account's traffic moves during the outage to an
-instance that held a small share of it, that instance serves its small share
-until the control plane returns. An instance that held no share of the account
-serves against the published limit.
+**Past `share_ttl`, an instance that still cannot claim stops serving its
+fleet-scoped accounts.** Its grant has lapsed, and the control plane is free
+to give its share to instances that can still claim. If it went on enforcing
+that share the deployment would serve the same part of the limit twice, for as
+long as the instance was cut off. So it enforces nothing: requests for those
+accounts are refused on that instance as rate limited, or concurrency limited,
+and it reports `accounts_fenced`. This is what a lease does when it cannot be
+renewed.
 
-If the outage outlasts `share_ttl`, the control plane treats the shares as
-lapsed when it returns and divides the limit again from the first claims it
-receives; the deployment settles within a few claim intervals.
+It applies the same way whether one instance is cut off or all of them are. An
+instance that was never answered at all serves against the published limit for
+one `share_ttl` and is then fenced too.
+
+When its claims are answered again the instance is divided back in within a
+few claim intervals.
+
+**Choosing `share_ttl`.** It is how long a control-plane outage can last before
+fleet-scoped accounts are refused, and also how long the deployment waits
+before it is told the share of a dead instance is coming. Size it for the
+outage you want to ride through. The control plane's reclaim grace must be
+longer than one claim interval plus one claim timeout, which is how long after
+the lapse the fence can take to apply.
 
 ## What to watch
 
@@ -138,8 +145,11 @@ The runtime report's `shares` section, published by the example under
 [`shares`](METRICS.md#shares):
 
 - `consecutive_claim_failures` above zero: the instance's shares are not being
-  renewed. Its admission is unchanged; the cause is the control plane or the
-  path to it.
+  renewed. Its admission is unchanged until its grants lapse; the cause is the
+  control plane or the path to it.
+- `accounts_fenced` above zero: the instance's grants have lapsed with its
+  claims still failing, and it is refusing those accounts. **Alert on this.**
+  It clears with the first answered claim.
 - `accounts_pending`: accounts this instance is serving against the published
   limit while share is on its way. It should return to zero within a few
   claim intervals of traffic moving. A value that stays up means another

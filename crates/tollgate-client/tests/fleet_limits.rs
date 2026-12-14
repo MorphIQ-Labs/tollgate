@@ -1209,3 +1209,115 @@ async fn a_weighted_fleet_limit_is_divided_by_the_quotes_presented() {
     first.runtime.shutdown().await.unwrap();
     second.runtime.shutdown().await.unwrap();
 }
+
+/// A flaky allocator: it answers until `down` is set.
+fn failing_when(store: &Arc<MemoryStore>, down: &Arc<AtomicBool>) -> Arc<dyn ShareAllocator> {
+    Arc::new(
+        DelegatingStore::wrapping(Arc::clone(store)).on_claim_shares({
+            let down = Arc::clone(down);
+            move |store, holder, claims, ttl, now| {
+                let down = Arc::clone(&down);
+                async move {
+                    if down.load(Ordering::SeqCst) {
+                        return Err(ShareError::Storage(StoreError("partitioned".into())));
+                    }
+                    store.claim_shares(holder, &claims, ttl, now).await
+                }
+            }
+        }),
+    )
+}
+
+/// One instance loses the allocator while the other keeps it. While the
+/// cut-off instance's grant stands it enforces its last share. Once the
+/// grant has lapsed the allocator is free to give that share to the instance
+/// that can still claim, and does: so from the lapse the cut-off instance
+/// serves nothing, and the fleet never serves the limit and that share
+/// again. When its claims are answered it is divided back in.
+#[tokio::test(start_paused = true)]
+async fn an_instance_that_cannot_claim_stops_serving_when_its_grant_lapses() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let mut healthy = Instance::start(&store, &clock).await;
+    let mut cut_off = Instance::start_claiming(&store, failing_when(&store, &down), &clock).await;
+    let (a, b) = settle(&mut healthy, &mut cut_off).await;
+    assert_eq!(a + b, 4);
+    assert!(b >= 1, "the instance that will be cut off holds a share");
+
+    down.store(true, Ordering::SeqCst);
+    let failures = |instance: &Instance| instance.handle.report().shares.claim_failures;
+    let failed = failures(&cut_off);
+    wait(|| failures(&cut_off) >= failed + 3).await;
+    assert_eq!(cut_off.saturate(), b, "its grant stands: its last share");
+    assert_eq!(cut_off.handle.report().shares.accounts_fenced, 0);
+
+    // The grant lapses. The allocator still reserves the share through its
+    // grace, and the instance has already stopped enforcing it.
+    clock.advance(SignedDuration::from_secs(11));
+    let failed = failures(&cut_off);
+    wait(|| failures(&cut_off) >= failed + 2).await;
+    assert_eq!(cut_off.saturate(), 0, "nothing backs its share any longer");
+    assert_eq!(cut_off.request(), Err(DenyReason::ConcurrencyLimited));
+    assert_eq!(cut_off.handle.report().shares.accounts_fenced, 1);
+
+    // Past the grace the healthy instance is granted the whole limit, and
+    // the fleet serves the limit once: four, not four and the lapsed share.
+    clock.advance(SignedDuration::from_secs(3_600));
+    let mut served = 0;
+    for _ in 0..6 {
+        healthy.rounds(1).await;
+        served = healthy.saturate();
+    }
+    assert_eq!(served, 4);
+    assert_eq!(healthy.handle.report().shares.accounts_pending, 0);
+    let failed = failures(&cut_off);
+    wait(|| failures(&cut_off) >= failed + 2).await;
+    assert_eq!(cut_off.saturate(), 0);
+
+    // Its claims are answered again: it is no longer fenced, and the two
+    // settle on the limit between them.
+    down.store(false, Ordering::SeqCst);
+    cut_off.rounds(1).await;
+    assert_eq!(cut_off.handle.report().shares.accounts_fenced, 0);
+    let (a, b) = settle(&mut healthy, &mut cut_off).await;
+    assert_eq!(a + b, 4);
+    assert!(b >= 1, "it serves again");
+
+    healthy.runtime.shutdown().await.unwrap();
+    cut_off.runtime.shutdown().await.unwrap();
+}
+
+/// An instance that has never been answered serves against the published
+/// limit, for one share lifetime from its first claim and no longer: an
+/// allocator that is never reached does not leave every instance serving the
+/// whole limit for good.
+#[tokio::test(start_paused = true)]
+async fn an_instance_never_answered_stops_serving_after_one_share_lifetime() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(true));
+    let mut instance = Instance::start_claiming(&store, failing_when(&store, &down), &clock).await;
+    let failures = |instance: &Instance| instance.handle.report().shares.claim_failures;
+    wait(|| failures(&instance) >= 3).await;
+    assert_eq!(
+        instance.saturate(),
+        4,
+        "the published limit, while it waits"
+    );
+    assert_eq!(instance.handle.report().shares.accounts_fenced, 0);
+
+    clock.advance(SignedDuration::from_secs(11));
+    let failed = failures(&instance);
+    wait(|| failures(&instance) >= failed + 2).await;
+    assert_eq!(instance.saturate(), 0);
+    assert_eq!(instance.handle.report().shares.accounts_fenced, 1);
+
+    down.store(false, Ordering::SeqCst);
+    instance.rounds(2).await;
+    assert_eq!(instance.handle.report().shares.accounts_fenced, 0);
+    assert_eq!(instance.saturate(), 4);
+
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+}

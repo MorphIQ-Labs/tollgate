@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -109,6 +109,12 @@ pub struct ShareStats {
     /// means share is being moved back and forth, and each move leaves an
     /// instance serving against the published limit for a moment.
     pub share_changes: u64,
+    /// Fleet-scoped accounts this instance has stopped serving because its
+    /// claims have failed for longer than its last grant stands. The
+    /// allocator may by now have granted this instance's share to others, so
+    /// it enforces none until a claim is answered. Above zero, the account's
+    /// requests are refused here as rate or concurrency limited.
+    pub accounts_fenced: u64,
     /// Of the accounts in the last batch, those whose grant lapses in less
     /// than twice the claim interval: the allocator allows a shorter lifetime
     /// than this instance asked for. The manager claims often enough to keep
@@ -130,6 +136,7 @@ pub(crate) struct ShareCounters {
     accounts_without_share: AtomicU64,
     share_changes: AtomicU64,
     accounts_short_lived: AtomicU64,
+    accounts_fenced: AtomicU64,
     refused_requests: AtomicU64,
     refused_weighted: AtomicU64,
     refused_concurrency: AtomicU64,
@@ -147,6 +154,7 @@ impl ShareCounters {
             accounts_without_share: load(&self.accounts_without_share),
             share_changes: load(&self.share_changes),
             accounts_short_lived: load(&self.accounts_short_lived),
+            accounts_fenced: load(&self.accounts_fenced),
             refused: ShareTally {
                 requests: load(&self.refused_requests),
                 weighted: load(&self.refused_weighted),
@@ -183,6 +191,11 @@ struct Held {
     /// The most slots known to be wanted at once in the interval being
     /// planned: one more than the share that refused a request.
     slots: u64,
+    /// When what this instance enforces stops being backed by the
+    /// allocator: the lapse of its last grant, or, before any answer, one
+    /// share lifetime after its first claim. Past it with claims failing,
+    /// the instance enforces nothing; see [`Task::fence`].
+    lapses_at: Option<Timestamp>,
 }
 
 /// Intervals for which the heaviest quote presented is remembered after the
@@ -357,7 +370,20 @@ fn without_share(enforced: &EnforcedShare) -> bool {
 fn released(next: &Held) -> Held {
     Held {
         share: LimitShare::ZERO,
+        // Not divided, so not the allocator's to take back.
+        lapses_at: None,
         ..*next
+    }
+}
+
+/// Nothing, in every dimension: what an instance enforces once its grant has
+/// lapsed and its claims are not being answered.
+const fn fenced(limits_revision: u32) -> EnforcedShare {
+    EnforcedShare {
+        limits_revision,
+        requests: Some(tollgate_core::RateShare::ZERO),
+        weighted: Some(tollgate_core::RateShare::ZERO),
+        concurrency: Some(0),
     }
 }
 
@@ -459,6 +485,7 @@ fn apply(
             || grant.share.concurrency < held.share.concurrency);
     held.limits_revision = grant.limits_revision;
     held.share = grant.share;
+    held.lapses_at = Some(grant.expires_at);
     let demand = held.demand;
     // More is coming. An instance that holds most of what it needs goes on
     // enforcing its share while the rest arrives: it is short by less than an
@@ -570,10 +597,16 @@ impl Task {
         // Numbered before anything is sent: a round abandoned at shutdown or
         // past its timeout has used its number, and the next is later.
         self.sequence += 1;
+        let ttl = SignedDuration::try_from(self.config.share_ttl)
+            .expect("the configuration was validated before the task started");
+        let patience = now.checked_add(ttl).unwrap_or(Timestamp::MAX);
         let mut claims = Vec::with_capacity(states.len());
         let mut planned = BTreeMap::new();
         for (&account, (state, report)) in &states {
             let held = self.held.entry(account).or_default();
+            // An instance that is never answered is given one share lifetime
+            // to be, from its first claim.
+            held.lapses_at.get_or_insert(patience);
             // A claim sent only to attest a shrink follows the last one at
             // once: no interval has passed to measure, so it repeats the
             // need already reported and leaves the measurement where it was.
@@ -632,8 +665,6 @@ impl Task {
             return false;
         }
 
-        let ttl = SignedDuration::try_from(self.config.share_ttl)
-            .expect("the configuration was validated before the task started");
         let mut outcomes = Vec::with_capacity(claims.len());
         // Set before the first batch is sent: one that times out may still
         // have been settled.
@@ -647,15 +678,15 @@ impl Task {
             match answered {
                 Ok(Ok(answers)) => outcomes.extend(answers),
                 Ok(Err(error)) => {
-                    tracing::warn!(%error, "limit-share claim failed; holding the shares already applied");
-                    self.failed();
+                    tracing::warn!(%error, "limit-share claim failed; holding the shares already applied until their grants lapse");
+                    self.failed(&states, now);
                     return false;
                 }
                 Err(_) => {
                     tracing::warn!(
-                        "limit-share claim timed out; holding the shares already applied"
+                        "limit-share claim timed out; holding the shares already applied until their grants lapse"
                     );
-                    self.failed();
+                    self.failed(&states, now);
                     return false;
                 }
             }
@@ -664,6 +695,7 @@ impl Task {
         self.counters
             .consecutive_claim_failures
             .store(0, Ordering::Relaxed);
+        self.counters.accounts_fenced.store(0, Ordering::Relaxed);
 
         let (mut pending, mut without, mut shrank) = (0u64, 0u64, false);
         let (mut short_lived, mut wait) = (0u64, self.config.claim_interval);
@@ -732,11 +764,56 @@ impl Task {
         shrank
     }
 
-    fn failed(&self) {
+    fn failed(
+        &mut self,
+        states: &BTreeMap<AccountId, (Arc<AccountAdmissionState>, ShareReport)>,
+        now: Timestamp,
+    ) {
         self.counters.claim_failures.fetch_add(1, Ordering::Relaxed);
         self.counters
             .consecutive_claim_failures
             .fetch_add(1, Ordering::Relaxed);
+        self.fence(states, now);
+    }
+
+    /// Stop enforcing what the allocator no longer backs.
+    ///
+    /// A grant stands until it lapses, and the allocator keeps it reserved
+    /// for a grace past that before granting it to others. An instance whose
+    /// claims fail goes on enforcing its last share while the grant stands:
+    /// a short outage changes nothing. Once the grant has lapsed the share
+    /// may be given to instances that can still claim, and an instance that
+    /// went on enforcing it would serve the same part of the limit a second
+    /// time, for as long as it could not claim. So from the lapse it
+    /// enforces nothing, and the account's requests are refused here, until
+    /// a claim is answered. It is the rule a lease has: usable while it
+    /// stands, and failing closed after.
+    fn fence(
+        &mut self,
+        states: &BTreeMap<AccountId, (Arc<AccountAdmissionState>, ShareReport)>,
+        now: Timestamp,
+    ) {
+        let mut lapsed = 0u64;
+        for (account, (state, report)) in states {
+            let Some(held) = self.held.get_mut(account) else {
+                continue;
+            };
+            if held.lapses_at.is_some_and(|at| at <= now) {
+                // What the next claim attests: nothing is enforced.
+                held.share = LimitShare::ZERO;
+                state.enforce_share(fenced(report.limits_revision));
+                lapsed += 1;
+            }
+        }
+        if lapsed > 0 && self.counters.accounts_fenced.load(Ordering::Relaxed) == 0 {
+            tracing::error!(
+                accounts = lapsed,
+                "limit-share grants have lapsed with claims failing; refusing those accounts' requests until a claim is answered"
+            );
+        }
+        self.counters
+            .accounts_fenced
+            .store(lapsed, Ordering::Relaxed);
     }
 }
 

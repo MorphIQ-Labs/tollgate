@@ -1061,6 +1061,9 @@ pub struct Shares {
     /// Of the accounts claimed for, those whose grant the allocator gave a
     /// shorter lifetime than twice the claim interval.
     pub accounts_short_lived: u64,
+    /// Accounts refused here because this instance's claims have failed for
+    /// longer than its last grant stands.
+    pub accounts_fenced: u64,
     /// Requests a share of a request-count limit refused.
     pub refused_requests: u64,
     /// Cost units a share of a weighted limit refused.
@@ -1266,6 +1269,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
                 accounts_without_share: stats.accounts_without_share,
                 share_changes: stats.share_changes,
                 accounts_short_lived: stats.accounts_short_lived,
+                accounts_fenced: stats.accounts_fenced,
                 refused_requests: stats.refused.requests,
                 refused_units: stats.refused.weighted,
                 refused_concurrency: stats.refused.concurrency,

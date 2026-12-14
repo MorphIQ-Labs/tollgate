@@ -10822,6 +10822,23 @@ five of those and added four.
   now runs beside the other shutdown phases, and a task that never claimed
   does not call the allocator at all.
 
+**Why a lapsed share is fenced.** The first design held the last share for as
+long as claims failed, on the reasoning that an outage is the allocator's and
+so nobody is reallocating. That is true of a whole outage and false of a
+partial one: an instance cut off alone keeps its share while the allocator,
+after the grace, gives it to the others, and the fleet serves the limit and
+that share again for as long as the instance is cut off. Both reviews of the
+whole put it first. The alternatives were to keep a lapsed holder's
+reservation until it is known to have stopped, which strands the share of
+every instance that dies, or to stop enforcing at the lapse. Stopping is what
+a lease does and what the rest of the system does when it cannot reach the
+control plane, so a long outage already refuses work under strict
+enforcement. The price is stated to operators: `share_ttl` is how long an
+outage can last before fleet-scoped accounts are refused. The fence is at the
+lapse, not at the lapse plus the grace, because an instance does not know the
+allocator's grace; the grace is the margin for the claim interval and timeout
+that pass before the task notices.
+
 **What an older control plane cannot read.** Stored account limits are decoded
 strictly, so a server from before the scope refuses a stored `limit_scope`.
 An instance from before it reads a snapshot's scope as nothing and is

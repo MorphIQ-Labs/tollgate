@@ -4600,12 +4600,10 @@ suites, each at its backend's highest storable total),
 
     **The fleet's bound.** With every instance enforcing a share the allocator
     still reserves for it, a fleet admits at most the limit in each dimension.
-    It admits more through instances enforcing the published limit, and then
-    at most the limit once more for each such instance; and through instances
-    whose claims have failed for longer than their grant and its grace, whose
-    last shares the allocator has since granted to others: then at most those
-    last shares more, until their claims are answered again
-    (`consecutive_claim_failures`). Once shares have settled under traffic that
+    It admits more only through instances enforcing the published limit, and
+    then at most the limit once more for each such instance. An instance
+    whose grant has lapsed enforces nothing, so no share is ever enforced
+    that the allocator has granted to another. Once shares have settled under traffic that
     holds its level within a fifth:
 
     - traffic that adds up to the limit less a sixteenth, the margin an
@@ -4630,16 +4628,27 @@ suites, each at its backend's highest storable total),
     burst comes, not the whole of it, unless the account's traffic is on that
     instance alone.
 
-    **An unreachable allocator changes nothing.** An instance whose claim
+    **A share is enforced while its grant stands.** An instance whose claim
     fails keeps enforcing exactly what it last applied, neither the published
     limit nor nothing, wherever the account's traffic goes meanwhile, and
-    reports the failure. That is the bound on serving too little: an instance
-    the traffic moves to during an outage serves its last share of it, for as
-    long as the outage lasts, and an instance that had no share serves against
-    the published limit. The next answered claim measures everything since the
-    last one over all the time since, and the division is restored within a
-    few claim intervals. Shutting down releases everything the instance holds,
-    so the survivors are granted it at their next claim.
+    reports the failure: an outage shorter than a grant changes nothing. That
+    is the bound on serving too little during one: an instance the traffic
+    moves to serves its last share of it. Once the grant has lapsed with
+    claims still failing, nothing backs the share: the allocator keeps it
+    reserved only through its reclaim grace and then grants it to instances
+    that can still claim. So from the lapse the instance enforces nothing,
+    the account's requests are refused there (`accounts_fenced`), and it
+    attests nothing in its next claim. An instance that has never been
+    answered is given one share lifetime from its first claim, serving
+    against the published limit, and is fenced the same way after it. This
+    is the rule a lease has (8): usable while it stands, failing closed
+    after. The fence is applied by the claiming task when a claim fails, so
+    it takes effect within one claim interval and one claim timeout of the
+    lapse; the reclaim grace must be longer than that. The next answered
+    claim lifts it, measures everything since the last one over all the time
+    since, and the division is restored within a few claim intervals.
+    Shutting down releases everything the instance holds, so the survivors
+    are granted it at their next claim.
 
     The elastic overage cap (1) and the execution capacity reserve (30) are
     per instance by design and are not divided.
@@ -4751,6 +4760,8 @@ suites, each at its backend's highest storable total),
     `an_instance_that_shuts_down_returns_its_share_at_once`,
     `a_killed_instances_share_returns_after_its_grant_lapses`,
     `an_unreachable_allocator_leaves_the_last_share_enforced`,
+    `an_instance_that_cannot_claim_stops_serving_when_its_grant_lapses`,
+    `an_instance_never_answered_stops_serving_after_one_share_lifetime`,
     `a_limits_change_is_divided_again_across_the_fleet`,
     `three_busy_instances_serve_a_fleet_rate_limit_once`,
     `unequal_traffic_under_a_fleet_rate_limit_is_not_refused`,
