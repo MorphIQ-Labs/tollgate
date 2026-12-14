@@ -4445,7 +4445,10 @@ suites, each at its backend's highest storable total),
 
     **Pending is reported.** A claimant still short of what it needs, whose
     fair part exceeds what could be granted, is told so, per dimension, and a
-    pending answer means the limit is fully reserved. A lone holder is granted the whole limit in one claim.
+    pending answer means the limit is fully reserved. So is a claimant that
+    needs a part of a limit that cannot seat it: one slot wanted by two
+    holders, or a weighted quote that what remains of the bucket cannot
+    hold. A lone holder is granted the whole limit in one claim.
 
     **Fair parts.** A holder reports what it needs of each limit, in the
     limit's own units, and the limit is divided max-min among the holders it
@@ -4462,7 +4465,9 @@ suites, each at its backend's highest storable total),
     first and an incumbent before a newcomer of equal need, and the unit an
     uneven division leaves over stays with the incumbent, so an indivisible
     limit stays with the holder using it. A holder that needs a part and
-    cannot be seated is answered none, with none coming. A share that covers its holder's
+    cannot be seated is answered none and told it is waiting, for as long as
+    it wants a part and has no seat: it serves against the published limit
+    and does not refuse. A share that covers its holder's
     need is left where it is unless another holder is short: headroom is not
     taken from one holder to be handed to another that has no use for it, so
     a change in one holder's report moves no share that nobody needed moved.
@@ -4602,6 +4607,11 @@ suites, each at its backend's highest storable total),
     still reserves for it, a fleet admits at most the limit in each dimension.
     It admits more only through instances enforcing the published limit, and
     then at most the limit once more for each such instance. An instance
+    waiting for a seat is in that state for as long as it waits, so a limit
+    smaller than the number of instances busy on the account, or a weighted
+    bucket that cannot hold each one's heaviest quote, is served once for
+    each of them: what it was before the scope, and never refused below the
+    limit. An instance
     whose grant has lapsed enforces nothing, so no share is ever enforced
     that the allocator has granted to another. Once shares have settled under traffic that
     holds its level within a fifth:
@@ -4681,6 +4691,7 @@ suites, each at its backend's highest storable total),
     `an_attestation_never_frees_more_than_was_reserved` and
     `a_malformed_batch_is_refused_whole`; mirrored in both store suites,
     `a_claim_overtaken_by_a_later_one_frees_nothing`,
+    `a_holder_with_no_seat_is_told_it_is_waiting`,
     `fleet_limits_are_divided_between_holders_and_sum_to_the_limit`,
     `an_account_that_is_not_fleet_scoped_is_answered_unshared`,
     `a_dead_holders_share_is_pending_at_lapse_and_granted_after_the_grace`,
@@ -4756,7 +4767,7 @@ suites, each at its backend's highest storable total),
     `instance_scoped_limits_are_not_divided`,
     `traffic_pinned_to_one_instance_is_served_the_whole_limit`,
     `share_follows_traffic_from_one_instance_to_the_other`,
-    `a_one_slot_limit_stays_with_the_instance_using_it_and_moves_when_it_stops`,
+    `a_one_slot_limit_refuses_neither_instance_that_wants_it_and_settles_when_one_stops`,
     `an_instance_that_shuts_down_returns_its_share_at_once`,
     `a_killed_instances_share_returns_after_its_grant_lapses`,
     `an_unreachable_allocator_leaves_the_last_share_enforced`,

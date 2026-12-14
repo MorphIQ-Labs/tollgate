@@ -10625,8 +10625,8 @@ why a lapsed grant stops counting in the division while its reservation still
 stands.
 
 **An indivisible limit.** One slot cannot be divided between two instances.
-It stays with the holder using it, the other is answered nothing and not
-pending, and it moves when the incumbent reports no demand.
+It stays with the holder using it, the other is answered nothing and told it
+is waiting, and it moves when the incumbent reports no demand.
 
 **Cost.** A claim batch is one transaction of five statements whatever its
 size, serialised per account by an advisory lock so it never waits behind a
@@ -10845,10 +10845,15 @@ An instance from before it reads a snapshot's scope as nothing and is
 unaffected. Rolling the control plane back therefore needs every account set
 back to `instance` first; the operator page says so.
 
-**Still open.** An instance that needs part of an indivisible limit and is
-not seated, one slot wanted on two instances or a weighted quote the
-remaining capacity cannot hold, is answered nothing with nothing coming and
-refuses, while the seated instance may be using less than it holds. Answering
-it pending instead would serve it against the published limit for as long as
-both are busy. Which of the two an account should get is a contract
-question, not a defect in either.
+**Why an instance with no seat is served.** An instance that needs part of an
+indivisible limit and is not seated, one slot wanted on two instances or a
+weighted quote the remaining capacity cannot hold, was first answered nothing
+with nothing coming, and refused, while the seated instance might be using
+less than it held. Behind a balancer that pins a connection to an instance, a
+customer limited to one request at a time with two connections was refused on
+one of them however it paced itself. The contract is that the limit is the
+least an account is served and that serving more is tolerable, so the
+instance is told it is waiting and serves against the published limit. The
+cost is that such a limit is held per instance, as it was before the scope,
+for as long as more instances are busy than it can seat. A deployment that
+needs a ceiling held exactly needs it to be at least its instance count.

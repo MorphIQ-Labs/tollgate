@@ -55,10 +55,17 @@ An instance that shuts down cleanly returns its share at once.
 **Weighted limits and heavy requests.** A share of a weighted limit is sized
 to hold the heaviest request the instance has been presented in the last
 sixty-four claim intervals. The first request heavier than that is throttled
-once, and the next claim sizes the share to hold it. A weighted bucket seats
-only as many instances as its burst holds of the heaviest request in use: an
-account whose requests cost more than half its burst is served by one
-instance at a time, and the others report it under `accounts_without_share`.
+once, and the next claim sizes the share to hold it.
+
+**Limits that cannot be divided.** A ceiling of one in-flight request cannot
+be split between two instances, and a weighted bucket seats only as many
+instances as its burst holds of the heaviest request in use. When more
+instances are busy on an account than its limit can seat, the ones without a
+seat are not refused: they serve against the published limit, so the
+deployment serves that limit once for each busy instance, as it did before
+the scope. They report the account under `accounts_pending` for as long as it
+lasts. A limit you need held to exactly its value across the deployment must
+be at least the number of instances that can take the account's traffic.
 
 **What is not divided.** The elastic overage cap is per instance: it is a
 cumulative allowance, not a rate, and bringing it under a fleet-wide bound
@@ -154,11 +161,10 @@ The runtime report's `shares` section, published by the example under
   limit while share is on its way. It should return to zero within a few
   claim intervals of traffic moving. A value that stays up means another
   instance is not giving share up: look for one that is failing its claims,
-  or one that died and has not yet lapsed.
-- `accounts_without_share`: accounts this instance is refusing because the
-  limit is in use on other instances. Expected for a limit smaller than the
-  number of instances taking the account's traffic, such as an in-flight
-  ceiling of one.
+  or one that died and has not yet lapsed. It also stays up, by design, for
+  an account whose limit cannot be divided between the instances busy on it.
+- `accounts_without_share`: accounts this instance is refusing because it was
+  told to give its share up. Momentary while share moves.
 - `share_changes`: how often an account's share changed on this instance.
   It should stand still under steady traffic and step when traffic moves. A
   count that climbs with every claim means share is moving back and forth.

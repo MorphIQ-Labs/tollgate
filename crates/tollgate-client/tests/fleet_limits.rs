@@ -365,10 +365,14 @@ async fn share_follows_traffic_from_one_instance_to_the_other() {
     second.runtime.shutdown().await.unwrap();
 }
 
-/// A one-slot limit cannot be divided. While one instance uses it the other
-/// is refused, and it moves when the instance holding it goes quiet.
+/// A one-slot limit cannot be divided. The limit is the least an account is
+/// served, so while two instances both want the slot neither is refused: one
+/// holds it as its share and the other, told it is waiting for a seat, serves
+/// against the published ceiling. The fleet then holds two, which is what it
+/// held before the limit was scoped to it, and never more than one an
+/// instance. When one stops wanting it the other holds it as its share.
 #[tokio::test(start_paused = true)]
-async fn a_one_slot_limit_stays_with_the_instance_using_it_and_moves_when_it_stops() {
+async fn a_one_slot_limit_refuses_neither_instance_that_wants_it_and_settles_when_one_stops() {
     let store = store_with(1, LimitScope::Fleet);
     let clock = clock();
     let mut first = Instance::start(&store, &clock).await;
@@ -376,43 +380,38 @@ async fn a_one_slot_limit_stays_with_the_instance_using_it_and_moves_when_it_sto
 
     assert_eq!(first.saturate(), 1);
     first.rounds(2).await;
-    // The second instance's first request is served against the published
-    // limit: for that moment the fleet holds two.
-    assert_eq!(second.saturate(), 1);
-    // Once both have reported, the slot is the first's and the second is
-    // refused rather than left serving a second slot for good.
-    let mut refused = false;
-    for _ in 0..40 {
-        assert_eq!(first.saturate(), 1, "the instance using the slot keeps it");
+    for round in 0..40 {
+        assert_eq!(first.saturate(), 1, "round {round}: the holder keeps it");
+        assert_eq!(
+            second.saturate(),
+            1,
+            "round {round}: the one waiting is served its one, and no more"
+        );
         first.rounds(1).await;
         second.rounds(1).await;
-        second.finish();
-        if second.request() == Err(DenyReason::ConcurrencyLimited) {
-            refused = true;
+    }
+    let (holding, waiting) = (first.handle.report().shares, second.handle.report().shares);
+    assert_eq!(holding.accounts_pending, 0);
+    assert_eq!(waiting.accounts_pending, 1, "it is reported as waiting");
+    assert_eq!(waiting.accounts_without_share, 0, "and is not refusing");
+
+    // The first instance goes quiet; the second keeps asking, and comes to
+    // hold the slot as its own share.
+    first.finish();
+    let mut settled = false;
+    for _ in 0..40 {
+        first.rounds(1).await;
+        second.rounds(1).await;
+        assert_eq!(second.saturate(), 1);
+        if second.handle.report().shares.accounts_pending == 0 {
+            settled = true;
             break;
         }
     }
     assert!(
-        refused,
-        "the slot was never withheld from the second instance"
+        settled,
+        "the slot never became the share of the one using it"
     );
-    // The refusal is reported with the instance's next claim.
-    wait(|| second.handle.report().shares.refused.concurrency >= 1).await;
-    assert_eq!(second.handle.report().shares.accounts_without_share, 1);
-
-    // The first instance goes quiet; the second keeps asking.
-    first.finish();
-    let mut moved = false;
-    for _ in 0..40 {
-        first.rounds(1).await;
-        second.rounds(1).await;
-        if second.saturate() == 1 {
-            moved = true;
-            break;
-        }
-    }
-    assert!(moved, "the slot never moved to the instance asking for it");
-
     first.runtime.shutdown().await.unwrap();
     second.runtime.shutdown().await.unwrap();
 }

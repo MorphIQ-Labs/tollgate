@@ -500,7 +500,13 @@ fn settle_rate(
         } else {
             RateShare::of(target, limit_rate, limit_burst).min(own)
         };
-        return (own, share, false);
+        // A holder that needs a part the bucket could give it, and has no
+        // seat, is waiting for one. The limit is the least an account is
+        // served, so it is told so, and serves against the published limit
+        // meanwhile, rather than refuse work while the seated holder may be
+        // using less than it holds. A holder no part of the bucket could
+        // serve is waiting for nothing.
+        return (own, share, target == 0 && demand > 0 && least(needed) > 0);
     }
 
     let held_rate: u64 = others
@@ -575,7 +581,8 @@ fn settle_concurrency(
         } else {
             target
         };
-        return (own, share, false);
+        // As for a rate: wanting a slot and having no seat is waiting.
+        return (own, share, target == 0 && demand > 0);
     }
     let held = others
         .iter()
@@ -1229,9 +1236,16 @@ mod tests {
         assert_eq!(fleet.claim(1, hungry()).share.concurrency, 1);
         let second = fleet.claim(2, hungry());
         assert_eq!(second.share.concurrency, 0);
-        // Nothing is coming: the slot is in use and is not being taken away.
-        assert!(!second.pending.concurrency);
+        // It wants the slot and has no seat: it is told it is waiting, and
+        // serves against the published ceiling rather than refuse. It goes
+        // on waiting for as long as the incumbent wants the slot.
+        assert!(second.pending.concurrency);
         assert_eq!(fleet.claim(1, hungry()).share.concurrency, 1);
+        let still = fleet.claim(2, hungry());
+        assert_eq!(still.share.concurrency, 0);
+        assert!(still.pending.concurrency);
+        // One that wants nothing is waiting for nothing.
+        assert!(!fleet.claim(3, ShareDemand::default()).pending.any());
 
         // The incumbent goes idle and gives the slot up; the other takes it.
         let idle = ShareDemand::default();
@@ -1803,7 +1817,23 @@ mod tests {
             let settled = fleet.enforcing.clone();
             for (holder, demand) in demands.iter().enumerate() {
                 let answer = fleet.claim(holder as u128, *demand);
-                prop_assert!(!answer.pending.any(), "{answer:?}");
+                // Only a holder with no seat is still waiting: one that
+                // needs a part and holds none of it.
+                prop_assert!(
+                    !answer.pending.requests
+                        || (answer.share.requests.is_zero() && demand.requests > 0),
+                    "{answer:?}"
+                );
+                prop_assert!(
+                    !answer.pending.weighted
+                        || (answer.share.weighted.is_zero() && demand.weighted > 0),
+                    "{answer:?}"
+                );
+                prop_assert!(
+                    !answer.pending.concurrency
+                        || (answer.share.concurrency == 0 && demand.concurrency > 0),
+                    "{answer:?}"
+                );
             }
             prop_assert_eq!(&fleet.enforcing, &settled);
             fleet.assert_bounded();

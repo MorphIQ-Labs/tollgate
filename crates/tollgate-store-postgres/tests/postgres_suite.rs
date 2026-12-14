@@ -17685,6 +17685,36 @@ async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
     assert!(!arriving.claim(&*store, 5, t(2)).await.share.is_zero());
 }
 
+/// A limit of one slot seats one holder. Another that wants the slot is
+/// answered none and told it is waiting, for as long as the seated holder
+/// wants it, so that it serves against the published limit and does not
+/// refuse.
+#[tokio::test]
+async fn a_holder_with_no_seat_is_told_it_is_waiting() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 1)))
+        .await
+        .unwrap();
+    let (mut seated, mut waiting) = (Holder::new(1), Holder::new(2));
+    assert_eq!(seated.claim(&*store, 1, t(0)).await.share.concurrency, 1);
+    let mut answer = waiting.claim(&*store, 1, t(0)).await;
+    for _ in 0..4 {
+        assert_eq!(answer.share.concurrency, 0);
+        assert!(answer.pending.concurrency, "{answer:?}");
+        assert_eq!(seated.claim(&*store, 1, t(0)).await.share.concurrency, 1);
+        answer = waiting.claim(&*store, 1, t(0)).await;
+    }
+    // The rate divides: once it has settled it is not waiting for that.
+    assert!(!answer.share.requests.is_zero(), "{answer:?}");
+    assert!(!answer.pending.requests, "{answer:?}");
+    assert!(answer.pending.concurrency, "{answer:?}");
+    // Wanting nothing, it waits for nothing.
+    assert!(!waiting.claim(&*store, 0, t(0)).await.pending.any());
+}
+
 /// Changing an account's limits starts the division again: a holder gives up
 /// the share cut from the old limits before it is granted any of the new.
 #[tokio::test]
