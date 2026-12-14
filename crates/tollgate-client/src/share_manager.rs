@@ -266,10 +266,10 @@ fn need(using: u64, last: u64) -> u64 {
 /// fallen by more than a quarter, so a ceiling that is used in bursts is not
 /// given up between them.
 fn need_slots(peak: u64, last: u64) -> u64 {
-    if last == 0 || peak > last || u128::from(peak) * 4 < u128::from(last) * 3 {
+    if u128::from(peak) * 4 < u128::from(last) * 3 {
         peak
     } else {
-        last
+        peak.max(last)
     }
 }
 
@@ -983,6 +983,22 @@ mod tests {
         // A lull of an interval does not give the peak up.
         let (_, lull, _) = plan(&held, &report(7, 1, 10, 5), SECOND);
         assert_eq!(lull.concurrency, 7);
+    }
+
+    #[test]
+    fn a_refusal_is_wanted_once_not_at_every_claim_after_it() {
+        let (_, _, held) = plan(&Held::default(), &report(7, 0, 4, 0), SECOND);
+        let (_, demand, mut held) = plan(&held, &report(7, 0, 9, 5), SECOND);
+        assert_eq!(demand.concurrency, 5);
+        // The tally of refusals is a running total. Nothing arrives and
+        // nothing more is refused, so the slots are given up.
+        let mut last = demand;
+        for _ in 0..64 {
+            let (_, demand, next) = plan(&held, &report(7, 0, 9, 5), SECOND);
+            held = next;
+            last = demand;
+        }
+        assert_eq!(last.concurrency, 0);
     }
 
     #[test]
