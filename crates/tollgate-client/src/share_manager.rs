@@ -1648,10 +1648,11 @@ mod tests {
         const WINDOW: u64 = 300;
 
         proptest! {
-            // Each case replays hundreds of rounds of a fleet, and the
-            // mutation gate runs every test against every mutant, so the
-            // default is small. A campaign is `PROPTEST_CASES=20000`.
-            #![proptest_config(ProptestConfig::with_cases(32))]
+            // Each case replays hundreds of rounds of a fleet of up to
+            // twelve. The mutation profile gives these tests their own time
+            // limit for that (`.config/nextest.toml`); a longer campaign is
+            // `PROPTEST_CASES=20000`.
+            #![proptest_config(ProptestConfig::with_cases(256))]
 
             /// The limit is the least a fleet serves. Traffic that holds
             /// its level and adds up to the limit less the margin instances

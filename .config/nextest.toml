@@ -34,3 +34,18 @@ test-group = 'postgres'
 # — cargo-mutants' own auto-set timeout (~62s here) still bounds a mutant that
 # never terminates, and every non-PostgreSQL test keeps the tight 10s cap.
 slow-timeout = { period = "45s", terminate-after = 1, grace-period = "1s" }
+
+# The closed-loop properties of the limit-share rule (#208) replay hundreds of
+# rounds of a generated fleet of up to twelve instances through the real claim
+# planning and the real division, 256 cases each. That is what found the
+# defects the rule had, so the case count is the test and is not trimmed to
+# fit the cap: the slowest measured about four seconds on a developer machine and
+# ran past 10s on a shared CI runner, where the cap failed the unmutated
+# baseline before a single mutant ran.
+#
+# 90s is that worst case with room for a slow shared runner. Hang detection is
+# not given up for them: cargo-mutants' own command timeout still bounds a
+# mutant that never terminates, and every other test keeps the 10s cap.
+[[profile.mutants.overrides]]
+filter = 'package(tollgate-client) & test(share_manager::tests::fleet::)'
+slow-timeout = { period = "90s", terminate-after = 1, grace-period = "1s" }
