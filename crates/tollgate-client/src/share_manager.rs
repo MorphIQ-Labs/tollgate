@@ -370,6 +370,7 @@ fn without_share(enforced: &EnforcedShare) -> bool {
 fn released(next: &Held) -> Held {
     Held {
         share: LimitShare::ZERO,
+        slots: 0,
         // Not divided, so not the allocator's to take back.
         lapses_at: None,
         ..*next
@@ -624,7 +625,8 @@ impl Task {
                 // is answered.
                 (held.heaviest, held.lighter) =
                     weigh(held.heaviest, held.lighter, state.take_heaviest_quote());
-                held.slots = state.take_slots_wanted();
+                // Kept until a claim that reports it is answered.
+                held.slots = held.slots.max(state.take_slots_wanted());
                 let mut next = plan(held, report, elapsed.max(Duration::from_millis(1)));
                 next.2.measured = Some(measuring);
                 next
@@ -669,6 +671,9 @@ impl Task {
         // Set before the first batch is sent: one that times out may still
         // have been settled.
         self.claimed = true;
+        // A batch that fails ends the round, and leaves the batches already
+        // answered answered: their grants are renewed and are applied below.
+        let mut failed = false;
         for batch in claims.chunks(MAX_SHARE_CLAIMS) {
             let answered = tokio::time::timeout(
                 self.config.claim_timeout,
@@ -679,23 +684,29 @@ impl Task {
                 Ok(Ok(answers)) => outcomes.extend(answers),
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "limit-share claim failed; holding the shares already applied until their grants lapse");
-                    self.failed(&states, now);
-                    return false;
+                    failed = true;
+                    break;
                 }
                 Err(_) => {
                     tracing::warn!(
                         "limit-share claim timed out; holding the shares already applied until their grants lapse"
                     );
-                    self.failed(&states, now);
-                    return false;
+                    failed = true;
+                    break;
                 }
             }
         }
-        self.counters.claims.fetch_add(1, Ordering::Relaxed);
-        self.counters
-            .consecutive_claim_failures
-            .store(0, Ordering::Relaxed);
-        self.counters.accounts_fenced.store(0, Ordering::Relaxed);
+        if failed {
+            self.counters.claim_failures.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .consecutive_claim_failures
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.counters.claims.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .consecutive_claim_failures
+                .store(0, Ordering::Relaxed);
+        }
 
         let (mut pending, mut without, mut shrank) = (0u64, 0u64, false);
         let (mut short_lived, mut wait) = (0u64, self.config.claim_interval);
@@ -703,12 +714,16 @@ impl Task {
             let Some((state, report)) = states.get(&outcome.account) else {
                 continue;
             };
-            let Some(next) = planned.get(&outcome.account) else {
+            // Taken, so that what is left when the answers run out is what
+            // went unanswered.
+            let Some(next) = planned.remove(&outcome.account) else {
                 continue;
             };
+            let next = &next;
             let enforced = match outcome.answer {
                 ShareAnswer::Granted(grant) => {
-                    let mut held = *next;
+                    // Answered: the slots it reported wanting were heard.
+                    let mut held = Held { slots: 0, ..*next };
                     let published = (report.limits_revision == grant.limits_revision)
                         .then_some(report.published);
                     let (enforced, told_to_shrink) = apply(&mut held, &grant, published);
@@ -760,20 +775,15 @@ impl Task {
         self.counters
             .accounts_short_lived
             .store(short_lived, Ordering::Relaxed);
-        self.wait = wait.max(Duration::from_millis(1));
+        // Never sooner than a claim is allowed to take: a lifetime that
+        // reads as nothing, because this instance's clock runs ahead of the
+        // allocator's, must not become a claim every millisecond.
+        self.wait = wait.max(self.config.claim_timeout.min(self.config.claim_interval));
+        // Whatever was planned and not answered: nothing, unless a batch
+        // failed.
+        let unanswered: Vec<AccountId> = planned.keys().copied().collect();
+        self.fence(&states, &unanswered, now);
         shrank
-    }
-
-    fn failed(
-        &mut self,
-        states: &BTreeMap<AccountId, (Arc<AccountAdmissionState>, ShareReport)>,
-        now: Timestamp,
-    ) {
-        self.counters.claim_failures.fetch_add(1, Ordering::Relaxed);
-        self.counters
-            .consecutive_claim_failures
-            .fetch_add(1, Ordering::Relaxed);
-        self.fence(states, now);
     }
 
     /// Stop enforcing what the allocator no longer backs.
@@ -788,13 +798,20 @@ impl Task {
     /// enforces nothing, and the account's requests are refused here, until
     /// a claim is answered. It is the rule a lease has: usable while it
     /// stands, and failing closed after.
+    ///
+    /// Only the accounts whose own claim went unanswered are judged: a batch
+    /// that fails says nothing of the grants an earlier batch renewed.
     fn fence(
         &mut self,
         states: &BTreeMap<AccountId, (Arc<AccountAdmissionState>, ShareReport)>,
+        unanswered: &[AccountId],
         now: Timestamp,
     ) {
         let mut lapsed = 0u64;
-        for (account, (state, report)) in states {
+        for account in unanswered {
+            let Some((state, report)) = states.get(account) else {
+                continue;
+            };
             let Some(held) = self.held.get_mut(account) else {
                 continue;
             };
@@ -859,25 +876,24 @@ impl ShareManager {
                 if let Some(deadline) = *stopping.borrow() {
                     break deadline;
                 }
-                let cycle = async {
-                    // An answer that shrinks this instance frees nothing
-                    // until the next claim attests it, so that claim does not
-                    // wait. Once: a second shrink in a row waits.
-                    if task.round(false).await {
-                        task.round(true).await;
-                    }
-                    tokio::time::sleep(task.wait).await;
-                };
-                // A claim in flight when the runtime stops is abandoned: its
-                // answer would be applied to an instance that is leaving, and
-                // waiting for it would spend the time the release has.
+                // An answer that shrinks this instance frees nothing until
+                // the next claim attests it, so that claim does not wait.
+                // Once: a second shrink in a row waits.
+                //
+                // A claim in flight when the runtime stops is waited for, not
+                // abandoned: one dropped here could still be settled by the
+                // allocator after the release below, and leave a grant
+                // standing for an instance that has gone.
+                if task.round(false).await {
+                    task.round(true).await;
+                }
                 tokio::select! {
                     changed = stopping.changed() => {
                         if changed.is_err() {
                             return;
                         }
                     }
-                    () = cycle => {}
+                    () = tokio::time::sleep(task.wait) => {}
                 }
             };
             if !task.claimed {
@@ -916,7 +932,8 @@ impl ShareManager {
     /// caller goes on with its own shutdown; [`Stopping::joined`] waits for
     /// it. A share not released lapses.
     pub(crate) fn stop(self, deadline: Instant) -> Stopping {
-        let deadline = deadline.min(Instant::now() + self.release_timeout);
+        // A claim in flight is waited for, then the release: two allowances.
+        let deadline = deadline.min(Instant::now() + self.release_timeout.saturating_mul(2));
         self.stop.send_replace(Some(deadline));
         Stopping {
             task: self.task,

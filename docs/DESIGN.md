@@ -10839,6 +10839,22 @@ lapse, not at the lapse plus the grace, because an instance does not know the
 allocator's grace; the grace is the margin for the claim interval and timeout
 that pass before the task notices.
 
+**What a third review found**, in the fixes for the first two.
+
+- *A share for limits not yet installed replaced the share in force*, which
+  sent the installed limits back to governor's untouched bucket: the one
+  bucket to a rate, broken across a limits change. It is kept aside and
+  applied when its limits arrive.
+- *A lifetime read across two clocks could be nothing*, and half of nothing
+  was a claim every millisecond. The wait has a floor of one claim's
+  allowance.
+- *A claim abandoned at shutdown could be settled after the release.* The
+  claim in flight is waited for.
+- *A refusal by the ceiling recheck reported the ceiling it had read* as held
+  in full, and so wanted more slots than the published ceiling has.
+- *The slots reading was lost with a failed claim*, and *a failed batch
+  fenced the accounts of the batches answered before it.*
+
 **What an older control plane cannot read.** Stored account limits are decoded
 strictly, so a server from before the scope refuses a stored `limit_scope`.
 An instance from before it reads a snapshot's scope as nothing and is

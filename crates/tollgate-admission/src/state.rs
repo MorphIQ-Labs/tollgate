@@ -1418,7 +1418,7 @@ impl AccountAdmissionState {
         {
             state.limiter.concurrency.release(account_permit);
             state.principal_gauge.0.release(principal_permit);
-            return Err((ConcurrencyRefusal::Account, state));
+            return Err((ConcurrencyRefusal::Lowered, state));
         }
 
         Ok(ConcurrencyGuard {
@@ -1501,27 +1501,27 @@ impl AccountAdmissionState {
         // share of all of it, through the bucket the rate has had since its
         // limits were installed: there is one bucket to a rate, so nothing
         // is spent twice by moving between a share and no share.
-        let share = if config.fleet && config.order.revision == share.limits_revision {
-            let whole = published_share(config.policy, config.max_concurrent_requests);
-            EnforcedShare {
-                requests: share
-                    .requests
-                    .or(Some(whole.requests).filter(|share| !share.is_zero())),
-                weighted: share
-                    .weighted
-                    .or(Some(whole.weighted).filter(|share| !share.is_zero())),
-                ..share
-            }
-        } else {
-            share
+        let Some(fleet) = self.limiter.fleet() else {
+            return false;
         };
-        match self.limiter.fleet() {
-            Some(fleet) => {
-                fleet.enforce(share);
-                true
-            }
-            None => false,
+        if !config.fleet || config.order.revision != share.limits_revision {
+            // Cut from limits that are not the ones installed. The share in
+            // force stays: it is what the installed limits are enforced
+            // through. This one is kept for when its limits arrive.
+            fleet.defer(share);
+            return true;
         }
+        let whole = published_share(config.policy, config.max_concurrent_requests);
+        fleet.enforce(EnforcedShare {
+            requests: share
+                .requests
+                .or(Some(whole.requests).filter(|share| !share.is_zero())),
+            weighted: share
+                .weighted
+                .or(Some(whole.weighted).filter(|share| !share.is_zero())),
+            ..share
+        });
+        true
     }
 
     #[cfg(test)]
@@ -1537,6 +1537,25 @@ impl AccountAdmissionState {
 pub(crate) enum ConcurrencyRefusal {
     Principal,
     Account,
+    /// The slot was taken and given back: the share of the account ceiling
+    /// was lowered below the one the request read. Nothing is known of how
+    /// many slots were wanted, only that this request does not have one.
+    Lowered,
+}
+
+impl ConcurrencyRefusal {
+    /// Whether a share of the account ceiling refused, and if so how many
+    /// slots are known to have been held when it did: `ceiling`, the share
+    /// the request read, when every one of them was; unknown when the share
+    /// was lowered under the request. A principal's own ceiling is not the
+    /// share's refusal at all.
+    pub(crate) const fn by_share(self, ceiling: u32) -> Option<Option<u32>> {
+        match self {
+            Self::Principal => None,
+            Self::Account => Some(Some(ceiling)),
+            Self::Lowered => Some(None),
+        }
+    }
 }
 
 /// RAII proof that this admission owns any configured concurrency slots.

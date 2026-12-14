@@ -4503,7 +4503,10 @@ suites, each at its backend's highest storable total),
     it. So what an instance spends before its first answer, or while it
     waits, or while it has no share, is spent from the bucket its share is
     cut from, and is never served a second time. A new revision of the
-    limits begins a new bucket, full, as new limits always have.
+    limits begins a new bucket, full, as new limits always have. A share
+    told for limits not installed here yet is kept aside and applied when
+    they are installed: it does not replace the share the installed limits
+    are enforced through.
 
     **A bucket refills at its rate.** What a share's bucket has refilled is
     the time passed multiplied by its rate, rounded down to a whole unit, at
@@ -4529,7 +4532,9 @@ suites, each at its backend's highest storable total),
     lower share is in force before the control plane reads what is in flight
     to attest it, so a slot is either counted in that attestation or taken
     under the lower share. At most one request a thread is refused this way
-    for each time a share is lowered. A weighted
+    for each time a share is lowered, and such a refusal is counted without
+    saying how many slots were wanted: the ceiling it read is not the one
+    that refused it. A weighted
     quote the published burst holds and the share does not is throttled
     (`RateLimited`); one the published burst cannot hold is
     `UnpriceableUnderLimits` whatever the share (GL-40).
@@ -4571,11 +4576,13 @@ suites, each at its backend's highest storable total),
     and is read from its beginning. A grant that lapses in less than twice the
     claim interval, because the allocator allows a shorter lifetime than was
     asked, is reported (`accounts_short_lived`) and claimed for again at half
-    its lifetime. At shutdown the task abandons a claim in flight and releases
-    what it holds within one claim's allowance, beside the usage drain and
-    the lease release and not ahead of them, so an allocator that does not
-    answer takes none of the time the leases are returned in. A task that
-    never claimed releases nothing.
+    its lifetime, and never more often than a claim is allowed to take. At
+    shutdown the task waits for a claim in flight, so that it cannot be
+    settled after the release and leave a grant standing for an instance
+    that has gone, and then releases what it holds: both within two claims'
+    allowance, beside the usage drain and the lease release and not ahead of
+    them, so an allocator that does not answer takes none of the time the
+    leases are returned in. A task that never claimed releases nothing.
 
     **A weighted share holds the quotes presented.** The capacity a weighted
     share is asked to hold is the heaviest quote presented to the instance in
@@ -4598,7 +4605,8 @@ suites, each at its backend's highest storable total),
     fifth over it. For the ceiling it is the most slots wanted at once: what
     is in flight with what was refused, or one more than the share that
     refused a request if that is more, since requests that came together and
-    are gone leave nothing in flight. It is held
+    are gone leave nothing in flight; that reading is kept until a claim
+    that reports it is answered. It is held
     as a peak that is let go an eighth an interval, with no margin: it rises
     with the peak and follows it down once the peak has fallen by more than a
     quarter.
@@ -4652,9 +4660,13 @@ suites, each at its backend's highest storable total),
     answered is given one share lifetime from its first claim, serving
     against the published limit, and is fenced the same way after it. This
     is the rule a lease has (8): usable while it stands, failing closed
-    after. The fence is applied by the claiming task when a claim fails, so
-    it takes effect within one claim interval and one claim timeout of the
-    lapse; the reclaim grace must be longer than that. The next answered
+    after. The fence is applied by the claiming task when a claim fails, to
+    the accounts whose own claim went unanswered and no others, so it takes
+    effect within one claim interval and one claim timeout of the lapse; the
+    reclaim grace must be longer than that. A grant's lapse is stated on the
+    allocator's clock and read on the instance's, as a lease's expiry is:
+    an instance whose clock runs ahead is fenced that much sooner, one
+    behind that much later, and the grace must cover the second. The next answered
     claim lifts it, measures everything since the last one over all the time
     since, and the division is restored within a few claim intervals.
     Shutting down releases everything the instance holds, so the survivors
@@ -4723,7 +4735,7 @@ suites, each at its backend's highest storable total),
     `a_refused_slot_records_how_many_were_wanted_at_once`,
     `the_burst_spent_before_a_share_arrives_is_not_served_again_after`,
     `a_principal_ceiling_refusal_is_not_counted_against_the_share`,
-    `a_share_cut_from_other_limits_is_not_enforced`,
+    `a_share_cut_from_other_limits_waits_for_them_and_disturbs_nothing`,
     `an_instance_scoped_account_has_no_share_until_it_is_fleet_scoped`,
     `a_share_refills_as_time_passes` and
     `admission_through_a_limit_share_allocates_nothing`. The claiming task is
@@ -4773,6 +4785,8 @@ suites, each at its backend's highest storable total),
     `an_unreachable_allocator_leaves_the_last_share_enforced`,
     `an_instance_that_cannot_claim_stops_serving_when_its_grant_lapses`,
     `an_instance_never_answered_stops_serving_after_one_share_lifetime`,
+    `a_failed_batch_does_not_fence_the_accounts_of_an_answered_one`,
+    `slots_wanted_together_survive_a_claim_that_fails`,
     `a_limits_change_is_divided_again_across_the_fleet`,
     `three_busy_instances_serve_a_fleet_rate_limit_once`,
     `unequal_traffic_under_a_fleet_rate_limit_is_not_refused`,

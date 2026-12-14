@@ -287,6 +287,9 @@ pub(crate) struct FleetState {
     /// The most slots known to be wanted at once since it was last taken:
     /// written only when a share of the ceiling refuses.
     wanted: AtomicU64,
+    /// A share cut from limits not installed here yet, kept until they are.
+    /// Control plane only.
+    ahead: std::sync::Mutex<Option<EnforcedShare>>,
     /// The heaviest quote presented since it was last taken. On no line of
     /// its own: it is read by every weighted request beside `asked`, which
     /// that request writes, and written only by a quote heavier than any
@@ -305,6 +308,7 @@ impl FleetState {
             asked: Tallies::default(),
             refused: Tallies::default(),
             wanted: AtomicU64::new(0),
+            ahead: std::sync::Mutex::new(None),
             heaviest: AtomicU64::new(0),
         }
     }
@@ -328,15 +332,20 @@ impl FleetState {
         }
     }
 
-    /// A share of the ceiling that allows `ceiling` slots refused a request:
-    /// that many were held, and one more was wanted.
+    /// A share of the ceiling refused a request. `held` is how many slots
+    /// are known to have been held when it did: that many and one more were
+    /// wanted. `None` when that is not known, because the share was lowered
+    /// under the request; the refusal is counted and says no more.
     ///
     /// What is in flight when a claim is planned says nothing of this. Two
     /// requests that arrive together at a share of one slot, and are both
     /// gone before the next claim, wanted two.
-    pub(crate) fn refuse_slot(&self, ceiling: u32) {
+    pub(crate) fn refuse_slot(&self, held: Option<u32>) {
         Self::tally(&self.refused, Dimension::Concurrency, 1);
-        let wanted = u64::from(ceiling) + 1;
+        let Some(held) = held else {
+            return;
+        };
+        let wanted = u64::from(held) + 1;
         if wanted > self.wanted.load(Ordering::Relaxed) {
             self.wanted.fetch_max(wanted, Ordering::Relaxed);
         }
@@ -420,6 +429,26 @@ impl FleetState {
             requests: requests.map(ShareBucket::new),
             weighted: weighted.map(ShareBucket::new),
         })));
+        // The control plane may have answered for these limits before they
+        // were installed. That share is cut from the bucket just begun.
+        let ahead = self.ahead.lock().expect("deferred share poisoned").take();
+        if let Some(share) = ahead.filter(|share| share.limits_revision == revision) {
+            self.enforce(EnforcedShare {
+                requests: share.requests.or(requests),
+                weighted: share.weighted.or(weighted),
+                ..share
+            });
+        }
+    }
+
+    /// Keep `share`, cut from limits not installed here, until they are.
+    ///
+    /// The share in force is left alone: it is the one the limits installed
+    /// are enforced through, and replacing it would leave them to a bucket
+    /// that has spent nothing. [`FleetState::begin`] applies what is kept
+    /// when its limits arrive, and forgets it if other limits do.
+    pub(crate) fn defer(&self, share: EnforcedShare) {
+        *self.ahead.lock().expect("deferred share poisoned") = Some(share);
     }
 
     /// Enforce `share` from now on. The caller serialises writers.
@@ -672,7 +701,16 @@ mod tests {
         fleet.ask(Dimension::Weighted, 5);
         fleet.refuse(Dimension::Requests, 2);
         fleet.refuse(Dimension::Weighted, 3);
-        fleet.refuse(Dimension::Concurrency, 4);
+        fleet.refuse(Dimension::Concurrency, 3);
+        // A slot refused with no count of what was held is a refusal, and
+        // says nothing of how many were wanted.
+        fleet.refuse_slot(None);
+        assert_eq!(fleet.take_wanted(), 0);
+        fleet.refuse_slot(Some(2));
+        fleet.refuse_slot(None);
+        fleet.refuse_slot(Some(1));
+        assert_eq!(fleet.take_wanted(), 3);
+        assert_eq!(fleet.take_wanted(), 0);
         // The heaviest quote is the heaviest weighted one, of what was asked
         // and not of what was refused, since it was last taken.
         assert_eq!(fleet.take_heaviest(), 7);
@@ -698,7 +736,7 @@ mod tests {
             ShareTally {
                 requests: 2,
                 weighted: 12,
-                concurrency: 4
+                concurrency: 7
             }
         );
     }

@@ -1320,3 +1320,155 @@ async fn an_instance_never_answered_stops_serving_after_one_share_lifetime() {
     instance.finish();
     instance.runtime.shutdown().await.unwrap();
 }
+
+/// Slots wanted together are remembered until a claim that reports them is
+/// answered. A claim that fails has reported nothing, and the reading it
+/// took must not be lost with it.
+#[tokio::test(start_paused = true)]
+async fn slots_wanted_together_survive_a_claim_that_fails() {
+    let store = store_with(2, LimitScope::Fleet);
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let wanted = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let allocator: Arc<dyn ShareAllocator> = Arc::new(
+        DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+            let (down, wanted) = (Arc::clone(&down), Arc::clone(&wanted));
+            move |store, holder, claims, ttl, now| {
+                let (down, wanted) = (Arc::clone(&down), Arc::clone(&wanted));
+                async move {
+                    if down.load(Ordering::SeqCst) {
+                        return Err(ShareError::Storage(StoreError("partitioned".into())));
+                    }
+                    wanted
+                        .lock()
+                        .unwrap()
+                        .extend(claims.iter().map(|claim| claim.demand.concurrency));
+                    store.claim_shares(holder, &claims, ttl, now).await
+                }
+            }
+        }),
+    );
+    let mut other = Instance::start(&store, &clock).await;
+    let mut instance = Instance::start_claiming(&store, allocator, &clock).await;
+    assert_eq!(settle(&mut other, &mut instance).await, (1, 1));
+    // One request at a time, until one slot is what it reports wanting and
+    // one slot is its share.
+    for _ in 0..80 {
+        other.saturate();
+        instance.finish();
+        assert_eq!(instance.request(), Ok(()));
+        other.rounds(1).await;
+        instance.rounds(1).await;
+    }
+    assert_eq!(wanted.lock().unwrap().last(), Some(&1));
+    instance.finish();
+
+    // Two arrive together while its claims fail: one is served, one is
+    // refused, and both are gone before any claim is answered.
+    down.store(true, Ordering::SeqCst);
+    let failures = |instance: &Instance| instance.handle.report().shares.claim_failures;
+    let failed = failures(&instance);
+    wait(|| failures(&instance) > failed).await;
+    assert_eq!(instance.request(), Ok(()));
+    assert_eq!(instance.request(), Err(DenyReason::ConcurrencyLimited));
+    instance.finish();
+    let failed = failures(&instance);
+    wait(|| failures(&instance) >= failed + 3).await;
+
+    // The first claim that is answered says two were wanted.
+    wanted.lock().unwrap().clear();
+    down.store(false, Ordering::SeqCst);
+    instance.rounds(1).await;
+    assert_eq!(wanted.lock().unwrap().first(), Some(&2));
+
+    other.finish();
+    other.runtime.shutdown().await.unwrap();
+    instance.runtime.shutdown().await.unwrap();
+}
+
+/// An instance serving more accounts than one claim carries sends several
+/// batches. One that fails says nothing of the batches answered before it:
+/// their grants were renewed, and they are not fenced when the failing
+/// batch's lapse.
+#[tokio::test(start_paused = true)]
+async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
+    let accounts = tollgate_store::MAX_SHARE_CLAIMS as u128 + 1;
+    let last = AccountId(accounts);
+    let store = store_with(4, LimitScope::Fleet);
+    for account in 2..=accounts {
+        store.create_account(AccountConfig {
+            account_id: AccountId(account),
+            initial_balance: CostUnits(1_000),
+            status: AccountStatus::Active,
+            capacity_class: CapacityClass::Assured,
+        });
+        let snapshot = AccountSnapshot::builder(
+            AccountId(account),
+            Generation(1),
+            AccountStatus::Active,
+            t(100_000),
+            PermissionBits::bit(0),
+            limits(4, LimitScope::Fleet),
+            Arc::new(
+                CostTable::builder(CostUnits(0), CostUnits(0))
+                    .weight(&Op, CostUnits(1))
+                    .build(),
+            ),
+        )
+        .build();
+        store
+            .publish_snapshot(
+                Principal(1_000 + account),
+                PublishableSnapshot::try_new(Arc::new(snapshot)).unwrap(),
+            )
+            .unwrap();
+    }
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    // Only the batch that carries the last account fails.
+    let allocator: Arc<dyn ShareAllocator> = Arc::new(
+        DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+            let down = Arc::clone(&down);
+            move |store, holder, claims, ttl, now| {
+                let down = Arc::clone(&down);
+                async move {
+                    if down.load(Ordering::SeqCst)
+                        && claims.iter().any(|claim| claim.account == last)
+                    {
+                        return Err(ShareError::Storage(StoreError("partitioned".into())));
+                    }
+                    store.claim_shares(holder, &claims, ttl, now).await
+                }
+            }
+        }),
+    );
+    let mut instance = Instance::start_claiming(&store, allocator, &clock).await;
+    let every = accounts as u64;
+    for _ in 0..600 {
+        if instance.handle.report().shares.accounts == every {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(instance.handle.report().shares.accounts, every);
+    instance.rounds(2).await;
+
+    down.store(true, Ordering::SeqCst);
+    let failures = |instance: &Instance| instance.handle.report().shares.claim_failures;
+    let failed = failures(&instance);
+    wait(|| failures(&instance) >= failed + 2).await;
+    // Every grant from before the failures lapses. The first batch is still
+    // being answered, so its accounts' grants are renewed.
+    clock.advance(SignedDuration::from_secs(11));
+    let failed = failures(&instance);
+    wait(|| failures(&instance) >= failed + 2).await;
+    assert_eq!(
+        instance.handle.report().shares.accounts_fenced,
+        1,
+        "only the account whose own claim went unanswered"
+    );
+    assert_eq!(instance.saturate(), 4, "an account of the answered batch");
+
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+}
