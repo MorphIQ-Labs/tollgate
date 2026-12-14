@@ -54,6 +54,7 @@ pub mod lease_manager;
 pub mod period_roller;
 mod registry;
 pub mod runtime;
+pub mod share_manager;
 pub mod snapshot_manager;
 mod task_health;
 pub mod usage_writer;
@@ -77,6 +78,7 @@ pub use runtime::{
     InstanceRuntimeConfigError, RuntimeHandle, RuntimeReadiness, RuntimeReport,
     RuntimeShutdownReport, RuntimeWriterError,
 };
+pub use share_manager::{ShareClaimConfig, ShareStats};
 pub use tollgate_store::{Clock, ManualClock, SystemClock};
 /// Holds secret configuration such as [`HttpStoreConfig::identity_pem`], and
 /// wipes it when dropped.

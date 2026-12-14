@@ -357,6 +357,36 @@ impl SlotRegistry {
             .collect()
     }
 
+    /// Every account with a live member whose limits are fleet-scoped, each
+    /// with one such principal through which its admission state is reached.
+    /// Ordered by account, and the lowest principal of each, so the answer
+    /// does not depend on the order members are visited in.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "each account reduces its members to their minimum, and the result is sorted"
+    )]
+    pub(crate) fn fleet_accounts(&self, now: Timestamp) -> Vec<(AccountId, Principal)> {
+        let inner = self.inner.lock().expect("slot registry poisoned");
+        let mut accounts: Vec<_> = inner
+            .members
+            .iter()
+            .filter_map(|(&account, members)| {
+                members
+                    .iter()
+                    .filter(|(_, snapshot)| {
+                        snapshot.status == AccountStatus::Active
+                            && now < snapshot.valid_until
+                            && snapshot.limits.limit_scope() == tollgate_core::LimitScope::Fleet
+                    })
+                    .map(|(&principal, _)| principal)
+                    .min()
+                    .map(|principal| (account, principal))
+            })
+            .collect();
+        accounts.sort_unstable();
+        accounts
+    }
+
     pub(crate) fn retained_slots(&self) -> usize {
         self.inner
             .lock()
@@ -494,6 +524,73 @@ mod tests {
         assert!(changed.has_changed().unwrap());
         assert!(registry.bindings().is_empty());
         assert_eq!(registry.retained_slots(), 1);
+    }
+
+    /// Shares are claimed for exactly the accounts this lists: fleet-scoped,
+    /// with a member that is active and has not expired.
+    #[test]
+    fn fleet_accounts_are_the_live_fleet_scoped_ones_and_nothing_else() {
+        use tollgate_admission::{ArcSwapSnapshotMap, SnapshotMap};
+        use tollgate_core::{CostTable, Generation, LimitScope, PermissionBits, ResolvedLimits};
+        let (registry, _changed) = SlotRegistry::observed(LocalSharding::SINGLE);
+        let map = ArcSwapSnapshotMap::default();
+        let now = Timestamp::from_second(100).unwrap();
+        let later = Timestamp::from_second(200).unwrap();
+        let fleet = ResolvedLimits::new(100).with_limit_scope(LimitScope::Fleet);
+        let members = [
+            // Account 3 is listed first to show the answer is ordered.
+            (31, 3, AccountStatus::Active, later, fleet),
+            (12, 1, AccountStatus::Active, later, fleet),
+            (11, 1, AccountStatus::Active, later, fleet),
+            // Fleet-scoped, but not served: suspended, and expired at `now`.
+            (41, 4, AccountStatus::Suspended, later, fleet),
+            (51, 5, AccountStatus::Active, now, fleet),
+            // Served, but its limits bound one instance.
+            (
+                61,
+                6,
+                AccountStatus::Active,
+                later,
+                ResolvedLimits::new(100),
+            ),
+            // An account with one member that qualifies and one that does not.
+            (72, 7, AccountStatus::Suspended, later, fleet),
+            (73, 7, AccountStatus::Active, later, fleet),
+        ];
+        for (principal, account, status, until, limits) in members {
+            let principal = Principal(principal);
+            let snapshot = Arc::new(
+                AccountSnapshot::builder(
+                    AccountId(account),
+                    Generation(1),
+                    status,
+                    until,
+                    PermissionBits::bit(0),
+                    limits,
+                    Arc::new(CostTable::builder(CostUnits(0), CostUnits(0)).build()),
+                )
+                .build(),
+            );
+            map.install(principal, snapshot, registry.slot(AccountId(account)))
+                .unwrap();
+            registry.observe_many([(principal, map.get(&principal))]);
+        }
+        assert_eq!(
+            registry.fleet_accounts(now),
+            vec![
+                (AccountId(1), Principal(11)),
+                (AccountId(3), Principal(31)),
+                (AccountId(7), Principal(73)),
+            ]
+        );
+        // One instant earlier the expiring member is still served.
+        let before = Timestamp::from_second(99).unwrap();
+        assert!(
+            registry
+                .fleet_accounts(before)
+                .contains(&(AccountId(5), Principal(51)))
+        );
+        assert!(registry.fleet_accounts(later).is_empty());
     }
 
     #[test]

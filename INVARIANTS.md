@@ -105,6 +105,10 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
    deliberate — the counter is a local atomic, like every other local mechanism
    here, and aggregating it would need the synchronous coordination the request
    path exists to avoid (1). Size the cap against the fleet, not one process.
+   Scoping an account's limits to the fleet (50) does not divide the cap: a
+   limit there is a rate or a ceiling that an instance can hold a share of,
+   and the cap is a cumulative allowance, which could only be bounded across
+   instances by funding it from the ledger as a lease is.
    The cap is *not* sharded the way the grant is: a grant divides because its
    shards sum back to it, while N per-locality caps would either refuse an
    elastic request while headroom sat unreachable on another core, or silently
@@ -2141,7 +2145,10 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     `scripts/check_allocations.sh` and proves the counter crate has no normal
     reverse dependency from a release binary.
 
-25. **Concurrency ceilings are exact, per instance, and released once.** Each
+25. **Concurrency ceilings are exact, per instance, and released once.** The
+    account ceiling an instance enforces is the published one, or its share
+    of it when the account's limits are scoped to the fleet (50); either way
+    it is enforced by the gauge described here. Each
     stable account and principal gauge tracks every admitted request, including
     while its optional ceiling is absent. Before first activation, occupancy
     is direct-indexed by request locality so opt-in sharding does not recreate
@@ -4469,14 +4476,16 @@ suites, each at its backend's highest storable total),
     anything but the instance's own state.
 
     **A share's bucket keeps what was spent.** Replacing a share within one
-    limits revision carries over what was taken and not yet refilled: more
-    capacity is usable at once, and less leaves the difference owed, refilled
-    at the new rate before anything more is admitted, so shrinking a share and
-    growing it again admits nothing twice. Over any sequence of takes and
-    resizes a bucket admits at most the largest capacity it ever had plus what
-    the largest rate it ever had refills in the time elapsed; left idle for
-    its refill time it admits its whole capacity. A take that races the
-    replacement may be forgotten: at most one per request thread per change.
+    limits revision carries over what was taken and not yet refilled, up to
+    the new capacity: more capacity is usable at once, and less leaves the
+    bucket empty at worst, never in debt, so an instance told to shrink is
+    never refusing for longer than an empty bucket of its new share would.
+    Over any sequence of takes and resizes a bucket admits at most the
+    capacity it started with, plus every increase of capacity a resize gave
+    it, plus what the largest rate it ever had refills in the time elapsed;
+    left idle for its refill time it admits its whole capacity. A take that
+    races the replacement may be forgotten: at most one per request thread per
+    change.
 
     **A share of the ceiling bounds occupancy and revokes nothing.** Lowering
     it below what is in flight refuses new work until that drains. A weighted
@@ -4490,10 +4499,40 @@ suites, each at its backend's highest storable total),
     the share's. An account whose limits bound one instance carries none of
     this state and its admission reads none of it.
 
-    No runtime claims a share on an instance's behalf yet, so no instance is
-    told one: every instance still enforces the limits its snapshot states,
-    whatever their scope. The elastic overage cap (1) and the execution
-    capacity reserve (30) are per instance by design and are not divided.
+    **Claimed by the runtime.** One task per runtime claims for every
+    fleet-scoped account the instance serves, once per `claim_interval`, under
+    a holder id drawn when the runtime starts. It applies each answer per
+    dimension: the granted share when nothing more is coming; the whole
+    published limit, through the share's own bucket, while more is coming; and
+    the published limit, with no share at all, on an instance that asked for
+    nothing and was granted nothing, so the first request traffic brings to an
+    instance is served. An instance that asked for some and was granted none
+    enforces none: the limit is in use elsewhere. An answer that shrinks the
+    instance is attested by a claim sent at once, and a ceiling lowered below
+    what is in flight is attested only as that drains.
+
+    **Demand is reported for a reason.** What an instance reports is a running
+    average of what it was offered, as the power of two at or above it, and
+    the report changes only when the instance had reported nothing, when its
+    share refused work and it is offered more, or when it is offered a quarter
+    of its report or less, in which case the report halves. So steady traffic
+    moves no share, two instances under about the same load are divided equal
+    parts, and a quiet instance gives its share up over a few intervals.
+
+    **The fleet's bound.** With every instance enforcing a share, a fleet
+    admits at most the limit in each dimension. It admits more only through
+    instances enforcing the published limit, and then at most the limit once
+    more for each such instance. Under sustained traffic the fleet settles on
+    shares that sum to the limit, and serves it.
+
+    **An unreachable allocator changes nothing.** An instance whose claim
+    fails keeps enforcing what it last applied, neither the published limit
+    nor nothing, and reports the failure; its next answered claim restores
+    the division. Shutting down releases everything the instance holds, so
+    the survivors are granted it at their next claim.
+
+    The elastic overage cap (1) and the execution capacity reserve (30) are
+    per instance by design and are not divided.
 
     Enforcement: `settle_claim` is the one sizing rule both backends call, and
     it is the only writer of a reservation. `MemoryStore` settles under its
@@ -4537,7 +4576,7 @@ suites, each at its backend's highest storable total),
     `a_bucket_never_admits_past_its_capacity_and_refill`,
     `an_idle_bucket_admits_its_whole_capacity` and
     `a_resize_keeps_what_was_spent`;
-    `a_smaller_share_owes_what_was_spent_from_the_larger`,
+    `a_smaller_share_is_empty_at_worst_and_never_in_debt`,
     `a_larger_share_is_usable_at_once_and_keeps_what_was_spent`,
     `a_fleet_account_with_no_share_enforces_the_published_limit`,
     `a_request_share_is_enforced_in_place_of_the_published_limit`,
@@ -4546,5 +4585,33 @@ suites, each at its backend's highest storable total),
     `a_concurrency_share_bounds_occupancy_and_revokes_nothing`,
     `a_principal_ceiling_refusal_is_not_counted_against_the_share`,
     `a_share_cut_from_other_limits_is_not_enforced`,
-    `an_instance_scoped_account_has_no_share_until_it_is_fleet_scoped` and
-    `admission_through_a_limit_share_allocates_nothing`.
+    `an_instance_scoped_account_has_no_share_until_it_is_fleet_scoped`,
+    `a_share_refills_as_time_passes` and
+    `admission_through_a_limit_share_allocates_nothing`. The claiming task is
+    `ShareManager`, the only caller of `enforce_share`:
+    `a_claim_reports_traffic_and_attests_nothing_before_any_grant`,
+    `a_report_changes_only_for_a_reason`,
+    `a_refusing_share_reports_the_traffic_it_is_offered`,
+    `a_quiet_account_gives_its_demand_up_by_halves`,
+    `the_attestation_is_what_is_enforced_and_never_less_than_in_flight`,
+    `a_granted_share_is_enforced_and_a_pending_one_is_the_published_limit`,
+    `no_share_is_enforced_only_on_an_instance_that_asked_for_some` and
+    `a_smaller_answer_within_one_revision_is_a_shrink`. The fleet's behaviour
+    is witnessed by production components alone, whole runtimes over one
+    store with nothing stepped by hand:
+    `two_busy_instances_settle_on_exactly_the_account_ceiling`,
+    `three_busy_instances_settle_on_exactly_the_account_ceiling`,
+    `instance_scoped_limits_are_not_divided`,
+    `traffic_pinned_to_one_instance_is_served_the_whole_limit`,
+    `share_follows_traffic_from_one_instance_to_the_other`,
+    `a_one_slot_limit_stays_with_the_instance_using_it_and_moves_when_it_stops`,
+    `an_instance_that_shuts_down_returns_its_share_at_once`,
+    `a_killed_instances_share_returns_after_its_grant_lapses`,
+    `an_unreachable_allocator_leaves_the_last_share_enforced`,
+    `a_limits_change_is_divided_again_across_the_fleet`,
+    `three_busy_instances_serve_a_fleet_rate_limit_once`,
+    `a_fleet_rate_limit_is_served_whole_by_the_one_busy_instance` and
+    `a_fleet_rate_limit_keeps_being_served_while_traffic_moves`; and as
+    separate processes over HTTP and PostgreSQL,
+    `a_fleet_scoped_rate_limit_is_served_once_across_the_deployment` and
+    `a_fleet_scoped_limit_holds_through_a_server_outage_and_a_killed_instance`.

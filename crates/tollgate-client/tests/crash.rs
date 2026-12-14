@@ -92,6 +92,11 @@ fn store() -> Arc<MemoryStore> {
 
 fn config(queue_capacity: usize) -> InstanceRuntimeConfig {
     InstanceRuntimeConfig {
+        shares: tollgate_client::ShareClaimConfig {
+            claim_interval: std::time::Duration::from_secs(1),
+            share_ttl: std::time::Duration::from_secs(10),
+            claim_timeout: std::time::Duration::from_secs(1),
+        },
         snapshot_history_capacity:
             tollgate_admission::ArcSwapSnapshotMap::DEFAULT_GENERATION_CAPACITY,
         snapshots: SnapshotManagerConfig {
@@ -170,6 +175,7 @@ fn run_and_kill(store: &Arc<MemoryStore>, queue_capacity: usize, attempts: u64) 
         .unwrap();
     let committed = instance.block_on(async {
         let (runtime, handle) = InstanceRuntime::spawn(
+            store.clone(),
             store.clone(),
             store.clone(),
             sink,

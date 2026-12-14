@@ -68,8 +68,14 @@ fn spawn_instance(store: &Arc<MemoryStore>, clock: &Arc<ManualClock>) -> Instanc
         store.clone(),
         store.clone(),
         store.clone(),
+        store.clone(),
         clock.clone(),
         InstanceRuntimeConfig {
+            shares: tollgate_client::ShareClaimConfig {
+                claim_interval: std::time::Duration::from_secs(1),
+                share_ttl: std::time::Duration::from_secs(10),
+                claim_timeout: std::time::Duration::from_secs(1),
+            },
             snapshot_history_capacity:
                 tollgate_admission::ArcSwapSnapshotMap::DEFAULT_GENERATION_CAPACITY,
             snapshots: SnapshotManagerConfig {

@@ -182,9 +182,15 @@ async fn install_admission(principal: Principal) -> (InstanceRuntime, RuntimeHan
     let (runtime, handle) = InstanceRuntime::spawn(
         store.clone(),
         store.clone(),
+        store.clone(),
         store,
         Arc::new(ManualClock::new(now())),
         InstanceRuntimeConfig {
+            shares: tollgate_client::ShareClaimConfig {
+                claim_interval: std::time::Duration::from_secs(1),
+                share_ttl: std::time::Duration::from_secs(10),
+                claim_timeout: std::time::Duration::from_secs(1),
+            },
             snapshot_history_capacity:
                 tollgate_admission::ArcSwapSnapshotMap::DEFAULT_GENERATION_CAPACITY,
             snapshots: SnapshotManagerConfig {

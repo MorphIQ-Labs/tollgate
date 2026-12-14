@@ -43,6 +43,11 @@ enforcement mode, and how long the snapshot is valid. You compile it once per
 policy change, never per request, and the control plane distributes it to
 every instance.
 
+An account's rate and concurrency limits bound each instance separately unless
+they are scoped to the fleet, in which case the control plane divides each
+limit between the instances serving the account and the deployment serves it
+once. See [fleet-scoped limits](FLEET_LIMITS.md).
+
 Snapshots carry a **generation**. An instance never moves a principal back to
 an older generation, and a revocation is a durable, generation-ordered
 tombstone, so a delayed message cannot resurrect a revoked credential. A

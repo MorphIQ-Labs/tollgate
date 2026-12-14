@@ -124,6 +124,7 @@ pub async fn fixture_mode<G: tollgate_admission::CapacityGate>(
         store.clone(),
         store.clone(),
         store.clone(),
+        store.clone(),
         clock.clone(),
         config,
     )
@@ -161,6 +162,11 @@ pub fn request(body: Body) -> Request {
 
 pub fn runtime_config(queue_capacity: usize) -> InstanceRuntimeConfig {
     InstanceRuntimeConfig {
+        shares: tollgate_client::ShareClaimConfig {
+            claim_interval: std::time::Duration::from_secs(1),
+            share_ttl: std::time::Duration::from_secs(10),
+            claim_timeout: std::time::Duration::from_secs(1),
+        },
         snapshots: SnapshotManagerConfig {
             principals: TrackedPrincipals::Fixed(vec![Principal(1)]),
             refresh_interval: Duration::from_millis(20),

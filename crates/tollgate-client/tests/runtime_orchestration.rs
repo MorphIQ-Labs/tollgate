@@ -37,6 +37,11 @@ fn t(n: i64) -> Timestamp {
 }
 fn config() -> InstanceRuntimeConfig {
     InstanceRuntimeConfig {
+        shares: tollgate_client::ShareClaimConfig {
+            claim_interval: std::time::Duration::from_secs(1),
+            share_ttl: std::time::Duration::from_secs(10),
+            claim_timeout: std::time::Duration::from_secs(1),
+        },
         snapshot_history_capacity:
             tollgate_admission::ArcSwapSnapshotMap::DEFAULT_GENERATION_CAPACITY,
         snapshots: SnapshotManagerConfig {
@@ -129,6 +134,7 @@ fn start(
     config: InstanceRuntimeConfig,
 ) -> (InstanceRuntime, RuntimeHandle) {
     InstanceRuntime::spawn(
+        store.clone(),
         store.clone(),
         store.clone(),
         store.clone(),
@@ -453,6 +459,7 @@ async fn a_dead_manager_is_joined_then_restarted_with_backoff() {
     let (_scripted, allocator) = Scripted::panicking().spawn(&store);
     let (runtime, handle) = InstanceRuntime::spawn(
         store.clone(),
+        allocator.clone(),
         allocator,
         store.clone(),
         Arc::new(ManualClock::new(t(100))),
@@ -536,6 +543,7 @@ async fn shutdown_reports_an_account_whose_release_blocks_past_the_deadline() {
     };
     let (runtime, handle) = InstanceRuntime::spawn(
         store.clone(),
+        allocator.clone(),
         allocator,
         store.clone(),
         Arc::new(ManualClock::new(t(100))),
@@ -687,6 +695,7 @@ async fn a_refresh_outage_preserves_a_fresh_accounts_manager() {
         source.clone(),
         store.clone(),
         store.clone(),
+        store.clone(),
         Arc::new(ManualClock::new(t(100))),
         config(),
     )
@@ -731,6 +740,7 @@ async fn catalogue_removal_withdraws_a_still_fresh_map_entry_and_can_restore_it(
     let source = catalogue_source(&store, &visible);
     let (runtime, handle) = InstanceRuntime::spawn(
         source.clone(),
+        store.clone(),
         store.clone(),
         store.clone(),
         Arc::new(ManualClock::new(t(100))),
@@ -859,6 +869,7 @@ async fn an_accounting_integrity_fault_stops_the_instance_without_restart() {
     let (_scripted, allocator) = Scripted::refusing_release().spawn(&store);
     let (runtime, handle) = InstanceRuntime::spawn(
         store.clone(),
+        allocator.clone(),
         allocator,
         store.clone(),
         Arc::new(ManualClock::new(t(100))),
@@ -898,6 +909,7 @@ async fn a_dead_snapshot_task_stops_the_runtime() {
         source,
         store.clone(),
         store.clone(),
+        store.clone(),
         Arc::new(ManualClock::new(t(100))),
         config(),
     )
@@ -922,6 +934,7 @@ async fn a_dead_usage_writer_stops_the_runtime_and_releases_its_leases() {
         }),
     );
     let (runtime, handle) = InstanceRuntime::spawn(
+        store.clone(),
         store.clone(),
         store.clone(),
         sink,
@@ -980,6 +993,7 @@ async fn invalid_component_settings_are_rejected_before_spawning_the_runtime() {
     for config in [snapshots, leases, usage, clock_domain, phase_overflow] {
         assert!(
             InstanceRuntime::spawn(
+                store.clone(),
                 store.clone(),
                 store.clone(),
                 store.clone(),
@@ -1057,9 +1071,15 @@ async fn an_in_flight_release_cannot_start_a_refill_after_shutdown_pauses_it() {
     let clock = Arc::new(ManualClock::new(t(100)));
     let mut cfg = config();
     cfg.leases.store_call_timeout = Duration::from_secs(5);
-    let (runtime, handle) =
-        InstanceRuntime::spawn(store.clone(), allocator, store.clone(), clock.clone(), cfg)
-            .unwrap();
+    let (runtime, handle) = InstanceRuntime::spawn(
+        store.clone(),
+        allocator,
+        store.clone(),
+        store.clone(),
+        clock.clone(),
+        cfg,
+    )
+    .unwrap();
     wait(|| handle.readiness(t(100)).is_ready()).await;
     let permit = handle.recorder().try_reserve().unwrap();
     clock.set(t(399));
@@ -1090,6 +1110,7 @@ async fn a_push_only_source_reports_unresolved_principals_without_enumeration() 
     let store = store();
     let (runtime, handle) = InstanceRuntime::spawn(
         push_only_source(&store),
+        store.clone(),
         store.clone(),
         store.clone(),
         Arc::new(ManualClock::new(t(100))),
@@ -1124,6 +1145,7 @@ async fn freshness_expiry_retires_a_manager_without_another_snapshot_notificatio
     let mut cfg = config();
     cfg.snapshots.refresh_interval = Duration::from_secs(3_600);
     let (runtime, handle) = InstanceRuntime::spawn(
+        store.clone(),
         store.clone(),
         store.clone(),
         store.clone(),
@@ -1249,6 +1271,7 @@ async fn rejected_and_permanently_lost_usage_withdraw_accounting_readiness() {
         let (runtime, handle) = InstanceRuntime::spawn(
             store.clone(),
             store.clone(),
+            store.clone(),
             rejecting_sink(permanent),
             Arc::new(ManualClock::new(t(100))),
             config(),
@@ -1279,6 +1302,7 @@ async fn a_second_crash_reports_parked_grants_after_releasing_an_inherited_capab
     cfg.leases.target_grant = CostUnits(100);
     let (runtime, handle) = InstanceRuntime::spawn(
         store.clone(),
+        allocator.clone(),
         allocator.clone(),
         store.clone(),
         Arc::new(ManualClock::new(t(100))),
@@ -1418,6 +1442,7 @@ async fn removing_the_last_principal_cancels_a_pending_manager_restart() {
     cfg.manager_restart_backoff = Duration::from_secs(1);
     let (runtime, handle) = InstanceRuntime::spawn(
         store.clone(),
+        allocator.clone(),
         allocator,
         store.clone(),
         Arc::new(ManualClock::new(t(100))),
@@ -1456,6 +1481,7 @@ async fn integrity_faults_in_idle_and_final_release_are_reported_as_terminal() {
         .spawn(&store);
         let (runtime, handle) = InstanceRuntime::spawn(
             store.clone(),
+            allocator.clone(),
             allocator,
             store.clone(),
             Arc::new(ManualClock::new(t(100))),
@@ -1502,6 +1528,7 @@ async fn a_consolidated_predecessor_is_not_reported_as_crash_exposure() {
     cfg.leases.low_water = CostUnits(50);
     let (runtime, handle) = InstanceRuntime::spawn(
         store.clone(),
+        allocator.clone(),
         allocator.clone(),
         store.clone(),
         Arc::new(ManualClock::new(t(100))),
@@ -1574,6 +1601,7 @@ async fn unanswered_consolidation(
     let allocator = unanswered_consolidator(&store, &committed, reply_error);
     let (runtime, handle) = InstanceRuntime::spawn(
         store.clone(),
+        allocator.clone(),
         allocator.clone(),
         store.clone(),
         Arc::new(ManualClock::new(t(100))),
@@ -1757,6 +1785,7 @@ async fn an_idle_supervisor_sleeps_until_it_has_something_to_do() {
         quiet.leases.poll_interval = Duration::from_secs(60);
         quiet.usage.flush_interval = Duration::from_secs(60);
         let (runtime, _handle) = InstanceRuntime::spawn(
+            store.clone(),
             store.clone(),
             store.clone(),
             store.clone(),

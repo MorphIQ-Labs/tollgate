@@ -190,6 +190,24 @@ covers the refusal fields and recovery procedure.
 | `unreadable_snapshots` | counter | answers | Pulls and pushes saying a stored snapshot does not decode. It counts each retry, so it rises every `unknown_ttl` while the row stays bad. | Those principals are denied as `unknown_principal`. Normal is zero; see [unreadable snapshots](SNAPSHOT_OPERATIONS.md#unreadable-snapshots). |
 | `unresolved` | gauge | principals | Principals with no currently valid resolution at the last pass. | Non-zero with `denials.unknown_principal` rising means distribution, not credentials. It reports the last pass, not task liveness. |
 
+### `shares`
+
+From `ShareStats`: how this instance's part of every
+[fleet-scoped](FLEET_LIMITS.md) account's limits is kept. All zero on an
+instance that serves no fleet-scoped account.
+
+| Field | Kind | Unit | Counts | A non-zero or rising value means |
+|---|---|---|---|---|
+| `claims` | counter | batches | Claim batches the control plane answered. | A flat count with `accounts` above zero means claims are failing; see the next two rows. |
+| `claim_failures` | counter | batches | Claim batches that failed or timed out. | The control plane or the path to it. Admission is unchanged: the instance keeps the shares it had. |
+| `consecutive_claim_failures` | gauge | batches | Failed batches in a row up to now. | The instance's shares are not being renewed and lapse `share_ttl` after its last answered claim. |
+| `accounts` | gauge | accounts | Fleet-scoped accounts claimed for in the last batch. | — |
+| `accounts_pending` | gauge | accounts | Accounts served against the published limit in some dimension while share is on its way. | Expected for a few claim intervals after traffic moves. A value that stays up means another instance is not giving share up. |
+| `accounts_without_share` | gauge | accounts | Accounts refused in some dimension because the limit is in use on other instances. | Expected for a limit smaller than the number of instances taking the account's traffic. |
+| `refused_requests` | counter | requests | Requests a share of a request-count limit refused. | The account is at its limit on this instance. |
+| `refused_units` | counter | cost units | Cost units a share of a weighted limit refused. | The same, for the weighted limit. |
+| `refused_concurrency` | counter | requests | Requests a share of an in-flight ceiling refused. | The same, for the in-flight ceiling. |
+
 ## Deny-reason labels
 
 `denials` has one label per `DenyReason`, in slot order. The label is
@@ -246,6 +264,7 @@ fields an embedder can export.
 | `counter_overflow` | flag | — | An aggregate saturated. |
 | `refill` | — | — | `LeaseStats` summed over accounts; see [`refill`](#refill). |
 | `snapshots` | — | — | `SnapshotStats`; see [`snapshots`](#snapshots). |
+| `shares` | — | — | `ShareStats`; see [`shares`](#shares). |
 | `accounting` | — | — | `WriterHealth`; see [`accounting`](#accounting). |
 | `sharding` | — | — | `ShardOccupancy`: `shards` and `affinities_assigned`, with `is_crowded()` and `crowded_shards()`. See [Reading the report](LOCAL_SHARDING.md#reading-the-report). |
 | `contention` | — | — | See [Contention](#contention). |

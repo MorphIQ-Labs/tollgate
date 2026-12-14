@@ -113,6 +113,11 @@ fn publishable(snapshot: Arc<AccountSnapshot>) -> PublishableSnapshot {
 
 fn runtime_config(principal: Principal) -> tollgate_client::InstanceRuntimeConfig {
     tollgate_client::InstanceRuntimeConfig {
+        shares: tollgate_client::ShareClaimConfig {
+            claim_interval: std::time::Duration::from_secs(1),
+            share_ttl: std::time::Duration::from_secs(10),
+            claim_timeout: std::time::Duration::from_secs(1),
+        },
         snapshot_history_capacity:
             tollgate_admission::ArcSwapSnapshotMap::DEFAULT_GENERATION_CAPACITY,
         snapshots: SnapshotManagerConfig {
@@ -1013,6 +1018,7 @@ async fn controlled_shutdown(mode: common::TransportMode) {
             };
             let (runtime, handle) = tollgate_client::InstanceRuntime::spawn(
                 http.clone(),
+                allocator.clone(),
                 allocator,
                 http,
                 clock,
@@ -1243,6 +1249,7 @@ async fn full_stack(mode: common::TransportMode) {
     ));
 
     let (runtime, engine) = tollgate_client::InstanceRuntime::spawn(
+        http.clone(),
         http.clone(),
         http.clone(),
         http.clone(),
