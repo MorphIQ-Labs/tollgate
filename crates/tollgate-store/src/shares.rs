@@ -363,14 +363,15 @@ fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
             .map(|&index| u128::from(at(level, index)))
             .sum()
     };
-    // The seated leasts fit the limit, so level zero does; search upward.
-    let (mut level, mut over) = (0u64, limit.saturating_add(1));
-    while over - level > 1 {
-        let middle = level + (over - level) / 2;
-        if used(middle) <= u128::from(limit) {
-            level = middle;
-        } else {
-            over = middle;
+    // The seated leasts fit the limit, so level zero does. What a level uses
+    // never falls as the level rises, so the highest that fits is built one
+    // bit at a time from the top: a fixed number of steps, whatever the limit.
+    let mut level = 0u64;
+    for bit in (0..u64::BITS).rev() {
+        // The bit is not yet set, so this cannot overflow.
+        let higher = level + (1 << bit);
+        if used(higher) <= u128::from(limit) {
+            level = higher;
         }
     }
     let mut parts = vec![0u64; parties.len()];
