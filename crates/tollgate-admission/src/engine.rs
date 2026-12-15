@@ -5235,10 +5235,22 @@ mod tests {
         // stays spent and the larger capacity is not handed out.
         assert!(state.enforce_share(NO_SHARE));
         assert_eq!(
-            state.enforced_share().unwrap().requests,
-            rate_share(1, 4),
+            state.enforced_share(),
+            Some(crate::EnforcedShare {
+                requests: rate_share(1, 4),
+                weighted: rate_share(1_000_000, 1_000_000),
+                ..NO_SHARE
+            }),
             "a rate left to the published limit is a share of all of it"
         );
+        // A rate the account does not limit has nothing to be a share of.
+        let (_, unlimited) = fleet_engine(
+            ResolvedLimits::new(64)
+                .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+                .unwrap(),
+        );
+        assert!(unlimited.enforce_share(NO_SHARE));
+        assert_eq!(unlimited.enforced_share(), Some(NO_SHARE));
         assert_eq!(
             engine.admit_one(request(1), t(0)).unwrap_err(),
             DenyReason::RequestRateLimited
@@ -5663,17 +5675,35 @@ mod tests {
             DenyReason::RequestRateLimited
         );
 
-        // A share kept for limits that never arrive is forgotten when other
-        // limits do: those begin with the whole published limit.
+        // One that leaves the request rate to the published limit, kept the
+        // same way, has it as a share of all of it when its limits arrive.
         assert!(state.enforce_share(crate::EnforcedShare {
             limits_revision: FLEET_REVISION + 2,
-            ..nothing
+            weighted: rate_share(10, 10),
+            ..NO_SHARE
         }));
-        let state = install(FLEET_REVISION + 3, 3);
+        let state = install(FLEET_REVISION + 2, 3);
         assert_eq!(
             state.enforced_share(),
             Some(crate::EnforcedShare {
-                limits_revision: FLEET_REVISION + 3,
+                limits_revision: FLEET_REVISION + 2,
+                requests: rate_share(1, 4),
+                weighted: rate_share(10, 10),
+                concurrency: None,
+            })
+        );
+
+        // A share kept for limits that never arrive is forgotten when other
+        // limits do: those begin with the whole published limit.
+        assert!(state.enforce_share(crate::EnforcedShare {
+            limits_revision: FLEET_REVISION + 3,
+            ..nothing
+        }));
+        let state = install(FLEET_REVISION + 4, 4);
+        assert_eq!(
+            state.enforced_share(),
+            Some(crate::EnforcedShare {
+                limits_revision: FLEET_REVISION + 4,
                 requests: rate_share(1, 4),
                 weighted: rate_share(1_000_000, 1_000_000),
                 concurrency: None,
@@ -5681,7 +5711,7 @@ mod tests {
         );
         drop(engine.admit_one(request(1), t(0)).unwrap());
         // And is not applied late if its revision is installed after all.
-        let state = install(FLEET_REVISION + 4, 4);
+        let state = install(FLEET_REVISION + 5, 5);
         assert_eq!(state.enforced_share().unwrap().requests, rate_share(1, 4));
     }
 

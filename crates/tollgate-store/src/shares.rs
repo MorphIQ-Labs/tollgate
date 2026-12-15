@@ -1361,6 +1361,102 @@ mod tests {
         fleet.assert_bounded();
     }
 
+    /// A weighted bucket seats only the holders whose heaviest quote it can
+    /// hold together. One that needs a part and has no seat is told it is
+    /// waiting; one that needs nothing of the bucket is not.
+    #[test]
+    fn a_holder_with_no_seat_for_its_quote_is_told_it_is_waiting() {
+        // Weighted bucket 50/s with capacity 100: a quote of 80 fits once.
+        let mut fleet = Fleet::new(fleet_limits(5, 10, 2));
+        let needs = |needed| ShareDemand {
+            weighted_needed: needed,
+            ..hungry()
+        };
+        for _ in 0..3 {
+            fleet.claim(1, needs(80));
+            fleet.claim(2, needs(80));
+        }
+        let seated = fleet.claim(1, needs(80));
+        assert!(seated.share.weighted.burst() >= 80, "{seated:?}");
+        assert!(!seated.pending.weighted);
+        let waiting = fleet.claim(2, needs(80));
+        assert!(waiting.share.weighted.is_zero(), "{waiting:?}");
+        assert!(waiting.pending.weighted);
+        let idle = fleet.claim(
+            3,
+            ShareDemand {
+                weighted: 0,
+                ..needs(80)
+            },
+        );
+        assert!(idle.share.weighted.is_zero());
+        assert!(!idle.pending.weighted);
+        fleet.assert_bounded();
+    }
+
+    /// A record carries the number of the claim that wrote it, whichever way
+    /// the claim was settled, and never one a backend could not keep.
+    #[test]
+    fn a_record_carries_the_number_of_the_claim_that_wrote_it() {
+        let limits = fleet_limits(50, 150, 10);
+        let own = HeldShare {
+            sequence: 3,
+            holder: HolderId(1),
+            limits_revision: 1,
+            granted: LimitShare {
+                requests: RateShare::of(20, 50, 150),
+                weighted: RateShare::ZERO,
+                concurrency: 4,
+            },
+            demand: hungry(),
+        };
+        let claim = |sequence| ShareClaim {
+            account: AccountId(7),
+            sequence,
+            enforcing: own.granted,
+            demand: hungry(),
+        };
+        // Settled against the limits its share was cut from.
+        let settled = settle_claim(limits, 1, HolderId(1), Some(&own), &[], &claim(9));
+        assert_eq!(settled.held.sequence, 9);
+        // Still enforcing a share cut from older limits: told to give it up.
+        let stale = settle_claim(limits, 2, HolderId(1), Some(&own), &[], &claim(9));
+        assert!(stale.share.is_zero());
+        assert_eq!(stale.held.sequence, 9);
+        let last = settle_claim(limits, 1, HolderId(1), Some(&own), &[], &claim(u64::MAX));
+        assert_eq!(last.held.sequence, MAX_SEQUENCE);
+
+        // Which is what tells a later claim from an earlier one or the same.
+        let at = Timestamp::from_second(10).unwrap();
+        assert!(overtaken(&own, at, &claim(2)).is_some());
+        assert!(overtaken(&own, at, &claim(4)).is_none());
+        let again = overtaken(&own, at, &claim(3)).expect("the claim on record");
+        assert_eq!(again.share, own.granted);
+        assert_eq!(again.expires_at, at);
+        assert_eq!(again.limits_revision, 1);
+        // It holds what it needs of everything it was granted any of.
+        assert!(!again.pending.requests && !again.pending.concurrency);
+        // Standing short of what it reported needing, it is still waiting.
+        let short = HeldShare {
+            demand: ShareDemand {
+                requests: 21,
+                weighted: 1,
+                weighted_needed: 0,
+                concurrency: 5,
+            },
+            ..own
+        };
+        let waiting = overtaken(&short, at, &claim(3)).expect("the claim on record");
+        assert!(waiting.pending.requests && waiting.pending.weighted);
+        assert!(waiting.pending.concurrency);
+        // At the last number a backend keeps, a higher one is the same one.
+        let last = HeldShare {
+            sequence: MAX_SEQUENCE,
+            ..own
+        };
+        assert!(overtaken(&last, at, &claim(u64::MAX)).is_some());
+    }
+
     #[test]
     fn an_attestation_never_frees_more_than_was_reserved() {
         let limits = fleet_limits(50, 150, 10);

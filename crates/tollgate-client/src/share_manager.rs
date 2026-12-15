@@ -383,6 +383,25 @@ fn released(next: &Held) -> Held {
     }
 }
 
+/// The published limit that may stand in for a share in answer to `grant`:
+/// the one installed here, if it is the revision the grant was cut from.
+fn published_for(report: &ShareReport, grant: &ShareGrant) -> Option<LimitShare> {
+    (report.limits_revision == grant.limits_revision).then_some(report.published)
+}
+
+/// How soon a grant with `lifetime` left must be claimed for again, if that
+/// is sooner than every `interval`: half its lifetime, when it would lapse
+/// before the claim after next.
+fn renewal(lifetime: Duration, interval: Duration) -> Option<Duration> {
+    (lifetime < interval.saturating_mul(2)).then_some(lifetime / 2)
+}
+
+/// Whether a count of accounts in some state is the first above none: the
+/// moment to say so in the log, once, and not at every claim while it lasts.
+const fn began(now: u64, before: u64) -> bool {
+    now > 0 && before == 0
+}
+
 /// Nothing, in every dimension: what an instance enforces once its grant has
 /// lapsed and its claims are not being answered.
 const fn fenced(limits_revision: u32) -> EnforcedShare {
@@ -762,18 +781,17 @@ impl Task {
                 ShareAnswer::Granted(grant) => {
                     // Answered: the slots it reported wanting were heard.
                     let mut held = Held { slots: 0, ..*next };
-                    let published = (report.limits_revision == grant.limits_revision)
-                        .then_some(report.published);
-                    let (enforced, told_to_shrink) = apply(&mut held, &grant, published);
+                    let (enforced, told_to_shrink) =
+                        apply(&mut held, &grant, published_for(report, &grant));
                     shrank |= told_to_shrink;
                     // The allocator may allow less than the lifetime asked
                     // for. A grant must be claimed again before it lapses, or
                     // the next claim finds nothing reserved for anyone.
                     let lifetime = Duration::try_from(grant.expires_at.duration_since(now))
                         .unwrap_or_default();
-                    if lifetime < self.config.claim_interval.saturating_mul(2) {
+                    if let Some(sooner) = renewal(lifetime, self.config.claim_interval) {
                         short_lived += 1;
-                        wait = wait.min(lifetime / 2);
+                        wait = wait.min(sooner);
                     }
                     self.held.insert(outcome.account, held);
                     state.share_stands_until(grant.expires_at);
@@ -812,7 +830,10 @@ impl Task {
         let wait = wait
             .max(self.config.claim_interval / 16)
             .max(Duration::from_millis(1));
-        if short_lived > 0 && self.counters.accounts_short_lived.load(Ordering::Relaxed) == 0 {
+        if began(
+            short_lived,
+            self.counters.accounts_short_lived.load(Ordering::Relaxed),
+        ) {
             tracing::warn!(
                 accounts = short_lived,
                 claim_interval_ms = self.config.claim_interval.as_millis(),
@@ -867,7 +888,10 @@ impl Task {
                 lapsed += 1;
             }
         }
-        if lapsed > 0 && self.counters.accounts_fenced.load(Ordering::Relaxed) == 0 {
+        if began(
+            lapsed,
+            self.counters.accounts_fenced.load(Ordering::Relaxed),
+        ) {
             tracing::error!(
                 accounts = lapsed,
                 "limit-share grants have lapsed with claims failing; refusing those accounts' requests until a claim is answered"
@@ -1456,8 +1480,23 @@ mod tests {
             Some(published()),
         );
         let (_, _, held) = plan(&held, &report(7, 1, 12, 2), SECOND);
+        let held = Held { slots: 3, ..held };
+        assert!(held.lapses_at.is_some() && !held.unshared);
         let after = released(&held);
         assert_eq!(after.share, LimitShare::ZERO);
+        // Nothing of it is granted, so nothing lapses; and the slots it
+        // reported wanting were heard.
+        assert_eq!(after.lapses_at, None);
+        assert!(after.unshared);
+        assert_eq!(after.slots, 0);
+        // A grant, later, is a grant again.
+        let mut granted = after;
+        apply(
+            &mut granted,
+            &grant(7, half(), SharePending::default()),
+            Some(published()),
+        );
+        assert!(granted.lapses_at.is_some() && !granted.unshared);
         // What it observed of the account is kept: the next claim measures
         // from here, not from the beginning.
         assert_eq!(after.asked, held.asked);
@@ -1768,6 +1807,43 @@ mod tests {
         // A share cut from the newer limits is its own, and is enforced.
         let (enforced, _) = apply(&mut held, &grant(8, half(), SharePending::default()), None);
         assert_eq!(enforced.requests, Some(half().requests));
+    }
+
+    #[test]
+    fn the_published_limit_stands_in_only_for_its_own_revision() {
+        let report = report(7, 0, 0, 0);
+        assert_eq!(
+            published_for(&report, &grant(7, half(), SharePending::default())),
+            Some(report.published)
+        );
+        assert_eq!(
+            published_for(&report, &grant(8, half(), SharePending::default())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_grant_is_renewed_sooner_only_when_it_would_lapse_first() {
+        // Two intervals of life are enough: the claim after next renews it.
+        assert_eq!(renewal(2 * SECOND, SECOND), None);
+        assert_eq!(renewal(3 * SECOND, SECOND), None);
+        // Any less, and it is claimed for at half of what is left.
+        assert_eq!(
+            renewal(2 * SECOND - Duration::from_nanos(1), SECOND),
+            Some(SECOND - Duration::from_nanos(1))
+        );
+        assert_eq!(renewal(SECOND, SECOND), Some(SECOND / 2));
+        assert_eq!(renewal(Duration::ZERO, SECOND), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_state_is_announced_when_it_begins_and_not_while_it_lasts() {
+        assert!(began(1, 0));
+        assert!(began(7, 0));
+        assert!(!began(0, 0));
+        assert!(!began(1, 1));
+        assert!(!began(3, 2));
+        assert!(!began(0, 2));
     }
 
     #[test]

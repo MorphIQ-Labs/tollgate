@@ -255,6 +255,17 @@ impl ShareBucket {
     }
 }
 
+/// Raise `most` to `value` if it is below it.
+///
+/// Read first, because it is read by every request and raised by few: a
+/// request that does not raise it writes nothing to the line the others
+/// read.
+fn raise_to(most: &AtomicU64, value: u64) {
+    if value > most.load(Ordering::Relaxed) {
+        most.fetch_max(value, Ordering::Relaxed);
+    }
+}
+
 /// One enforced share and the buckets that enforce it. Immutable but for the
 /// buckets' own state; a change of share publishes a successor.
 #[derive(Debug)]
@@ -365,9 +376,8 @@ impl FleetState {
 
     pub(crate) fn ask(&self, dimension: Dimension, units: u64) {
         Self::tally(&self.asked, dimension, units);
-        if matches!(dimension, Dimension::Weighted) && units > self.heaviest.load(Ordering::Relaxed)
-        {
-            self.heaviest.fetch_max(units, Ordering::Relaxed);
+        if matches!(dimension, Dimension::Weighted) {
+            raise_to(&self.heaviest, units);
         }
     }
 
@@ -384,10 +394,7 @@ impl FleetState {
         let Some(held) = held else {
             return;
         };
-        let wanted = u64::from(held) + 1;
-        if wanted > self.wanted.load(Ordering::Relaxed) {
-            self.wanted.fetch_max(wanted, Ordering::Relaxed);
-        }
+        raise_to(&self.wanted, u64::from(held) + 1);
     }
 
     /// `held` slots are held at once, a request having just taken one.
@@ -396,10 +403,7 @@ impl FleetState {
     /// that serves two requests together, and has finished both before the
     /// next claim, wanted two slots and refused nothing.
     pub(crate) fn occupy(&self, held: u32) {
-        let held = u64::from(held);
-        if held > self.wanted.load(Ordering::Relaxed) {
-            self.wanted.fetch_max(held, Ordering::Relaxed);
-        }
+        raise_to(&self.wanted, u64::from(held));
     }
 
     /// What is enforced here is backed by the control plane until `until`.

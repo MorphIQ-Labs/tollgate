@@ -1384,6 +1384,16 @@ async fn slots_wanted_together_survive_a_claim_that_fails() {
     down.store(false, Ordering::SeqCst);
     instance.rounds(1).await;
     assert_eq!(wanted.lock().unwrap().first(), Some(&2));
+    // Once heard it is not said again: one request at a time is one slot.
+    for _ in 0..80 {
+        other.saturate();
+        instance.finish();
+        assert_eq!(instance.request(), Ok(()));
+        other.rounds(1).await;
+        instance.rounds(1).await;
+    }
+    assert_eq!(wanted.lock().unwrap().last(), Some(&1));
+    instance.finish();
 
     other.finish();
     other.runtime.shutdown().await.unwrap();
@@ -1713,4 +1723,74 @@ async fn a_grant_with_almost_no_life_left_is_not_claimed_for_without_limit() {
 
     instance.finish();
     instance.runtime.shutdown().await.unwrap();
+}
+
+/// An allocator whose release takes `delay`.
+struct SlowRelease {
+    store: Arc<MemoryStore>,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl ShareAllocator for SlowRelease {
+    async fn claim_shares(
+        &self,
+        holder: HolderId,
+        claims: &[ShareClaim],
+        ttl: SignedDuration,
+        now: Timestamp,
+    ) -> Result<Vec<ShareOutcome>, ShareError> {
+        self.store.claim_shares(holder, claims, ttl, now).await
+    }
+
+    async fn release_shares(&self, holder: HolderId) -> Result<(), ShareError> {
+        tokio::time::sleep(self.delay).await;
+        self.store.release_shares(holder).await
+    }
+}
+
+/// Shutting down waits for the release, for as long as it is allowed: by
+/// the time the runtime has stopped, what it held is free. A release that
+/// takes most of its allowance is still a release.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_has_returned_the_shares_by_the_time_it_is_over() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    // A claim is allowed a hundred milliseconds, and the release two.
+    let slow: Arc<dyn ShareAllocator> = Arc::new(SlowRelease {
+        store: Arc::clone(&store),
+        delay: Duration::from_millis(150),
+    });
+    let mut instance = Instance::start_claiming(&store, slow, &clock).await;
+    for _ in 0..4 {
+        assert_eq!(instance.saturate(), 4);
+        instance.rounds(1).await;
+    }
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+
+    // No time passes: another holder is granted everything at once.
+    let claim = ShareClaim {
+        account: ACCOUNT,
+        sequence: 1,
+        enforcing: tollgate_core::LimitShare::ZERO,
+        demand: tollgate_store::ShareDemand {
+            concurrency: 4,
+            ..Default::default()
+        },
+    };
+    let outcomes = store
+        .claim_shares(
+            HolderId(999),
+            &[claim],
+            SignedDuration::from_secs(10),
+            clock.now(),
+        )
+        .await
+        .unwrap();
+    let ShareAnswer::Granted(grant) = outcomes[0].answer else {
+        panic!("the account is fleet-scoped");
+    };
+    assert_eq!(grant.share.concurrency, 4);
+    assert!(!grant.pending.any());
 }
