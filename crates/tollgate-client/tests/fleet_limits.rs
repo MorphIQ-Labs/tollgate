@@ -192,7 +192,11 @@ impl Instance {
 
     /// One request, held open if admitted.
     fn request(&mut self) -> Result<(), DenyReason> {
-        let now = t(100);
+        self.request_at(t(100))
+    }
+
+    /// One request made at `now`, held open if admitted.
+    fn request_at(&mut self, now: Timestamp) -> Result<(), DenyReason> {
         let pending = self
             .handle
             .begin(PRINCIPAL, PermissionBits::bit(0), now)?
@@ -1471,4 +1475,94 @@ async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
 
     instance.finish();
     instance.runtime.shutdown().await.unwrap();
+}
+
+/// The lapse of a grant is enforced where requests are admitted, from the
+/// time each request states. It does not wait for the claiming task: a
+/// request stamped after the lapse is refused while every claim is still
+/// being answered and nothing has failed.
+#[tokio::test(start_paused = true)]
+async fn a_request_after_its_grants_lapse_is_refused_whatever_the_claiming_task_is_doing() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let mut instance = Instance::start(&store, &clock).await;
+    assert_eq!(instance.request(), Ok(()));
+    instance.rounds(2).await;
+    instance.finish();
+    assert_eq!(instance.handle.report().shares.claim_failures, 0);
+
+    // Grants are for ten seconds from the control plane's clock, which
+    // stands at a hundred.
+    assert_eq!(instance.request_at(t(109)), Ok(()));
+    instance.finish();
+    assert_eq!(
+        instance.request_at(t(110)),
+        Err(DenyReason::ConcurrencyLimited)
+    );
+    assert_eq!(
+        instance.request_at(t(500)),
+        Err(DenyReason::ConcurrencyLimited)
+    );
+    // The control plane's clock moves on and the grant is renewed: that
+    // instant is inside it.
+    clock.advance(SignedDuration::from_secs(400));
+    instance.rounds(2).await;
+    assert_eq!(instance.request_at(t(500)), Ok(()));
+    assert_eq!(instance.handle.report().shares.claim_failures, 0);
+
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+}
+
+/// A fence stops new work and revokes none. A request already running on an
+/// instance when its grant lapses keeps its slot until it finishes, and the
+/// allocator, which cannot see it, grants the whole ceiling elsewhere once
+/// the grace is over. So the fleet can hold the ceiling and the work that
+/// was in flight on the fenced instance at the lapse: that much, no more,
+/// and only until that work finishes.
+#[tokio::test(start_paused = true)]
+async fn work_in_flight_on_a_fenced_instance_is_the_most_the_ceiling_is_passed_by() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let mut healthy = Instance::start(&store, &clock).await;
+    let mut cut_off = Instance::start_claiming(&store, failing_when(&store, &down), &clock).await;
+    let (a, b) = settle(&mut healthy, &mut cut_off).await;
+    assert_eq!(a + b, 4);
+    assert!(b >= 1);
+
+    // The cut-off instance holds its share's worth of requests open across
+    // the lapse and the whole of the grace.
+    down.store(true, Ordering::SeqCst);
+    assert_eq!(cut_off.held.len(), b);
+    let failures = |instance: &Instance| instance.handle.report().shares.claim_failures;
+    clock.advance(SignedDuration::from_secs(3_700));
+    let failed = failures(&cut_off);
+    wait(|| failures(&cut_off) >= failed + 2).await;
+    assert_eq!(cut_off.handle.report().shares.accounts_fenced, 1);
+    assert_eq!(
+        cut_off.request(),
+        Err(DenyReason::ConcurrencyLimited),
+        "it takes no new work"
+    );
+    assert_eq!(cut_off.held.len(), b, "and the work it had is not revoked");
+
+    let mut served = 0;
+    for _ in 0..8 {
+        healthy.rounds(1).await;
+        served = healthy.saturate();
+    }
+    assert_eq!(served, 4, "the allocator has granted the whole ceiling");
+    // The bound: the ceiling, and what was in flight at the lapse.
+    assert_eq!(healthy.held.len() + cut_off.held.len(), 4 + b);
+
+    // It lasts until that work finishes, and cannot be renewed: the fenced
+    // instance admits nothing in its place.
+    cut_off.finish();
+    assert_eq!(cut_off.request(), Err(DenyReason::ConcurrencyLimited));
+    assert_eq!(healthy.held.len() + cut_off.held.len(), 4);
+
+    healthy.finish();
+    healthy.runtime.shutdown().await.unwrap();
+    cut_off.runtime.shutdown().await.unwrap();
 }

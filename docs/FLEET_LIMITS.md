@@ -136,6 +136,16 @@ It applies the same way whether one instance is cut off or all of them are. An
 instance that was never answered at all serves against the published limit for
 one `share_ttl` and is then fenced too.
 
+Requests already running on the instance when it is fenced are not cut off.
+They keep their in-flight slots until they finish, and the control plane,
+which cannot see them, gives the whole ceiling to the other instances once
+its reclaim grace is over. For that long the deployment can hold the ceiling
+and those requests.
+
+The lapse is judged against the time each request arrives, on the instance's
+clock, and the grant is stamped by the control plane's. Keep the two within
+the reclaim grace of each other, as leases already require.
+
 When its claims are answered again the instance is divided back in within a
 few claim intervals.
 
@@ -143,8 +153,8 @@ few claim intervals.
 fleet-scoped accounts are refused, and also how long the deployment waits
 before it is told the share of a dead instance is coming. Size it for the
 outage you want to ride through. The control plane's reclaim grace must be
-longer than one claim interval plus one claim timeout, which is how long after
-the lapse the fence can take to apply.
+longer than the clock difference you allow between an instance and the
+control plane.
 
 ## What to watch
 

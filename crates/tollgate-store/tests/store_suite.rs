@@ -9619,7 +9619,7 @@ fn fleet_limits(rate: u32, burst: u32, ceiling: u32) -> ResolvedLimits {
 struct Holder {
     id: HolderId,
     enforcing: LimitShare,
-    /// The number its claims carry. A test of ordering sets it.
+    /// The number its last claim carried; each claim carries the next.
     sequence: u64,
 }
 
@@ -9638,6 +9638,7 @@ impl Holder {
         concurrency: u64,
         now: Timestamp,
     ) -> ShareGrant {
+        self.sequence += 1;
         let claim = ShareClaim {
             account: ACCOUNT,
             sequence: self.sequence,
@@ -9861,8 +9862,8 @@ async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
         leaving.claim(&*store, 5, t(0)).await;
     }
     assert_eq!(holder.enforcing.concurrency, 5);
-    // The claim that will be delayed: the holder's seventh, enforcing five.
-    holder.sequence = 7;
+    // The claim that will be delayed: the holder's next, enforcing five.
+    holder.sequence += 1;
     let delayed = ShareClaim {
         account: ACCOUNT,
         sequence: holder.sequence,
@@ -9879,7 +9880,6 @@ async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
     ShareAllocator::release_shares(&*store, leaving.id)
         .await
         .unwrap();
-    holder.sequence = 8;
     let grown = holder.claim(&*store, 10, t(2)).await;
     assert_eq!(grown.share.concurrency, 10);
 
@@ -9899,8 +9899,29 @@ async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
     let newcomer = arriving.claim(&*store, 5, t(2)).await;
     assert!(newcomer.share.is_zero(), "{newcomer:?}");
 
-    // A claim numbered as the one on record is not delayed: it is the
-    // holder's latest again, and is settled.
+    // The claim on record delivered a second time is no different. It
+    // attested five and was granted ten; settled again it would attest five
+    // against the ten and free the rest.
+    let again = ShareClaim {
+        sequence: holder.sequence,
+        demand: ShareDemand {
+            requests: 10,
+            weighted: 10,
+            weighted_needed: 0,
+            concurrency: 10,
+        },
+        ..delayed
+    };
+    let outcomes = ShareAllocator::claim_shares(&*store, holder.id, &[again], SHARE_TTL, t(3))
+        .await
+        .unwrap();
+    let ShareAnswer::Granted(standing) = outcomes[0].answer else {
+        panic!("a fleet-scoped account is granted a share");
+    };
+    assert_eq!(standing.share, grown.share);
+    assert!(arriving.claim(&*store, 5, t(2)).await.share.is_zero());
+
+    // The holder's next claim is its latest, and is settled.
     holder.enforcing.concurrency = 4;
     let attested = holder.claim(&*store, 4, t(2)).await;
     assert_eq!(attested.share.concurrency, 4);

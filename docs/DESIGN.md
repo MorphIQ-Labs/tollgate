@@ -10855,6 +10855,26 @@ that pass before the task notices.
 - *The slots reading was lost with a failed claim*, and *a failed batch
   fenced the accounts of the batches answered before it.*
 
+**What a fourth review found.**
+
+- *The lapse was enforced by the task that claims.* It judged a grant only
+  after a claim failed, against the time its round began; with batches sent
+  in turn a round can outlast a grant. The lapse is now admission's: each
+  request compares the instant it states with the instant the grant stands
+  until, which the task only writes.
+- *A claim delivered twice was settled twice.* Ordering refused a lower
+  number and settled an equal one. A claim that grew a holder from two slots
+  to four, replayed, attested two against the four and freed the other two.
+  An equal number is a duplicate and changes nothing; the number is required.
+- *Work in flight outlives a fence.* The allocator reclaims a lapsed
+  reservation whole, and a fenced instance may still be running requests.
+  Nothing short of the instance saying it has drained would tell the
+  allocator, and an instance that is cut off cannot say it. The bound is
+  stated and witnessed instead: the ceiling, and what was in flight on the
+  fenced instance at the lapse, until that work finishes.
+- *A slot taken under the published ceiling was not rechecked*, and *slots
+  held together without a refusal were not counted.*
+
 **What an older control plane cannot read.** Stored account limits are decoded
 strictly, so a server from before the scope refuses a stored `limit_scope`.
 An instance from before it reads a snapshot's scope as nothing and is

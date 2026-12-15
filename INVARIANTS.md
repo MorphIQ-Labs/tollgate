@@ -4439,9 +4439,10 @@ suites, each at its backend's highest storable total),
     becomes grantable when its next claim attests it enforces no more. No
     clock is trusted on that path. An attestation describes the moment its
     claim was sent, and a holder numbers its claims in the order it sends
-    them. A claim numbered below the holder's record arrived after a later
-    one: it changes nothing and is answered with what stands, so it cannot
-    free share the holder has been granted since.
+    them, each above the last. A claim numbered at or below the holder's
+    record arrived after a later one, or is the same claim delivered again:
+    it changes nothing and is answered with what stands, so it cannot free
+    share the holder has been granted since.
 
     **Pending is reported.** A claimant still short of what it needs, whose
     fair part exceeds what could be granted, is told so, per dimension, and a
@@ -4527,7 +4528,8 @@ suites, each at its backend's highest storable total),
 
     **A share of the ceiling bounds occupancy and revokes nothing.** Lowering
     it below what is in flight refuses new work until that drains. A request
-    reads the share again once it has taken its slot, and gives the slot back
+    reads the share again once it has taken its slot, whether the ceiling it
+    read was a share or the published ceiling, and gives the slot back
     and is refused if the share has been lowered below the one it read: a
     lower share is in force before the control plane reads what is in flight
     to attest it, so a slot is either counted in that attestation or taken
@@ -4544,8 +4546,8 @@ suites, each at its backend's highest storable total),
     share refused, including what the published limit refuses while it is
     enforced as a share of everything. It also keeps, until the control plane
     takes them, the heaviest quote presented and the most slots known to be
-    wanted at once: one more than the share of the ceiling that refused a
-    request. A refusal by a principal's own ceiling is not counted as
+    wanted at once: the most held together, or one more than the share of
+    the ceiling that refused a request. A refusal by a principal's own ceiling is not counted as
     the share's. An account whose limits bound one instance carries none of
     this state and its admission reads none of it.
 
@@ -4604,8 +4606,9 @@ suites, each at its backend's highest storable total),
     So a report is never under what the instance uses and at most about a
     fifth over it. For the ceiling it is the most slots wanted at once: what
     is in flight with what was refused, or one more than the share that
-    refused a request if that is more, since requests that came together and
-    are gone leave nothing in flight; that reading is kept until a claim
+    refused a request, or the most held together, if either is more, since
+    requests that came together and are gone leave nothing in flight; that
+    reading is kept until a claim
     that reports it is answered. It is held
     as a peak that is let go an eighth an interval, with no margin: it rises
     with the peak and follows it down once the peak has fallen by more than a
@@ -4660,13 +4663,20 @@ suites, each at its backend's highest storable total),
     answered is given one share lifetime from its first claim, serving
     against the published limit, and is fenced the same way after it. This
     is the rule a lease has (8): usable while it stands, failing closed
-    after. The fence is applied by the claiming task when a claim fails, to
-    the accounts whose own claim went unanswered and no others, so it takes
-    effect within one claim interval and one claim timeout of the lapse; the
-    reclaim grace must be longer than that. A grant's lapse is stated on the
-    allocator's clock and read on the instance's, as a lease's expiry is:
-    an instance whose clock runs ahead is fenced that much sooner, one
-    behind that much later, and the grace must cover the second. The next answered
+    after. The lapse is enforced where requests are admitted, against the
+    instant each request states, so it takes effect at the lapse whether the
+    claiming task is slow, stuck or gone; a grant that has lapsed by the
+    time its answer arrives is not applied. The claiming task reports it,
+    for the accounts whose own claim went unanswered and no others, and
+    attests nothing from then. A grant's lapse is stated on the allocator's
+    clock and read on the instance's, as a lease's expiry is: an instance
+    whose clock runs ahead is fenced that much sooner, one behind that much
+    later, and the reclaim grace must cover the second. A fence stops new
+    work and revokes none: requests in flight on a fenced instance keep
+    their slots until they finish, and the allocator grants the whole
+    ceiling elsewhere once the grace is over, so the fleet can hold the
+    ceiling and what was in flight there at the lapse, until that work
+    finishes. The next answered
     claim lifts it, measures everything since the last one over all the time
     since, and the division is restored within a few claim intervals.
     Shutting down releases everything the instance holds, so the survivors
@@ -4733,6 +4743,7 @@ suites, each at its backend's highest storable total),
     `a_concurrency_share_bounds_occupancy_and_revokes_nothing`,
     `a_slot_taken_under_a_ceiling_since_lowered_is_given_back`,
     `a_refused_slot_records_how_many_were_wanted_at_once`,
+    `a_share_whose_grant_has_lapsed_refuses_in_every_limit_it_is_a_share_of`,
     `the_burst_spent_before_a_share_arrives_is_not_served_again_after`,
     `a_principal_ceiling_refusal_is_not_counted_against_the_share`,
     `a_share_cut_from_other_limits_waits_for_them_and_disturbs_nothing`,
@@ -4786,6 +4797,8 @@ suites, each at its backend's highest storable total),
     `an_instance_that_cannot_claim_stops_serving_when_its_grant_lapses`,
     `an_instance_never_answered_stops_serving_after_one_share_lifetime`,
     `a_failed_batch_does_not_fence_the_accounts_of_an_answered_one`,
+    `a_request_after_its_grants_lapse_is_refused_whatever_the_claiming_task_is_doing`,
+    `work_in_flight_on_a_fenced_instance_is_the_most_the_ceiling_is_passed_by`,
     `slots_wanted_together_survive_a_claim_that_fails`,
     `a_limits_change_is_divided_again_across_the_fleet`,
     `three_busy_instances_serve_a_fleet_rate_limit_once`,

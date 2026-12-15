@@ -607,7 +607,10 @@ impl Task {
             let held = self.held.entry(account).or_default();
             // An instance that is never answered is given one share lifetime
             // to be, from its first claim.
-            held.lapses_at.get_or_insert(patience);
+            let lapses_at = *held.lapses_at.get_or_insert(patience);
+            // Admission judges the lapse itself, from the instant each
+            // request states: it does not wait for this task to notice.
+            state.share_stands_until(lapses_at);
             // A claim sent only to attest a shrink follows the last one at
             // once: no interval has passed to measure, so it repeats the
             // need already reported and leaves the measurement where it was.
@@ -696,6 +699,10 @@ impl Task {
                 }
             }
         }
+        // Batches are sent one after another and each may take its whole
+        // allowance, so the answers are judged at the time they are applied
+        // and not at the time the round began.
+        let now = self.clock.now();
         if failed {
             self.counters.claim_failures.fetch_add(1, Ordering::Relaxed);
             self.counters
@@ -714,6 +721,11 @@ impl Task {
             let Some((state, report)) = states.get(&outcome.account) else {
                 continue;
             };
+            // A grant that lapsed on its way here backs nothing: the account
+            // went unanswered.
+            if matches!(outcome.answer, ShareAnswer::Granted(grant) if grant.expires_at <= now) {
+                continue;
+            }
             // Taken, so that what is left when the answers run out is what
             // went unanswered.
             let Some(next) = planned.remove(&outcome.account) else {
@@ -738,6 +750,7 @@ impl Task {
                         wait = wait.min(lifetime / 2);
                     }
                     self.held.insert(outcome.account, held);
+                    state.share_stands_until(grant.expires_at);
                     pending += u64::from(grant.pending.any());
                     without += u64::from(without_share(&enforced));
                     enforced
@@ -747,6 +760,7 @@ impl Task {
                 // says until it catches up.
                 ShareAnswer::Unshared => {
                     self.held.insert(outcome.account, released(next));
+                    state.share_stands_until(Timestamp::MAX);
                     unshared(report.limits_revision)
                 }
             };

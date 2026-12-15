@@ -102,11 +102,11 @@ impl ShareDemand {
 pub struct ShareClaim {
     /// The account claimed for.
     pub account: AccountId,
-    /// Where this claim stands among its holder's: each claim a holder sends
-    /// carries a number no smaller than the one before. A claim numbered
-    /// below the holder's record was overtaken on its way and changes
-    /// nothing; see [`overtaken`].
-    #[cfg_attr(feature = "wire", serde(default))]
+    /// Where this claim stands among its holder's for the account: each one
+    /// a holder sends carries a number greater than the one before. A claim
+    /// numbered at or below the holder's record was overtaken on its way, or
+    /// is the same claim delivered again, and changes nothing; see
+    /// [`overtaken`].
     pub sequence: u64,
     /// The share the holder enforces as it sends this. It is an attestation:
     /// what it gives up relative to its last grant becomes grantable to
@@ -301,19 +301,21 @@ impl HeldShare {
     }
 }
 
-/// The answer to a claim that a later one from the same holder has overtaken,
-/// or `None` for a claim that is the holder's latest.
+/// The answer to a claim that changes nothing because the holder's record is
+/// already at or past it, or `None` for a claim that is the holder's latest.
 ///
 /// `own` is the holder's record and `lapses_at` when it lapses. A claim that
 /// timed out at its sender is still on its way, and can arrive after the
-/// claim that followed it. What it attests is what the holder enforced when
-/// it was sent. Applied late, it would free share the holder has since been
-/// granted and enforces. A holder numbers its claims, so one numbered below
-/// the record is that claim: it changes nothing, and is answered with what
-/// stands. Both backends ask this before settling.
+/// claim that followed it; a claim can also be delivered twice. What it
+/// attests is what the holder enforced when it was first sent. Settled late
+/// or settled again, it would free share the holder has since been granted
+/// and enforces: a claim that grew a holder from two slots to four, replayed,
+/// attests two and frees the other two. A holder numbers its claims, so one
+/// numbered at or below the record is such a claim: it changes nothing, and
+/// is answered with what stands. Both backends ask this before settling.
 #[must_use]
 pub fn overtaken(own: &HeldShare, lapses_at: Timestamp, claim: &ShareClaim) -> Option<ShareGrant> {
-    (claim.sequence < own.sequence).then_some(ShareGrant {
+    (claim.sequence <= own.sequence).then_some(ShareGrant {
         limits_revision: own.limits_revision,
         share: own.granted,
         pending: SharePending::default(),

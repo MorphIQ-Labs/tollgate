@@ -18,10 +18,11 @@
 //! than the limits installed here is not enforced at all.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use arc_swap::ArcSwapOption;
 use governor::clock::{Clock, DefaultClock, Reference};
+use jiff::Timestamp;
 use tollgate_core::{LimitShare, RateShare};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -287,6 +288,10 @@ pub(crate) struct FleetState {
     /// The most slots known to be wanted at once since it was last taken:
     /// written only when a share of the ceiling refuses.
     wanted: AtomicU64,
+    /// The instant from which nothing the control plane has said backs what
+    /// is enforced here, in microseconds; `i64::MAX` before it has said
+    /// anything. Read by every request for the account.
+    stands_until: AtomicI64,
     /// A share cut from limits not installed here yet, kept until they are.
     /// Control plane only.
     ahead: std::sync::Mutex<Option<EnforcedShare>>,
@@ -308,6 +313,7 @@ impl FleetState {
             asked: Tallies::default(),
             refused: Tallies::default(),
             wanted: AtomicU64::new(0),
+            stands_until: AtomicI64::new(i64::MAX),
             ahead: std::sync::Mutex::new(None),
             heaviest: AtomicU64::new(0),
         }
@@ -349,6 +355,34 @@ impl FleetState {
         if wanted > self.wanted.load(Ordering::Relaxed) {
             self.wanted.fetch_max(wanted, Ordering::Relaxed);
         }
+    }
+
+    /// `held` slots are held at once, a request having just taken one.
+    ///
+    /// A refusal is not the only evidence of what is wanted. An instance
+    /// that serves two requests together, and has finished both before the
+    /// next claim, wanted two slots and refused nothing.
+    pub(crate) fn occupy(&self, held: u32) {
+        let held = u64::from(held);
+        if held > self.wanted.load(Ordering::Relaxed) {
+            self.wanted.fetch_max(held, Ordering::Relaxed);
+        }
+    }
+
+    /// What is enforced here is backed by the control plane until `until`.
+    pub(crate) fn stand_until(&self, until: Timestamp) {
+        self.stands_until
+            .store(until.as_microsecond(), Ordering::Relaxed);
+    }
+
+    /// Whether nothing backs what is enforced here at `now`: the grant it
+    /// was cut from has lapsed and has not been renewed.
+    ///
+    /// Decided on the request path, from the instant the caller supplies, so
+    /// that it does not wait on the task that claims: a claim that is slow,
+    /// or stuck, cannot keep a lapsed share admitting.
+    pub(crate) fn lapsed(&self, now: Timestamp) -> bool {
+        now.as_microsecond() >= self.stands_until.load(Ordering::Relaxed)
     }
 
     /// The most slots known to be wanted at once since this was last called,

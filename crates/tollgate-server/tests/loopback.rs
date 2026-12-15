@@ -607,9 +607,11 @@ async fn limit_shares_are_claimed_and_released_over_http() {
         enforcing: LimitShare,
         ttl: SignedDuration,
     ) -> ShareGrant {
+        // Each claim is its holder's next.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let claim = ShareClaim {
             account: ACCOUNT,
-            sequence: 0,
+            sequence: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             enforcing,
             demand: ShareDemand {
                 requests: 1,
@@ -679,7 +681,7 @@ async fn limit_shares_are_claimed_and_released_over_http() {
         ShareAnswer::Unshared => panic!("the account is fleet-scoped"),
     };
     let latest = http
-        .claim_shares(HolderId(2), &[numbered(9, alone.share)], ttl, at(0))
+        .claim_shares(HolderId(2), &[numbered(900, alone.share)], ttl, at(0))
         .await
         .unwrap();
     assert_eq!(share_of(latest), alone.share);
@@ -695,6 +697,12 @@ async fn limit_shares_are_claimed_and_released_over_http() {
             .is_zero(),
         "nothing was freed"
     );
+    // Nor does the latest claim delivered a second time.
+    let again = http
+        .claim_shares(HolderId(2), &[numbered(900, LimitShare::ZERO)], ttl, at(0))
+        .await
+        .unwrap();
+    assert_eq!(share_of(again), alone.share);
 
     // A refusal arrives in the domain's words, and an account that is not
     // fleet-scoped is answered as such.

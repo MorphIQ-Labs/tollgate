@@ -1370,10 +1370,11 @@ impl AccountAdmissionState {
     /// A refusal hands the state back, because the staged caller still needs
     /// it to tally the denial against the map-owned counters.
     ///
-    /// `share` is the limits revision `account_limit` was read from when it
-    /// is a share of the account ceiling. The share is read again once the
-    /// slot is taken, and a slot taken under a ceiling that has since been
-    /// lowered is given back and refused. A share is lowered before the
+    /// `share` is the limits revision `account_limit` was read from, for an
+    /// account whose limits are fleet-scoped: whether the ceiling is a share
+    /// or the published ceiling the instance enforces while it has none. The
+    /// share is read again once the slot is taken, and a slot taken under a
+    /// ceiling that has since been lowered is given back and refused. A share is lowered before the
     /// control plane reads what is in flight to attest it, so a request
     /// either is in flight when that is read, and is attested, or takes its
     /// slot after the lower ceiling is in force, and sees it here. Without
@@ -1419,6 +1420,13 @@ impl AccountAdmissionState {
             state.limiter.concurrency.release(account_permit);
             state.principal_gauge.0.release(principal_permit);
             return Err((ConcurrencyRefusal::Lowered, state));
+        }
+        if share.is_some()
+            && let Some(fleet) = state.limiter.fleet()
+        {
+            // What is held now, this request included: evidence of how many
+            // slots the account wants here at once.
+            fleet.occupy(state.limiter.concurrency.central.load());
         }
 
         Ok(ConcurrencyGuard {
@@ -1466,9 +1474,23 @@ impl AccountAdmissionState {
         self.limiter.fleet().map_or(0, FleetState::take_heaviest)
     }
 
+    /// What the instance enforces for the account is backed by the control
+    /// plane until `until`: the lapse of the grant it was cut from. From then
+    /// every request for a fleet-scoped limit of the account is refused,
+    /// until a later instant is set.
+    ///
+    /// Control-plane only. Admission compares it with the instant each
+    /// request supplies, so a lapse takes effect whether or not the task
+    /// that claims is running.
+    pub fn share_stands_until(&self, until: Timestamp) {
+        if let Some(fleet) = self.limiter.fleet() {
+            fleet.stand_until(until);
+        }
+    }
+
     /// The most in-flight slots known to be wanted at once since this was
-    /// last called: one more than the share of the ceiling that refused a
-    /// request, or zero when none did.
+    /// last called: the most held together, or one more than the share of
+    /// the ceiling that refused a request; zero when no request arrived.
     ///
     /// Control-plane only, and for one reader, as
     /// [`take_heaviest_quote`](Self::take_heaviest_quote) is.
@@ -1549,11 +1571,15 @@ impl ConcurrencyRefusal {
     /// the request read, when every one of them was; unknown when the share
     /// was lowered under the request. A principal's own ceiling is not the
     /// share's refusal at all.
-    pub(crate) const fn by_share(self, ceiling: u32) -> Option<Option<u32>> {
-        match self {
-            Self::Principal => None,
-            Self::Account => Some(Some(ceiling)),
-            Self::Lowered => Some(None),
+    ///
+    /// `ceiling` is `None` when the request read no share and took its slot
+    /// under the published ceiling: that ceiling refusing is not the share's
+    /// refusal either.
+    pub(crate) const fn by_share(self, ceiling: Option<u32>) -> Option<Option<u32>> {
+        match (self, ceiling) {
+            (Self::Principal, _) | (Self::Account, None) => None,
+            (Self::Account, Some(ceiling)) => Some(Some(ceiling)),
+            (Self::Lowered, _) => Some(None),
         }
     }
 }
