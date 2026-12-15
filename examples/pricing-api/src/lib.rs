@@ -936,6 +936,7 @@ pub struct Metrics {
     pub counter_overflow: bool,
     pub managed_accounts: usize,
     pub unfundable_accounts: usize,
+    pub fenced_accounts: usize,
     /// What became of every admitted request. These four partition `admitted`
     /// exactly, so an operator can see where work is going without inferring
     /// it from a difference.
@@ -1158,6 +1159,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
     // together — a guarantee of the type now, not of this handler.
     let admission = state.admission.as_ref();
     let report = admission.map(|runtime| runtime.report());
+    let readiness = admission.map(|runtime| runtime.readiness(now));
     let funding = admission
         .map(|runtime| runtime.funding(now))
         .unwrap_or_default();
@@ -1185,8 +1187,10 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
             .as_ref()
             .is_some_and(|report| report.counter_overflow),
         managed_accounts: report.as_ref().map_or(0, |report| report.managed_accounts),
-        unfundable_accounts: admission
-            .map_or(0, |runtime| runtime.readiness(now).unfundable_accounts),
+        unfundable_accounts: readiness
+            .as_ref()
+            .map_or(0, |probe| probe.unfundable_accounts),
+        fenced_accounts: readiness.as_ref().map_or(0, |probe| probe.fenced_accounts),
         execution_started: counters.execution_started,
         canceled_before_start: counters.canceled_before_start,
         capacity_shed: counters.capacity_shed,

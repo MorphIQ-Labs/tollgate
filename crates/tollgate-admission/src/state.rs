@@ -1224,7 +1224,13 @@ impl AccountLimiter {
             || fleet != config.fleet
             || limits_revision != self.current.load().limits_revision
         {
-            if fleet {
+            if fleet
+                && (!config.fleet
+                    || limits_revision != self.current.load().limits_revision
+                    || (limits_revision == 0
+                        && (policy != config.policy
+                            || max_concurrent_requests != config.max_concurrent_requests)))
+            {
                 // Before the policy that tells request threads to look for it.
                 let whole = published_share(policy, max_concurrent_requests);
                 self.fleet
@@ -1505,6 +1511,44 @@ impl AccountAdmissionState {
         self.limiter.fleet()?.enforced()
     }
 
+    /// Whether the current fleet grant allows admission at the probe time.
+    /// Transient bucket exhaustion and occupied slots do not affect readiness.
+    #[must_use]
+    pub fn share_usable(&self, now: Timestamp) -> bool {
+        let Some(fleet) = self.limiter.fleet() else {
+            return true;
+        };
+        let config = self.limiter.config.lock().expect("limiter config poisoned");
+        if !config.fleet {
+            return true;
+        }
+        !fleet.lapsed(now)
+            && fleet.enforced().is_some_and(|share| {
+                (config.policy.request_rate().is_none()
+                    || !share.requests.is_some_and(|s| s.is_zero()))
+                    && (config.policy.weighted_rate().is_none()
+                        || !share.weighted.is_some_and(|s| s.is_zero()))
+                    && (config.max_concurrent_requests.is_none() || share.concurrency != Some(0))
+            })
+    }
+
+    /// Forget active and deferred grants on resumption or release. Keep the
+    /// bucket balances and measurements, under the snapshot writer lock.
+    pub fn reset_share(&self) {
+        let config = self.limiter.config.lock().expect("limiter config poisoned");
+        if let Some(fleet) = self.limiter.fleet() {
+            fleet.defer(None);
+            if config.fleet {
+                let whole = published_share(config.policy, config.max_concurrent_requests);
+                fleet.begin(
+                    config.order.revision,
+                    Some(whole.requests).filter(|s| !s.is_zero()),
+                    Some(whole.weighted).filter(|s| !s.is_zero()),
+                );
+            }
+        }
+    }
+
     /// Enforce `share` of the account's limits from now on, in place of the
     /// published limit in every dimension it states.
     ///
@@ -1530,10 +1574,13 @@ impl AccountAdmissionState {
             // Cut from limits that are not the ones installed. The share in
             // force stays: it is what the installed limits are enforced
             // through. This one is kept for when its limits arrive.
-            fleet.defer(share);
+            if share.limits_revision > config.order.revision {
+                fleet.defer(Some(share));
+            }
             return true;
         }
         let whole = published_share(config.policy, config.max_concurrent_requests);
+        fleet.defer(None);
         fleet.enforce(EnforcedShare {
             requests: share
                 .requests

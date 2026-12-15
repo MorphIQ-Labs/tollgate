@@ -23,26 +23,18 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use arc_swap::ArcSwapOption;
 use governor::clock::{Clock, DefaultClock, Reference};
 use jiff::Timestamp;
+use portable_atomic::AtomicU128;
 use tollgate_core::{LimitShare, RateShare};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-/// The parts of a unit a bucket counts in. Fine enough that the part of a
-/// unit it cannot see is a sixty-fourth of one; coarse enough that what a
-/// bucket has ever held stays representable for nine years at the highest
-/// rate a limit may state, and a bucket is begun again whenever its share
-/// changes.
-const FRACTION: u64 = 64;
-
-/// The most units a bucket holds. Half of what a `u64` counts in
-/// [`FRACTION`]ths, so that what it began with and what has refilled since
-/// stay representable together.
-const MAX_CAPACITY: u64 = u64::MAX / 2 / FRACTION;
-
-/// The highest rate a bucket refills at: the part of a second that has
-/// passed, in nanoseconds, times the rate must fit a `u64`. It is eighteen
-/// times the highest rate a limit may state.
+// One unit is a billion nanounits. Even a u64 nanosecond clock times a
+// u64 rate, plus a u64 burst in nanounits, fits below CLOSED with these
+// bounds. Published limits fit u32, including the largest stored legacy rate.
+#[cfg(test)]
+const MAX_CAPACITY: u64 = u64::MAX;
 const MAX_BUCKET_RATE: u64 = u64::MAX / NANOS_PER_SECOND;
+const CLOSED: u128 = u128::MAX;
 
 /// The part of a fleet-scoped account's limits this instance enforces.
 ///
@@ -104,155 +96,77 @@ pub struct ShareReport {
 /// A token bucket whose rate and capacity can be replaced without forgetting
 /// what was spent.
 ///
-/// It counts units, in [`FRACTION`]ths. What has refilled by `now` is the
-/// time since the bucket began multiplied by its rate, exactly, rounded down
-/// to that fraction of a unit: a function of time alone, so the bucket
-/// refills at its rate at any rate it can be given. One atomic holds what
-/// has been taken. A request is admitted when taking its weight leaves that
-/// no more than what has refilled, and what refilled longer ago than the
-/// capacity holds is gone.
-///
-/// A full bucket is refilling nothing. A take that finds it full therefore
-/// starts the refill of the next unit from that moment, less the fraction
-/// the arithmetic cannot see: the unit after it arrives a whole interval
-/// later and never sooner, so no window of time admits more than the
-/// capacity and what the rate refills in that window.
+/// At time t the refill line is t * rate in nanounits. Debt above that
+/// line is what the bucket lacks. A take raises debt from at least the
+/// line, discarding idle time exactly when full. A resize closes the old
+/// counter with one exchange, so every successful CAS enters the transfer.
 #[derive(Debug)]
 #[repr(align(128))]
 pub(crate) struct ShareBucket {
-    /// Units a second.
     rate: u64,
-    /// The most units held at once.
-    burst: u64,
-    /// When this bucket began, in nanoseconds since the owner's origin.
-    since: u64,
-    /// Units it held when it began.
-    credit: u64,
-    /// What has been taken since, in [`FRACTION`]ths of a unit, raised past
-    /// what the capacity has let go.
-    spent: AtomicU64,
+    capacity: u128,
+    debt: AtomicU128,
 }
 
 impl ShareBucket {
-    /// A full bucket for `share`.
     pub(crate) fn new(share: RateShare) -> Self {
-        let burst = share.burst().min(MAX_CAPACITY);
         Self {
             rate: share.rate().min(MAX_BUCKET_RATE),
-            burst,
-            since: 0,
-            credit: burst,
-            spent: AtomicU64::new(0),
+            capacity: u128::from(share.burst()) * u128::from(NANOS_PER_SECOND),
+            debt: AtomicU128::new(0),
         }
     }
 
-    /// What has refilled since the bucket began, in [`FRACTION`]ths of a
-    /// unit, and what is left over below one of those, in billionths of it.
-    fn refilled(&self, now: u64) -> (u64, u64) {
-        let elapsed = now.saturating_sub(self.since);
-        let (seconds, nanos) = (elapsed / NANOS_PER_SECOND, elapsed % NANOS_PER_SECOND);
-        // Less than a second of nanoseconds times a rate no more than
-        // `MAX_BUCKET_RATE`: it fits. So does a remainder of under a billion
-        // times `FRACTION`.
-        let part = nanos * self.rate;
-        let fine = (part % NANOS_PER_SECOND) * FRACTION;
-        (
-            seconds
-                .saturating_mul(self.rate)
-                .saturating_add(part / NANOS_PER_SECOND)
-                .saturating_mul(FRACTION)
-                .saturating_add(fine / NANOS_PER_SECOND),
-            fine % NANOS_PER_SECOND,
-        )
+    fn line(&self, now: u64) -> u128 {
+        u128::from(now) * u128::from(self.rate)
     }
 
-    /// Everything the bucket has ever held by `now`, in [`FRACTION`]ths of a
-    /// unit: what it began with and what has refilled.
-    fn level(&self, now: u64) -> u64 {
-        (self.credit * FRACTION).saturating_add(self.refilled(now).0)
+    fn balance(&self, now: u64, debt: u128) -> u128 {
+        self.capacity
+            .saturating_sub(debt.saturating_sub(self.line(now)))
     }
 
-    /// What is held at `now`, in [`FRACTION`]ths of a unit, and whether that
-    /// is all the bucket can hold.
-    fn held(&self, now: u64) -> (u64, bool) {
-        let level = self.level(now);
-        let capacity = self.burst * FRACTION;
-        let gone = level.saturating_sub(capacity);
-        let spent = self.spent.load(Ordering::Relaxed);
-        let held = level.saturating_sub(spent.max(gone));
-        (held, held >= capacity)
+    fn transfer(&self, next: &mut Self, clock: impl FnOnce() -> u64) {
+        let debt = self.debt.swap(CLOSED, Ordering::Relaxed);
+        // Sample after closing. A withdrawal immediately before the exchange
+        // may have observed a later clock than the start of the resize.
+        let now = clock();
+        let missing = next.capacity.saturating_sub(self.balance(now, debt));
+        *next.debt.get_mut() = next.line(now) + missing;
     }
 
-    /// A bucket for `share` holding what `self` holds at `now`, up to its own
-    /// capacity.
-    ///
-    /// A resize hands out nothing. A larger share refills faster from the
-    /// moment it is applied and fills to its larger capacity in its own
-    /// time; a smaller one keeps what it held, truncated to what it can hold.
-    /// So a share that is adjusted often, or moves away and back, admits
-    /// nothing it would not have admitted standing still at its largest.
-    pub(crate) fn resized(&self, share: RateShare, now: u64) -> Self {
+    #[cfg(test)]
+    fn resized(&self, share: RateShare, now: u64) -> Self {
         let mut next = Self::new(share);
-        let (held, full) = self.held(now);
-        next.credit = (held / FRACTION).min(next.burst);
-        next.since = now;
-        // A unit partly refilled is carried as the part it is, or a share
-        // adjusted more often than it refills a unit would never refill one.
-        // The part becomes the time it takes at the new rate, rounded down,
-        // so nothing is handed out. A full bucket was refilling nothing.
-        let part = u128::from(held % FRACTION) * u128::from(NANOS_PER_SECOND)
-            + u128::from(self.refilled(now).1);
-        // (Carried into a smaller bucket that what was held fills, the part is
-        // let go by that bucket's first take, as a full bucket's is.)
-        if !full
-            && let Some(carried) = part.checked_div(u128::from(FRACTION) * u128::from(next.rate))
-        {
-            next.since = now.saturating_sub(u64::try_from(carried).unwrap_or(u64::MAX));
-        }
+        self.transfer(&mut next, || now);
         next
     }
 
-    /// Take `weight` units at `now`, or refuse and take nothing.
+    /// A closed bucket refuses stale readers. No reader waits for publication.
     pub(crate) fn try_take(&self, weight: u64, now: u64) -> bool {
-        if self.burst == 0 || weight > self.burst {
+        let cost = u128::from(weight) * u128::from(NANOS_PER_SECOND);
+        if self.capacity == 0 || cost > self.capacity {
             return false;
         }
-        // At most the capacity, which leaves room for `FRACTION`.
-        let cost = weight * FRACTION;
-        let level = self.level(now);
-        let gone = level.saturating_sub(self.burst * FRACTION);
-        let mut spent = self.spent.load(Ordering::Relaxed);
-        loop {
-            // A full bucket holds its capacity and is refilling nothing, so
-            // the take starts the next unit's refill from here. One fraction
-            // more is charged for the part of one the level cannot show:
-            // the bucket owes it, and may still give all it holds.
-            // (Not past the end of what can be counted, where there is no
-            // room for it and nothing more will ever refill.)
-            let owed = u64::from(spent < gone && level < u64::MAX);
-            let (taken, most) = (spent.max(gone) + owed, level + owed);
-            let Some(next) = taken.checked_add(cost) else {
-                return false;
-            };
-            if next > most {
-                return false;
-            }
-            match self.spent.compare_exchange_weak(
-                spent,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
+        let line = self.line(now);
+        let last = line + (self.capacity - cost);
+        let mut debt = self.debt.load(Ordering::Relaxed);
+        while debt <= last {
+            let next = debt.max(line) + cost;
+            match self
+                .debt
+                .compare_exchange_weak(debt, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
                 Ok(_) => return true,
-                Err(observed) => spent = observed,
+                Err(observed) => debt = observed,
             }
         }
+        false
     }
 
-    /// Whole units a request could take at `now`.
     #[cfg(test)]
     fn available(&self, now: u64) -> u64 {
-        self.held(now).0 / FRACTION
+        (self.balance(now, self.debt.load(Ordering::Relaxed)) / u128::from(NANOS_PER_SECOND)) as u64
     }
 }
 
@@ -470,8 +384,8 @@ impl FleetState {
     }
 
     /// Begin enforcing the whole published limit of each rate through a
-    /// bucket of its own, for limits `revision`, unless a share cut from that
-    /// revision is already enforced. The caller serialises writers.
+    /// bucket of its own, for limits `revision`. Only called on a change of
+    /// scope, revision or unstamped limits. The caller serialises writers.
     ///
     /// This is what gives a rate one bucket for as long as its limits stand:
     /// the published limit an instance serves before it is told a share is
@@ -483,27 +397,19 @@ impl FleetState {
         requests: Option<RateShare>,
         weighted: Option<RateShare>,
     ) {
-        if self
-            .share
-            .load()
-            .as_deref()
-            .is_some_and(|state| state.enforced.limits_revision == revision)
-        {
-            return;
-        }
-        self.share.store(Some(Arc::new(ShareState {
-            enforced: EnforcedShare {
-                limits_revision: revision,
-                requests,
-                weighted,
-                concurrency: None,
-            },
-            requests: requests.map(ShareBucket::new),
-            weighted: weighted.map(ShareBucket::new),
-        })));
+        self.enforce(EnforcedShare {
+            limits_revision: revision,
+            requests,
+            weighted,
+            concurrency: None,
+        });
         // The control plane may have answered for these limits before they
         // were installed. That share is cut from the bucket just begun.
-        let ahead = self.ahead.lock().expect("deferred share poisoned").take();
+        let ahead = self
+            .ahead
+            .lock()
+            .expect("deferred share poisoned")
+            .take_if(|share| share.limits_revision <= revision);
         if let Some(share) = ahead.filter(|share| share.limits_revision == revision) {
             self.enforce(EnforcedShare {
                 requests: share.requests.or(requests),
@@ -519,15 +425,14 @@ impl FleetState {
     /// are enforced through, and replacing it would leave them to a bucket
     /// that has spent nothing. [`FleetState::begin`] applies what is kept
     /// when its limits arrive, and forgets it if other limits do.
-    pub(crate) fn defer(&self, share: EnforcedShare) {
-        *self.ahead.lock().expect("deferred share poisoned") = Some(share);
+    pub(crate) fn defer(&self, share: Option<EnforcedShare>) {
+        *self.ahead.lock().expect("deferred share poisoned") = share;
     }
 
     /// Enforce `share` from now on. The caller serialises writers.
     ///
     /// A bucket whose share changes within one limits revision keeps what it
-    /// had spent. A take that races the change may be forgotten: at most one
-    /// per request thread, once per change.
+    /// had spent. A stale reader racing the transfer can be refused.
     pub(crate) fn enforce(&self, share: EnforcedShare) {
         let current = self.share.load_full();
         if current.as_deref().map(|state| state.enforced) == Some(share) {
@@ -536,18 +441,22 @@ impl FleetState {
         let current = current
             .as_deref()
             .filter(|state| state.enforced.limits_revision == share.limits_revision);
-        let now = self.now();
-        let bucket = |previous: Option<&ShareBucket>, share: Option<RateShare>| {
-            share.map(|share| match previous {
-                Some(previous) => previous.resized(share, now),
-                None => ShareBucket::new(share),
-            })
-        };
-        self.share.store(Some(Arc::new(ShareState {
+        // Allocate before closing either counter to keep the handoff short.
+        let mut next = Arc::new(ShareState {
             enforced: share,
-            requests: bucket(current.and_then(ShareState::requests), share.requests),
-            weighted: bucket(current.and_then(ShareState::weighted), share.weighted),
-        })));
+            requests: share.requests.map(ShareBucket::new),
+            weighted: share.weighted.map(ShareBucket::new),
+        });
+        if let Some(old) = current {
+            let state = Arc::get_mut(&mut next).expect("successor is still private");
+            if let (Some(from), Some(to)) = (old.requests(), &mut state.requests) {
+                from.transfer(to, || self.now());
+            }
+            if let (Some(from), Some(to)) = (old.weighted(), &mut state.weighted) {
+                from.transfer(to, || self.now());
+            }
+        }
+        self.share.store(Some(next));
     }
 }
 
@@ -667,7 +576,6 @@ mod tests {
     #[test]
     fn a_capacity_and_a_rate_past_what_is_representable_still_bound_the_bucket() {
         let bucket = ShareBucket::new(share(u64::MAX, u64::MAX));
-        assert!(!bucket.try_take(MAX_CAPACITY + 1, 0));
         assert!(bucket.try_take(MAX_CAPACITY, 0));
         assert!(!bucket.try_take(1, 0));
         // It refills, at the highest rate a bucket has.
@@ -689,6 +597,7 @@ mod tests {
             7,
             123_456_789,
             600_000_000,
+            750_000_000,
             999_999_999,
             tollgate_core::MAX_RATE_PER_SECOND,
         ] {
@@ -717,19 +626,50 @@ mod tests {
         assert!(bucket.try_take(1, drained));
         assert!(!bucket.try_take(1, SECOND));
         assert!(!bucket.try_take(1, drained + SECOND - 1));
-        // Within the sixty-fourth of an interval the bucket cannot see.
-        assert!(bucket.try_take(1, drained + SECOND + SECOND / 64));
+        assert!(bucket.try_take(1, drained + SECOND));
         // The whole capacity of a full bucket is there to take, whatever
         // part of a unit it was not refilling.
         let bucket = ShareBucket::new(share(10, 30));
         assert!(bucket.try_take(30, 7 * SECOND + 1));
         assert!(!bucket.try_take(1, 7 * SECOND + SECOND / 10));
-        assert!(bucket.try_take(1, 7 * SECOND + SECOND / 10 + SECOND / 640 + 1));
+        assert!(bucket.try_take(1, 7 * SECOND + SECOND / 10 + 1));
         // A bucket that is not full keeps the part it has refilled.
         let bucket = ShareBucket::new(share(10, 30));
         assert!(bucket.try_take(30, 0));
         assert!(bucket.try_take(1, SECOND / 10));
         assert!(bucket.try_take(1, 2 * SECOND / 10));
+    }
+
+    #[test]
+    fn an_idle_burst_and_each_exact_refill_are_spendable() {
+        for start in [0, 15_000_000, SECOND, SECOND + 7] {
+            for burst in [1, 2] {
+                let bucket = ShareBucket::new(share(1, burst));
+                for _ in 0..burst {
+                    assert!(bucket.try_take(1, start));
+                }
+                for tick in 1..=5 {
+                    assert!(!bucket.try_take(1, start + tick * SECOND - 1));
+                    assert!(bucket.try_take(1, start + tick * SECOND));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_resize_closes_the_counter_before_sampling_time() {
+        let old = ShareBucket::new(share(1, 10));
+        let mut next = ShareBucket::new(share(2, 12));
+        assert!(old.try_take(3, SECOND));
+        old.transfer(&mut next, || {
+            for _ in 0..10 {
+                assert!(!old.try_take(1, SECOND));
+            }
+            SECOND
+        });
+        assert!(next.try_take(7, SECOND));
+        assert!(!next.try_take(1, SECOND));
+        assert!(!old.try_take(1, u64::MAX));
     }
 
     #[test]
@@ -864,6 +804,34 @@ mod tests {
     }
 
     proptest! {
+        // Independent forward simulation, integrating only between events.
+        #[test]
+        fn takes_and_resizes_match_an_elapsed_time_balance(
+            steps in proptest::collection::vec(step(), 1..100),
+        ) {
+            let (mut rate, mut burst) = (7, 20);
+            let mut bucket = ShareBucket::new(share(rate, burst));
+            let (mut now, mut balance) = (0, burst * SECOND);
+            for event in steps {
+                let after = match event { Step::Take {after,..} | Step::Resize {after,..} => after };
+                now += after;
+                balance = (balance + after * rate).min(burst * SECOND);
+                match event {
+                    Step::Take {weight,..} => {
+                        let fits = weight * SECOND <= balance;
+                        prop_assert_eq!(bucket.try_take(weight, now), fits);
+                        if fits { balance -= weight * SECOND; }
+                    }
+                    Step::Resize {rate:r,burst:b,..} => {
+                        (rate,burst) = (r,b);
+                        balance = balance.min(burst * SECOND);
+                        bucket = bucket.resized(share(rate,burst), now);
+                    }
+                }
+                prop_assert_eq!(bucket.available(now), balance / SECOND);
+            }
+        }
+
         /// Whatever is taken, and however the share is resized, a bucket
         /// never admits more than the capacity it started with plus what
         /// the largest rate it ever had refills in the time that passed: a
@@ -953,7 +921,7 @@ mod tests {
         ) {
             let bucket = ShareBucket::new(share(rate, MAX_CAPACITY));
             prop_assert!(bucket.try_take(MAX_CAPACITY, 0));
-            let refilled = u128::from(elapsed) * u128::from(rate) / u128::from(SECOND);
+            let refilled = (u128::from(elapsed) * u128::from(rate) / u128::from(SECOND)).min(u128::from(MAX_CAPACITY));
             prop_assert_eq!(u128::from(bucket.available(elapsed)), refilled);
         }
 

@@ -62,6 +62,7 @@ tower = { version = "0.5", features = ["util"] }
 
 # Later members (admission/store/server/client) — declared centrally so every
 # crate resolves the same versions.
+portable-atomic = "1.15"
 arc-swap = "1"
 # `v4` only, deliberately. `examples/pricing-api` adds `fast-rng` for its own
 # reasons, stated there; the members that mint lease ids do not ask for it, so

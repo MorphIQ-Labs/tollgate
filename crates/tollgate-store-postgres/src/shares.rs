@@ -159,20 +159,34 @@ impl PostgresStore {
             }
         }
 
+        // The common case is a batch at one fresh sequence. Avoid
+        // transferring or decoding any JSON on that path.
+        let first_sequence = claims.iter().map(|claim| claim.sequence).min().unwrap_or(0);
+        let mut answers = HashMap::new();
         let mut held: HashMap<AccountId, Vec<(HeldShare, Timestamp)>> = HashMap::new();
         for row in sqlx::query(
             "SELECT account_id, holder_id, limits_revision, request_rate, request_burst,
                     weighted_rate, weighted_burst, concurrency, demand_requests,
                     demand_weighted, demand_weighted_needed, demand_concurrency,
-                    expires_at_us, expires_at_submicro_ns, claim_sequence
+                    expires_at_us, expires_at_submicro_ns, claim_sequence,
+                    CASE WHEN holder_id = $2 AND answer_sequence = claim_sequence
+                              AND claim_sequence >= $3 THEN answer END
              FROM tollgate_limit_shares WHERE account_id = ANY($1::bytea[])",
         )
         .bind(&accounts)
+        .bind(id_bytes(holder.0))
+        .bind(i64::try_from(first_sequence).unwrap_or(i64::MAX))
         .fetch_all(&mut **tx)
         .await
         .map_err(storage)?
         {
             let (account, share, expires_at) = decode_share(&row)?;
+            if let Some(answer) = row
+                .try_get::<Option<sqlx::types::Json<ShareGrant>>, _>(15)
+                .map_err(storage)?
+            {
+                answers.insert(account, answer.0);
+            }
             held.entry(account).or_default().push((share, expires_at));
         }
         let cutoff = self.policy.reclaim_cutoff(now);
@@ -181,6 +195,7 @@ impl PostgresStore {
         let mut forgotten = Vec::new();
         let mut recorded: Vec<HeldShare> = Vec::new();
         let mut recorded_accounts = Vec::new();
+        let mut recorded_answers = Vec::new();
         for claim in claims {
             let Some(&(stated, revision)) = limits.get(&claim.account) else {
                 forgotten.push(id_bytes(claim.account.0));
@@ -205,10 +220,15 @@ impl PostgresStore {
                     others.push(share.as_of(share_expires_at, now));
                 }
             }
-            if let Some(standing) = own
-                .as_ref()
-                .and_then(|(own, lapses_at)| overtaken(own, *lapses_at, claim))
-            {
+            if let Some((_, expiry)) = own.filter(|(record, _)| overtaken(record, claim)) {
+                let standing = answers
+                    .remove(&claim.account)
+                    .filter(|answer| answer.expires_at == expiry)
+                    .ok_or_else(|| {
+                        StoreError(
+                            "share answer unavailable for replay, send a fresh sequence".into(),
+                        )
+                    })?;
                 outcomes.push(ShareOutcome {
                     account: claim.account,
                     answer: ShareAnswer::Granted(standing),
@@ -219,14 +239,16 @@ impl PostgresStore {
             let settled = settle_claim(stated, revision, holder, own.as_ref(), &others, claim);
             recorded.push(settled.held);
             recorded_accounts.push(id_bytes(claim.account.0));
+            let grant = ShareGrant {
+                limits_revision: revision,
+                share: settled.share,
+                pending: settled.pending,
+                expires_at,
+            };
+            recorded_answers.push(sqlx::types::Json(grant));
             outcomes.push(ShareOutcome {
                 account: claim.account,
-                answer: ShareAnswer::Granted(ShareGrant {
-                    limits_revision: revision,
-                    share: settled.share,
-                    pending: settled.pending,
-                    expires_at,
-                }),
+                answer: ShareAnswer::Granted(grant),
             });
         }
 
@@ -254,18 +276,18 @@ impl PostgresStore {
                      (account_id, holder_id, limits_revision, request_rate, request_burst,
                       weighted_rate, weighted_burst, concurrency, demand_requests,
                       demand_weighted, demand_weighted_needed, demand_concurrency,
-                      expires_at_us, expires_at_submicro_ns, claim_sequence)
+                      expires_at_us, expires_at_submicro_ns, claim_sequence, answer_sequence, answer)
                  SELECT account_id, $1, limits_revision, request_rate, request_burst,
                         weighted_rate, weighted_burst, concurrency, demand_requests,
                         demand_weighted, demand_weighted_needed, demand_concurrency, $2, $3,
-                        claim_sequence
+                        claim_sequence, claim_sequence, answer
                  FROM UNNEST($4::bytea[], $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[],
                              $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[],
-                             $13::bigint[], $14::bigint[], $15::bigint[])
+                             $13::bigint[], $14::bigint[], $15::bigint[], $16::jsonb[])
                       AS claimed(account_id, limits_revision, request_rate, request_burst,
                                  weighted_rate, weighted_burst, concurrency, demand_requests,
                                  demand_weighted, demand_weighted_needed, demand_concurrency,
-                                 claim_sequence)
+                                 claim_sequence, answer)
                  ON CONFLICT (account_id, holder_id) DO UPDATE SET
                      limits_revision = EXCLUDED.limits_revision,
                      request_rate = EXCLUDED.request_rate,
@@ -279,7 +301,8 @@ impl PostgresStore {
                      demand_concurrency = EXCLUDED.demand_concurrency,
                      expires_at_us = EXCLUDED.expires_at_us,
                      expires_at_submicro_ns = EXCLUDED.expires_at_submicro_ns,
-                     claim_sequence = EXCLUDED.claim_sequence",
+                     claim_sequence = EXCLUDED.claim_sequence,
+                     answer_sequence = EXCLUDED.answer_sequence, answer = EXCLUDED.answer",
             )
             .bind(id_bytes(holder.0))
             .bind(stored.micros)
@@ -320,6 +343,7 @@ impl PostgresStore {
                 "demand_concurrency",
             )?)
             .bind(column(|share| share.sequence, "claim_sequence")?)
+            .bind(&recorded_answers)
             .execute(&mut **tx)
             .await
             .map_err(storage)?;

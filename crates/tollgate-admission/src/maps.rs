@@ -363,6 +363,22 @@ impl InstallBatch {
         self,
         history: &mut GenerationHistory,
     ) -> Result<Vec<InstallUpdate>, PublicationError> {
+        // Reject before changing any generation history. The portable
+        // implementation can use a lock on CPUs without double-width CAS.
+        if !portable_atomic::AtomicU128::is_lock_free() {
+            let requires_atomic = |snapshot: &AccountSnapshot| {
+                snapshot.limits.limit_scope() == tollgate_core::LimitScope::Fleet
+                    && (snapshot.limits.weighted_rate().is_some()
+                        || snapshot.limits.request_rate().is_some())
+            };
+            let unsupported = match &self {
+                Self::Push(updates) => updates.iter().any(|u| matches!(u, InstallUpdate::Present { snapshot, .. } if requires_atomic(snapshot))),
+                Self::Refreshed(updates) => updates.iter().any(|u| matches!(u.value(), PublishableSnapshotUpdate::Present {snapshot,..} if requires_atomic(snapshot))),
+            };
+            if unsupported {
+                return Err(PublicationError::FleetAtomicsUnavailable);
+            }
+        }
         match self {
             Self::Push(updates) => {
                 history.check_pushes(updates.iter().filter_map(|update| match update {

@@ -271,9 +271,12 @@ pub struct RuntimeReadiness {
     pub eligible_accounts: usize,
     /// Eligible accounts that cannot fund work now: no usable lease with
     /// units remaining and no elastic overage headroom. With `Fixed`
-    /// tracking any such account withdraws readiness; with `All`, readiness
-    /// needs only some eligible account to be fundable.
+    /// tracking any such account withdraws readiness. With `All`, one
+    /// eligible account must have both usable funding and a usable share.
     pub unfundable_accounts: usize,
+    /// Eligible accounts whose fleet grant has lapsed or blocks all work,
+    /// including accounts whose selected principal moved during the probe.
+    pub fenced_accounts: usize,
     /// Eligible accounts without a healthy running or lingering lease
     /// manager: starting, backing off after a crash, retiring or faulted.
     /// Nonzero withdraws readiness through `background_healthy`.
@@ -614,11 +617,25 @@ impl RuntimeHandle {
                 unresolved == 0
             };
         let bindings = self.shared.slots.bindings();
-        let eligible_accounts = bindings.iter().filter(|b| b.eligible(now)).count();
-        let unfundable_accounts = bindings
-            .iter()
-            .filter(|b| b.eligible(now) && !b.fundable(now))
-            .count();
+        let mut eligible_accounts = 0;
+        let mut unfundable_accounts = 0;
+        let mut fenced_accounts = 0;
+        let mut usable_accounts = 0;
+        for binding in bindings.iter().filter(|binding| binding.eligible(now)) {
+            eligible_accounts += 1;
+            let funded = binding.fundable(now);
+            let usable = binding.fleet_principal.is_none_or(|principal| {
+                crate::share_manager::account_state(
+                    self.shared.engine.map(),
+                    binding.account,
+                    principal,
+                )
+                .is_some_and(|state| state.share_usable(now))
+            });
+            unfundable_accounts += usize::from(!funded);
+            fenced_accounts += usize::from(!usable);
+            usable_accounts += usize::from(funded && usable);
+        }
         let observations = self
             .shared
             .observations
@@ -649,9 +666,9 @@ impl RuntimeHandle {
         let funded = if bindings.is_empty() {
             true
         } else if self.shared.all {
-            eligible_accounts > unfundable_accounts
+            usable_accounts > 0
         } else {
-            eligible_accounts > 0 && unfundable_accounts == 0
+            eligible_accounts > 0 && usable_accounts == eligible_accounts
         };
         let ready =
             !stopping && snapshots_ready && background_healthy && accounting_healthy && funded;
@@ -662,6 +679,7 @@ impl RuntimeHandle {
             accounting_healthy,
             eligible_accounts,
             unfundable_accounts,
+            fenced_accounts,
             unmanaged_accounts,
             unresolved_principals: unresolved as u64,
             ready,

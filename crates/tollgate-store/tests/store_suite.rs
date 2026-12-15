@@ -9987,6 +9987,66 @@ async fn a_holder_with_no_seat_is_told_it_is_waiting() {
     );
 }
 
+#[tokio::test]
+async fn share_replay_preserves_the_shrink_and_the_settled_fair_part() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(10, 30, 10)))
+        .await
+        .unwrap();
+    let (mut a, mut b) = (Holder::new(1), Holder::new(2));
+    a.claim(&*store, 100, t(0)).await;
+    b.claim(&*store, 100, t(0)).await;
+    // First answer shrinks the share while the full ten remain reserved.
+    for demand in [100, 100, 5] {
+        let previous = a.enforcing;
+        let answer = a.claim(&*store, demand, t(1)).await;
+        assert_eq!(answer.share.requests.rate(), 5);
+        assert!(!answer.pending.requests);
+        let retry = ShareClaim {
+            account: ACCOUNT,
+            sequence: a.sequence,
+            enforcing: previous,
+            demand: ShareDemand {
+                requests: demand,
+                weighted: demand,
+                weighted_needed: 0,
+                concurrency: demand,
+            },
+        };
+        let replay = ShareAllocator::claim_shares(&*store, a.id, &[retry], SHARE_TTL, t(2))
+            .await
+            .unwrap();
+        assert_eq!(replay[0].answer, ShareAnswer::Granted(answer));
+        b.claim(&*store, 100, t(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn share_revision_can_advance_while_work_remains_in_flight() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let limits = |rate| {
+        ResolvedLimits::new(64)
+            .with_weighted_rate(rate, 1000)
+            .with_limit_scope(LimitScope::Fleet)
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, limits(50)))
+        .await
+        .unwrap();
+    let mut holder = Holder::new(1);
+    holder.claim(&*store, 10, t(0)).await;
+    AdminStore::set_account_limits(&*store, ACCOUNT, limits(20).account_limits())
+        .await
+        .unwrap();
+    let stale = holder.claim(&*store, 10, t(1)).await;
+    assert!(stale.share.is_zero());
+    assert!(stale.pending.weighted);
+    holder.enforcing.concurrency = 3;
+    let fresh = holder.claim(&*store, 10, t(2)).await;
+    assert_eq!(fresh.limits_revision, 2);
+    assert_eq!(fresh.share.weighted.rate(), 20);
+    assert!(!fresh.pending.any());
+}
+
 /// Changing an account's limits starts the division again: a holder gives up
 /// the share cut from the old limits before it is granted any of the new.
 #[tokio::test]
@@ -10006,10 +10066,33 @@ async fn a_limits_change_is_divided_again_from_nothing() {
     assert!(stale.share.is_zero());
     assert!(stale.pending.concurrency && stale.pending.requests && stale.pending.weighted);
 
+    // The stale answer names the new revision even while the record
+    // still reserves the old rates. Replaying must preserve that answer.
+    let duplicate = ShareClaim {
+        account: ACCOUNT,
+        sequence: holder.sequence,
+        enforcing: LimitShare::ZERO,
+        demand: ShareDemand::default(),
+    };
+    let replay = ShareAllocator::claim_shares(&*store, holder.id, &[duplicate], SHARE_TTL, t(2))
+        .await
+        .unwrap();
+    assert_eq!(replay[0].answer, ShareAnswer::Granted(stale));
+
+    // Six requests remain active across a drop to four. New rates can
+    // settle now. Only the ceiling surplus must wait for drain.
+    holder.enforcing.concurrency = 6;
     let fresh = holder.claim(&*store, 1, t(1)).await;
     assert_eq!(fresh.share.concurrency, 4);
     assert_eq!(fresh.share.requests, RateShare::of(20, 20, 60));
     assert!(!fresh.pending.any());
+    let mut other = Holder::new(2);
+    assert_eq!(other.claim(&*store, 2, t(2)).await.share.concurrency, 0);
+    holder.enforcing.concurrency = 6;
+    assert_eq!(holder.claim(&*store, 2, t(2)).await.share.concurrency, 2);
+    assert_eq!(other.claim(&*store, 2, t(2)).await.share.concurrency, 0);
+    holder.claim(&*store, 2, t(2)).await;
+    assert_eq!(other.claim(&*store, 2, t(2)).await.share.concurrency, 2);
 }
 
 /// A claim that cannot be answered changes nothing.

@@ -1,30 +1,19 @@
 import Init.Omega
 
 /-!
-Exact natural-number model of how one limit of a fleet-scoped account is
-divided between the instances serving it (INVARIANTS.md 49).
+Scalar reservation model for INVARIANTS.md 50. One claim changes one
+holder. The inputs are its reservation, its attestation, the sum reserved
+for other live holders and a scalar target. The theorems establish bounds
+and conservation for that transition on natural numbers.
 
-One claim changes one holder's record, so a step is modelled from the
-claimant's side: `reserved` is what the allocator holds for it, `enforcing` is
-what it attests it still enforces, `others` is the sum reserved for every other
-live holder, and `target` is the claimant's fair part of `limit`. `settle` is
-the transition; it is the scalar core of `tollgate_store::settle_claim`, which
-applies it to the in-flight ceiling directly and to each rate bucket through
-the bucket's rate.
-
-The model proves that reservations never sum past the limit, that a holder is
-never told to enforce more than is reserved for it, that share leaves a holder
-only by its own attestation, that a grant takes everything free before it
-reports anything pending, and that a pending answer is exactly a grant short of
-the claimant's part. It follows that what the holders enforce never sums past
-the limit while each enforces what it was last answered.
-
-What it leaves out: how the fair parts are computed (their sum and their floor
-are Rust properties), the coupling of a bucket's capacity to its rate, grant
-lifetimes and the reclaim grace, and the holder's local enforcement. A holder
-answered `pending`, or never answered, deliberately enforces the published
-limit rather than its share; that excess is the stated bound of invariant 49
-and is outside this model, which describes the allocator's books.
+This abstraction always tells a shrinking holder the target and defines
+`pending` as a shortfall against that target. In particular,
+`a_shrink_is_told_before_it_is_taken` and `pending_is_exactly_a_short_grant`
+describe this ideal rule only. Rust may retain surplus when nobody else
+needs it, suppress pending for missing headroom, or mark a zero target
+pending when no seat fits. The Rust witnesses in invariant 50 cover those
+decisions, fair division, burst rounding, revision changes, replay and
+expiry. Local enforcement of the published limit is outside this model.
 -/
 
 namespace Tollgate.LimitShares

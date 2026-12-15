@@ -58,6 +58,7 @@ struct Registry {
 
 #[derive(Clone)]
 pub(crate) struct AccountBinding {
+    pub fleet_principal: Option<Principal>,
     pub account: AccountId,
     pub slot: Arc<LeaseSlot>,
     pub snapshots: Vec<Arc<AccountSnapshot>>,
@@ -414,6 +415,15 @@ impl Registry {
     )]
     fn binding(&self, account: AccountId) -> AccountBinding {
         AccountBinding {
+            fleet_principal: self.members.get(&account).and_then(|members| {
+                members
+                    .iter()
+                    .filter(|(_, snapshot)| {
+                        snapshot.limits.limit_scope() == tollgate_core::LimitScope::Fleet
+                    })
+                    .map(|(&principal, _)| principal)
+                    .min()
+            }),
             account,
             slot: Arc::clone(
                 self.slots
@@ -592,6 +602,25 @@ mod tests {
                 (AccountId(7), Principal(73)),
             ]
         );
+        // Publication can move a principal after selection, before a
+        // manager or readiness reader resolves its account state.
+        let (account, principal) = registry.fleet_accounts(now)[0];
+        let moved = Arc::new(
+            AccountSnapshot::builder(
+                AccountId(3),
+                Generation(2),
+                AccountStatus::Active,
+                later,
+                PermissionBits::bit(0),
+                fleet,
+                Arc::new(CostTable::builder(CostUnits(0), CostUnits(0)).build()),
+            )
+            .build(),
+        );
+        map.install(principal, moved, registry.slot(AccountId(3)))
+            .unwrap();
+        assert!(crate::share_manager::account_state(&map, account, principal).is_none());
+        assert!(crate::share_manager::account_state(&map, AccountId(3), principal).is_some());
         // An account is known while any principal of it is published here,
         // whether or not it is served, and not otherwise.
         for account in [1, 3, 4, 5, 6, 7] {

@@ -239,8 +239,9 @@ drew when it started; `claims`, at most 1024, each naming an `account`, its
 numbers the instance's claims for the account: each carries a number greater
 than the one before. A claim numbered at or below the instance's last settled
 one was delayed and overtaken, or is that claim delivered again; it changes
-nothing and is answered with the share that stands, so a claim is safe to
-retry. `enforcing` is an attestation: what it gives up against
+nothing and returns the latest settled answer with its original expiry,
+revision and pending flags. During upgrade, rows written without an answer
+require a fresh sequence after a storage error. `enforcing` is an attestation: what it gives up against
 the instance's last grant becomes grantable to other instances, so it must not
 understate what the instance still admits. `demand` is what the instance
 needs of each limit, in the limit's own units: requests a second, cost units a
@@ -263,8 +264,8 @@ grant carries the `limits_revision` it was cut from, the `share` the instance
 may enforce from now on, `pending`, and `expires_at`. A `share` smaller than
 what the instance attested tells it to shrink; the difference is granted to
 others only after its next claim attests the smaller share. `pending` names the
-limits in which the instance's part exceeds what could be granted yet, because
-another instance has still to give its share up.
+limits where the instance still needs capacity and cannot obtain its fair
+part, including when it has no seat. Missing headroom alone leaves it clear.
 
 ```json
 {"outcomes": [{"account": "…", "answer": {"granted": {

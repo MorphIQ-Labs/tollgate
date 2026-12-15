@@ -1439,15 +1439,21 @@ async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
     }
     let clock = clock();
     let down = Arc::new(AtomicBool::new(false));
-    // Only the batch that carries the last account fails.
+    let fail_first = Arc::new(AtomicBool::new(false));
     let allocator: Arc<dyn ShareAllocator> = Arc::new(
         DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
             let down = Arc::clone(&down);
+            let fail_first = Arc::clone(&fail_first);
             move |store, holder, claims, ttl, now| {
                 let down = Arc::clone(&down);
+                let failing = if fail_first.load(Ordering::SeqCst) {
+                    ACCOUNT
+                } else {
+                    last
+                };
                 async move {
                     if down.load(Ordering::SeqCst)
-                        && claims.iter().any(|claim| claim.account == last)
+                        && claims.iter().any(|claim| claim.account == failing)
                     {
                         return Err(ShareError::Storage(StoreError("partitioned".into())));
                     }
@@ -1482,6 +1488,19 @@ async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
         "only the account whose own claim went unanswered"
     );
     assert_eq!(instance.saturate(), 4, "an account of the answered batch");
+
+    // Now the first batch fails every time. The independent last
+    // account must recover and remain renewed past another lifetime.
+    fail_first.store(true, Ordering::SeqCst);
+    let failed = failures(&instance);
+    wait(|| failures(&instance) >= failed + 3).await;
+    clock.advance(SignedDuration::from_secs(11));
+    let failed = failures(&instance);
+    wait(|| failures(&instance) >= failed + 3).await;
+    assert_eq!(instance.handle.report().shares.accounts_fenced, every - 1);
+    let probe = instance.handle.readiness(clock.now());
+    assert_eq!(probe.fenced_accounts, every as usize - 1);
+    assert!(probe.is_ready(), "{probe:?}");
 
     instance.finish();
     instance.runtime.shutdown().await.unwrap();
@@ -1630,6 +1649,17 @@ async fn an_account_that_returns_after_its_grant_lapsed_is_waited_for_like_a_new
     wait(|| instance.handle.report().shares.accounts == 0).await;
     wait(|| instance.handle.report().shares.accounts_fenced == 0).await;
 
+    // The old zero ceiling must be removed on resumption.
+    store
+        .set_account_status(ACCOUNT, AccountStatus::Active)
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.accounts == 1).await;
+    let failed = failures(&instance);
+    wait(|| failures(&instance) > failed).await;
+    assert_eq!(instance.request_at(clock.now()), Ok(()));
+    instance.finish();
+
     instance.runtime.shutdown().await.unwrap();
 }
 
@@ -1675,6 +1705,24 @@ async fn an_account_the_allocator_does_not_divide_is_never_fenced() {
     assert_eq!(instance.request_at(clock.now()), Ok(()));
 
     instance.finish();
+    // A later return to fleet scope gets one TTL, even if the last
+    // successful answer before the gap was Unshared.
+    store
+        .set_account_limits(ACCOUNT, limits(4, LimitScope::Instance).account_limits())
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.accounts == 0).await;
+    store
+        .set_account_limits(ACCOUNT, limits(4, LimitScope::Fleet).account_limits())
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.accounts == 1).await;
+    clock.advance(SignedDuration::from_secs(11));
+    wait(|| instance.handle.report().shares.accounts_fenced == 1).await;
+    assert_eq!(
+        instance.request_at(clock.now()),
+        Err(DenyReason::ConcurrencyLimited)
+    );
     instance.runtime.shutdown().await.unwrap();
 }
 
@@ -1793,4 +1841,171 @@ async fn a_shutdown_has_returned_the_shares_by_the_time_it_is_over() {
     };
     assert_eq!(grant.share.concurrency, 4);
     assert!(!grant.pending.any());
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_share_answers_are_failed_renewals() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let expired = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares(
+        move |store, holder, claims, ttl, now| async move {
+            let mut answers = store.claim_shares(holder, &claims, ttl, now).await?;
+            for outcome in &mut answers {
+                if let ShareAnswer::Granted(grant) = &mut outcome.answer {
+                    grant.expires_at = now;
+                }
+            }
+            Ok(answers)
+        },
+    );
+    let instance = Instance::start_claiming(&store, Arc::new(expired), &clock).await;
+    wait(|| instance.handle.report().shares.claim_failures >= 3).await;
+    let stats = instance.handle.report().shares;
+    assert_eq!(stats.claims, 0);
+    assert_eq!(stats.consecutive_claim_failures, stats.claim_failures);
+    assert_eq!(stats.accounts_short_lived, 1);
+    clock.advance(SignedDuration::from_secs(11));
+    wait(|| instance.handle.report().shares.accounts_fenced == 1).await;
+    instance.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_tracks_share_lapse_at_probe_time_and_recovers_on_renewal() {
+    for tracking in [
+        TrackedPrincipals::Fixed(vec![PRINCIPAL]),
+        TrackedPrincipals::All { seed: vec![] },
+    ] {
+        let store = store_with(4, LimitScope::Fleet);
+        let clock = clock();
+        let down = Arc::new(AtomicBool::new(false));
+        let mut cfg = config();
+        cfg.snapshots.principals = tracking;
+        let instance = Instance::start_with(&store, failing_when(&store, &down), &clock, cfg).await;
+        instance.rounds(2).await;
+        down.store(true, Ordering::SeqCst);
+        let now = clock.now();
+        let lapse = now + SignedDuration::from_secs(10);
+        assert!(instance.handle.readiness(now).is_ready());
+        let probe = instance.handle.readiness(lapse);
+        assert_eq!(probe.fenced_accounts, 1);
+        assert_eq!(probe.unfundable_accounts, 0);
+        assert!(!probe.is_ready());
+        clock.advance(SignedDuration::from_secs(10));
+        wait(|| instance.handle.report().shares.accounts_fenced == 1).await;
+        down.store(false, Ordering::SeqCst);
+        instance.rounds(2).await;
+        assert!(instance.handle.readiness(lapse).is_ready());
+        instance.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_share_timeout_cannot_overflow_shutdown() {
+    let store = store_with(4, LimitScope::Instance);
+    let clock = clock();
+    let mut cfg = config();
+    cfg.shares.claim_timeout = Duration::from_secs(5_000_000_000_000_000_000);
+    if tokio::time::Instant::now()
+        .checked_add(cfg.shares.claim_timeout)
+        .is_some()
+    {
+        let instance = Instance::start_with(&store, store.clone(), &clock, cfg).await;
+        instance.runtime.shutdown().await.unwrap();
+    }
+}
+
+/// Let the allocator advance a revision well before the next scheduled
+/// refresh. Keep work open throughout both kinds of transition.
+#[tokio::test(start_paused = true)]
+async fn a_busy_rate_holder_keeps_deferred_grants_and_surrenders_superseded_rates() {
+    let store = store_limited(rate_limited());
+    let clock = clock();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let allocator = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+        let observed = Arc::clone(&observed);
+        move |store, holder, claims, ttl, now| {
+            let observed = Arc::clone(&observed);
+            async move {
+                let answers = store.claim_shares(holder, &claims, ttl, now).await?;
+                if let ShareAnswer::Granted(grant) = answers[0].answer {
+                    observed.lock().unwrap().push((claims[0].enforcing, grant));
+                }
+                Ok(answers)
+            }
+        }
+    });
+    let mut cfg = config();
+    cfg.snapshots.refresh_interval = Duration::from_millis(200);
+    // Suppress push delivery so the production refresh timer determines
+    // when each new policy becomes visible, just as over polling HTTP.
+    let (quiet, _) = tokio::sync::broadcast::channel(1);
+    let source =
+        DelegatingStore::wrapping(Arc::clone(&store)).on_subscribe(move |_| quiet.subscribe());
+    let (runtime, handle) = InstanceRuntime::spawn(
+        Arc::new(source),
+        store.clone(),
+        Arc::new(allocator),
+        store.clone(),
+        clock.clone(),
+        cfg,
+    )
+    .unwrap();
+    let mut instance = Instance {
+        runtime,
+        handle,
+        held: Vec::new(),
+    };
+    wait(|| instance.handle.readiness(clock.now()).is_ready()).await;
+    instance.rounds(2).await;
+    let change = |rate| {
+        ResolvedLimits::new(100)
+            .with_request_rate(
+                NonZeroU32::new(rate).unwrap(),
+                NonZeroU32::new(1000).unwrap(),
+            )
+            .with_limit_scope(LimitScope::Fleet)
+            .account_limits()
+    };
+    // No previous reservation. Revision 2 can grant immediately even
+    // though the instance still serves revision 1.
+    store
+        .set_account_limits(ACCOUNT, change(100))
+        .await
+        .unwrap();
+    instance.request().unwrap();
+    instance.rounds(2).await;
+    {
+        let claims = observed.lock().unwrap();
+        let (enforcing, answer) = claims.last().unwrap();
+        assert_eq!(answer.limits_revision, 2);
+        assert_eq!(answer.share.requests.rate(), 100);
+        assert_eq!(enforcing.requests.rate(), 100);
+        assert_eq!(enforcing.concurrency, 0);
+    }
+    while instance.claims() < 13 {
+        instance.request().unwrap();
+        instance.rounds(1).await;
+    }
+    store.set_account_limits(ACCOUNT, change(50)).await.unwrap();
+    for _ in 0..15 {
+        if instance.held.len() > 1 {
+            instance.held.pop();
+        }
+        instance.request().unwrap();
+        instance.rounds(1).await;
+    }
+    {
+        let claims = observed.lock().unwrap();
+        assert!(
+            claims
+                .iter()
+                .any(|(_, grant)| grant.limits_revision == 3 && grant.pending.requests)
+        );
+        let (_, answer) = claims.last().unwrap();
+        assert_eq!(answer.limits_revision, 3);
+        assert_eq!(answer.share.requests.rate(), 50);
+        assert!(!answer.pending.requests);
+    }
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
 }

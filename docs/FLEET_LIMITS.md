@@ -16,8 +16,9 @@ are sized to the traffic each instance is taking and sum to the limit, so
 traffic pinned to one instance is served the whole limit there, and traffic
 spread across instances is served the limit between them.
 
-**How close to the limit.** Each instance reports a little over what it uses,
-a sixteenth, so that ordinary variation does not keep moving share. Once shares
+**How close to the limit.** Each instance adds one unit of margin per
+complete sixteen units of measured rate. Small declines must persist for
+sixteen readings to keep ordinary variation from moving shares. Once shares
 have settled under traffic that holds its level:
 
 - Traffic that adds up to fifteen sixteenths of the limit or less is served on
@@ -105,10 +106,9 @@ instance serves up to the limit again through it.
 
 | Field | What it decides |
 |---|---|
-| `claim_interval` | How often the instance reports what it was offered and is told its share. It is how quickly share follows traffic: a move takes about two intervals. One claim is one request to the control plane per instance, whatever the number of accounts. |
+| `claim_interval` | How often the instance reports what it was offered and is told its share. It is how quickly share follows traffic: a move takes about two intervals. One round sends one request per batch of up to 1,024 accounts. A failed batch does not stop later batches. |
 | `share_ttl` | How long a share stands if the instance stops claiming. It is how long an instance goes on serving a fleet-scoped account when its claims fail, and how long the rest of the deployment waits before it is told the share of an instance that died is coming. At least twice `claim_interval`; a small multiple is right. The control plane grants no more than its grant policy's maximum lifetime: if that is under twice `claim_interval` the instance claims at half the lifetime it was granted, at most sixteen times as often as configured, and reports `accounts_short_lived`. |
-| `claim_timeout` (at shutdown) | Also the most that returning shares at shutdown may take, so that a control plane that does not answer cannot use the time lease release has. Shares not returned lapse. |
-| `claim_timeout` | How long one claim may take before it counts as failed. |
+| `claim_timeout` | Timeout per batch. Shutdown budgets up to twice that duration for a claim in progress and release together, bounded by the runtime deadline, so that a control plane that does not answer cannot use the time lease release has. Shares not returned lapse. |
 
 For a deployment that tolerates a few seconds of transient, a one-second
 interval and a ten-second lifetime are reasonable. An instance that serves no
@@ -187,19 +187,36 @@ The runtime report's `shares` section, published by the example under
   working; they are the place to look when a customer reports refusals below
   their published limit.
 
+**Readiness.** A lapsed grant or a zero share that blocks admission
+makes that account unavailable at the probe timestamp. `Fixed` requires
+every eligible account to be funded and available. `All` needs one eligible
+account meeting both conditions when accounts are present. Check
+`fenced_accounts` on the readiness report. Grants already expired on
+arrival count toward both `accounts_short_lived` and failed claim rounds.
+Check allocator latency, TTL and clock skew together.
+
 ## Rolling it out
 
-The scope is an added field. An instance from before it ignores the field and
-enforces the published limit on its own, so a deployment is bounded by `N`
-times the limit, as it was, until every instance has been replaced. Nothing
-needs to happen in order: upgrade the control plane and the instances, then
-scope accounts to the fleet.
+Upgrade the control plane first. Migration 0036 adds nullable answer
+columns. Old rows stay reserved. A replay without a saved answer returns a
+storage error until the holder sends a fresh sequence. Finish upgrading
+all allocators before relying on exact replay.
 
-To go back, set the account's `limit_scope` to `instance`. Instances stop
-claiming for it at their next refresh.
+Upgrade every serving instance before enabling fleet scope. Older instances
+enforce a full limit each. Fleet rates require lock-free 128-bit atomic
+operations on the serving CPU. Unsupported installations return
+`PublicationError::FleetAtomicsUnavailable`. The HTTP claim shape is
+unchanged. Rust consumers that match publication errors exhaustively must
+handle the new variant. The Rust store helper `overtaken` now tests sequence
+order and callers retain the last settled answer.
 
-Set every account back to `instance` **before** rolling the control plane
-itself back to a release from before the scope. Such a server reads stored
-account limits strictly and refuses one that states a scope: it could then
-neither republish that account's snapshots nor change its limits, and the
-account would have to be repaired with the newer server.
+**Rollback.** Use the current control plane to set every fleet account to
+`instance` scope. Verify that every serving instance has refreshed the new
+policy and reports zero accounts in `shares.accounts`. Older servers cannot
+decode stored fleet limits. Dropping the share table while claims continue
+causes grants to lapse and accounts to be fenced.
+
+Keep the table and `_sqlx_migrations` history intact. The recovery comment
+in 0035 is obsolete. A server missing an applied migration refuses startup.
+Use a forward fix or a rollback build with the current migration catalogue
+and compatible schema handling.

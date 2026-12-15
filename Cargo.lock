@@ -2613,6 +2613,7 @@ dependencies = [
  "governor",
  "jiff",
  "moka",
+ "portable-atomic",
  "proptest",
  "tollgate-alloc-count",
  "tollgate-core",

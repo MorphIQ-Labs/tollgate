@@ -301,34 +301,12 @@ impl HeldShare {
     }
 }
 
-/// The answer to a claim that changes nothing because the holder's record is
-/// already at or past it, or `None` for a claim that is the holder's latest.
-///
-/// `own` is the holder's record and `lapses_at` when it lapses. A claim that
-/// timed out at its sender is still on its way, and can arrive after the
-/// claim that followed it; a claim can also be delivered twice. What it
-/// attests is what the holder enforced when it was first sent. Settled late
-/// or settled again, it would free share the holder has since been granted
-/// and enforces: a claim that grew a holder from two slots to four, replayed,
-/// attests two and frees the other two. A holder numbers its claims, so one
-/// numbered at or below the record is such a claim: it changes nothing, and
-/// is answered with what stands. Both backends ask this before settling.
+/// A late or repeated claim must never apply an old attestation. Replay
+/// the saved answer verbatim. The reservation can exceed the share during
+/// shrink, and pending depends on the division at settlement time.
 #[must_use]
-pub fn overtaken(own: &HeldShare, lapses_at: Timestamp, claim: &ShareClaim) -> Option<ShareGrant> {
-    (claim.sequence.min(MAX_SEQUENCE) <= own.sequence).then_some(ShareGrant {
-        limits_revision: own.limits_revision,
-        share: own.granted,
-        // What the settled claim was told is not kept. A holder that stands
-        // short of what it reported needing was waiting, or had no seat, and
-        // is told so again: told otherwise, one holding nothing would
-        // enforce nothing where its first answer had it serve.
-        pending: SharePending {
-            requests: own.granted.requests.rate() < own.demand.requests,
-            weighted: own.granted.weighted.rate() < own.demand.weighted,
-            concurrency: u64::from(own.granted.concurrency) < own.demand.concurrency,
-        },
-        expires_at: lapses_at,
-    })
+pub fn overtaken(own: &HeldShare, claim: &ShareClaim) -> bool {
+    claim.sequence.min(MAX_SEQUENCE) <= own.sequence
 }
 
 /// The highest number a claim is recorded under. Every backend keeps it, so
@@ -591,7 +569,7 @@ fn settle_concurrency(
         .iter()
         .any(|&(_, granted, demand)| u64::from(granted) < demand);
     if target <= own {
-        let share = if met && !another_is_short {
+        let share = if own <= limit && met && !another_is_short {
             own
         } else {
             target
@@ -636,10 +614,9 @@ fn attested_rate(
 /// account's other live holders, at whatever limits revision each was last
 /// answered. Only the claimant's record changes.
 ///
-/// A claimant still holding a share cut from an older revision is answered
-/// with no share and everything pending: it gives the old share up, serving
-/// against the published limit meanwhile, and is divided into the new limits
-/// by its next claim. Shares cut from different limits are never mixed.
+/// A claimant affirming old rates is told to surrender them. Once it
+/// has done so, occupied slots remain reserved while the new rates settle.
+/// Occupancy cannot delay a transition on a rate-only account.
 #[must_use]
 pub fn settle_claim(
     limits: AccountLimits,
@@ -670,9 +647,9 @@ pub fn settle_claim(
         .map(std::num::NonZeroU32::get);
 
     if let Some(own) = own.filter(|own| own.limits_revision != limits_revision) {
-        // The attestation is read against nothing: the limits it was cut from
-        // are gone. It can only clear the record, never resize it.
-        if !claim.enforcing.is_zero() {
+        // Rates from the old revision must be surrendered before
+        // repartition. Occupied slots can drain independently.
+        if !claim.enforcing.requests.is_zero() || !claim.enforcing.weighted.is_zero() {
             return SettledClaim {
                 held: HeldShare {
                     sequence: claim.sequence,
@@ -694,7 +671,12 @@ pub fn settle_claim(
 
     let own_requests = attested_rate(reserved.requests, claim.enforcing.requests, requests_limit);
     let own_weighted = attested_rate(reserved.weighted, claim.enforcing.weighted, weighted_limit);
-    let own_concurrency = reserved.concurrency.min(claim.enforcing.concurrency);
+    // Occupancy remains reserved across revisions, even when rates
+    // have already been relinquished. settle_concurrency limits the
+    // new answer to the new ceiling while the excess drains.
+    let own_concurrency = own.map_or(0, |held| {
+        held.granted.concurrency.min(claim.enforcing.concurrency)
+    });
 
     let other_requests: Vec<_> = others
         .iter()
@@ -786,7 +768,7 @@ pub fn settle_claim(
 #[derive(Default)]
 pub(crate) struct Shares {
     /// Ordered, so pruning and release visit accounts in one order every run.
-    accounts: std::collections::BTreeMap<AccountId, Vec<(HeldShare, Timestamp)>>,
+    accounts: std::collections::BTreeMap<AccountId, Vec<(HeldShare, ShareGrant)>>,
 }
 
 impl Shares {
@@ -803,15 +785,13 @@ impl Shares {
     ) -> ShareGrant {
         let records = self.accounts.entry(claim.account).or_default();
         let own = records.iter().position(|(held, _)| held.holder == holder);
-        if let Some(standing) =
-            own.and_then(|index| overtaken(&records[index].0, records[index].1, claim))
-        {
-            return standing;
+        if let Some(index) = own.filter(|&i| overtaken(&records[i].0, claim)) {
+            return records[index].1;
         }
         let own = own.map(|index| records.swap_remove(index).0);
         let others: Vec<HeldShare> = records
             .iter()
-            .map(|(held, expires_at)| held.as_of(*expires_at, now))
+            .map(|(held, answer)| held.as_of(answer.expires_at, now))
             .collect();
         let settled = settle_claim(
             limits,
@@ -821,13 +801,14 @@ impl Shares {
             &others,
             claim,
         );
-        records.push((settled.held, expires_at));
-        ShareGrant {
+        let answer = ShareGrant {
             limits_revision,
             share: settled.share,
             pending: settled.pending,
             expires_at,
-        }
+        };
+        records.push((settled.held, answer));
+        answer
     }
 
     /// Drop `holder`'s record on `account`, if any: the account stopped being
@@ -846,7 +827,7 @@ impl Shares {
     pub(crate) fn prune(&mut self, cutoff: Option<Timestamp>) {
         let Some(cutoff) = cutoff else { return };
         self.accounts.retain(|_, records| {
-            records.retain(|(_, expires_at)| *expires_at > cutoff);
+            records.retain(|(_, answer)| answer.expires_at > cutoff);
             !records.is_empty()
         });
     }
@@ -1427,46 +1408,15 @@ mod tests {
         assert_eq!(last.held.sequence, MAX_SEQUENCE);
 
         // Which is what tells a later claim from an earlier one or the same.
-        let at = Timestamp::from_second(10).unwrap();
-        assert!(overtaken(&own, at, &claim(2)).is_some());
-        assert!(overtaken(&own, at, &claim(4)).is_none());
-        let again = overtaken(&own, at, &claim(3)).expect("the claim on record");
-        assert_eq!(again.share, own.granted);
-        assert_eq!(again.expires_at, at);
-        assert_eq!(again.limits_revision, 1);
-        // It holds what it needs of everything it was granted any of.
-        assert!(!again.pending.requests && !again.pending.concurrency);
-        // Holding exactly what it needs is not standing short of it.
-        let exact = HeldShare {
-            demand: ShareDemand {
-                requests: 20,
-                weighted: 0,
-                weighted_needed: 0,
-                concurrency: 4,
-            },
-            ..own
-        };
-        let content = overtaken(&exact, at, &claim(3)).expect("the claim on record");
-        assert!(!content.pending.any(), "{content:?}");
-        // Standing short of what it reported needing, it is still waiting.
-        let short = HeldShare {
-            demand: ShareDemand {
-                requests: 21,
-                weighted: 1,
-                weighted_needed: 0,
-                concurrency: 5,
-            },
-            ..own
-        };
-        let waiting = overtaken(&short, at, &claim(3)).expect("the claim on record");
-        assert!(waiting.pending.requests && waiting.pending.weighted);
-        assert!(waiting.pending.concurrency);
+        assert!(overtaken(&own, &claim(2)));
+        assert!(overtaken(&own, &claim(3)));
+        assert!(!overtaken(&own, &claim(4)));
         // At the last number a backend keeps, a higher one is the same one.
         let last = HeldShare {
             sequence: MAX_SEQUENCE,
             ..own
         };
-        assert!(overtaken(&last, at, &claim(u64::MAX)).is_some());
+        assert!(overtaken(&last, &claim(u64::MAX)));
     }
 
     #[test]

@@ -5162,6 +5162,42 @@ mod tests {
             .with_request_rate(NonZeroU32::MIN, NonZeroU32::new(burst).unwrap())
     }
 
+    #[test]
+    fn unstamped_fleet_buckets_follow_policy_changes_and_survive_reinstalls() {
+        let engine = AdmissionEngine::new(ArcSwapSnapshotMap::new());
+        let slot = LeaseSlot::for_account(AccountId(1));
+        drop(slot.replace(lease(1_000_000)));
+        let install = |generation, burst| {
+            let mut next = (*snapshot(AccountStatus::Active)).clone();
+            next.generation = tollgate_core::Generation(generation);
+            next.limits_revision = 0;
+            next.limits = request_limited(burst).with_limit_scope(tollgate_core::LimitScope::Fleet);
+            engine
+                .map()
+                .install(Principal(1), Arc::new(next), Arc::clone(&slot))
+                .unwrap();
+            account_state(&engine)
+        };
+        assert_eq!(
+            install(1, 10).enforced_share().unwrap().requests,
+            rate_share(1, 10)
+        );
+        let state = install(2, 1);
+        assert_eq!(state.enforced_share().unwrap().requests, rate_share(1, 1));
+        let share = crate::EnforcedShare {
+            limits_revision: 0,
+            concurrency: Some(2),
+            ..NO_SHARE
+        };
+        state.enforce_share(share);
+        drop(engine.admit_one(request(1), t(0)).unwrap());
+        assert_eq!(install(3, 1).enforced_share().unwrap().concurrency, Some(2));
+        assert_eq!(
+            engine.admit_one(request(1), t(0)).unwrap_err(),
+            DenyReason::RequestRateLimited
+        );
+    }
+
     /// Before the control plane has answered, a fleet-scoped account is
     /// served against its published limit: through the bucket its share will
     /// be cut from, as a share of everything, from the moment the limits are
