@@ -237,6 +237,37 @@ impl QuoteWindow {
     }
 }
 
+impl Held {
+    /// Advance a live window even on quiet rounds. Accounts without
+    /// weighted work need no entry in the window index.
+    fn record_quote(
+        &mut self,
+        windows: &mut BTreeMap<AccountId, QuoteWindow>,
+        account: AccountId,
+        presented: u64,
+    ) {
+        if presented != 0 || self.heaviest != 0 {
+            self.heaviest = windows.entry(account).or_default().record(presented);
+        }
+    }
+
+    /// A zero answer for a later revision leaves the current reservation
+    /// standing until publication supersedes it. This includes a grant
+    /// still waiting for its own snapshot when a second revision arrives.
+    fn renew(mut self, report: &ShareReport, grant: &ShareGrant) -> (Self, EnforcedShare, bool) {
+        let prior = (self.limits_revision, self.share);
+        self.slots = 0;
+        let (enforced, shrank) = apply(&mut self, grant, published_for(report, grant));
+        if grant.share.is_zero()
+            && (report.limits_revision..grant.limits_revision).contains(&prior.0)
+            && !prior.1.is_zero()
+        {
+            (self.limits_revision, self.share) = prior;
+        }
+        (self, enforced, shrank)
+    }
+}
+
 /// Fixed point for [`Held::level`].
 const LEVEL_ONE: u64 = 256;
 
@@ -269,10 +300,10 @@ fn track(level: u64, quiet: u64, reading: u64) -> (u64, u64) {
         // above an integer would permanently round demand up a unit.
         let step = level.abs_diff(reading).div_ceil(8);
         (
-            if level > reading {
-                level - step
-            } else {
-                level + step
+            match level.cmp(&reading) {
+                std::cmp::Ordering::Less => level + step,
+                std::cmp::Ordering::Greater => level - step,
+                std::cmp::Ordering::Equal => level,
             },
             0,
         )
@@ -307,15 +338,15 @@ fn need(using: u64, last: u64, below: &mut u64) -> u64 {
     let target = using.saturating_add(using / 16);
     // A small decline must persist for two smoothing periods. This keeps
     // noisy traffic stable without permanently holding a rounding surplus.
-    if using > 0 && target < last && last - target <= (last / 8).max(1) && *below < 15 {
+    if using != 0 && target < last && last - target <= (last / 8).max(1) && *below < 15 {
         *below += 1;
         return last;
     }
     *below = 0;
-    if using > last || target < last {
-        target
-    } else {
+    if (using..=target).contains(&last) {
         last
+    } else {
+        target
     }
 }
 
@@ -376,8 +407,9 @@ fn without_share(enforced: &EnforcedShare) -> bool {
 
 /// The record of an account the allocator says it does not divide: nothing
 /// is held of it.
-fn released(next: &Held) -> Held {
+fn released(next: &Held, limits_revision: u32) -> Held {
     Held {
+        limits_revision,
         share: LimitShare::ZERO,
         slots: 0,
         // Not divided, so not the allocator's to take back.
@@ -687,10 +719,7 @@ impl Task {
                 // Read once and kept here, like the refusals below: taking
                 // the reading starts the next one, whether or not this claim
                 // is answered.
-                let presented = state.take_heaviest_quote();
-                if presented > 0 || held.heaviest > 0 {
-                    held.heaviest = self.quotes.entry(account).or_default().record(presented);
-                }
+                held.record_quote(&mut self.quotes, account, state.take_heaviest_quote());
                 // Kept until a claim that reports it is answered.
                 held.slots = held.slots.max(state.take_slots_wanted());
                 let mut next = plan(held, report, elapsed.max(Duration::from_millis(1)));
@@ -798,9 +827,7 @@ impl Task {
                 match outcome.answer {
                     ShareAnswer::Granted(grant) => {
                         // Answered: the slots it reported wanting were heard.
-                        let mut held = Held { slots: 0, ..*next };
-                        let (enforced, told_to_shrink) =
-                            apply(&mut held, &grant, published_for(report, &grant));
+                        let (held, enforced, told_to_shrink) = next.renew(report, &grant);
                         shrank |= told_to_shrink;
                         // The allocator may allow less than the lifetime asked
                         // for. A grant must be claimed again before it lapses, or
@@ -810,17 +837,6 @@ impl Task {
                         if let Some(sooner) = renewal(lifetime, self.config.claim_interval) {
                             short_lived += 1;
                             wait = wait.min(sooner);
-                        }
-                        // A zero transition answer leaves the old rates
-                        // reserved until the snapshot actually supersedes them.
-                        if grant.limits_revision > report.limits_revision
-                            && grant.share.is_zero()
-                            && next.limits_revision >= report.limits_revision
-                            && next.limits_revision < grant.limits_revision
-                            && !next.share.is_zero()
-                        {
-                            held.share = next.share;
-                            held.limits_revision = next.limits_revision;
                         }
                         self.held.insert(outcome.account, held);
                         state.enforce_share(enforced);
@@ -832,13 +848,8 @@ impl Task {
                     // bound each instance, whatever this instance's snapshot
                     // says until it catches up.
                     ShareAnswer::Unshared => {
-                        self.held.insert(
-                            outcome.account,
-                            Held {
-                                limits_revision: report.limits_revision,
-                                ..released(next)
-                            },
-                        );
+                        self.held
+                            .insert(outcome.account, released(next, report.limits_revision));
                         state.reset_share();
                         state.share_stands_until(Timestamp::MAX);
                     }
@@ -849,8 +860,7 @@ impl Task {
             }
         }
         let now = self.clock.now();
-        failed |= !planned.is_empty();
-        if failed {
+        if failed || !planned.is_empty() {
             self.counters.claim_failures.fetch_add(1, Ordering::Relaxed);
             self.counters
                 .consecutive_claim_failures
@@ -1256,6 +1266,13 @@ mod tests {
         assert_eq!(need(64, 0, &mut below), 68);
         assert_eq!(need(64, 68, &mut below), 68);
         assert_eq!(need(68, 68, &mut below), 68);
+        // An exact reading breaks a run of small declines. Going quiet
+        // from a single unit drops the report immediately.
+        assert_eq!(need(0, 1, &mut below), 0);
+        for _ in 0..10 {
+            assert_eq!(need(57, 68, &mut below), 68);
+        }
+        assert_eq!(need(64, 68, &mut below), 68);
         for _ in 0..15 {
             assert_eq!(need(57, 68, &mut below), 68);
         }
@@ -1290,6 +1307,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn weighted_work_opens_a_window_and_quiet_rounds_age_it_out() {
+        let mut windows = BTreeMap::new();
+        let mut held = Held::default();
+        let id = AccountId(1);
+        held.record_quote(&mut windows, id, 0);
+        assert!(windows.is_empty());
+        held.record_quote(&mut windows, id, 51);
+        assert_eq!(held.heaviest, 51);
+        for _ in 1..QUOTE_INTERVALS {
+            held.record_quote(&mut windows, id, 0);
+            assert_eq!(held.heaviest, 51);
+        }
+        held.record_quote(&mut windows, id, 0);
+        assert_eq!(held.heaviest, 0);
+    }
+
+    #[test]
+    fn renewal_retains_only_a_live_reservation_between_revisions() {
+        let previous = Held {
+            limits_revision: 7,
+            share: half(),
+            slots: 5,
+            ..Held::default()
+        };
+        for (installed, answered, retain) in [
+            (6, 8, true),  // a deferred grant could still activate
+            (7, 8, true),  // still active
+            (8, 8, false), // superseded
+            (8, 9, false), // superseded before another update
+            (6, 7, false), // shrink the deferred grant itself
+            (7, 7, false), // normal shrink
+        ] {
+            let report = report(installed, 0, 0, 0);
+            let answer = grant(answered, LimitShare::ZERO, SharePending::default());
+            let (held, enforcement, shrank) = previous.renew(&report, &answer);
+            assert_eq!(held.slots, 0);
+            assert_eq!(held.lapses_at, Some(answer.expires_at));
+            assert_eq!(enforcement.limits_revision, answered);
+            assert_eq!(shrank, answered == 7);
+            if retain {
+                assert_eq!(held.limits_revision, 7);
+                assert_eq!(attest(&held, &report).requests, half().requests);
+            } else {
+                assert_eq!(held.limits_revision, answered);
+                assert_eq!(held.share, LimitShare::ZERO);
+            }
+        }
+        let report = report(7, 0, 0, 0);
+        let empty = Held {
+            share: LimitShare::ZERO,
+            ..previous
+        };
+        let zero = grant(8, LimitShare::ZERO, SharePending::default());
+        assert_eq!(empty.renew(&report, &zero).0.limits_revision, 8);
+        let replacement = grant(8, published(), SharePending::default());
+        let renewed = previous.renew(&report, &replacement).0;
+        assert_eq!(renewed.limits_revision, 8);
+        assert_eq!(renewed.share, published());
     }
 
     #[test]
@@ -1525,7 +1603,8 @@ mod tests {
         let (_, _, held) = plan(&held, &report(7, 1, 12, 2), SECOND);
         let held = Held { slots: 3, ..held };
         assert!(held.lapses_at.is_some() && !held.unshared);
-        let after = released(&held);
+        let after = released(&held, 8);
+        assert_eq!(after.limits_revision, 8);
         assert_eq!(after.share, LimitShare::ZERO);
         // Nothing of it is granted, so nothing lapses; and the slots it
         // reported wanting were heard.
@@ -1536,7 +1615,7 @@ mod tests {
         let mut granted = after;
         apply(
             &mut granted,
-            &grant(7, half(), SharePending::default()),
+            &grant(8, half(), SharePending::default()),
             Some(published()),
         );
         assert!(granted.lapses_at.is_some() && !granted.unshared);
@@ -1546,7 +1625,7 @@ mod tests {
         assert_eq!(after.refused, held.refused);
         assert_eq!(after.demand, held.demand);
         assert_eq!(after.level, held.level);
-        let (enforcing, _, _) = plan(&after, &report(7, 0, 0, 0), SECOND);
+        let (enforcing, _, _) = plan(&after, &report(8, 0, 0, 0), SECOND);
         assert_eq!(enforcing, LimitShare::ZERO);
     }
 

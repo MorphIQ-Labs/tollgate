@@ -358,6 +358,13 @@ enum InstallBatch {
     Refreshed(Vec<Refreshed<PublishableSnapshotUpdate>>),
 }
 
+/// Only fleet rate buckets use the double-width counter. Keep this
+/// decision independent of the CPU running the publisher.
+fn requires_fleet_atomics(limits: &tollgate_core::ResolvedLimits) -> bool {
+    limits.limit_scope() == tollgate_core::LimitScope::Fleet
+        && (limits.weighted_rate().is_some() || limits.request_rate().is_some())
+}
+
 impl InstallBatch {
     fn prepare(
         self,
@@ -366,14 +373,9 @@ impl InstallBatch {
         // Reject before changing any generation history. The portable
         // implementation can use a lock on CPUs without double-width CAS.
         if !portable_atomic::AtomicU128::is_lock_free() {
-            let requires_atomic = |snapshot: &AccountSnapshot| {
-                snapshot.limits.limit_scope() == tollgate_core::LimitScope::Fleet
-                    && (snapshot.limits.weighted_rate().is_some()
-                        || snapshot.limits.request_rate().is_some())
-            };
             let unsupported = match &self {
-                Self::Push(updates) => updates.iter().any(|u| matches!(u, InstallUpdate::Present { snapshot, .. } if requires_atomic(snapshot))),
-                Self::Refreshed(updates) => updates.iter().any(|u| matches!(u.value(), PublishableSnapshotUpdate::Present {snapshot,..} if requires_atomic(snapshot))),
+                Self::Push(updates) => updates.iter().any(|u| matches!(u, InstallUpdate::Present { snapshot, .. } if requires_fleet_atomics(&snapshot.limits))),
+                Self::Refreshed(updates) => updates.iter().any(|u| matches!(u.value(), PublishableSnapshotUpdate::Present {snapshot,..} if requires_fleet_atomics(&snapshot.limits))),
             };
             if unsupported {
                 return Err(PublicationError::FleetAtomicsUnavailable);
@@ -996,6 +998,29 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_fleet_rates_require_double_width_atomics() {
+        use std::num::NonZeroU32;
+        use tollgate_core::LimitScope;
+
+        let ceiling = ResolvedLimits::new(1)
+            .with_concurrency(NonZeroU32::MIN, None)
+            .unwrap();
+        let requests = ceiling.with_request_rate(NonZeroU32::MIN, NonZeroU32::MIN);
+        for (limits, needs_atomic) in [
+            (ceiling, false),
+            (requests, true),
+            (ceiling.with_weighted_rate(1, 1), true),
+            (requests.with_weighted_rate(1, 1), true),
+        ] {
+            assert!(!requires_fleet_atomics(&limits));
+            assert_eq!(
+                requires_fleet_atomics(&limits.with_limit_scope(LimitScope::Fleet)),
+                needs_atomic
+            );
         }
     }
 

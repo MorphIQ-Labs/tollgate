@@ -2009,3 +2009,113 @@ async fn a_busy_rate_holder_keeps_deferred_grants_and_surrenders_superseded_rate
     instance.finish();
     instance.runtime.shutdown().await.unwrap();
 }
+
+/// With no gap in eligibility, the new revision itself has to end the
+/// exemption from grant expiry.
+#[tokio::test(start_paused = true)]
+async fn unshared_expires_on_a_new_fleet_revision_without_a_gap() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let allocator = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+        let down = Arc::clone(&down);
+        move |_, _, claims, _, _| {
+            let down = Arc::clone(&down);
+            async move {
+                if down.load(Ordering::SeqCst) {
+                    return Err(ShareError::Storage(StoreError("partitioned".into())));
+                }
+                Ok(vec![ShareOutcome {
+                    account: claims[0].account,
+                    answer: ShareAnswer::Unshared,
+                }])
+            }
+        }
+    });
+    let instance = Instance::start_claiming(&store, Arc::new(allocator), &clock).await;
+    instance.rounds(2).await;
+    down.store(true, Ordering::SeqCst);
+    store
+        .set_account_limits(ACCOUNT, limits(5, LimitScope::Fleet).account_limits())
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.claim_failures >= 5).await;
+    assert_eq!(instance.handle.report().shares.accounts, 1);
+    clock.advance(SignedDuration::from_secs(11));
+    wait(|| instance.handle.report().shares.accounts_fenced == 1).await;
+    assert_eq!(instance.handle.readiness(clock.now()).fenced_accounts, 1);
+    instance.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shrink_to_zero_is_reported_and_attested_before_the_next_interval() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let shrink = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let allocator = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+        let shrink = Arc::clone(&shrink);
+        let observed = Arc::clone(&observed);
+        move |store, holder, claims, ttl, now| {
+            let shrink = Arc::clone(&shrink);
+            let observed = Arc::clone(&observed);
+            async move {
+                let mut answers = store.claim_shares(holder, &claims, ttl, now).await?;
+                if shrink.load(Ordering::SeqCst) {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push((tokio::time::Instant::now(), claims[0].enforcing.concurrency));
+                    if let ShareAnswer::Granted(grant) = &mut answers[0].answer {
+                        grant.share.concurrency = 0;
+                        grant.pending.concurrency = false;
+                    }
+                }
+                Ok(answers)
+            }
+        }
+    });
+    let mut instance = Instance::start_claiming(&store, Arc::new(allocator), &clock).await;
+    instance.request().unwrap();
+    instance.rounds(2).await;
+    assert_eq!(instance.handle.report().shares.accounts_without_share, 0);
+    let changes = instance.handle.report().shares.share_changes;
+    shrink.store(true, Ordering::SeqCst);
+    instance.rounds(2).await;
+    {
+        let claims = observed.lock().unwrap();
+        assert_eq!(claims[0].1, 4);
+        assert_eq!(claims[1].1, 1, "only the in-flight request is retained");
+        assert!(claims[1].0 - claims[0].0 < CLAIM_INTERVAL);
+    }
+    let stats = instance.handle.report().shares;
+    assert_eq!(stats.accounts_without_share, 1);
+    assert_eq!(stats.share_changes, changes + 1);
+    assert!(!instance.handle.readiness(clock.now()).is_ready());
+    assert_eq!(instance.request(), Err(DenyReason::ConcurrencyLimited));
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_for_a_different_account_leaves_the_claim_unanswered() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let allocator =
+        DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares(|_, _, _, _, _| async move {
+            Ok(vec![ShareOutcome {
+                account: AccountId(2),
+                answer: ShareAnswer::Unshared,
+            }])
+        });
+    let instance = Instance::start_claiming(&store, Arc::new(allocator), &clock).await;
+    tokio::time::sleep(CLAIM_INTERVAL * 3).await;
+    let stats = instance.handle.report().shares;
+    assert!(stats.claim_failures >= 2);
+    assert_eq!(stats.claims, 0);
+    assert_eq!(stats.share_changes, 0);
+    clock.advance(SignedDuration::from_secs(10));
+    tokio::time::sleep(CLAIM_INTERVAL * 2).await;
+    assert_eq!(instance.handle.report().shares.accounts_fenced, 1);
+    instance.runtime.shutdown().await.unwrap();
+}

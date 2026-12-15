@@ -5354,7 +5354,9 @@ mod tests {
             ),
         ] {
             let (engine, state) = fleet_engine(limits);
+            assert!(state.share_usable(t(0)));
             assert!(state.enforce_share(share));
+            assert!(!state.share_usable(t(0)));
             assert_eq!(engine.admit_one(request(1), t(0)).unwrap_err(), reason);
             let refused = state.share_report().unwrap().refused;
             assert_eq!(
@@ -5370,6 +5372,16 @@ mod tests {
                 )
             );
             assert_eq!(state.account_concurrency_in_flight(), 0);
+            state.reset_share();
+            assert!(state.share_usable(t(0)));
+            assert_eq!(
+                state.enforced_share(),
+                Some(crate::EnforcedShare {
+                    requests: rate_share(1, 4),
+                    weighted: rate_share(1_000_000, 1_000_000),
+                    ..NO_SHARE
+                })
+            );
         }
     }
 
@@ -5811,6 +5823,13 @@ mod tests {
             .unwrap();
         let state = account_state(&engine);
         assert_eq!(state.share_report(), None);
+        // A future fleet grant can arrive while still instance-scoped.
+        let future = crate::EnforcedShare {
+            limits_revision: FLEET_REVISION + 2,
+            requests: rate_share(1, 2),
+            ..NO_SHARE
+        };
+        assert!(state.enforce_share(future));
         // Even one that names the limits now installed: they bound one
         // instance, and nothing stands in for them.
         assert!(state.enforce_share(crate::EnforcedShare {
@@ -5818,6 +5837,19 @@ mod tests {
             ..nothing
         }));
         drop(engine.admit_one(request(1), t(0)).unwrap());
+        // An answer for the current instance limits must not displace it.
+        let mut next = (*snapshot(AccountStatus::Active)).clone();
+        next.generation = Generation(5);
+        next.limits = limits.with_limit_scope(tollgate_core::LimitScope::Fleet);
+        next.limits_revision = future.limits_revision;
+        engine
+            .map()
+            .install(Principal(1), Arc::new(next), Arc::clone(&state.lease))
+            .unwrap();
+        assert_eq!(
+            account_state(&engine).enforced_share().unwrap().requests,
+            future.requests
+        );
     }
 
     /// A share refills in real time, at its own rate, in either bucket.

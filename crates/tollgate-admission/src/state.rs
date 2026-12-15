@@ -1218,19 +1218,17 @@ impl AccountLimiter {
         // part of what request threads must see change, even when a newer
         // revision states the same limits.
         let limits_revision = config.order.revision;
-        if policy != config.policy
-            || max_concurrent_requests != config.max_concurrent_requests
-            || params != config.installed
-            || fleet != config.fleet
-            || limits_revision != self.current.load().limits_revision
-        {
-            if fleet
-                && (!config.fleet
-                    || limits_revision != self.current.load().limits_revision
-                    || (limits_revision == 0
-                        && (policy != config.policy
-                            || max_concurrent_requests != config.max_concurrent_requests)))
-            {
+        // Shard layout can change without changing the published limits.
+        // Only the latter invalidates a grant, including unstamped policies.
+        let limits_changed = (policy, max_concurrent_requests, fleet, limits_revision)
+            != (
+                config.policy,
+                config.max_concurrent_requests,
+                config.fleet,
+                self.current.load().limits_revision,
+            );
+        if limits_changed || params != config.installed {
+            if fleet && limits_changed {
                 // Before the policy that tells request threads to look for it.
                 let whole = published_share(policy, max_concurrent_requests);
                 self.fleet
@@ -1570,14 +1568,13 @@ impl AccountAdmissionState {
         let Some(fleet) = self.limiter.fleet() else {
             return false;
         };
-        if !config.fleet || config.order.revision != share.limits_revision {
-            // Cut from limits that are not the ones installed. The share in
-            // force stays: it is what the installed limits are enforced
-            // through. This one is kept for when its limits arrive.
-            if share.limits_revision > config.order.revision {
+        match share.limits_revision.cmp(&config.order.revision) {
+            std::cmp::Ordering::Greater => {
                 fleet.defer(Some(share));
+                return true;
             }
-            return true;
+            std::cmp::Ordering::Equal if config.fleet => {}
+            _ => return true,
         }
         let whole = published_share(config.policy, config.max_concurrent_requests);
         fleet.defer(None);
@@ -3273,6 +3270,36 @@ mod tests {
             Ok(Ok(())),
             "a quote within the account's burst must be admissible"
         );
+    }
+
+    #[test]
+    fn a_layout_change_keeps_the_grant_until_the_policy_changes() {
+        let limits = ResolvedLimits::new(1).with_weighted_rate(800, 800);
+        let eight = LocalSharding::new(NonZeroUsize::new(8).unwrap());
+        let limiter = AccountLimiter::new(Generation(1), &limits, Some(CostUnits(10)), eight);
+        limiter.update(
+            Generation(2),
+            &limits.with_weighted_rate(400, 800),
+            Some(CostUnits(10)),
+            eight,
+        );
+        assert!(limiter.fleet().is_none());
+        let fleet = limits.with_limit_scope(LimitScope::Fleet);
+        limiter.update(Generation(3), &fleet, Some(CostUnits(10)), eight);
+        let state = limiter.fleet().unwrap();
+        let grant = EnforcedShare {
+            limits_revision: 0,
+            requests: None,
+            weighted: Some(tollgate_core::RateShare::recorded(300, 300)),
+            concurrency: None,
+        };
+        state.enforce(grant);
+        let narrowed = limiter.update(Generation(3), &fleet, Some(CostUnits(500)), eight);
+        assert_eq!(narrowed.rate().weighted().unwrap().shard_count(), 1);
+        assert_eq!(state.enforced(), Some(grant));
+        let capped = fleet.with_concurrency(NonZeroU32::MIN, None).unwrap();
+        limiter.update(Generation(4), &capped, Some(CostUnits(500)), eight);
+        assert_eq!(state.enforced().unwrap().weighted.unwrap().rate(), 800);
     }
 
     /// A raw install carries no publication proof, so nothing bounds its
