@@ -1436,6 +1436,18 @@ mod tests {
         assert_eq!(again.limits_revision, 1);
         // It holds what it needs of everything it was granted any of.
         assert!(!again.pending.requests && !again.pending.concurrency);
+        // Holding exactly what it needs is not standing short of it.
+        let exact = HeldShare {
+            demand: ShareDemand {
+                requests: 20,
+                weighted: 0,
+                weighted_needed: 0,
+                concurrency: 4,
+            },
+            ..own
+        };
+        let content = overtaken(&exact, at, &claim(3)).expect("the claim on record");
+        assert!(!content.pending.any(), "{content:?}");
         // Standing short of what it reported needing, it is still waiting.
         let short = HeldShare {
             demand: ShareDemand {

@@ -202,8 +202,9 @@ impl ShareBucket {
         // so nothing is handed out. A full bucket was refilling nothing.
         let part = u128::from(held % FRACTION) * u128::from(NANOS_PER_SECOND)
             + u128::from(self.refilled(now).1);
+        // (Carried into a smaller bucket that what was held fills, the part is
+        // let go by that bucket's first take, as a full bucket's is.)
         if !full
-            && next.credit < next.burst
             && let Some(carried) = part.checked_div(u128::from(FRACTION) * u128::from(next.rate))
         {
             next.since = now.saturating_sub(u64::try_from(carried).unwrap_or(u64::MAX));
@@ -644,6 +645,14 @@ mod tests {
         bucket = bucket.resized(share(10, 31), SECOND / 20);
         assert_eq!(bucket.available(SECOND / 20), 0);
         assert_eq!(bucket.available(SECOND / 10), 1);
+        // A part that is no whole number of the fractions a bucket counts
+        // in is carried too: three tenths of a unit, and the next unit comes
+        // seven tenths of an interval on.
+        let slow = ShareBucket::new(share(1, 5));
+        assert!(slow.try_take(5, 0));
+        let slow = slow.resized(share(1, 6), 3 * SECOND / 10);
+        assert_eq!(slow.available(SECOND - 1), 0);
+        assert_eq!(slow.available(SECOND), 1);
         // Resized every twentieth of a second, twice as often as a unit
         // refills, it has refilled ten units by the end of a second.
         let mut bucket = ShareBucket::new(share(10, 30));
