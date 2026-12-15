@@ -315,13 +315,26 @@ impl HeldShare {
 /// is answered with what stands. Both backends ask this before settling.
 #[must_use]
 pub fn overtaken(own: &HeldShare, lapses_at: Timestamp, claim: &ShareClaim) -> Option<ShareGrant> {
-    (claim.sequence <= own.sequence).then_some(ShareGrant {
+    (claim.sequence.min(MAX_SEQUENCE) <= own.sequence).then_some(ShareGrant {
         limits_revision: own.limits_revision,
         share: own.granted,
-        pending: SharePending::default(),
+        // What the settled claim was told is not kept. A holder that stands
+        // short of what it reported needing was waiting, or had no seat, and
+        // is told so again: told otherwise, one holding nothing would
+        // enforce nothing where its first answer had it serve.
+        pending: SharePending {
+            requests: own.granted.requests.rate() < own.demand.requests,
+            weighted: own.granted.weighted.rate() < own.demand.weighted,
+            concurrency: u64::from(own.granted.concurrency) < own.demand.concurrency,
+        },
         expires_at: lapses_at,
     })
 }
+
+/// The highest number a claim is recorded under. Every backend keeps it, so
+/// it is the most any of them can: a signed 64-bit column. A higher number
+/// is recorded as this one.
+pub const MAX_SEQUENCE: u64 = i64::MAX as u64;
 
 /// The result of settling one claim: the claimant's new record and its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -638,6 +651,7 @@ pub fn settle_claim(
 ) -> SettledClaim {
     debug_assert_eq!(limits.scope(), LimitScope::Fleet);
     let claim = &ShareClaim {
+        sequence: claim.sequence.min(MAX_SEQUENCE),
         demand: claim.demand.bounded(),
         ..*claim
     };

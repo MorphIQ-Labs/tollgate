@@ -29,8 +29,8 @@ use tollgate_core::{
     ResolvedLimits,
 };
 use tollgate_store::{
-    AccountConfig, AdminStore, Clock, GrantPolicy, MemoryStore, ShareAllocator, ShareClaim,
-    ShareError, ShareOutcome, StoreError,
+    AccountConfig, AdminStore, Clock, GrantPolicy, MemoryStore, ShareAllocator, ShareAnswer,
+    ShareClaim, ShareError, ShareOutcome, StoreError,
 };
 
 #[path = "../../tollgate-store/tests/support/delegating.rs"]
@@ -1565,4 +1565,152 @@ async fn work_in_flight_on_a_fenced_instance_is_the_most_the_ceiling_is_passed_b
     healthy.finish();
     healthy.runtime.shutdown().await.unwrap();
     cut_off.runtime.shutdown().await.unwrap();
+}
+
+/// An account that was not claimed for while its grant lapsed, because it
+/// was suspended, is waited for when it returns as a new account is: served,
+/// for one share lifetime, and not refused on the strength of a grant that
+/// lapsed while nobody was asking.
+#[tokio::test(start_paused = true)]
+async fn an_account_that_returns_after_its_grant_lapsed_is_waited_for_like_a_new_one() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let mut instance = Instance::start_claiming(&store, failing_when(&store, &down), &clock).await;
+    assert_eq!(instance.request(), Ok(()));
+    instance.rounds(2).await;
+    instance.finish();
+
+    store
+        .set_account_status(ACCOUNT, AccountStatus::Suspended)
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.accounts == 0).await;
+    // Its grant lapses while it is away, and the allocator cannot be reached
+    // when it comes back.
+    clock.advance(SignedDuration::from_secs(11));
+    down.store(true, Ordering::SeqCst);
+    store
+        .set_account_status(ACCOUNT, AccountStatus::Active)
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.accounts == 1).await;
+    let failures = |instance: &Instance| instance.handle.report().shares.claim_failures;
+    let failed = failures(&instance);
+    wait(|| failures(&instance) >= failed + 2).await;
+    assert_eq!(instance.handle.report().shares.accounts_fenced, 0);
+    assert_eq!(instance.request_at(clock.now()), Ok(()));
+    instance.finish();
+
+    // One share lifetime, and no more.
+    clock.advance(SignedDuration::from_secs(11));
+    let failed = failures(&instance);
+    wait(|| failures(&instance) >= failed + 2).await;
+    assert_eq!(instance.handle.report().shares.accounts_fenced, 1);
+    assert_eq!(
+        instance.request_at(clock.now()),
+        Err(DenyReason::ConcurrencyLimited)
+    );
+
+    // An account no longer claimed for is no longer reported fenced.
+    store
+        .set_account_status(ACCOUNT, AccountStatus::Suspended)
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.accounts == 0).await;
+    wait(|| instance.handle.report().shares.accounts_fenced == 0).await;
+
+    instance.runtime.shutdown().await.unwrap();
+}
+
+/// An account the allocator says it does not divide is bounded on each
+/// instance alone. Nothing of it was granted, so nothing of it lapses: it is
+/// served through an outage of any length.
+#[tokio::test(start_paused = true)]
+async fn an_account_the_allocator_does_not_divide_is_never_fenced() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let undivided: Arc<dyn ShareAllocator> = Arc::new(
+        DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+            let down = Arc::clone(&down);
+            move |_store, _holder, claims, _ttl, _now| {
+                let down = Arc::clone(&down);
+                async move {
+                    if down.load(Ordering::SeqCst) {
+                        return Err(ShareError::Storage(StoreError("partitioned".into())));
+                    }
+                    Ok(claims
+                        .iter()
+                        .map(|claim| ShareOutcome {
+                            account: claim.account,
+                            answer: ShareAnswer::Unshared,
+                        })
+                        .collect())
+                }
+            }
+        }),
+    );
+    let mut instance = Instance::start_claiming(&store, undivided, &clock).await;
+    assert_eq!(instance.request(), Ok(()));
+    instance.rounds(3).await;
+    instance.finish();
+
+    down.store(true, Ordering::SeqCst);
+    clock.advance(SignedDuration::from_secs(3_600));
+    let failures = |instance: &Instance| instance.handle.report().shares.claim_failures;
+    let failed = failures(&instance);
+    wait(|| failures(&instance) >= failed + 3).await;
+    assert_eq!(instance.handle.report().shares.accounts_fenced, 0);
+    assert_eq!(instance.request_at(clock.now()), Ok(()));
+
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+}
+
+/// A grant with next to no life left is claimed for sooner, but not without
+/// limit: sixteen times as often as configured at the most. A lifetime that
+/// reads as almost nothing is as likely a clock that disagrees as a policy,
+/// and the answer to neither is a claim every millisecond.
+#[tokio::test(start_paused = true)]
+async fn a_grant_with_almost_no_life_left_is_not_claimed_for_without_limit() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let fleeting: Arc<dyn ShareAllocator> = Arc::new(
+        DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares(
+            move |store, holder, claims, ttl, now| async move {
+                let mut outcomes = store.claim_shares(holder, &claims, ttl, now).await?;
+                for outcome in &mut outcomes {
+                    if let ShareAnswer::Granted(grant) = &mut outcome.answer {
+                        grant.expires_at = now + SignedDuration::from_millis(200);
+                    }
+                }
+                Ok(outcomes)
+            },
+        ),
+    );
+    let config = InstanceRuntimeConfig {
+        shares: ShareClaimConfig {
+            claim_interval: Duration::from_secs(4),
+            share_ttl: Duration::from_secs(10),
+            claim_timeout: Duration::from_millis(100),
+        },
+        ..config()
+    };
+    let mut instance = Instance::start_with(&store, fleeting, &clock, config).await;
+    assert_eq!(instance.request(), Ok(()));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(instance.handle.report().shares.accounts_short_lived, 1);
+
+    // Every quarter of a second: a sixteenth of four seconds.
+    let claims = instance.claims();
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    let claimed = instance.claims() - claims;
+    assert!(
+        (380..=420).contains(&claimed),
+        "{claimed} claims in a hundred seconds"
+    );
+
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
 }

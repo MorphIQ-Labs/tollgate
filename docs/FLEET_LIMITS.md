@@ -106,7 +106,7 @@ instance serves up to the limit again through it.
 | Field | What it decides |
 |---|---|
 | `claim_interval` | How often the instance reports what it was offered and is told its share. It is how quickly share follows traffic: a move takes about two intervals. One claim is one request to the control plane per instance, whatever the number of accounts. |
-| `share_ttl` | How long a share stands if the instance stops claiming. It is how long an instance goes on serving a fleet-scoped account when its claims fail, and how long the rest of the deployment waits before it is told the share of an instance that died is coming. At least twice `claim_interval`; a small multiple is right. The control plane grants no more than its grant policy's maximum lifetime: if that is under twice `claim_interval` the instance claims at half the lifetime it was granted and reports `accounts_short_lived`. |
+| `share_ttl` | How long a share stands if the instance stops claiming. It is how long an instance goes on serving a fleet-scoped account when its claims fail, and how long the rest of the deployment waits before it is told the share of an instance that died is coming. At least twice `claim_interval`; a small multiple is right. The control plane grants no more than its grant policy's maximum lifetime: if that is under twice `claim_interval` the instance claims at half the lifetime it was granted, at most sixteen times as often as configured, and reports `accounts_short_lived`. |
 | `claim_timeout` (at shutdown) | Also the most that returning shares at shutdown may take, so that a control plane that does not answer cannot use the time lease release has. Shares not returned lapse. |
 | `claim_timeout` | How long one claim may take before it counts as failed. |
 

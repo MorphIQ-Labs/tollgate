@@ -196,6 +196,11 @@ struct Held {
     /// share lifetime after its first claim. Past it with claims failing,
     /// the instance enforces nothing; see [`Task::fence`].
     lapses_at: Option<Timestamp>,
+    /// The number of the last round this account was claimed for in.
+    round: u64,
+    /// The allocator's last answer was that it does not divide this account:
+    /// nothing of it is granted, so nothing of it lapses.
+    unshared: bool,
 }
 
 /// Intervals for which the heaviest quote presented is remembered after the
@@ -373,6 +378,7 @@ fn released(next: &Held) -> Held {
         slots: 0,
         // Not divided, so not the allocator's to take back.
         lapses_at: None,
+        unshared: true,
         ..*next
     }
 }
@@ -487,6 +493,7 @@ fn apply(
     held.limits_revision = grant.limits_revision;
     held.share = grant.share;
     held.lapses_at = Some(grant.expires_at);
+    held.unshared = false;
     let demand = held.demand;
     // More is coming. An instance that holds most of what it needs goes on
     // enforcing its share while the rest arrives: it is short by less than an
@@ -605,9 +612,21 @@ impl Task {
         let mut planned = BTreeMap::new();
         for (&account, (state, report)) in &states {
             let held = self.held.entry(account).or_default();
+            // An account claimed for again after a round or more without it
+            // was suspended, or its snapshot lapsed. Its old grant says
+            // nothing now; it is waited for as a new account is.
+            if held.round + 1 != self.sequence {
+                held.lapses_at = None;
+            }
+            held.round = self.sequence;
             // An instance that is never answered is given one share lifetime
-            // to be, from its first claim.
-            let lapses_at = *held.lapses_at.get_or_insert(patience);
+            // to be, from its first claim. An account the allocator does not
+            // divide has no grant to lapse.
+            let lapses_at = if held.unshared {
+                Timestamp::MAX
+            } else {
+                *held.lapses_at.get_or_insert(patience)
+            };
             // Admission judges the lapse itself, from the instant each
             // request states: it does not wait for this task to notice.
             state.share_stands_until(lapses_at);
@@ -667,6 +686,13 @@ impl Task {
             self.counters
                 .accounts_without_share
                 .store(0, Ordering::Relaxed);
+            // Nothing is claimed for, so nothing is fenced or short-lived,
+            // and there is no grant to claim sooner for.
+            self.counters.accounts_fenced.store(0, Ordering::Relaxed);
+            self.counters
+                .accounts_short_lived
+                .store(0, Ordering::Relaxed);
+            self.wait = self.config.claim_interval;
             return false;
         }
 
@@ -778,6 +804,14 @@ impl Task {
         self.counters
             .accounts_without_share
             .store(without, Ordering::Relaxed);
+        // Half the shortest lifetime granted, so a grant is renewed before
+        // it lapses, but never more often than sixteen times the configured
+        // rate: a lifetime that reads as nothing, because this instance's
+        // clock runs ahead of the allocator's, must not become a claim every
+        // millisecond.
+        let wait = wait
+            .max(self.config.claim_interval / 16)
+            .max(Duration::from_millis(1));
         if short_lived > 0 && self.counters.accounts_short_lived.load(Ordering::Relaxed) == 0 {
             tracing::warn!(
                 accounts = short_lived,
@@ -789,10 +823,7 @@ impl Task {
         self.counters
             .accounts_short_lived
             .store(short_lived, Ordering::Relaxed);
-        // Never sooner than a claim is allowed to take: a lifetime that
-        // reads as nothing, because this instance's clock runs ahead of the
-        // allocator's, must not become a claim every millisecond.
-        self.wait = wait.max(self.config.claim_timeout.min(self.config.claim_interval));
+        self.wait = wait;
         // Whatever was planned and not answered: nothing, unless a batch
         // failed.
         let unanswered: Vec<AccountId> = planned.keys().copied().collect();

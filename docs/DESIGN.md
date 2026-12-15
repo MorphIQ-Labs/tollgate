@@ -10875,6 +10875,21 @@ that pass before the task notices.
 - *A slot taken under the published ceiling was not rechecked*, and *slots
   held together without a refusal were not counted.*
 
+**What a fifth review found.**
+
+- *A bucket that had sat full gave one unit too many.* Counting whole units
+  from a fixed beginning keeps the phase of the count while the bucket is
+  full and refilling nothing, so a bucket drained just before a tick had the
+  next unit at the tick. Over the bucket's whole life it never passed its
+  capacity and refill; over a short window beginning at the drain it did.
+  The count is kept in sixty-fourths of a unit, and a take that finds the
+  bucket full is charged the part the count cannot see.
+- *A grant that lapsed while an account was not claimed for* fenced it the
+  moment it returned; *an account the allocator does not divide* was given a
+  lapse it has no grant for; *a duplicate claim's answer* told a holder that
+  was waiting that it was not; and *the floor on the claim interval* could
+  exceed the life of the grant it was renewing.
+
 **What an older control plane cannot read.** Stored account limits are decoded
 strictly, so a server from before the scope refuses a stored `limit_scope`.
 An instance from before it reads a snapshot's scope as nothing and is

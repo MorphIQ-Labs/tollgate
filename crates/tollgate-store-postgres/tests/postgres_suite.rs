@@ -17732,8 +17732,40 @@ async fn a_holder_with_no_seat_is_told_it_is_waiting() {
     assert!(!answer.share.requests.is_zero(), "{answer:?}");
     assert!(!answer.pending.requests, "{answer:?}");
     assert!(answer.pending.concurrency, "{answer:?}");
-    // Wanting nothing, it waits for nothing.
-    assert!(!waiting.claim(&*store, 0, t(0)).await.pending.any());
+    // Its claim delivered a second time changes nothing and says the same:
+    // it is still waiting. Told otherwise it would enforce the nothing it
+    // holds, and refuse.
+    let again = ShareClaim {
+        account: ACCOUNT,
+        sequence: waiting.sequence,
+        enforcing: waiting.enforcing,
+        demand: ShareDemand {
+            requests: 1,
+            weighted: 1,
+            weighted_needed: 0,
+            concurrency: 1,
+        },
+    };
+    let outcomes = ShareAllocator::claim_shares(&*store, waiting.id, &[again], SHARE_TTL, t(0))
+        .await
+        .unwrap();
+    let ShareAnswer::Granted(repeated) = outcomes[0].answer else {
+        panic!("a fleet-scoped account is granted a share");
+    };
+    assert_eq!(repeated.share, answer.share);
+    assert!(repeated.pending.concurrency, "{repeated:?}");
+    assert!(!repeated.pending.requests, "{repeated:?}");
+    // A number past what a backend can record is recorded as the highest it
+    // can, on every backend alike, and is then the holder's last.
+    waiting.sequence = u64::MAX - 1;
+    let last = waiting.claim(&*store, 1, t(0)).await;
+    assert!(last.pending.concurrency);
+    waiting.sequence = tollgate_store::MAX_SEQUENCE - 1;
+    let repeated = waiting.claim(&*store, 0, t(0)).await;
+    assert!(
+        repeated.pending.concurrency,
+        "numbered as the record: not settled, so still as it stood"
+    );
 }
 
 /// Changing an account's limits starts the division again: a holder gives up

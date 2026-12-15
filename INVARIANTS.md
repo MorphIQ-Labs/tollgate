@@ -4442,7 +4442,8 @@ suites, each at its backend's highest storable total),
     them, each above the last. A claim numbered at or below the holder's
     record arrived after a later one, or is the same claim delivered again:
     it changes nothing and is answered with what stands, so it cannot free
-    share the holder has been granted since.
+    share the holder has been granted since. The answer says the holder is
+    still waiting wherever it stands short of the need on record.
 
     **Pending is reported.** A claimant still short of what it needs, whose
     fair part exceeds what could be granted, is told so, per dimension, and a
@@ -4510,9 +4511,12 @@ suites, each at its backend's highest storable total),
     are enforced through.
 
     **A bucket refills at its rate.** What a share's bucket has refilled is
-    the time passed multiplied by its rate, rounded down to a whole unit, at
-    every rate a limit may state: scoping a limit to the fleet does not change
-    what the limit is.
+    the time passed multiplied by its rate, rounded down to a sixty-fourth of
+    a unit, at every rate a limit may state: scoping a limit to the fleet
+    does not change what the limit is. A full bucket refills nothing, so a
+    take that finds it full starts the next unit's refill from that moment:
+    over any stretch of time, wherever it begins, a bucket admits at most its
+    capacity and what its rate refills in that stretch.
 
     **A resize hands out nothing.** Replacing a share within one limits
     revision carries over what the bucket held, and the part of a unit it was
@@ -4578,7 +4582,7 @@ suites, each at its backend's highest storable total),
     and is read from its beginning. A grant that lapses in less than twice the
     claim interval, because the allocator allows a shorter lifetime than was
     asked, is reported (`accounts_short_lived`) and claimed for again at half
-    its lifetime, and never more often than a claim is allowed to take. At
+    its lifetime, and never more than sixteen times as often as configured. At
     shutdown the task waits for a claim in flight, so that it cannot be
     settled after the release and leave a grant standing for an instance
     that has gone, and then releases what it holds: both within two claims'
@@ -4661,7 +4665,10 @@ suites, each at its backend's highest storable total),
     the account's requests are refused there (`accounts_fenced`), and it
     attests nothing in its next claim. An instance that has never been
     answered is given one share lifetime from its first claim, serving
-    against the published limit, and is fenced the same way after it. This
+    against the published limit, and is fenced the same way after it; so is
+    an account claimed for again after a round or more without it, whose old
+    grant says nothing by then. An account the allocator answers it does not
+    divide has no grant, and is never fenced. This
     is the rule a lease has (8): usable while it stands, failing closed
     after. The lapse is enforced where requests are admitted, against the
     instant each request states, so it takes effect at the lapse whether the
@@ -4731,6 +4738,8 @@ suites, each at its backend's highest storable total),
     `a_resize_keeps_what_was_held` and
     `a_drained_bucket_holds_exactly_what_its_rate_refills`;
     `a_bucket_refills_at_exactly_its_rate_however_high`,
+    `a_bucket_that_sat_full_refills_from_when_it_is_drained`,
+    `no_window_admits_more_than_the_capacity_and_its_own_refill`,
     `a_capacity_and_a_rate_past_what_is_representable_still_bound_the_bucket`,
     `a_full_bucket_carries_no_part_of_a_unit_into_a_resize`,
     `a_smaller_share_keeps_what_it_held_up_to_what_it_can_hold`,
@@ -4797,6 +4806,9 @@ suites, each at its backend's highest storable total),
     `an_instance_that_cannot_claim_stops_serving_when_its_grant_lapses`,
     `an_instance_never_answered_stops_serving_after_one_share_lifetime`,
     `a_failed_batch_does_not_fence_the_accounts_of_an_answered_one`,
+    `an_account_that_returns_after_its_grant_lapsed_is_waited_for_like_a_new_one`,
+    `an_account_the_allocator_does_not_divide_is_never_fenced`,
+    `a_grant_with_almost_no_life_left_is_not_claimed_for_without_limit`,
     `a_request_after_its_grants_lapse_is_refused_whatever_the_claiming_task_is_doing`,
     `work_in_flight_on_a_fenced_instance_is_the_most_the_ceiling_is_passed_by`,
     `slots_wanted_together_survive_a_claim_that_fails`,
