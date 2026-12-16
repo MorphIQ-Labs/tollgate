@@ -5173,7 +5173,10 @@ mod tests {
             let mut next = (*snapshot(AccountStatus::Active)).clone();
             next.generation = tollgate_core::Generation(generation);
             next.limits_revision = 0;
-            next.limits = request_limited(burst).with_limit_scope(tollgate_core::LimitScope::Fleet);
+            next.limits = request_limited(burst)
+                .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+                .unwrap()
+                .with_limit_scope(tollgate_core::LimitScope::Fleet);
             engine
                 .map()
                 .install(Principal(1), Arc::new(next), Arc::clone(&slot))
@@ -5191,7 +5194,8 @@ mod tests {
             concurrency: Some(2),
             ..NO_SHARE
         };
-        state.enforce_share(share);
+        assert!(state.enforce_share(share));
+        assert_eq!(state.enforced_share().unwrap().concurrency, Some(2));
         drop(engine.admit_one(request(1), t(0)).unwrap());
         assert_eq!(install(3, 1).enforced_share().unwrap().concurrency, Some(2));
         assert_eq!(
