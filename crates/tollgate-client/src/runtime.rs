@@ -98,6 +98,8 @@ pub struct InstanceRuntimeConfig {
     /// account's lease release; a background failure that triggers shutdown
     /// starts it too. Must be at least
     /// `usage.shutdown_drain_deadline + leases.shutdown_release_deadline`.
+    /// After a clean drain, limit shares are returned alongside lease
+    /// retirement. Unresolved work leaves shares to lapse.
     /// Too short leaves usage unresolved and leases abandoned to TTL reclaim
     /// (INVARIANTS.md 9), reported in [`RuntimeShutdownReport`]; the value is
     /// also how long an orchestrator must allow the process to stop.
@@ -269,9 +271,12 @@ pub struct RuntimeReadiness {
     pub eligible_accounts: usize,
     /// Eligible accounts that cannot fund work now: no usable lease with
     /// units remaining and no elastic overage headroom. With `Fixed`
-    /// tracking any such account withdraws readiness; with `All`, readiness
-    /// needs only some eligible account to be fundable.
+    /// tracking any such account withdraws readiness. With `All`, one
+    /// eligible account must have both usable funding and a usable share.
     pub unfundable_accounts: usize,
+    /// Eligible accounts whose fleet grant has lapsed or blocks all work,
+    /// including accounts whose selected principal moved during the probe.
+    pub fenced_accounts: usize,
     /// Eligible accounts without a healthy running or lingering lease
     /// manager: starting, backing off after a crash, retiring or faulted.
     /// Nonzero withdraws readiness through `background_healthy`.
@@ -612,11 +617,25 @@ impl RuntimeHandle {
                 unresolved == 0
             };
         let bindings = self.shared.slots.bindings();
-        let eligible_accounts = bindings.iter().filter(|b| b.eligible(now)).count();
-        let unfundable_accounts = bindings
-            .iter()
-            .filter(|b| b.eligible(now) && !b.fundable(now))
-            .count();
+        let mut eligible_accounts = 0;
+        let mut unfundable_accounts = 0;
+        let mut fenced_accounts = 0;
+        let mut usable_accounts = 0;
+        for binding in bindings.iter().filter(|binding| binding.eligible(now)) {
+            eligible_accounts += 1;
+            let funded = binding.fundable(now);
+            let usable = binding.fleet_principal.is_none_or(|principal| {
+                crate::share_manager::account_state(
+                    self.shared.engine.map(),
+                    binding.account,
+                    principal,
+                )
+                .is_some_and(|state| state.share_usable(now))
+            });
+            unfundable_accounts += usize::from(!funded);
+            fenced_accounts += usize::from(!usable);
+            usable_accounts += usize::from(funded && usable);
+        }
         let observations = self
             .shared
             .observations
@@ -647,9 +666,9 @@ impl RuntimeHandle {
         let funded = if bindings.is_empty() {
             true
         } else if self.shared.all {
-            eligible_accounts > unfundable_accounts
+            usable_accounts > 0
         } else {
-            eligible_accounts > 0 && unfundable_accounts == 0
+            eligible_accounts > 0 && usable_accounts == eligible_accounts
         };
         let ready =
             !stopping && snapshots_ready && background_healthy && accounting_healthy && funded;
@@ -660,6 +679,7 @@ impl RuntimeHandle {
             accounting_healthy,
             eligible_accounts,
             unfundable_accounts,
+            fenced_accounts,
             unmanaged_accounts,
             unresolved_principals: unresolved as u64,
             ready,
@@ -1236,14 +1256,19 @@ async fn supervise(
     let snapshot_report = tokio::time::timeout_at(deadline, snapshots.shutdown())
         .await
         .ok();
-    // After discovery stops, so no claim follows the release; before the
-    // leases, which have a phase of their own inside the same deadline.
-    shares.shutdown(deadline).await;
     let usage = match tokio::time::timeout_at(deadline, writer.shutdown()).await {
         Ok(Ok(stats)) => Ok(stats),
         Ok(Err(error)) => Err(RuntimeWriterError::Task(error)),
         Err(_) => Err(RuntimeWriterError::Deadline(shared.recorder.health())),
     };
+    // Shares are claimed for until the drain ends, so work still running
+    // keeps its slots attested, and are released only if it all finished: a
+    // request holds its usage permit for as long as it runs. The release runs
+    // beside the lease cleanup below and is joined after it: returning shares
+    // is a courtesy to the rest of the fleet, and an allocator that does not
+    // answer must not spend the time leases were given.
+    let drained = usage.as_ref().is_ok_and(|stats| stats.unresolved == 0);
+    let shares = shares.stop(deadline, drained);
     let accounts: Vec<_> = supervisor.accounts.keys().copied().collect();
     for account in accounts {
         supervisor.retire(account, deadline);
@@ -1265,6 +1290,7 @@ async fn supervise(
             }
         }
     }
+    shares.joined().await;
     let unfinished_accounts = shared
         .observations
         .lock()

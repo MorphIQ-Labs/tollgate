@@ -358,11 +358,58 @@ enum InstallBatch {
     Refreshed(Vec<Refreshed<PublishableSnapshotUpdate>>),
 }
 
+/// Only fleet rate buckets use the double-width counter. Keep this
+/// decision independent of the CPU running the publisher.
+fn requires_fleet_atomics(limits: &tollgate_core::ResolvedLimits) -> bool {
+    limits.limit_scope() == tollgate_core::LimitScope::Fleet
+        && (limits.weighted_rate().is_some() || limits.request_rate().is_some())
+}
+
+/// Host support for enforcing fleet rate buckets. A snapshot publisher
+/// can skip filtering entirely on hosts with lock-free double-width CAS.
+/// Map installation always checks the actual host independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FleetRateSupport {
+    /// Double-width CAS is lock-free.
+    LockFree,
+    /// Only instance limits and fleet ceilings are supported.
+    Unavailable,
+}
+
+impl FleetRateSupport {
+    /// Query once when starting a publisher.
+    #[must_use]
+    pub fn current() -> Self {
+        if portable_atomic::AtomicU128::is_lock_free() {
+            Self::LockFree
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    /// Whether these limits can be enforced with this capability.
+    #[must_use]
+    pub fn allows(self, limits: &tollgate_core::ResolvedLimits) -> bool {
+        self == Self::LockFree || !requires_fleet_atomics(limits)
+    }
+}
+
 impl InstallBatch {
     fn prepare(
         self,
         history: &mut GenerationHistory,
     ) -> Result<Vec<InstallUpdate>, PublicationError> {
+        // Reject before changing any generation history. The portable
+        // implementation can use a lock on CPUs without double-width CAS.
+        if !portable_atomic::AtomicU128::is_lock_free() {
+            let unsupported = match &self {
+                Self::Push(updates) => updates.iter().any(|u| matches!(u, InstallUpdate::Present { snapshot, .. } if requires_fleet_atomics(&snapshot.limits))),
+                Self::Refreshed(updates) => updates.iter().any(|u| matches!(u.value(), PublishableSnapshotUpdate::Present {snapshot,..} if requires_fleet_atomics(&snapshot.limits))),
+            };
+            if unsupported {
+                return Err(PublicationError::FleetAtomicsUnavailable);
+            }
+        }
         match self {
             Self::Push(updates) => {
                 history.check_pushes(updates.iter().filter_map(|update| match update {
@@ -980,6 +1027,32 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_fleet_rates_require_double_width_atomics() {
+        use std::num::NonZeroU32;
+        use tollgate_core::LimitScope;
+
+        let ceiling = ResolvedLimits::new(1)
+            .with_concurrency(NonZeroU32::MIN, None)
+            .unwrap();
+        let requests = ceiling.with_request_rate(NonZeroU32::MIN, NonZeroU32::MIN);
+        for (limits, needs_atomic) in [
+            (ceiling, false),
+            (requests, true),
+            (ceiling.with_weighted_rate(1, 1), true),
+            (requests.with_weighted_rate(1, 1), true),
+        ] {
+            assert!(!requires_fleet_atomics(&limits));
+            let fleet = limits.with_limit_scope(LimitScope::Fleet);
+            assert!(FleetRateSupport::LockFree.allows(&fleet));
+            assert_eq!(FleetRateSupport::Unavailable.allows(&fleet), !needs_atomic);
+            assert_eq!(
+                requires_fleet_atomics(&limits.with_limit_scope(LimitScope::Fleet)),
+                needs_atomic
+            );
         }
     }
 
@@ -2052,6 +2125,7 @@ mod tests {
         let held = AccountAdmissionState::acquire_concurrency(
             Arc::clone(&first),
             first_account.max_concurrent_requests(),
+            false,
             Locality::current(),
         )
         .unwrap();
@@ -2077,6 +2151,7 @@ mod tests {
             AccountAdmissionState::acquire_concurrency(
                 Arc::clone(&replacement),
                 replacement.limiter.current().max_concurrent_requests(),
+                false,
                 Locality::current(),
             )
             .unwrap_err()
@@ -2090,6 +2165,7 @@ mod tests {
             AccountAdmissionState::acquire_concurrency(
                 replacement,
                 replacement_account.max_concurrent_requests(),
+                false,
                 Locality::current(),
             )
             .unwrap(),

@@ -102,6 +102,12 @@ impl ShareDemand {
 pub struct ShareClaim {
     /// The account claimed for.
     pub account: AccountId,
+    /// Where this claim stands among its holder's for the account: each one
+    /// a holder sends carries a number greater than the one before. A claim
+    /// numbered at or below the holder's record was overtaken on its way, or
+    /// is the same claim delivered again, and changes nothing; see
+    /// [`overtaken`].
+    pub sequence: u64,
     /// The share the holder enforces as it sends this. It is an attestation:
     /// what it gives up relative to its last grant becomes grantable to
     /// others, so it must never understate what the holder still admits.
@@ -274,6 +280,8 @@ pub struct HeldShare {
     pub holder: HolderId,
     /// The limits revision `granted` was cut from.
     pub limits_revision: u32,
+    /// The number of the claim that wrote this record.
+    pub sequence: u64,
     /// What is reserved for the holder: the most it may be enforcing.
     pub granted: LimitShare,
     /// The demand it last reported.
@@ -292,6 +300,19 @@ impl HeldShare {
         self
     }
 }
+
+/// A late or repeated claim must never apply an old attestation. Replay
+/// the saved answer verbatim. The reservation can exceed the share during
+/// shrink, and pending depends on the division at settlement time.
+#[must_use]
+pub fn overtaken(own: &HeldShare, claim: &ShareClaim) -> bool {
+    claim.sequence.min(MAX_SEQUENCE) <= own.sequence
+}
+
+/// The highest number a claim is recorded under. Every backend keeps it, so
+/// it is the most any of them can: a signed 64-bit column. A higher number
+/// is recorded as this one.
+pub const MAX_SEQUENCE: u64 = i64::MAX as u64;
 
 /// The result of settling one claim: the claimant's new record and its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,7 +493,13 @@ fn settle_rate(
         } else {
             RateShare::of(target, limit_rate, limit_burst).min(own)
         };
-        return (own, share, false);
+        // A holder that needs a part the bucket could give it, and has no
+        // seat, is waiting for one. The limit is the least an account is
+        // served, so it is told so, and serves against the published limit
+        // meanwhile, rather than refuse work while the seated holder may be
+        // using less than it holds. A holder no part of the bucket could
+        // serve is waiting for nothing.
+        return (own, share, target == 0 && demand > 0 && least(needed) > 0);
     }
 
     let held_rate: u64 = others
@@ -535,24 +562,28 @@ fn settle_concurrency(
     );
     // A part of a `u32` limit.
     let target = u32::try_from(target).unwrap_or(limit);
-    // As for a rate: a ceiling that covers its holder's need stays where it
-    // is unless another holder is short.
+    // A reduction can leave every holder individually below the new
+    // ceiling while their combined occupancy exceeds it. Only retain
+    // surplus when the whole fleet fits. Distinguish exactly full (Some(0))
+    // from overcommitted (None), even at the maximum u32 ceiling.
+    let free = others
+        .iter()
+        .try_fold(own, |sum, other| sum.checked_add(other.1))
+        .and_then(|held| limit.checked_sub(held));
     let met = demand > 0 && u64::from(own) >= demand;
     let another_is_short = others
         .iter()
         .any(|&(_, granted, demand)| u64::from(granted) < demand);
     if target <= own {
-        let share = if met && !another_is_short {
+        let share = if free.is_some() && met && !another_is_short {
             own
         } else {
             target
         };
-        return (own, share, false);
+        // As for a rate: wanting a slot and having no seat is waiting.
+        return (own, share, target == 0 && demand > 0);
     }
-    let held = others
-        .iter()
-        .fold(own, |sum, other| sum.saturating_add(other.1));
-    let grown = own + (target - own).min(limit.saturating_sub(held));
+    let grown = own + (target - own).min(free.unwrap_or_default());
     (grown, grown, grown < target && u64::from(grown) < demand)
 }
 
@@ -586,10 +617,9 @@ fn attested_rate(
 /// account's other live holders, at whatever limits revision each was last
 /// answered. Only the claimant's record changes.
 ///
-/// A claimant still holding a share cut from an older revision is answered
-/// with no share and everything pending: it gives the old share up, serving
-/// against the published limit meanwhile, and is divided into the new limits
-/// by its next claim. Shares cut from different limits are never mixed.
+/// A claimant affirming old rates is told to surrender them. Once it
+/// has done so, occupied slots remain reserved while the new rates settle.
+/// Occupancy cannot delay a transition on a rate-only account.
 #[must_use]
 pub fn settle_claim(
     limits: AccountLimits,
@@ -601,6 +631,7 @@ pub fn settle_claim(
 ) -> SettledClaim {
     debug_assert_eq!(limits.scope(), LimitScope::Fleet);
     let claim = &ShareClaim {
+        sequence: claim.sequence.min(MAX_SEQUENCE),
         demand: claim.demand.bounded(),
         ..*claim
     };
@@ -619,11 +650,12 @@ pub fn settle_claim(
         .map(std::num::NonZeroU32::get);
 
     if let Some(own) = own.filter(|own| own.limits_revision != limits_revision) {
-        // The attestation is read against nothing: the limits it was cut from
-        // are gone. It can only clear the record, never resize it.
-        if !claim.enforcing.is_zero() {
+        // Rates from the old revision must be surrendered before
+        // repartition. Occupied slots can drain independently.
+        if !claim.enforcing.requests.is_zero() || !claim.enforcing.weighted.is_zero() {
             return SettledClaim {
                 held: HeldShare {
+                    sequence: claim.sequence,
                     demand: claim.demand,
                     ..*own
                 },
@@ -642,7 +674,12 @@ pub fn settle_claim(
 
     let own_requests = attested_rate(reserved.requests, claim.enforcing.requests, requests_limit);
     let own_weighted = attested_rate(reserved.weighted, claim.enforcing.weighted, weighted_limit);
-    let own_concurrency = reserved.concurrency.min(claim.enforcing.concurrency);
+    // Occupancy remains reserved across revisions, even when rates
+    // have already been relinquished. settle_concurrency limits the
+    // new answer to the new ceiling while the excess drains.
+    let own_concurrency = own.map_or(0, |held| {
+        held.granted.concurrency.min(claim.enforcing.concurrency)
+    });
 
     let other_requests: Vec<_> = others
         .iter()
@@ -705,6 +742,7 @@ pub fn settle_claim(
         held: HeldShare {
             holder,
             limits_revision,
+            sequence: claim.sequence,
             granted: LimitShare {
                 requests,
                 weighted,
@@ -733,7 +771,7 @@ pub fn settle_claim(
 #[derive(Default)]
 pub(crate) struct Shares {
     /// Ordered, so pruning and release visit accounts in one order every run.
-    accounts: std::collections::BTreeMap<AccountId, Vec<(HeldShare, Timestamp)>>,
+    accounts: std::collections::BTreeMap<AccountId, Vec<(HeldShare, ShareGrant)>>,
 }
 
 impl Shares {
@@ -749,13 +787,14 @@ impl Shares {
         now: Timestamp,
     ) -> ShareGrant {
         let records = self.accounts.entry(claim.account).or_default();
-        let own = records
-            .iter()
-            .position(|(held, _)| held.holder == holder)
-            .map(|index| records.swap_remove(index).0);
+        let own = records.iter().position(|(held, _)| held.holder == holder);
+        if let Some(index) = own.filter(|&i| overtaken(&records[i].0, claim)) {
+            return records[index].1;
+        }
+        let own = own.map(|index| records.swap_remove(index).0);
         let others: Vec<HeldShare> = records
             .iter()
-            .map(|(held, expires_at)| held.as_of(*expires_at, now))
+            .map(|(held, answer)| held.as_of(answer.expires_at, now))
             .collect();
         let settled = settle_claim(
             limits,
@@ -765,13 +804,14 @@ impl Shares {
             &others,
             claim,
         );
-        records.push((settled.held, expires_at));
-        ShareGrant {
+        let answer = ShareGrant {
             limits_revision,
             share: settled.share,
             pending: settled.pending,
             expires_at,
-        }
+        };
+        records.push((settled.held, answer));
+        answer
     }
 
     /// Drop `holder`'s record on `account`, if any: the account stopped being
@@ -790,7 +830,7 @@ impl Shares {
     pub(crate) fn prune(&mut self, cutoff: Option<Timestamp>) {
         let Some(cutoff) = cutoff else { return };
         self.accounts.retain(|_, records| {
-            records.retain(|(_, expires_at)| *expires_at > cutoff);
+            records.retain(|(_, answer)| answer.expires_at > cutoff);
             !records.is_empty()
         });
     }
@@ -890,6 +930,7 @@ mod tests {
         };
         for holder in [1, 2] {
             fleet.records.push(HeldShare {
+                sequence: 0,
                 holder: HolderId(holder),
                 limits_revision: 1,
                 granted: fifth,
@@ -917,6 +958,7 @@ mod tests {
     fn a_share_grows_only_into_the_capacity_that_is_free() {
         let mut fleet = Fleet::new(fleet_limits(50, 150, 10));
         fleet.records.push(HeldShare {
+            sequence: 0,
             holder: HolderId(2),
             limits_revision: 1,
             granted: LimitShare {
@@ -947,6 +989,7 @@ mod tests {
     fn a_share_takes_all_the_free_rate_its_capacity_is_free_for() {
         let mut fleet = Fleet::new(fleet_limits(150, 50, 10));
         fleet.records.push(HeldShare {
+            sequence: 0,
             holder: HolderId(2),
             limits_revision: 1,
             granted: LimitShare {
@@ -970,6 +1013,7 @@ mod tests {
         let expires_at = now + jiff::SignedDuration::from_secs(10);
         let claim = |account: u128| ShareClaim {
             account: AccountId(account),
+            sequence: 0,
             enforcing: LimitShare::ZERO,
             demand: hungry(),
         };
@@ -1021,6 +1065,7 @@ mod tests {
                 .map(|index| self.records.swap_remove(index));
             let claim = ShareClaim {
                 account: AccountId(7),
+                sequence: 0,
                 enforcing: self.enforcing.get(&holder).copied().unwrap_or_default(),
                 demand,
             };
@@ -1191,9 +1236,16 @@ mod tests {
         assert_eq!(fleet.claim(1, hungry()).share.concurrency, 1);
         let second = fleet.claim(2, hungry());
         assert_eq!(second.share.concurrency, 0);
-        // Nothing is coming: the slot is in use and is not being taken away.
-        assert!(!second.pending.concurrency);
+        // It wants the slot and has no seat: it is told it is waiting, and
+        // serves against the published ceiling rather than refuse. It goes
+        // on waiting for as long as the incumbent wants the slot.
+        assert!(second.pending.concurrency);
         assert_eq!(fleet.claim(1, hungry()).share.concurrency, 1);
+        let still = fleet.claim(2, hungry());
+        assert_eq!(still.share.concurrency, 0);
+        assert!(still.pending.concurrency);
+        // One that wants nothing is waiting for nothing.
+        assert!(!fleet.claim(3, ShareDemand::default()).pending.any());
 
         // The incumbent goes idle and gives the slot up; the other takes it.
         let idle = ShareDemand::default();
@@ -1293,10 +1345,88 @@ mod tests {
         fleet.assert_bounded();
     }
 
+    /// A weighted bucket seats only the holders whose heaviest quote it can
+    /// hold together. One that needs a part and has no seat is told it is
+    /// waiting; one that needs nothing of the bucket is not.
+    #[test]
+    fn a_holder_with_no_seat_for_its_quote_is_told_it_is_waiting() {
+        // Weighted bucket 50/s with capacity 100: a quote of 80 fits once.
+        let mut fleet = Fleet::new(fleet_limits(5, 10, 2));
+        let needs = |needed| ShareDemand {
+            weighted_needed: needed,
+            ..hungry()
+        };
+        for _ in 0..3 {
+            fleet.claim(1, needs(80));
+            fleet.claim(2, needs(80));
+        }
+        let seated = fleet.claim(1, needs(80));
+        assert!(seated.share.weighted.burst() >= 80, "{seated:?}");
+        assert!(!seated.pending.weighted);
+        let waiting = fleet.claim(2, needs(80));
+        assert!(waiting.share.weighted.is_zero(), "{waiting:?}");
+        assert!(waiting.pending.weighted);
+        let idle = fleet.claim(
+            3,
+            ShareDemand {
+                weighted: 0,
+                ..needs(80)
+            },
+        );
+        assert!(idle.share.weighted.is_zero());
+        assert!(!idle.pending.weighted);
+        fleet.assert_bounded();
+    }
+
+    /// A record carries the number of the claim that wrote it, whichever way
+    /// the claim was settled, and never one a backend could not keep.
+    #[test]
+    fn a_record_carries_the_number_of_the_claim_that_wrote_it() {
+        let limits = fleet_limits(50, 150, 10);
+        let own = HeldShare {
+            sequence: 3,
+            holder: HolderId(1),
+            limits_revision: 1,
+            granted: LimitShare {
+                requests: RateShare::of(20, 50, 150),
+                weighted: RateShare::ZERO,
+                concurrency: 4,
+            },
+            demand: hungry(),
+        };
+        let claim = |sequence| ShareClaim {
+            account: AccountId(7),
+            sequence,
+            enforcing: own.granted,
+            demand: hungry(),
+        };
+        // Settled against the limits its share was cut from.
+        let settled = settle_claim(limits, 1, HolderId(1), Some(&own), &[], &claim(9));
+        assert_eq!(settled.held.sequence, 9);
+        // Still enforcing a share cut from older limits: told to give it up.
+        let stale = settle_claim(limits, 2, HolderId(1), Some(&own), &[], &claim(9));
+        assert!(stale.share.is_zero());
+        assert_eq!(stale.held.sequence, 9);
+        let last = settle_claim(limits, 1, HolderId(1), Some(&own), &[], &claim(u64::MAX));
+        assert_eq!(last.held.sequence, MAX_SEQUENCE);
+
+        // Which is what tells a later claim from an earlier one or the same.
+        assert!(overtaken(&own, &claim(2)));
+        assert!(overtaken(&own, &claim(3)));
+        assert!(!overtaken(&own, &claim(4)));
+        // At the last number a backend keeps, a higher one is the same one.
+        let last = HeldShare {
+            sequence: MAX_SEQUENCE,
+            ..own
+        };
+        assert!(overtaken(&last, &claim(u64::MAX)));
+    }
+
     #[test]
     fn an_attestation_never_frees_more_than_was_reserved() {
         let limits = fleet_limits(50, 150, 10);
         let own = HeldShare {
+            sequence: 0,
             holder: HolderId(1),
             limits_revision: 1,
             granted: LimitShare {
@@ -1309,6 +1439,7 @@ mod tests {
         // The holder claims to enforce far more than it was granted.
         let claim = ShareClaim {
             account: AccountId(7),
+            sequence: 0,
             enforcing: LimitShare {
                 requests: RateShare::of(50, 50, 150),
                 weighted: RateShare::of(500, 500, 1500),
@@ -1317,6 +1448,7 @@ mod tests {
             demand: ShareDemand::default(),
         };
         let other = HeldShare {
+            sequence: 0,
             holder: HolderId(2),
             limits_revision: 1,
             granted: LimitShare {
@@ -1389,6 +1521,7 @@ mod tests {
                 .account_limits();
             let claim = ShareClaim {
                 account: AccountId(7),
+                sequence: 0,
                 enforcing: LimitShare::ZERO,
                 demand: hungry(),
             };
@@ -1403,6 +1536,7 @@ mod tests {
     fn a_malformed_batch_is_refused_whole() {
         let claim = |account| ShareClaim {
             account: AccountId(account),
+            sequence: 0,
             enforcing: LimitShare::ZERO,
             demand: hungry(),
         };
@@ -1485,6 +1619,7 @@ mod tests {
         let limits = fleet_limits(50, 150, 10);
         let holding =
             |holder: u128, rate: u64, slots: u32, need: u64, slots_needed: u64| HeldShare {
+                sequence: 0,
                 holder: HolderId(holder),
                 limits_revision: 1,
                 granted: LimitShare {
@@ -1501,6 +1636,7 @@ mod tests {
             };
         let claim = |held: &HeldShare, need: u64, slots_needed: u64| ShareClaim {
             account: AccountId(7),
+            sequence: 0,
             enforcing: held.granted,
             demand: ShareDemand {
                 requests: need,
@@ -1562,6 +1698,7 @@ mod tests {
         // The other holds forty a second and eight slots, more than the
         // thirty and six it needs; ten and two are free.
         let other = HeldShare {
+            sequence: 0,
             holder: HolderId(2),
             limits_revision: 1,
             granted: LimitShare {
@@ -1578,6 +1715,7 @@ mod tests {
         };
         let needing = |requests: u64, concurrency: u64| ShareClaim {
             account: AccountId(7),
+            sequence: 0,
             enforcing: LimitShare::ZERO,
             demand: ShareDemand {
                 requests,
@@ -1602,6 +1740,7 @@ mod tests {
         // granted its equal part out of what is free, and though that is
         // less than it needs, nothing more is coming: the limit is short.
         let contender = HeldShare {
+            sequence: 0,
             granted: LimitShare {
                 concurrency: 5,
                 ..LimitShare::ZERO
@@ -1755,7 +1894,23 @@ mod tests {
             let settled = fleet.enforcing.clone();
             for (holder, demand) in demands.iter().enumerate() {
                 let answer = fleet.claim(holder as u128, *demand);
-                prop_assert!(!answer.pending.any(), "{answer:?}");
+                // Only a holder with no seat is still waiting: one that
+                // needs a part and holds none of it.
+                prop_assert!(
+                    !answer.pending.requests
+                        || (answer.share.requests.is_zero() && demand.requests > 0),
+                    "{answer:?}"
+                );
+                prop_assert!(
+                    !answer.pending.weighted
+                        || (answer.share.weighted.is_zero() && demand.weighted > 0),
+                    "{answer:?}"
+                );
+                prop_assert!(
+                    !answer.pending.concurrency
+                        || (answer.share.concurrency == 0 && demand.concurrency > 0),
+                    "{answer:?}"
+                );
             }
             prop_assert_eq!(&fleet.enforcing, &settled);
             fleet.assert_bounded();

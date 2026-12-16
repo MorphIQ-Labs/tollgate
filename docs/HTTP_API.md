@@ -233,19 +233,25 @@ fleet-scoped when they carry `"limit_scope": "fleet"`; any other account is
 answered `unshared` and is enforced per instance, as its snapshot states.
 
 Request `ClaimSharesRequest`: `holder_id`, the 32-hex-digit id the instance
-drew when it started; `claims`, at most 1024, each naming an `account`, the
-share the instance is `enforcing` as it sends, and its `demand`; and the TTL
-fields as for acquire. `enforcing` is an attestation: what it gives up against
+drew when it started; `claims`, at most 1024, each naming an `account`, its
+`sequence`, the share the instance is `enforcing` as it sends, and its
+`demand`; and the TTL fields as for acquire. `sequence` is required and
+numbers the instance's claims for the account: each carries a number greater
+than the one before. A claim numbered at or below the instance's last settled
+one was delayed and overtaken, or is that claim delivered again; it changes
+nothing and returns the latest settled answer with its original expiry,
+revision and pending flags. During upgrade, rows written without an answer
+require a fresh sequence after a storage error. `enforcing` is an attestation: what it gives up against
 the instance's last grant becomes grantable to other instances, so it must not
 understate what the instance still admits. `demand` is what the instance
 needs of each limit, in the limit's own units: requests a second, cost units a
 second, and in-flight slots. Each instance is given its need where the limit
 allows and an equal part where it does not; zero gives the share up. `weighted_needed` is the largest single quote the weighted share must
-hold.
+hold: the heaviest the instance has been presented lately.
 
 ```json
 {"holder_id": "…", "ttl_seconds": 10, "claims": [
-  {"account": "…",
+  {"account": "…", "sequence": 41,
    "enforcing": {"requests": {"rate": 25, "burst": 75},
                  "weighted": {"rate": 0, "burst": 0}, "concurrency": 5},
    "demand": {"requests": 40, "weighted": 0, "weighted_needed": 0,
@@ -258,8 +264,8 @@ grant carries the `limits_revision` it was cut from, the `share` the instance
 may enforce from now on, `pending`, and `expires_at`. A `share` smaller than
 what the instance attested tells it to shrink; the difference is granted to
 others only after its next claim attests the smaller share. `pending` names the
-limits in which the instance's part exceeds what could be granted yet, because
-another instance has still to give its share up.
+limits where the instance still needs capacity and cannot obtain its fair
+part, including when it has no seat. Missing headroom alone leaves it clear.
 
 ```json
 {"outcomes": [{"account": "…", "answer": {"granted": {

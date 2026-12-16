@@ -13,14 +13,11 @@ This Lean package contains exact models for critical contracts:
   and commit, proves committed spend stays within the grant, and proves that
   sufficient aggregate capacity always has an exact debit (the Rust algorithm
   and property tests establish that the implementation finds it).
-- `LimitShares` models how one limit of a fleet-scoped account is divided
-  between the instances serving it, as one claim seen from its claimant. It
-  proves that reservations never sum past the limit, that a holder is never
-  answered more than is reserved for it, that share leaves a holder only by
-  its own attestation, that a grant takes everything free before reporting
-  anything pending, and that a pending answer is exactly a grant short of the
-  claimant's part. How fair parts are computed, the coupling of a bucket's
-  capacity to its rate, lifetimes and SQL are Rust test evidence.
+- `LimitShares` proves scalar reservation bounds and attestation rules
+  under an ideal target policy. Its shrink and pending theorems assume
+  every shrink goes to target and every shortfall is pending. Invariant 50
+  lists the Rust witnesses for production retention, headroom and no-seat
+  decisions, as well as fair division, burst coupling, lifetimes and SQL.
 - `SnapshotCache` models the generation watermark independently from the
   evictable request-visible entry. The watermark records *why* it exists — a
   generation the source published a revocation at, or the newest positive this

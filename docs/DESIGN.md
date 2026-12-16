@@ -2600,8 +2600,8 @@ duration of the drain made publishing a ceiling an account-wide outage bounded
 only by the longest request already running — and, because the drain waits on
 permits held for the entire execution lifetime, one slow handler denied every
 principal of the account with the ordinary saturation reason. Draining now
-admits: an acquisition whose own policy carries no ceiling is never refused by
-another policy's activation, and one carrying the activated ceiling takes a
+admits unbounded acquisitions at the gauge. A fleet permit is separately
+rechecked against the active share. A bounded acquisition takes a
 central permit bounded by that ceiling less the shard residue. The residue is
 live work that occupies the ceiling being published, and shards only shrink
 while draining, so a scan that races a release is conservative in the safe
@@ -10625,30 +10625,53 @@ why a lapsed grant stops counting in the division while its reservation still
 stands.
 
 **An indivisible limit.** One slot cannot be divided between two instances.
-It stays with the holder using it, the other is answered nothing and not
-pending, and it moves when the incumbent reports no demand.
+It stays with the holder using it, the other is answered nothing and told it
+is waiting, and it moves when the incumbent reports no demand.
 
 **Cost.** A claim batch is one transaction of five statements whatever its
 size, serialised per account by an advisory lock so it never waits behind a
-lease allocation on the account row. Load on the allocator is one batch per
-instance per claim interval; it has not been measured at a consumer's scale.
+lease allocation on the account row. Each round sends one batch per 1,024 accounts or fraction thereof.
+Allocator load has not been measured at a consumer’s scale.
 
 **Why a share has its own bucket.** The published limit's buckets are
 governor's, whose quota is fixed at construction: resizing one means building
 another, and a new bucket is full. A share is resized every time traffic moves
 between instances, so each move would hand the instance a fresh burst. The
-share's bucket is the same algorithm over one atomic, the theoretical arrival
-time, with the rate and capacity beside it, so a resize converts what was spent
-into the new share's terms and carries it over. The emission interval is the
-rate's reciprocal rounded up to a nanosecond, so a share never refills faster
-than its rate, and a fleet's shares never refill faster than the limit.
+share's bucket holds a single atomic debt counter.
+
+**Exact refill and transfer.** Rounding the reciprocal of a high rate to
+whole nanoseconds lost throughput. Rounding elapsed refill to sixty-fourths
+of a unit then charging a fraction at a full bucket lost burst capacity and
+kept the wrong refill phase. Tests that checked only cumulative upper bounds
+missed both. The current implementation uses a line `t × rate` in billionths
+of a unit, where `t` is elapsed monotonic nanoseconds. Debt above the line is
+the missing balance. A take raises the larger of debt and line by its cost
+only if the result fits within one capacity above the line. Thus idle time
+cannot earn excess credit. An independent elapsed-time simulation checks
+every take and resize, including fractional balances.
+
+Sampling a live counter before publication could omit an arbitrary number
+of intervening withdrawals. A writer now allocates the successor, exchanges
+the predecessor's debt for a closed sentinel, samples time, transfers the
+remaining balance up to the new capacity, then publishes. Every successful
+CAS precedes the exchange or targets the successor. A stale reader can
+refuse during handoff without waiting. A `u64` time times a rate bounded by
+`u64::MAX / 10^9` plus a `u64` burst scaled by `10^9` fits below `u128::MAX`.
+The supported rates fit well inside this bound.
+
+The pinned Rust standard library has no stable portable 128-bit atomic.
+`portable-atomic` (MIT or Apache-2.0) was already in the locked graph.
+Using it directly adds no new package or build script to audit. Publication
+rejects fleet rates without lock-free support before changing generation
+history. Admission pays a double-width CAS per rate, with no heap allocation
+or blocking fallback. The paired Criterion rows and allocation test cover it.
 
 **Why the published limit is the waiting state.** An instance that has no
 answer, or one that says more is coming, has to enforce something. Enforcing
 the published limit needs no new state at all: it is the bucket and the ceiling
 the instance already has, so the state a fleet over-admits in is exactly the
 per-instance behaviour that preceded the scope, bounded the same way, and an
-instance that never hears from the allocator degrades to it.
+instance that never hears from the allocator uses it for one TTL.
 
 **Why the share is one cell.** The published limit's bucket can be split by
 locality so threads on one account do not share a line. A share is not: a
@@ -10661,7 +10684,7 @@ gauge are what those threads wait on.
 instance reads one flag on the policy state it already loaded. A fleet-scoped
 account adds a load of the share state, one monotonic clock read shared by both
 buckets, a compare-exchange per bucket in place of governor's, and a demand
-tally per dimension: about 5 ns on a 101 ns admission, uncontended. The tallies
+tally per dimension. The fleet benchmark rows measure these together. The tallies
 exist because the allocator divides by demand and nothing else on the instance
 counts what an account was offered; they are kept only for fleet-scoped
 accounts, on lines of their own.
@@ -10674,8 +10697,7 @@ every move put one instance into the waiting state, and every change of state
 switched buckets, so the instance drew on the published bucket's refill and a
 fresh share bucket by turns. The waiting state is now the whole published
 limit as a share, in the share's own bucket, so what was spent stays spent
-whichever way the answer changes. Only an instance with no share at all, one
-that traffic has not reached, uses the published limit's own bucket.
+whichever way the answer changes, including before the first grant.
 
 **Why need follows use in a band.** That run exposed the larger fault: share
 was moving every interval under steady, symmetric traffic. One interval's count
@@ -10698,14 +10720,14 @@ need of 489, and its neighbour, using 621, was held to 511 and refused 110 a
 second with the fleet under its limit. Refusal as the only signal to raise also
 meant an instance learned its share was too small by refusing.
 
-The rule that stands reports a sixteenth over the running average of use and
-changes the report whenever use leaves the band that margin makes: up when use
-passes the report, down when a sixteenth over use is under seven eighths of it.
-A report is never under use and at most about a fifth over it. Traffic within a
-fifth of its level raises a report a few times and then leaves it alone. The
-margin is the trade: a larger one wastes more of the limit when the fleet is at
-it, since an instance below an equal part holds its margin unused, and a
-smaller one adjusts more often.
+Rounding every margin up by one displaced four requests a second from
+the busy holder of a sixteen-a-second fleet. The margin now buys one unit
+per complete sixteen. A small drop must persist for sixteen measurements
+before the report falls. Applying every drop immediately made noisy reports
+move shares too frequently. The generated closed-loop tests retain the
+failing traffic sequences. A monotone queue keeps the greatest quote of
+the last 64 measurement intervals, retaining smaller recent peaks as older
+ones expire. Each reading enters and leaves the queue at most once.
 
 **Why a share that covers its need is left alone.** Headroom is spread in
 proportion to need, so without this rule any change in one holder's report
@@ -10727,9 +10749,11 @@ arriving where there was none, serves against the published limit.
 made added capacity usable at once handed out a little burst on every growth:
 about one percent over the limit under steady traffic, with no instance
 waiting. A resize now carries over what the bucket held and nothing more. It
-carries it to the nanosecond, because rounding a partly refilled unit away on
-each resize stopped a slow share refilling at all: two processes sharing ten
-requests a second served twenty where fifty was right.
+carries the part of a unit that was refilling, as the time that part takes at
+the new rate, because rounding a partly refilled unit away on each resize
+stopped a slow share refilling at all: two processes sharing ten requests a
+second served twenty where fifty was right. A full bucket was refilling
+nothing and carries no part.
 
 **Why measurement uses the time that passed.** A claim that fails leaves the
 tallies where they were, so the next one measures several intervals' traffic.
@@ -10747,3 +10771,214 @@ leases, whose refill is urgent per account. A claim is cheap, periodic and the
 same for every account, and the allocator's cost is per call, so one task
 sends one batch for the instance.
 
+**What review of the whole found.** The pieces were reviewed as they landed;
+the first review of all of them together found ten faults, each at a join.
+
+- *The published limit had two buckets.* An instance with no need and no share
+  enforced the published limit through governor, and a share that then
+  arrived began a full bucket beside it: a burst served twice, again after
+  every quiet spell. Once answered, an instance now enforces a rate through
+  the share's bucket whatever it is a share of, the whole limit included.
+- *A revision could be stamped on another's limit.* The published limit an
+  instance substitutes while waiting was read from the limits installed, and
+  stamped with the revision of the answer, which may be newer. Lowering a
+  limit could leave an instance enforcing the old one under the new stamp. It
+  is substituted only when the two revisions are one.
+- *A returning account was measured from its beginning.* The task dropped
+  what it had read of an account the moment the account was not served, and
+  the tallies it reads from are never dropped, so a suspension or a lapsed
+  snapshot reported the account's whole history as one interval's traffic.
+- *A delayed claim could undo the next one.* A claim that timed out is still
+  on its way. Settled after its successor it lowered a reservation the
+  successor had grown. The time of a claim cannot order them: over HTTP the
+  server stamps a claim when it arrives, and the delayed one arrives last. A
+  holder numbers its rounds of claims, the record keeps the number that wrote
+  it, and a claim numbered below the record is answered with what stands.
+- *A shortened lifetime went unread.* Both backends clamp a share's lifetime
+  to the grant policy's, and the task validated only what it asked for. With
+  the lifetime under the claim interval every record lapsed between claims
+  and every instance was granted the whole limit, with nothing pending and
+  nothing reported.
+- *A weighted share was sized for what could be presented.* That is the whole
+  burst where a principal states no bound, and a capacity that must hold the
+  whole burst seats one instance. The second refused 117 requests of 119 in
+  the test that now witnesses the fix. A share is sized for the heaviest
+  quote presented lately; the price is one throttled request the first time
+  a heavier one comes.
+- *Releasing shares could spend the leases' time.* The release at shutdown
+  ran before lease release under the whole deadline.
+- *The bucket's rate*, above; *the fleet's bound*, which did not say that an
+  instance whose claims fail past its grant enforces a share the allocator
+  has given to others; and *rollback*, below.
+
+**What a second review found.** A second review of the same branch repeated
+five of those and added four.
+
+- *The first share still began a second bucket.* Enforcing the published
+  limit through the share's bucket once answered left the time before the
+  first answer on governor. Limits scoped to the fleet now begin their bucket
+  when they are installed, and admission turns a rate left to the published
+  limit into a share of all of it, so governor never serves a fleet-scoped
+  rate at the revision installed.
+- *A slot could be taken under a ceiling already attested away.* A request
+  reads its share, and takes its slot later. The share is read again after
+  the slot is taken. The order that makes this sound is the control plane's:
+  it lowers a share in one claim and reads what is in flight for the next,
+  a network round trip apart.
+- *Slots wanted together left no trace.* What is in flight when a claim is
+  planned is a sample. A share of one slot that refused one of two requests
+  arriving together reported a need of one, for ever. A refusal now records
+  one more than the share that refused.
+- *A rate under one a second was no rate.* The count was divided into whole
+  units a second before it was averaged.
+- *Share release ran ahead of lease release.* Bounding it was not enough: it
+  now runs beside the other shutdown phases, and a task that never claimed
+  does not call the allocator at all.
+
+**Why a lapsed share is fenced.** The first design held the last share for as
+long as claims failed, on the reasoning that an outage is the allocator's and
+so nobody is reallocating. That is true of a whole outage and false of a
+partial one: an instance cut off alone keeps its share while the allocator,
+after the grace, gives it to the others, and the fleet serves the limit and
+that share again for as long as the instance is cut off. Both reviews of the
+whole put it first. The alternatives were to keep a lapsed holder's
+reservation until it is known to have stopped, which strands the share of
+every instance that dies, or to stop enforcing at the lapse. Stopping is what
+a lease does and what the rest of the system does when it cannot reach the
+control plane, so a long outage already refuses work under strict
+enforcement. The price is stated to operators: `share_ttl` is how long an
+outage can last before fleet-scoped accounts are refused. The fence is at the
+lapse, not at the lapse plus the grace, because an instance does not know the
+allocator's grace; the grace is the margin for the claim interval and timeout
+that pass before the task notices.
+
+**What a third review found**, in the fixes for the first two.
+
+- *A share for limits not yet installed replaced the share in force*, which
+  sent the installed limits back to governor's untouched bucket: the one
+  bucket to a rate, broken across a limits change. It is kept aside and
+  applied when its limits arrive.
+- *A lifetime read across two clocks could be nothing*, and half of nothing
+  was a claim every millisecond. The wait has a floor of one claim's
+  allowance.
+- *A claim abandoned at shutdown could be settled after the release.* The
+  claim in flight is waited for.
+- *A refusal by the ceiling recheck reported the ceiling it had read* as held
+  in full, and so wanted more slots than the published ceiling has.
+- *The slots reading was lost with a failed claim*, and *a failed batch
+  fenced the accounts of the batches answered before it.*
+
+**What a fourth review found.**
+
+- *The lapse was enforced by the task that claims.* It judged a grant only
+  after a claim failed, against the time its round began; with batches sent
+  in turn a round can outlast a grant. The lapse is now admission's: each
+  request compares the instant it states with the instant the grant stands
+  until, which the task only writes.
+- *A claim delivered twice was settled twice.* Ordering refused a lower
+  number and settled an equal one. A claim that grew a holder from two slots
+  to four, replayed, attested two against the four and freed the other two.
+  An equal number is a duplicate and changes nothing; the number is required.
+- *Work in flight outlives a fence.* The allocator reclaims a lapsed
+  reservation whole, and a fenced instance may still be running requests.
+  Nothing short of the instance saying it has drained would tell the
+  allocator, and an instance that is cut off cannot say it. The bound is
+  stated and witnessed instead: the ceiling, and what was in flight on the
+  fenced instance at the lapse, until that work finishes.
+- *A slot taken under the published ceiling was not rechecked*, and *slots
+  held together without a refusal were not counted.*
+
+**What a fifth review found.**
+
+- *A bucket that had sat full gave one unit too many.* Counting whole units
+  from a fixed beginning keeps the phase of the count while the bucket is
+  full and refilling nothing, so a bucket drained just before a tick had the
+  next unit at the tick. Over the bucket's whole life it never passed its
+  capacity and refill; over a short window beginning at the drain it did.
+  The first correction charged a fraction at a full bucket. The exact
+  refill rule above supersedes that approximation.
+- *A grant that lapsed while an account was not claimed for* fenced it the
+  moment it returned; *an account the allocator does not divide* was given a
+  lapse it has no grant for; *a duplicate claim's answer* told a holder that
+  was waiting that it was not; and *the floor on the claim interval* could
+  exceed the life of the grant it was renewing.
+
+**Reservation and answer have different lifetimes.** Reconstructing an
+answer from a reservation and demand lost the distinction between an
+unseated holder, a settled fair part and a shrink awaiting attestation.
+Memory stores both values together. Migration 0036 adds a sequence-tagged
+answer in the PostgreSQL reservation row. A normal advancing batch reads
+no answer payload. An older writer cannot replace the reservation with a
+new sequence and leave an apparently current answer.
+
+Snapshot refresh and claims advance independently. A deferred grant can
+activate during a subsequent claim, so the holder must still attest it.
+Superseded rates are surrendered independently of occupied slots. Resuming
+after a gap resets enforcement, the deadline and the rate window. Keeping
+the old timestamp averaged active traffic over the suspension. The new
+window keeps the counter offsets, outstanding peaks and quote history. A principal can move between registry selection and map lookup,
+so claims and readiness check the resolved account identity. Readiness
+combines funding and grant usability for the same account, including
+expiry at the supplied timestamp. Each batch gets an independent timeout.
+An unusable answer leaves its account unrenewed and counts as a round
+failure even when other batches succeed.
+
+**Ceiling reductions and occupied slots.** A check against one reservation
+missed two busy holders retaining five slots apiece after ten dropped to six.
+The previous runtime test raised the ceiling and saturation tests signalled
+unmet demand, disabling retention. Settlement now computes free capacity by
+checked addition and subtraction once. An overcommitted fleet keeps occupied
+slots reserved but answers each holder with at most its fair part until drain.
+Rate reservations already restart on a revision change. A late central permit
+is rechecked against the current share even across revision changes and first
+activation. Sharded permits predate activation and are already counted.
+Removing the ceiling leaves the central gauge active. Old slot demand used
+to turn a zero answer into a closed gauge even though readiness saw no
+ceiling. Publication now resolves both immediate and deferred answers
+against the matching policy once, removing disabled dimensions before
+the permit recheck can observe them. Skipping the recheck for every caller
+that saw no ceiling would reopen the first-activation race.
+
+**Sampling and deadlines.** A one-second test concealed the oscillation of
+one request every other half-second. A four-sample window selects the span
+closest to a second before smoothing both rate dimensions. Demand still
+appears on first activity and clears on the fourth empty measurement.
+The window has constant work and storage per account on the claiming task.
+Slot demand uses occupancy peaks. Summing refusals treated sequential
+attempts at a fence as concurrent work and inflated the first recovery
+claim. A peak is consumed by an answered measurement. A shrink in another
+batch can cause an immediate attestation after a failed measurement, but
+that attestation repeats the previous demand and leaves the peak intact.
+
+A single hung call previously held the task beyond grant expiry. Its timeout
+now accounts for the earliest live deadline. Several batches split the
+configured interval, with elapsed time counting toward the next wakeup.
+Using the shorter retry delay as the next timeout made recovery impossible
+for a healthy allocator whose latency fit the original budget. Tests use a
+hung call and delayed successful responses because immediate errors alone
+miss both timing failures.
+
+The publisher queries fleet rate support once and skips filtering on a
+capable host. Otherwise a refused principal is retried independently.
+Readiness follows exactly the dimensions admission enforces. At shutdown
+the manager keeps renewing through the usage drain. Unresolved work leaves
+reservations to expire so a release cannot grant occupied slots elsewhere.
+
+**What an older control plane cannot read.** Stored account limits are decoded
+strictly, so a server from before the scope refuses a stored `limit_scope`.
+An instance from before it reads a snapshot's scope as nothing and is
+unaffected. Rolling the control plane back therefore needs every account set
+back to `instance` first; the operator page says so.
+
+**Why an instance with no seat is served.** An instance that needs part of an
+indivisible limit and is not seated, one slot wanted on two instances or a
+weighted quote the remaining capacity cannot hold, was first answered nothing
+with nothing coming, and refused, while the seated instance might be using
+less than it held. Behind a balancer that pins a connection to an instance, a
+customer limited to one request at a time with two connections was refused on
+one of them however it paced itself. The contract is that the limit is the
+least an account is served and that serving more is tolerable, so the
+instance is told it is waiting and serves against the published limit. The
+cost is that such a limit is held per instance, as it was before the scope,
+for as long as more instances are busy than it can seat. A deployment that
+needs a ceiling held exactly needs it to be at least its instance count.

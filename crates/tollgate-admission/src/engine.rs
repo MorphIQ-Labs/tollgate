@@ -14,9 +14,7 @@ use tollgate_core::{
 use crate::capacity::{CapacityEvidence, CapacityGate, CapacityPermit};
 use crate::counters::{AdmissionCounters, CommitRefusal};
 use crate::share::{Dimension, FleetState, ShareState};
-use crate::state::{
-    AccountAdmissionState, ConcurrencyGuard, ConcurrencyRefusal, MapEntry, Principal, SnapshotMap,
-};
+use crate::state::{AccountAdmissionState, ConcurrencyGuard, MapEntry, Principal, SnapshotMap};
 
 /// Generation-pinned stage-one evidence, owned across body decoding.
 #[derive(Debug)]
@@ -984,11 +982,17 @@ fn admit_priced(
     } else {
         None
     };
+    // A share is enforced while its grant stands. Past the lapse nothing
+    // backs it, the allocator may give it to another instance, and every
+    // limit it is a share of refuses here until the grant is renewed.
+    let lapsed = fleet.is_some_and(|fleet| fleet.lapsed(now));
     let share = fleet.map(FleetState::load);
-    let share = share
-        .as_ref()
-        .and_then(|share| share.as_deref())
-        .filter(|share| share.limits_revision() == account.limits_revision());
+    // Publication begins the share of new limits before it installs the
+    // policy that names them, so a request between the two reads the old
+    // policy and the new share. It is held to the new share, never to the
+    // old limits' own buckets, which have spent nothing. Only a rate the new
+    // limits leave out is still drawn from those.
+    let share = share.as_ref().and_then(|share| share.as_deref());
     // Both share buckets are read at one instant, taken when the first of
     // them needs it.
     let mut share_now = None;
@@ -1001,6 +1005,10 @@ fn admit_priced(
     if let Some(requests) = rate.requests() {
         if let Some(fleet) = fleet {
             fleet.ask(Dimension::Requests, 1);
+            if lapsed {
+                fleet.refuse(Dimension::Requests, 1);
+                return deny_priced(&state, DenyReason::RequestRateLimited, locality);
+            }
         }
         match share.and_then(ShareState::requests) {
             Some(bucket) => {
@@ -1045,6 +1053,10 @@ fn admit_priced(
         }
         if let Some(fleet) = fleet {
             fleet.ask(Dimension::Weighted, quote.total.get());
+            if lapsed {
+                fleet.refuse(Dimension::Weighted, quote.total.get());
+                return deny_priced(&state, DenyReason::RateLimited, locality);
+            }
         }
         let weight = u32::try_from(quote.total.get()).unwrap_or(u32::MAX);
         match (
@@ -1101,30 +1113,40 @@ fn admit_priced(
     let share_ceiling = account_ceiling.and(share.and_then(ShareState::concurrency));
     if let (Some(fleet), Some(_)) = (fleet, account_ceiling) {
         fleet.ask(Dimension::Concurrency, 1);
+        if lapsed {
+            fleet.refuse_slot(None);
+            return deny_priced(&state, DenyReason::ConcurrencyLimited, locality);
+        }
     }
     let enforced_ceiling = match share_ceiling.map(NonZeroU32::new) {
         None => account_ceiling,
         Some(Some(share)) => Some(share),
         Some(None) => {
             if let Some(fleet) = fleet {
-                fleet.refuse(Dimension::Concurrency, 1);
+                fleet.refuse_slot(Some(0));
             }
             return deny_priced(&state, DenyReason::ConcurrencyLimited, locality);
         }
     };
-    let concurrency =
-        match AccountAdmissionState::acquire_concurrency(state, enforced_ceiling, locality) {
-            Ok(concurrency) => concurrency,
-            Err((refusal, state)) => {
-                if share_ceiling.is_some()
-                    && refusal == ConcurrencyRefusal::Account
-                    && let Some(fleet) = state.limiter.fleet()
-                {
-                    fleet.refuse(Dimension::Concurrency, 1);
-                }
-                return deny_priced(&state, DenyReason::ConcurrencyLimited, locality);
+    // Every slot taken for a fleet-scoped account is checked again once it
+    // is held, whether its ceiling was a share or the published ceiling.
+    let fleet_scoped = fleet.is_some();
+    let concurrency = match AccountAdmissionState::acquire_concurrency(
+        state,
+        enforced_ceiling,
+        fleet_scoped,
+        locality,
+    ) {
+        Ok(concurrency) => concurrency,
+        Err((refusal, state)) => {
+            if let Some(held) = refusal.by_share(share_ceiling)
+                && let Some(fleet) = state.limiter.fleet()
+            {
+                fleet.refuse_slot(held);
             }
-        };
+            return deny_priced(&state, DenyReason::ConcurrencyLimited, locality);
+        }
+    };
 
     // 7. Quota: debit the lease and open the state machine. Note the
     //    deliberate ordering — a lease-denied request has still consumed
@@ -5142,13 +5164,61 @@ mod tests {
             .with_request_rate(NonZeroU32::MIN, NonZeroU32::new(burst).unwrap())
     }
 
+    #[test]
+    fn unstamped_fleet_buckets_follow_policy_changes_and_survive_reinstalls() {
+        let engine = AdmissionEngine::new(ArcSwapSnapshotMap::new());
+        let slot = LeaseSlot::for_account(AccountId(1));
+        drop(slot.replace(lease(1_000_000)));
+        let install = |generation, burst| {
+            let mut next = (*snapshot(AccountStatus::Active)).clone();
+            next.generation = tollgate_core::Generation(generation);
+            next.limits_revision = 0;
+            next.limits = request_limited(burst)
+                .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+                .unwrap()
+                .with_limit_scope(tollgate_core::LimitScope::Fleet);
+            engine
+                .map()
+                .install(Principal(1), Arc::new(next), Arc::clone(&slot))
+                .unwrap();
+            account_state(&engine)
+        };
+        assert_eq!(
+            install(1, 10).enforced_share().unwrap().requests,
+            rate_share(1, 10)
+        );
+        let state = install(2, 1);
+        assert_eq!(state.enforced_share().unwrap().requests, rate_share(1, 1));
+        let share = crate::EnforcedShare {
+            limits_revision: 0,
+            concurrency: Some(2),
+            ..NO_SHARE
+        };
+        assert!(state.enforce_share(share));
+        assert_eq!(state.enforced_share().unwrap().concurrency, Some(2));
+        drop(engine.admit_one(request(1), t(0)).unwrap());
+        assert_eq!(install(3, 1).enforced_share().unwrap().concurrency, Some(2));
+        assert_eq!(
+            engine.admit_one(request(1), t(0)).unwrap_err(),
+            DenyReason::RequestRateLimited
+        );
+    }
+
     /// Before the control plane has answered, a fleet-scoped account is
-    /// served against its published limit, and nothing is counted as refused
-    /// by a share.
+    /// served against its published limit: through the bucket its share will
+    /// be cut from, as a share of everything, from the moment the limits are
+    /// installed.
     #[test]
     fn a_fleet_account_with_no_share_enforces_the_published_limit() {
         let (engine, state) = fleet_engine(request_limited(2));
-        assert_eq!(state.enforced_share(), None);
+        assert_eq!(
+            state.enforced_share(),
+            Some(crate::EnforcedShare {
+                requests: rate_share(1, 2),
+                weighted: rate_share(1_000_000, 1_000_000),
+                ..NO_SHARE
+            })
+        );
 
         drop(engine.admit_one(request(1), t(0)).unwrap());
         drop(engine.admit_one(request(1), t(0)).unwrap());
@@ -5169,7 +5239,13 @@ mod tests {
         );
         assert_eq!(report.asked.requests, 3);
         assert_eq!(report.asked.weighted, 2 * 51);
-        assert_eq!(report.refused, crate::ShareTally::default());
+        assert_eq!(
+            report.refused,
+            crate::ShareTally {
+                requests: 1,
+                ..crate::ShareTally::default()
+            }
+        );
         // No principal has stated its heaviest quote, so a share must be
         // able to hold anything the published burst can.
         assert_eq!(report.heaviest_quote, 1_000_000);
@@ -5196,16 +5272,60 @@ mod tests {
         assert_eq!(report.refused.requests, 1);
         assert_eq!(report.refused.weighted, 0);
 
-        // More is coming: the published limit, whole, until it arrives.
+        // More is coming: the published limit, whole, until it arrives. It
+        // is enforced through the same bucket, so the unit already spent
+        // stays spent and the larger capacity is not handed out.
         assert!(state.enforce_share(NO_SHARE));
-        for _ in 0..4 {
-            drop(engine.admit_one(request(1), t(0)).unwrap());
-        }
+        assert_eq!(
+            state.enforced_share(),
+            Some(crate::EnforcedShare {
+                requests: rate_share(1, 4),
+                weighted: rate_share(1_000_000, 1_000_000),
+                ..NO_SHARE
+            }),
+            "a rate left to the published limit is a share of all of it"
+        );
+        // A rate the account does not limit has nothing to be a share of.
+        let (_, unlimited) = fleet_engine(
+            ResolvedLimits::new(64)
+                .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+                .unwrap(),
+        );
+        assert!(unlimited.enforce_share(NO_SHARE));
+        assert_eq!(unlimited.enforced_share(), Some(NO_SHARE));
         assert_eq!(
             engine.admit_one(request(1), t(0)).unwrap_err(),
             DenyReason::RequestRateLimited
         );
-        assert_eq!(state.share_report().unwrap().refused.requests, 1);
+        assert_eq!(state.share_report().unwrap().refused.requests, 2);
+    }
+
+    /// A lone instance spends the whole published burst before its first
+    /// answer. The share it is then granted, all of the limit, is cut from
+    /// the bucket that burst was spent from: it is not served a second time.
+    #[test]
+    fn the_burst_spent_before_a_share_arrives_is_not_served_again_after() {
+        let (engine, state) = fleet_engine(request_limited(4));
+        for _ in 0..4 {
+            drop(engine.admit_one(request(1), t(0)).unwrap());
+        }
+        assert!(engine.admit_one(request(1), t(0)).is_err());
+        assert!(state.enforce_share(crate::EnforcedShare {
+            requests: rate_share(1, 4),
+            ..NO_SHARE
+        }));
+        assert_eq!(
+            engine.admit_one(request(1), t(0)).unwrap_err(),
+            DenyReason::RequestRateLimited
+        );
+        // Nor by a smaller share, nor by going back to none.
+        assert!(state.enforce_share(crate::EnforcedShare {
+            requests: rate_share(1, 2),
+            ..NO_SHARE
+        }));
+        assert!(engine.admit_one(request(1), t(0)).is_err());
+        assert!(state.enforce_share(NO_SHARE));
+        assert!(engine.admit_one(request(1), t(0)).is_err());
     }
 
     /// A share of nothing admits nothing, in each dimension, and is reported
@@ -5240,7 +5360,9 @@ mod tests {
             ),
         ] {
             let (engine, state) = fleet_engine(limits);
+            assert!(state.share_usable(t(0)));
             assert!(state.enforce_share(share));
+            assert!(!state.share_usable(t(0)));
             assert_eq!(engine.admit_one(request(1), t(0)).unwrap_err(), reason);
             let refused = state.share_report().unwrap().refused;
             assert_eq!(
@@ -5256,6 +5378,16 @@ mod tests {
                 )
             );
             assert_eq!(state.account_concurrency_in_flight(), 0);
+            state.reset_share();
+            assert!(state.share_usable(t(0)));
+            assert_eq!(
+                state.enforced_share(),
+                Some(crate::EnforcedShare {
+                    requests: rate_share(1, 4),
+                    weighted: rate_share(1_000_000, 1_000_000),
+                    ..NO_SHARE
+                })
+            );
         }
     }
 
@@ -5294,6 +5426,11 @@ mod tests {
         let report = state.share_report().unwrap();
         assert_eq!(report.refused.weighted, 70 + 51);
         assert_eq!(report.asked.weighted, 70 + 51 + 51);
+        // The heaviest quote presented is the refused 70: what the next
+        // share is sized to hold. A quote no share could hold is not one.
+        assert_eq!(state.take_heaviest_quote(), 70);
+        assert_eq!(state.take_heaviest_quote(), 0);
+        assert_eq!(report.heaviest_quote, 100);
     }
 
     /// A share of the in-flight ceiling bounds occupancy. Lowering it below
@@ -5334,6 +5471,258 @@ mod tests {
         drop(engine.admit_one(request(1), t(0)).unwrap());
     }
 
+    /// What is in flight when a claim is planned does not say how many slots
+    /// were wanted at once. A refusal does: the share's slots were held and
+    /// one more was wanted.
+    #[test]
+    fn a_refused_slot_records_how_many_were_wanted_at_once() {
+        let (engine, state) = fleet_engine(
+            ResolvedLimits::new(64)
+                .with_weighted_rate(1_000_000, 1_000_000)
+                .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+                .unwrap(),
+        );
+        let share = |concurrency| crate::EnforcedShare {
+            concurrency: Some(concurrency),
+            ..NO_SHARE
+        };
+        assert_eq!(state.take_slots_wanted(), 0);
+        assert!(state.enforce_share(share(1)));
+        // Two arrive together: one is served, one refused, and both are gone
+        // before anything reads the account.
+        let held = engine.admit_one(request(1), t(0)).unwrap();
+        assert_eq!(
+            engine.admit_one(request(1), t(0)).unwrap_err(),
+            DenyReason::ConcurrencyLimited
+        );
+        drop(held);
+        assert_eq!(state.share_report().unwrap().in_flight, 0);
+        assert_eq!(state.take_slots_wanted(), 2);
+        // Read once: the next reading starts from nothing.
+        assert_eq!(state.take_slots_wanted(), 0);
+        // A request that is served wanted the slot it holds.
+        drop(engine.admit_one(request(1), t(0)).unwrap());
+        assert_eq!(state.take_slots_wanted(), 1);
+        // Requests served together wanted as many slots as they held at
+        // once, with nothing refused: finished before anything reads the
+        // account, they are still two.
+        assert!(state.enforce_share(share(3)));
+        let together = [
+            engine.admit_one(request(1), t(0)).unwrap(),
+            engine.admit_one(request(1), t(0)).unwrap(),
+        ];
+        drop(together);
+        drop(engine.admit_one(request(1), t(0)).unwrap());
+        assert_eq!(state.share_report().unwrap().in_flight, 0);
+        assert_eq!(state.take_slots_wanted(), 2);
+        assert_eq!(state.share_report().unwrap().refused.concurrency, 1);
+
+        // A share of nothing that refuses wanted one. The larger reading
+        // stands until it is taken.
+        assert!(state.enforce_share(share(0)));
+        assert!(engine.admit_one(request(1), t(0)).is_err());
+        assert_eq!(state.take_slots_wanted(), 1);
+        assert!(state.enforce_share(share(3)));
+        let _held: Vec<_> = (0..3)
+            .map(|_| engine.admit_one(request(1), t(0)).unwrap())
+            .collect();
+        assert!(engine.admit_one(request(1), t(0)).is_err());
+        assert!(state.enforce_share(share(0)));
+        assert!(engine.admit_one(request(1), t(0)).is_err());
+        assert_eq!(state.take_slots_wanted(), 4);
+        assert_eq!(state.share_report().unwrap().refused.concurrency, 4);
+    }
+
+    /// A share is enforced while its grant stands. From the instant it
+    /// lapses, as the request states the time, every limit it is a share of
+    /// refuses, whatever the share and whether or not anything has claimed
+    /// since; a later lapse serves again.
+    #[test]
+    fn a_share_whose_grant_has_lapsed_refuses_in_every_limit_it_is_a_share_of() {
+        let cases = [
+            (request_limited(4), DenyReason::RequestRateLimited),
+            (
+                ResolvedLimits::new(64).with_weighted_rate(1_000_000, 1_000_000),
+                DenyReason::RateLimited,
+            ),
+            (
+                ResolvedLimits::new(64)
+                    .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+                    .unwrap(),
+                DenyReason::ConcurrencyLimited,
+            ),
+        ];
+        for (limits, refusal) in cases {
+            let (engine, state) = fleet_engine(limits);
+            // Before the control plane has said anything, nothing lapses.
+            drop(engine.admit_one(request(1), t(1_000)).unwrap());
+            state.share_stands_until(t(10));
+            drop(engine.admit_one(request(1), t(9)).unwrap());
+            assert_eq!(engine.admit_one(request(1), t(10)).unwrap_err(), refusal);
+            assert_eq!(engine.admit_one(request(1), t(11)).unwrap_err(), refusal);
+            let refused = state.share_report().unwrap().refused;
+            assert!(
+                refused.requests + refused.weighted + refused.concurrency > 0,
+                "a lapse is the share's refusal: {refused:?}"
+            );
+            // A lapsed grant says nothing of how many slots were wanted.
+            assert!(state.take_slots_wanted() <= 1);
+            // Renewed: served again at the same instant.
+            state.share_stands_until(t(20));
+            drop(engine.admit_one(request(1), t(11)).unwrap());
+            assert_eq!(engine.admit_one(request(1), t(20)).unwrap_err(), refusal);
+        }
+        // Limits that bound one instance have no grant to lapse.
+        let engine = engine_with_limits(request_limited(4));
+        account_state(&engine).share_stands_until(t(10));
+        drop(engine.admit_one(request(1), t(11)).unwrap());
+    }
+
+    /// A request that read a share of the ceiling and takes its slot after
+    /// the share was lowered does not keep the slot: the control plane may
+    /// already have attested the lower ceiling and the allocator granted the
+    /// difference to another instance.
+    #[test]
+    fn a_slot_taken_under_a_ceiling_since_lowered_is_given_back() {
+        let (_engine, state) = fleet_engine(
+            ResolvedLimits::new(64)
+                .with_weighted_rate(1_000_000, 1_000_000)
+                .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+                .unwrap(),
+        );
+        let share = |concurrency| crate::EnforcedShare {
+            concurrency: Some(concurrency),
+            ..NO_SHARE
+        };
+        let take = |ceiling: u32, fleet: bool| {
+            crate::state::AccountAdmissionState::acquire_concurrency(
+                Arc::clone(&state),
+                NonZeroU32::new(ceiling),
+                fleet,
+                Locality::current(),
+            )
+            .map_err(|(refusal, _)| refusal)
+        };
+        assert!(state.enforce_share(share(4)));
+        // The share it read is the share in force: the slot is kept.
+        let kept = take(4, true).unwrap();
+        assert_eq!(state.account_concurrency_in_flight(), 1);
+
+        // It read four; two is in force by the time it takes its slot.
+        assert!(state.enforce_share(share(2)));
+        assert_eq!(
+            take(4, true).unwrap_err(),
+            crate::state::ConcurrencyRefusal::Lowered
+        );
+        assert_eq!(state.account_concurrency_in_flight(), 1, "given back");
+        // Which ceiling refused decides what the refusal says was wanted.
+        use crate::state::ConcurrencyRefusal;
+        assert_eq!(ConcurrencyRefusal::Principal.by_share(Some(4)), None);
+        assert_eq!(ConcurrencyRefusal::Principal.by_share(None), None);
+        assert_eq!(ConcurrencyRefusal::Account.by_share(Some(4)), Some(Some(4)));
+        // The published ceiling refusing is not a share's refusal.
+        assert_eq!(ConcurrencyRefusal::Account.by_share(None), None);
+        assert_eq!(ConcurrencyRefusal::Lowered.by_share(Some(4)), Some(None));
+        assert_eq!(ConcurrencyRefusal::Lowered.by_share(None), Some(None));
+        // The ceiling in force keeps its slot, and so does one read lower
+        // than a share since raised.
+        drop(take(2, true).unwrap());
+        assert!(state.enforce_share(share(3)));
+        drop(take(2, true).unwrap());
+        // The published ceiling, read by a request while the instance had
+        // no share of it, is rechecked the same way.
+        assert!(state.enforce_share(share(1)));
+        assert_eq!(
+            take(4, true).unwrap_err(),
+            crate::state::ConcurrencyRefusal::Lowered
+        );
+        assert!(state.enforce_share(share(3)));
+        // A ceiling that is not a share of anything is not rechecked.
+        drop(take(4, false).unwrap());
+        // No share of the ceiling in force: the published one stands.
+        assert!(state.enforce_share(NO_SHARE));
+        drop(take(4, true).unwrap());
+        drop(kept);
+        assert_eq!(state.account_concurrency_in_flight(), 0);
+    }
+
+    #[test]
+    fn a_late_slot_cannot_escape_a_new_revision_even_on_first_activation() {
+        let limits = ResolvedLimits::new(64);
+        let (engine, stale) = fleet_engine(limits);
+        let mut next = (*snapshot(AccountStatus::Active)).clone();
+        next.generation = Generation(2);
+        next.limits = limits
+            .with_limit_scope(tollgate_core::LimitScope::Fleet)
+            .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+            .unwrap();
+        next.limits_revision = FLEET_REVISION + 1;
+        engine
+            .map()
+            .install(Principal(1), Arc::new(next), Arc::clone(&stale.lease))
+            .unwrap();
+        let current = account_state(&engine);
+        assert!(current.enforce_share(crate::EnforcedShare {
+            limits_revision: FLEET_REVISION + 1,
+            concurrency: Some(1),
+            ..NO_SHARE
+        }));
+        let _working = engine.admit_one(request(1), t(0)).unwrap();
+        for old_limit in [None, NonZeroU32::new(4)] {
+            let late = crate::state::AccountAdmissionState::acquire_concurrency(
+                Arc::clone(&stale),
+                old_limit,
+                true,
+                Locality::current(),
+            );
+            assert_eq!(
+                late.unwrap_err().0,
+                crate::state::ConcurrencyRefusal::Lowered
+            );
+            assert_eq!(current.account_concurrency_in_flight(), 1);
+        }
+    }
+
+    #[test]
+    fn removed_dimensions_ignore_zero_grants_in_either_publication_order() {
+        for deferred in [false, true] {
+            let (engine, state) = fleet_engine(
+                request_limited(4)
+                    .with_concurrency(NonZeroU32::MIN, None)
+                    .unwrap(),
+            );
+            let answer = crate::EnforcedShare {
+                limits_revision: FLEET_REVISION + 1,
+                requests: None,
+                weighted: Some(tollgate_core::RateShare::ZERO),
+                concurrency: Some(0),
+            };
+            if deferred {
+                assert!(state.enforce_share(answer));
+            }
+            let mut next = (*snapshot(AccountStatus::Active)).clone();
+            next.generation = Generation(2);
+            next.limits = ResolvedLimits::new(64)
+                .with_request_rate(NonZeroU32::MIN, NonZeroU32::new(4).unwrap())
+                .with_limit_scope(tollgate_core::LimitScope::Fleet);
+            next.limits_revision = answer.limits_revision;
+            engine
+                .map()
+                .install(Principal(1), Arc::new(next), Arc::clone(&state.lease))
+                .unwrap();
+            let current = account_state(&engine);
+            if !deferred {
+                assert!(current.enforce_share(answer));
+            }
+            let installed = current.enforced_share().unwrap();
+            assert_eq!(installed.concurrency, None);
+            assert_eq!(installed.weighted, None);
+            assert_eq!(installed.requests, rate_share(1, 4));
+            let _first = engine.admit_one(request(1), t(0)).unwrap();
+            let _second = engine.admit_one(request(1), t(0)).unwrap();
+        }
+    }
+
     /// A refusal by the principal's own ceiling is not one a larger share of
     /// the account ceiling would have admitted, and is not counted as one.
     #[test]
@@ -5356,44 +5745,214 @@ mod tests {
         assert_eq!(state.share_report().unwrap().refused.concurrency, 0);
     }
 
-    /// A share is cut from one revision of the limits. Once other limits are
-    /// installed — even ones that state the same values — it is not enforced,
-    /// and one naming a revision not installed never is.
+    /// A share is cut from one revision of the limits. One that names limits
+    /// not installed here is not enforced, and does not disturb the share
+    /// that is: what the installed limits have spent stays spent. It is kept,
+    /// and enforced from the moment its limits are installed.
     #[test]
-    fn a_share_cut_from_other_limits_is_not_enforced() {
+    fn a_share_cut_from_other_limits_waits_for_them_and_disturbs_nothing() {
         let limits = request_limited(4);
         let (engine, state) = fleet_engine(limits);
+        // The installed limits' burst is spent through their own bucket.
+        for _ in 0..4 {
+            drop(engine.admit_one(request(1), t(0)).unwrap());
+        }
+        let installed = state.enforced_share();
+
+        // The control plane answers for the next revision before it is
+        // installed here: nothing, in the request dimension.
         let nothing = crate::EnforcedShare {
+            limits_revision: FLEET_REVISION + 1,
             requests: Some(tollgate_core::RateShare::ZERO),
             ..NO_SHARE
         };
-        assert!(state.enforce_share(crate::EnforcedShare {
-            limits_revision: FLEET_REVISION + 1,
-            ..nothing
-        }));
-        drop(engine.admit_one(request(1), t(0)).unwrap());
-
         assert!(state.enforce_share(nothing));
+        assert_eq!(
+            state.enforced_share(),
+            installed,
+            "the share in force stays"
+        );
+        // The burst is not served again by a bucket that has spent nothing.
         assert_eq!(
             engine.admit_one(request(1), t(0)).unwrap_err(),
             DenyReason::RequestRateLimited
         );
 
-        let mut next = (*snapshot(AccountStatus::Active)).clone();
-        next.generation = Generation(2);
-        next.limits = limits.with_limit_scope(tollgate_core::LimitScope::Fleet);
-        next.limits_revision = FLEET_REVISION + 1;
-        engine
-            .map()
-            .install(Principal(1), Arc::new(next), Arc::clone(&state.lease))
-            .unwrap();
-        let state = account_state(&engine);
+        let install = |revision: u32, generation: u64| {
+            let mut next = (*snapshot(AccountStatus::Active)).clone();
+            next.generation = Generation(generation);
+            next.limits = limits.with_limit_scope(tollgate_core::LimitScope::Fleet);
+            next.limits_revision = revision;
+            engine
+                .map()
+                .install(Principal(1), Arc::new(next), Arc::clone(&state.lease))
+                .unwrap();
+            account_state(&engine)
+        };
+        // Its limits arrive: it is enforced at once, with a rate it leaves
+        // to the published limit as a share of all of it.
+        let state = install(FLEET_REVISION + 1, 2);
         assert_eq!(
-            state.share_report().unwrap().limits_revision,
-            FLEET_REVISION + 1
+            state.enforced_share(),
+            Some(crate::EnforcedShare {
+                weighted: rate_share(1_000_000, 1_000_000),
+                ..nothing
+            })
         );
-        assert_eq!(state.enforced_share(), Some(nothing));
+        assert_eq!(
+            engine.admit_one(request(1), t(0)).unwrap_err(),
+            DenyReason::RequestRateLimited
+        );
+
+        // One that leaves the request rate to the published limit, kept the
+        // same way, has it as a share of all of it when its limits arrive.
+        assert!(state.enforce_share(crate::EnforcedShare {
+            limits_revision: FLEET_REVISION + 2,
+            weighted: rate_share(10, 10),
+            ..NO_SHARE
+        }));
+        let state = install(FLEET_REVISION + 2, 3);
+        assert_eq!(
+            state.enforced_share(),
+            Some(crate::EnforcedShare {
+                limits_revision: FLEET_REVISION + 2,
+                requests: rate_share(1, 4),
+                weighted: rate_share(10, 10),
+                concurrency: None,
+            })
+        );
+
+        // A share kept for limits that never arrive is forgotten when other
+        // limits do: those begin with the whole published limit.
+        assert!(state.enforce_share(crate::EnforcedShare {
+            limits_revision: FLEET_REVISION + 3,
+            ..nothing
+        }));
+        let state = install(FLEET_REVISION + 4, 4);
+        assert_eq!(
+            state.enforced_share(),
+            Some(crate::EnforcedShare {
+                limits_revision: FLEET_REVISION + 4,
+                requests: rate_share(1, 4),
+                weighted: rate_share(1_000_000, 1_000_000),
+                concurrency: None,
+            })
+        );
         drop(engine.admit_one(request(1), t(0)).unwrap());
+        // And is not applied late if its revision is installed after all.
+        let state = install(FLEET_REVISION + 5, 5);
+        assert_eq!(state.enforced_share().unwrap().requests, rate_share(1, 4));
+    }
+
+    /// New limits are begun in the share state before the policy that names
+    /// them is installed. A request between the two reads the old policy and
+    /// is held to the new share: the old limits' own buckets were never
+    /// spent from, and would serve a whole burst beside it.
+    #[test]
+    fn a_request_between_a_share_and_its_policy_is_held_to_the_share() {
+        let (engine, state) = fleet_engine(
+            request_limited(4)
+                .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+                .unwrap(),
+        );
+        let fleet = state.limiter.fleet().unwrap();
+        let next = FLEET_REVISION + 1;
+        fleet.begin(
+            next,
+            tollgate_core::LimitShare {
+                requests: tollgate_core::RateShare::of(1, 1, 2),
+                weighted: tollgate_core::RateShare::of(1_000_000, 1_000_000, 1_000_000),
+                concurrency: 4,
+            },
+        );
+        for _ in 0..2 {
+            drop(engine.admit_one(request(1), t(0)).unwrap());
+        }
+        assert_eq!(
+            engine.admit_one(request(1), t(0)).unwrap_err(),
+            DenyReason::RequestRateLimited
+        );
+
+        fleet.enforce(crate::EnforcedShare {
+            limits_revision: next + 1,
+            requests: rate_share(1, 4),
+            weighted: rate_share(1, 51),
+            concurrency: None,
+        });
+        drop(engine.admit_one(request(1), t(0)).unwrap());
+        assert_eq!(
+            engine.admit_one(request(1), t(0)).unwrap_err(),
+            DenyReason::RateLimited
+        );
+
+        fleet.enforce(crate::EnforcedShare {
+            limits_revision: next + 2,
+            requests: rate_share(1, 4),
+            weighted: rate_share(1_000_000, 1_000_000),
+            concurrency: Some(1),
+        });
+        let held = engine.admit_one(request(1), t(0)).unwrap();
+        assert_eq!(
+            engine.admit_one(request(1), t(0)).unwrap_err(),
+            DenyReason::ConcurrencyLimited
+        );
+        drop(held);
+    }
+
+    /// Readiness says of a share what admission does: a lapse, or a share of
+    /// nothing, refuses in the dimensions the account limits and no other.
+    #[test]
+    fn a_share_is_unusable_exactly_when_admission_would_refuse_for_it() {
+        let unlimited =
+            ResolvedLimits::new(64).with_weighted_rate_compatibility_fallback(1_000, 1_000);
+        let nothing = Some(tollgate_core::RateShare::ZERO);
+        for (limits, starved) in [
+            (
+                unlimited.with_request_rate(NonZeroU32::MIN, NonZeroU32::new(9).unwrap()),
+                crate::EnforcedShare {
+                    requests: nothing,
+                    ..NO_SHARE
+                },
+            ),
+            (
+                unlimited.with_weighted_rate(1_000, 1_000),
+                crate::EnforcedShare {
+                    weighted: nothing,
+                    ..NO_SHARE
+                },
+            ),
+            (
+                unlimited
+                    .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+                    .unwrap(),
+                crate::EnforcedShare {
+                    concurrency: Some(0),
+                    ..NO_SHARE
+                },
+            ),
+        ] {
+            let (engine, state) = fleet_engine(limits);
+            let agrees = |now, usable| {
+                assert_eq!(state.share_usable(now), usable);
+                assert_eq!(engine.admit_one(request(1), now).is_ok(), usable);
+            };
+            state.share_stands_until(t(10));
+            agrees(t(9), true);
+            agrees(t(10), false);
+            assert!(state.enforce_share(starved));
+            agrees(t(9), false);
+        }
+
+        let (engine, state) = fleet_engine(unlimited);
+        state.share_stands_until(t(10));
+        assert!(state.enforce_share(crate::EnforcedShare {
+            requests: nothing,
+            weighted: nothing,
+            concurrency: Some(0),
+            ..NO_SHARE
+        }));
+        assert!(state.share_usable(t(11)));
+        drop(engine.admit_one(request(1), t(11)).unwrap());
     }
 
     /// Limits that bound one instance have no share: none is reported, none
@@ -5456,6 +6015,13 @@ mod tests {
             .unwrap();
         let state = account_state(&engine);
         assert_eq!(state.share_report(), None);
+        // A future fleet grant can arrive while still instance-scoped.
+        let future = crate::EnforcedShare {
+            limits_revision: FLEET_REVISION + 2,
+            requests: rate_share(1, 2),
+            ..NO_SHARE
+        };
+        assert!(state.enforce_share(future));
         // Even one that names the limits now installed: they bound one
         // instance, and nothing stands in for them.
         assert!(state.enforce_share(crate::EnforcedShare {
@@ -5463,6 +6029,19 @@ mod tests {
             ..nothing
         }));
         drop(engine.admit_one(request(1), t(0)).unwrap());
+        // An answer for the current instance limits must not displace it.
+        let mut next = (*snapshot(AccountStatus::Active)).clone();
+        next.generation = Generation(5);
+        next.limits = limits.with_limit_scope(tollgate_core::LimitScope::Fleet);
+        next.limits_revision = future.limits_revision;
+        engine
+            .map()
+            .install(Principal(1), Arc::new(next), Arc::clone(&state.lease))
+            .unwrap();
+        assert_eq!(
+            account_state(&engine).enforced_share().unwrap().requests,
+            future.requests
+        );
     }
 
     /// A share refills in real time, at its own rate, in either bucket.

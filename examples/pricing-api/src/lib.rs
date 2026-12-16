@@ -936,6 +936,7 @@ pub struct Metrics {
     pub counter_overflow: bool,
     pub managed_accounts: usize,
     pub unfundable_accounts: usize,
+    pub fenced_accounts: usize,
     /// What became of every admitted request. These four partition `admitted`
     /// exactly, so an operator can see where work is going without inferring
     /// it from a difference.
@@ -1058,6 +1059,12 @@ pub struct Shares {
     /// Times an account's enforced share changed here. It stands still
     /// under steady traffic.
     pub share_changes: u64,
+    /// Of the accounts claimed for, those whose grant the allocator gave a
+    /// shorter lifetime than twice the claim interval.
+    pub accounts_short_lived: u64,
+    /// Accounts refused here because this instance's claims have failed for
+    /// longer than its last grant stands.
+    pub accounts_fenced: u64,
     /// Requests a share of a request-count limit refused.
     pub refused_requests: u64,
     /// Cost units a share of a weighted limit refused.
@@ -1152,6 +1159,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
     // together — a guarantee of the type now, not of this handler.
     let admission = state.admission.as_ref();
     let report = admission.map(|runtime| runtime.report());
+    let readiness = admission.map(|runtime| runtime.readiness(now));
     let funding = admission
         .map(|runtime| runtime.funding(now))
         .unwrap_or_default();
@@ -1179,8 +1187,10 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
             .as_ref()
             .is_some_and(|report| report.counter_overflow),
         managed_accounts: report.as_ref().map_or(0, |report| report.managed_accounts),
-        unfundable_accounts: admission
-            .map_or(0, |runtime| runtime.readiness(now).unfundable_accounts),
+        unfundable_accounts: readiness
+            .as_ref()
+            .map_or(0, |probe| probe.unfundable_accounts),
+        fenced_accounts: readiness.as_ref().map_or(0, |probe| probe.fenced_accounts),
         execution_started: counters.execution_started,
         canceled_before_start: counters.canceled_before_start,
         capacity_shed: counters.capacity_shed,
@@ -1262,6 +1272,8 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
                 accounts_pending: stats.accounts_pending,
                 accounts_without_share: stats.accounts_without_share,
                 share_changes: stats.share_changes,
+                accounts_short_lived: stats.accounts_short_lived,
+                accounts_fenced: stats.accounts_fenced,
                 refused_requests: stats.refused.requests,
                 refused_units: stats.refused.weighted,
                 refused_concurrency: stats.refused.concurrency,

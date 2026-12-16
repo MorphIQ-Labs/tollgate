@@ -62,6 +62,7 @@ From `CountersSnapshot`, plus the example's own input counters.
 | `counter_overflow` | flag | — | `true` when a runtime aggregate (refill totals, restarts, grant counts) could not be represented exactly. | Aggregated runtime totals are saturated, not wrapped; treat them as lower bounds. |
 | `managed_accounts` | gauge | accounts | Accounts whose lease manager is running or lingering. | Size of the funded working set on this instance. |
 | `unfundable_accounts` | gauge | accounts | Eligible accounts that cannot currently fund a request: no active, unexpired snapshot whose lease is usable or whose overage cap has headroom. | A funding problem on this instance. Readiness depends on it. |
+| `fenced_accounts` | gauge | accounts | Eligible accounts blocked by a share at probe time. | Check grant expiry and renewal failures. |
 
 ### Execution outcomes
 
@@ -198,13 +199,15 @@ instance that serves no fleet-scoped account.
 
 | Field | Kind | Unit | Counts | A non-zero or rising value means |
 |---|---|---|---|---|
-| `claims` | counter | batches | Claim batches the control plane answered. | A flat count with `accounts` above zero means claims are failing; see the next two rows. |
-| `claim_failures` | counter | batches | Claim batches that failed or timed out. | The control plane or the path to it. Admission is unchanged: the instance keeps the shares it had. |
-| `consecutive_claim_failures` | gauge | batches | Failed batches in a row up to now. | The instance's shares are not being renewed and lapse `share_ttl` after its last answered claim. |
+| `claims` | counter | rounds | Rounds with usable answers for every account. | A flat count with `accounts` above zero means claims are failing; see the next two rows. |
+| `claim_failures` | counter | rounds | Rounds with a failed batch or missing or expired answers. | Check the allocator, latency and clock skew. Unanswered accounts keep their shares only until expiry. |
+| `consecutive_claim_failures` | gauge | rounds | Consecutive rounds with failures. | Check which accounts failed. Other accounts can still renew. |
 | `accounts` | gauge | accounts | Fleet-scoped accounts claimed for in the last batch. | — |
-| `accounts_pending` | gauge | accounts | Accounts served against the published limit in some dimension while share is on its way. | Expected for a few claim intervals after traffic moves. A value that stays up means another instance is not giving share up. |
-| `accounts_without_share` | gauge | accounts | Accounts refused in some dimension because the limit is in use on other instances. | Expected for a limit smaller than the number of instances taking the account's traffic. |
+| `accounts_pending` | gauge | accounts | Accounts served against the published limit in some dimension while share is on its way. | Expected for a few claim intervals after traffic moves. It stays up for an account whose limit cannot be divided between the instances busy on it, such as an in-flight ceiling of one on two instances: each then serves the published limit. Otherwise a value that stays up means another instance is not giving share up. |
+| `accounts_without_share` | gauge | accounts | Accounts refused in some dimension because this instance was told to give its share up, or because no part of the limit could serve it. | Momentary while share moves. A value that stays up means a weighted limit whose burst cannot hold the account's heaviest request at all. |
 | `share_changes` | counter | changes | Times an account's enforced share changed on this instance. | It should stand still under steady traffic and step when traffic moves. A count that climbs with every claim means share is moving back and forth, and each move leaves an instance serving against the published limit for a moment. |
+| `accounts_fenced` | gauge | accounts | Accounts refused on this instance because its claims have failed for longer than its last grant stands. | Alert on any value above zero: fleet-scoped accounts are being refused here until the control plane answers. |
+| `accounts_short_lived` | gauge | accounts | Accounts whose grant lapses in less than twice the claim interval, including expired answers. | Check latency and clock skew. Lower `shares.share_ttl` and `shares.claim_interval`, or raise the allocator's maximum lifetime. |
 | `refused_requests` | counter | requests | Requests a share of a request-count limit refused. | The account is at its limit on this instance. |
 | `refused_units` | counter | cost units | Cost units a share of a weighted limit refused. | The same, for the weighted limit. |
 | `refused_concurrency` | counter | requests | Requests a share of an in-flight ceiling refused. | The same, for the in-flight ceiling. |
@@ -287,6 +290,7 @@ What `readiness(now)` decides and why. `is_ready()` is the probe answer.
 | `accounting_healthy` | flag | The recorder is open, `lost` and `rejected` are zero, and the queue is below capacity. |
 | `eligible_accounts` | gauge (accounts) | Accounts eligible now. |
 | `unfundable_accounts` | gauge (accounts) | Eligible accounts that cannot fund a request now. |
+| `fenced_accounts` | gauge (accounts) | Eligible accounts blocked by a share at probe time. |
 | `unmanaged_accounts` | gauge (accounts) | Eligible accounts with no healthy running or lingering manager. |
 | `unresolved_principals` | gauge (principals) | Tracked principals with no valid resolution now. |
 

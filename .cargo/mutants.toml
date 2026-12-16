@@ -38,6 +38,14 @@ exclude_re = [
   # proves that a non-default value survives dynamic dispatch. No input can
   # distinguish these two bodies.
   "replace SnapshotMap::local_sharding -> LocalSharding with Default::default\\(\\)",
+  # `raise_to` reads a maximum before raising it so that a request which does
+  # not raise it writes nothing: `if value > most { most.fetch_max(value) }`.
+  # Widening the guard to `>=` changes only the case `value == most`, where
+  # `fetch_max` stores the value already there. No reading separates the two;
+  # only the write a cache line sees does. The maximum itself is witnessed by
+  # `tallies_count_each_dimension_apart` and
+  # `a_refused_slot_records_how_many_were_wanted_at_once`.
+  "replace > with >= in raise_to",
   # `Connected::connect_info` must create the default empty per-connection
   # cache (INVARIANTS.md GL-23). Replacing the explicit `Self::default()` with
   # inferred `Default::default()` calls the same implementation and returns

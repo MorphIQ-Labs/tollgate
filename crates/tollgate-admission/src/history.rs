@@ -18,6 +18,8 @@ use crate::generation_model::{Watermark, accept_positive, accept_revoked};
 /// A publication could not safely replace the current cache state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicationError {
+    /// Fleet rate buckets require lock-free double-width compare-exchange.
+    FleetAtomicsUnavailable,
     /// History is absent or still being reconstructed. Start an authoritative
     /// refresh; retrying the push cannot establish the missing generation floor.
     RefreshRequired(Principal),
@@ -51,6 +53,9 @@ impl std::fmt::Display for PublicationError {
                 f,
                 "refresh contains {requested} principals; history capacity is {capacity}"
             ),
+            Self::FleetAtomicsUnavailable => {
+                f.write_str("fleet rates require lock-free 128-bit atomics")
+            }
             Self::IdentityExhausted => f.write_str("snapshot refresh identity space exhausted"),
         }
     }

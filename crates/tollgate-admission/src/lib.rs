@@ -64,7 +64,7 @@ pub use generation_model::{
 pub use history::{
     PublicationError, RefreshBatch, Refreshed, SnapshotHistoryStats, SnapshotRefresh,
 };
-pub use maps::{ArcSwapSnapshotMap, MokaSnapshotMap};
+pub use maps::{ArcSwapSnapshotMap, FleetRateSupport, MokaSnapshotMap};
 pub use share::{EnforcedShare, ShareReport, ShareTally};
 pub use state::{
     AccountAdmissionState, LeaseSlot, MapEntry, Principal, PublishableSnapshotUpdate, SnapshotMap,
