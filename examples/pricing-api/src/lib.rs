@@ -589,6 +589,7 @@ async fn build_app_with(
             store.clone(),
             store.clone(),
             store.clone(),
+            store.clone(),
             clock,
             runtime_config(
                 principals.clone(),
@@ -683,6 +684,14 @@ fn runtime_config(
     sharding: LocalSharding,
 ) -> tollgate_client::InstanceRuntimeConfig {
     tollgate_client::InstanceRuntimeConfig {
+        // A fleet-scoped account's share follows its traffic at the cadence
+        // everything else about the account reaches this instance, and a
+        // share that is not renewed stands for ten of those intervals.
+        shares: tollgate_client::ShareClaimConfig {
+            claim_interval: timing.refresh_interval,
+            share_ttl: timing.refresh_interval.saturating_mul(10),
+            claim_timeout: timing.refresh_interval,
+        },
         snapshot_history_capacity:
             tollgate_admission::ArcSwapSnapshotMap::DEFAULT_GENERATION_CAPACITY,
         snapshots: SnapshotManagerConfig {
@@ -774,6 +783,7 @@ pub async fn build_remote_app(
     .map_err(|error| format!("control-plane transport: {error}"))?;
     let clock: Arc<SystemClock> = Arc::new(SystemClock);
     let (runtime, admission) = tollgate_client::InstanceRuntime::spawn(
+        store.clone(),
         store.clone(),
         store.clone(),
         store.clone(),
@@ -926,6 +936,7 @@ pub struct Metrics {
     pub counter_overflow: bool,
     pub managed_accounts: usize,
     pub unfundable_accounts: usize,
+    pub fenced_accounts: usize,
     /// What became of every admitted request. These four partition `admitted`
     /// exactly, so an operator can see where work is going without inferring
     /// it from a difference.
@@ -982,6 +993,8 @@ pub struct Metrics {
     pub refill: Option<Refill>,
     /// Snapshot-distribution health.
     pub snapshots: Option<Snapshots>,
+    /// Limit-share claiming for fleet-scoped accounts (INVARIANTS.md 50).
+    pub shares: Option<Shares>,
     /// Admission exchanges that lost a race to another core (GL-134, GL-139): which accounts,
     /// if any, are hot enough here to be worth sharding. Cumulative lower
     /// bounds; compare two scrapes.
@@ -1021,6 +1034,43 @@ pub struct Refill {
     pub released: u64,
     /// Leases retirement or shutdown could not return within its budget.
     pub abandoned: u64,
+}
+
+/// Limit-share claiming: how this instance's part of every fleet-scoped
+/// account's limits is kept (INVARIANTS.md 50).
+#[derive(Debug, Serialize)]
+pub struct Shares {
+    /// Claim batches the control plane answered.
+    pub claims: u64,
+    /// Claim batches that failed or timed out. The instance kept enforcing
+    /// the shares it had.
+    pub claim_failures: u64,
+    /// Failed batches in a row up to now. Above zero, the shares this
+    /// instance enforces are not being renewed.
+    pub consecutive_claim_failures: u64,
+    /// Fleet-scoped accounts claimed for in the last batch.
+    pub accounts: u64,
+    /// Of those, accounts served against the published limit in some
+    /// dimension while share is on its way.
+    pub accounts_pending: u64,
+    /// Of those, accounts refused in some dimension because the limit is in
+    /// use on other instances.
+    pub accounts_without_share: u64,
+    /// Times an account's enforced share changed here. It stands still
+    /// under steady traffic.
+    pub share_changes: u64,
+    /// Of the accounts claimed for, those whose grant the allocator gave a
+    /// shorter lifetime than twice the claim interval.
+    pub accounts_short_lived: u64,
+    /// Accounts refused here because this instance's claims have failed for
+    /// longer than its last grant stands.
+    pub accounts_fenced: u64,
+    /// Requests a share of a request-count limit refused.
+    pub refused_requests: u64,
+    /// Cost units a share of a weighted limit refused.
+    pub refused_units: u64,
+    /// Requests a share of an in-flight ceiling refused.
+    pub refused_concurrency: u64,
 }
 
 /// What the snapshot task has done.
@@ -1109,6 +1159,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
     // together — a guarantee of the type now, not of this handler.
     let admission = state.admission.as_ref();
     let report = admission.map(|runtime| runtime.report());
+    let readiness = admission.map(|runtime| runtime.readiness(now));
     let funding = admission
         .map(|runtime| runtime.funding(now))
         .unwrap_or_default();
@@ -1136,8 +1187,10 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
             .as_ref()
             .is_some_and(|report| report.counter_overflow),
         managed_accounts: report.as_ref().map_or(0, |report| report.managed_accounts),
-        unfundable_accounts: admission
-            .map_or(0, |runtime| runtime.readiness(now).unfundable_accounts),
+        unfundable_accounts: readiness
+            .as_ref()
+            .map_or(0, |probe| probe.unfundable_accounts),
+        fenced_accounts: readiness.as_ref().map_or(0, |probe| probe.fenced_accounts),
         execution_started: counters.execution_started,
         canceled_before_start: counters.canceled_before_start,
         capacity_shed: counters.capacity_shed,
@@ -1207,6 +1260,23 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Metrics> {
                 publication_failures: stats.publication_failures,
                 unreadable_snapshots: stats.unreadable_snapshots,
                 unresolved: stats.unresolved,
+            }
+        }),
+        shares: report.as_ref().map(|report| {
+            let stats = report.shares;
+            Shares {
+                claims: stats.claims,
+                claim_failures: stats.claim_failures,
+                consecutive_claim_failures: stats.consecutive_claim_failures,
+                accounts: stats.accounts,
+                accounts_pending: stats.accounts_pending,
+                accounts_without_share: stats.accounts_without_share,
+                share_changes: stats.share_changes,
+                accounts_short_lived: stats.accounts_short_lived,
+                accounts_fenced: stats.accounts_fenced,
+                refused_requests: stats.refused.requests,
+                refused_units: stats.refused.weighted,
+                refused_concurrency: stats.refused.concurrency,
             }
         }),
         contention: report.as_ref().map(|report| Contention {

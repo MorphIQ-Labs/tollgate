@@ -62,6 +62,7 @@ From `CountersSnapshot`, plus the example's own input counters.
 | `counter_overflow` | flag | — | `true` when a runtime aggregate (refill totals, restarts, grant counts) could not be represented exactly. | Aggregated runtime totals are saturated, not wrapped; treat them as lower bounds. |
 | `managed_accounts` | gauge | accounts | Accounts whose lease manager is running or lingering. | Size of the funded working set on this instance. |
 | `unfundable_accounts` | gauge | accounts | Eligible accounts that cannot currently fund a request: no active, unexpired snapshot whose lease is usable or whose overage cap has headroom. | A funding problem on this instance. Readiness depends on it. |
+| `fenced_accounts` | gauge | accounts | Eligible accounts blocked by a share at probe time. | Check grant expiry and renewal failures. |
 
 ### Execution outcomes
 
@@ -190,6 +191,27 @@ covers the refusal fields and recovery procedure.
 | `unreadable_snapshots` | counter | answers | Pulls and pushes saying a stored snapshot does not decode. It counts each retry, so it rises every `unknown_ttl` while the row stays bad. | Those principals are denied as `unknown_principal`. Normal is zero; see [unreadable snapshots](SNAPSHOT_OPERATIONS.md#unreadable-snapshots). |
 | `unresolved` | gauge | principals | Principals with no currently valid resolution at the last pass. | Non-zero with `denials.unknown_principal` rising means distribution, not credentials. It reports the last pass, not task liveness. |
 
+### `shares`
+
+From `ShareStats`: how this instance's part of every
+[fleet-scoped](FLEET_LIMITS.md) account's limits is kept. All zero on an
+instance that serves no fleet-scoped account.
+
+| Field | Kind | Unit | Counts | A non-zero or rising value means |
+|---|---|---|---|---|
+| `claims` | counter | rounds | Rounds with usable answers for every account. | A flat count with `accounts` above zero means claims are failing; see the next two rows. |
+| `claim_failures` | counter | rounds | Rounds with a failed batch or missing or expired answers. | Check the allocator, latency and clock skew. Unanswered accounts keep their shares only until expiry. |
+| `consecutive_claim_failures` | gauge | rounds | Consecutive rounds with failures. | Check which accounts failed. Other accounts can still renew. |
+| `accounts` | gauge | accounts | Fleet-scoped accounts claimed for in the last batch. | — |
+| `accounts_pending` | gauge | accounts | Accounts served against the published limit in some dimension while share is on its way. | Expected for a few claim intervals after traffic moves. It stays up for an account whose limit cannot be divided between the instances busy on it, such as an in-flight ceiling of one on two instances: each then serves the published limit. Otherwise a value that stays up means another instance is not giving share up. |
+| `accounts_without_share` | gauge | accounts | Accounts refused in some dimension because this instance was told to give its share up, or because no part of the limit could serve it. | Momentary while share moves. A value that stays up means a weighted limit whose burst cannot hold the account's heaviest request at all. |
+| `share_changes` | counter | changes | Times an account's enforced share changed on this instance. | It should stand still under steady traffic and step when traffic moves. A count that climbs with every claim means share is moving back and forth, and each move leaves an instance serving against the published limit for a moment. |
+| `accounts_fenced` | gauge | accounts | Accounts refused on this instance because its claims have failed for longer than its last grant stands. | Alert on any value above zero: fleet-scoped accounts are being refused here until the control plane answers. |
+| `accounts_short_lived` | gauge | accounts | Accounts whose grant lapses in less than twice the claim interval, including expired answers. | Check latency and clock skew. Lower `shares.share_ttl` and `shares.claim_interval`, or raise the allocator's maximum lifetime. |
+| `refused_requests` | counter | requests | Requests a share of a request-count limit refused. | The account is at its limit on this instance. |
+| `refused_units` | counter | cost units | Cost units a share of a weighted limit refused. | The same, for the weighted limit. |
+| `refused_concurrency` | counter | requests | Requests a share of an in-flight ceiling refused. | The same, for the in-flight ceiling. |
+
 ## Deny-reason labels
 
 `denials` has one label per `DenyReason`, in slot order. The label is
@@ -246,6 +268,7 @@ fields an embedder can export.
 | `counter_overflow` | flag | — | An aggregate saturated. |
 | `refill` | — | — | `LeaseStats` summed over accounts; see [`refill`](#refill). |
 | `snapshots` | — | — | `SnapshotStats`; see [`snapshots`](#snapshots). |
+| `shares` | — | — | `ShareStats`; see [`shares`](#shares). |
 | `accounting` | — | — | `WriterHealth`; see [`accounting`](#accounting). |
 | `sharding` | — | — | `ShardOccupancy`: `shards` and `affinities_assigned`, with `is_crowded()` and `crowded_shards()`. See [Reading the report](LOCAL_SHARDING.md#reading-the-report). |
 | `contention` | — | — | See [Contention](#contention). |
@@ -267,6 +290,7 @@ What `readiness(now)` decides and why. `is_ready()` is the probe answer.
 | `accounting_healthy` | flag | The recorder is open, `lost` and `rejected` are zero, and the queue is below capacity. |
 | `eligible_accounts` | gauge (accounts) | Accounts eligible now. |
 | `unfundable_accounts` | gauge (accounts) | Eligible accounts that cannot fund a request now. |
+| `fenced_accounts` | gauge (accounts) | Eligible accounts blocked by a share at probe time. |
 | `unmanaged_accounts` | gauge (accounts) | Eligible accounts with no healthy running or lingering manager. |
 | `unresolved_principals` | gauge (principals) | Tracked principals with no valid resolution now. |
 

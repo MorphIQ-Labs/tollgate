@@ -38,6 +38,14 @@ exclude_re = [
   # proves that a non-default value survives dynamic dispatch. No input can
   # distinguish these two bodies.
   "replace SnapshotMap::local_sharding -> LocalSharding with Default::default\\(\\)",
+  # `raise_to` reads a maximum before raising it so that a request which does
+  # not raise it writes nothing: `if value > most { most.fetch_max(value) }`.
+  # Widening the guard to `>=` changes only the case `value == most`, where
+  # `fetch_max` stores the value already there. No reading separates the two;
+  # only the write a cache line sees does. The maximum itself is witnessed by
+  # `tallies_count_each_dimension_apart` and
+  # `a_refused_slot_records_how_many_were_wanted_at_once`.
+  "replace > with >= in raise_to",
   # `Connected::connect_info` must create the default empty per-connection
   # cache (INVARIANTS.md GL-23). Replacing the explicit `Self::default()` with
   # inferred `Default::default()` calls the same implementation and returns
@@ -57,6 +65,15 @@ exclude_re = [
   # path off an O(shards) scan — and cost is what the performance gates
   # measure, not what a mutation test can observe.
   "replace && with \\|\\| in ConcurrencyGauge::release_shard",
+  # `share_lock_key` picks which advisory lock a share claim takes for an
+  # account. Any function of the account serialises that account's claims,
+  # which is the whole correctness contract; a constant is such a function,
+  # and merely makes every account take turns on one lock. The outcome of
+  # every claim is the same, so no test of behaviour separates the spellings.
+  # Which accounts wait on each other is a cost, and cost is what load
+  # measurement observes. That claims on one account are serialised at all is
+  # witnessed by `holders_arriving_together_are_never_granted_past_the_limit`.
+  "replace share_lock_key -> i32 with ",
   # Whole entry-point replacement is outside this gate's generated mutations.
   # Operational logic lives in tested helpers; binary integration tests
   # separately witness startup, feature selection and diagnostic failures.

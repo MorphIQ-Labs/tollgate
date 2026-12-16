@@ -33,6 +33,7 @@
 mod connection;
 pub(crate) mod instant;
 mod migration;
+mod shares;
 
 #[cfg(feature = "test-support")]
 pub mod test_support;

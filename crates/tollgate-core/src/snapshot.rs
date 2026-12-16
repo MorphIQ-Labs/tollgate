@@ -334,6 +334,36 @@ impl AccountRatePolicy {
     }
 }
 
+/// Whether an account's rate buckets and in-flight ceiling bound one instance
+/// or the whole fleet (#208).
+///
+/// `Instance` is the meaning every limit had before the scope existed, and it
+/// stays the default: each service instance enforces the whole limit against
+/// its own traffic, so a fleet of `N` admits up to `N` times it. `Fleet` asks
+/// for the limit to hold across every instance: an instance then enforces only
+/// the share of it the control plane has granted, and admits nothing for the
+/// account while it holds none.
+///
+/// A reader that predates the scope does not see it and enforces `Instance`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum LimitScope {
+    /// Each instance enforces the whole limit locally.
+    #[default]
+    Instance,
+    /// The limit bounds the fleet; an instance enforces its granted share.
+    Fleet,
+}
+
+impl LimitScope {
+    /// Whether this is [`LimitScope::Instance`], the value the wire omits.
+    #[must_use]
+    pub const fn is_instance(&self) -> bool {
+        matches!(self, Self::Instance)
+    }
+}
+
 /// The limits an account owns: its two rate buckets and its in-flight ceiling.
 ///
 /// Every principal of an account carries the same ones, because admission
@@ -350,6 +380,7 @@ impl AccountRatePolicy {
 pub struct AccountLimits {
     rate: AccountRatePolicy,
     max_concurrent_requests: Option<NonZeroU32>,
+    scope: LimitScope,
 }
 
 impl AccountLimits {
@@ -359,10 +390,17 @@ impl AccountLimits {
         self.rate
     }
 
-    /// The account's in-flight ceiling on one instance, or `None` for none.
+    /// The account's in-flight ceiling, or `None` for none. It bounds one
+    /// instance or the fleet according to [`Self::scope`].
     #[must_use]
     pub const fn max_concurrent_requests(self) -> Option<NonZeroU32> {
         self.max_concurrent_requests
+    }
+
+    /// Whether these limits bound one instance or the whole fleet.
+    #[must_use]
+    pub const fn scope(self) -> LimitScope {
+        self.scope
     }
 }
 
@@ -382,6 +420,8 @@ struct WireAccountLimits {
     request_burst: Option<NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_concurrent_requests: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "LimitScope::is_instance")]
+    limit_scope: LimitScope,
 }
 
 #[cfg(feature = "serde")]
@@ -399,6 +439,7 @@ impl TryFrom<WireAccountLimits> for AccountLimits {
             request_burst: wire.request_burst,
             max_concurrent_requests: wire.max_concurrent_requests,
             principal_max_concurrent_requests: None,
+            limit_scope: wire.limit_scope,
         })
         .map(ResolvedLimits::account_limits)
     }
@@ -417,6 +458,7 @@ impl From<AccountLimits> for WireAccountLimits {
                 .map(|rate| rate.requests_per_second),
             request_burst: limits.rate.request_rate.map(|rate| rate.burst_requests),
             max_concurrent_requests: limits.max_concurrent_requests,
+            limit_scope: limits.scope,
         }
     }
 }
@@ -476,11 +518,16 @@ impl std::error::Error for ResolvedLimitsError {}
 #[non_exhaustive]
 pub struct ResolvedLimits {
     max_items_per_request: u64,
-    weighted_rate: Option<WeightedRateLimit>,
+    /// Whether the weighted bucket is enforced; its values are the legacy
+    /// pair. A flag beside the pair rather than an `Option` of a second copy,
+    /// so the scope below fits in the same word and the snapshot stays two
+    /// cache lines.
+    weighted_rate_enabled: bool,
     legacy_weighted_rate: WeightedRateLimit,
     request_rate: Option<RequestRateLimit>,
     max_concurrent_requests: Option<NonZeroU32>,
     principal_max_concurrent_requests: Option<NonZeroU32>,
+    limit_scope: LimitScope,
 }
 
 impl ResolvedLimits {
@@ -496,12 +543,27 @@ impl ResolvedLimits {
     pub const fn new(max_items_per_request: u64) -> Self {
         Self {
             max_items_per_request,
-            weighted_rate: None,
+            weighted_rate_enabled: false,
             legacy_weighted_rate: Self::COMPATIBILITY_FALLBACK,
             request_rate: None,
             max_concurrent_requests: None,
             principal_max_concurrent_requests: None,
+            limit_scope: LimitScope::Instance,
         }
+    }
+
+    /// Choose whether the account's rate buckets and in-flight ceiling bound
+    /// one instance (the default) or the whole fleet.
+    #[must_use]
+    pub const fn with_limit_scope(mut self, scope: LimitScope) -> Self {
+        self.limit_scope = scope;
+        self
+    }
+
+    /// Whether the account's limits bound one instance or the whole fleet.
+    #[must_use]
+    pub const fn limit_scope(self) -> LimitScope {
+        self.limit_scope
     }
 
     /// Enable the cost-weighted token bucket: `units_per_second` of refill
@@ -512,7 +574,7 @@ impl ResolvedLimits {
             units_per_second,
             burst_units,
         };
-        self.weighted_rate = Some(rate);
+        self.weighted_rate_enabled = true;
         self.legacy_weighted_rate = rate;
         self
     }
@@ -525,7 +587,7 @@ impl ResolvedLimits {
         units_per_second: u64,
         burst_units: u64,
     ) -> Self {
-        self.weighted_rate = None;
+        self.weighted_rate_enabled = false;
         self.legacy_weighted_rate = WeightedRateLimit {
             units_per_second,
             burst_units,
@@ -583,7 +645,11 @@ impl ResolvedLimits {
     /// The cost-weighted bucket, or `None` when it is disabled.
     #[must_use]
     pub const fn weighted_rate(self) -> Option<WeightedRateLimit> {
-        self.weighted_rate
+        if self.weighted_rate_enabled {
+            Some(self.legacy_weighted_rate)
+        } else {
+            None
+        }
     }
 
     /// The pair understood by pre-GL-91 readers. During the reader-first phase
@@ -604,13 +670,14 @@ impl ResolvedLimits {
     #[must_use]
     pub const fn account_rate_policy(self) -> AccountRatePolicy {
         AccountRatePolicy {
-            weighted_rate: self.weighted_rate,
+            weighted_rate: self.weighted_rate(),
             legacy_weighted_rate: self.legacy_weighted_rate,
             request_rate: self.request_rate,
         }
     }
 
-    /// The account's in-flight ceiling on this instance, or `None` for none.
+    /// The account's in-flight ceiling, or `None` for none. It bounds this
+    /// instance or the fleet according to [`Self::limit_scope`].
     #[must_use]
     pub const fn max_concurrent_requests(self) -> Option<NonZeroU32> {
         self.max_concurrent_requests
@@ -622,6 +689,7 @@ impl ResolvedLimits {
         AccountLimits {
             rate: self.account_rate_policy(),
             max_concurrent_requests: self.max_concurrent_requests,
+            scope: self.limit_scope,
         }
     }
 
@@ -636,10 +704,11 @@ impl ResolvedLimits {
         mut self,
         account: AccountLimits,
     ) -> Result<Self, ResolvedLimitsError> {
-        self.weighted_rate = account.rate.weighted_rate;
+        self.weighted_rate_enabled = account.rate.weighted_rate.is_some();
         self.legacy_weighted_rate = account.rate.legacy_weighted_rate;
         self.request_rate = account.rate.request_rate;
         self.max_concurrent_requests = account.max_concurrent_requests;
+        self.limit_scope = account.scope;
         match (
             account.max_concurrent_requests,
             self.principal_max_concurrent_requests,
@@ -674,6 +743,8 @@ struct WireResolvedLimits {
     max_concurrent_requests: Option<NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     principal_max_concurrent_requests: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "LimitScope::is_instance")]
+    limit_scope: LimitScope,
 }
 
 #[cfg(feature = "serde")]
@@ -697,11 +768,12 @@ impl TryFrom<WireResolvedLimits> for ResolvedLimits {
         };
         let mut limits = Self {
             max_items_per_request: wire.max_items_per_request,
-            weighted_rate: wire.weighted_rate_enabled.then_some(legacy_weighted_rate),
+            weighted_rate_enabled: wire.weighted_rate_enabled,
             legacy_weighted_rate,
             request_rate: None,
             max_concurrent_requests: None,
             principal_max_concurrent_requests: None,
+            limit_scope: wire.limit_scope,
         };
         limits = match (wire.request_rate_per_second, wire.request_burst) {
             (None, None) => limits,
@@ -729,11 +801,12 @@ impl From<ResolvedLimits> for WireResolvedLimits {
             max_items_per_request: limits.max_items_per_request,
             rate_units_per_second: limits.legacy_weighted_rate.units_per_second,
             rate_burst_units: limits.legacy_weighted_rate.burst_units,
-            weighted_rate_enabled: limits.weighted_rate.is_some(),
+            weighted_rate_enabled: limits.weighted_rate_enabled,
             request_rate_per_second: limits.request_rate.map(|rate| rate.requests_per_second),
             request_burst: limits.request_rate.map(|rate| rate.burst_requests),
             max_concurrent_requests: limits.max_concurrent_requests,
             principal_max_concurrent_requests: limits.principal_max_concurrent_requests,
+            limit_scope: limits.limit_scope,
         }
     }
 }
@@ -1759,6 +1832,45 @@ mod tests {
             })
         );
         assert_eq!(serde_json::to_value(limits).unwrap(), old);
+    }
+
+    /// An instance-scoped limit is written exactly as it was before the scope
+    /// existed, so a reader that predates it sees nothing new; a fleet scope
+    /// is written and read back; and a record with no scope reads as
+    /// instance-scoped, which is what an older writer meant.
+    #[test]
+    #[cfg(feature = "serde")]
+    fn limit_scope_is_omitted_for_instance_and_round_trips_for_fleet() {
+        let instance = ResolvedLimits::new(64).with_weighted_rate(800, 1_600);
+        let written = serde_json::to_value(instance).unwrap();
+        assert!(written.get("limit_scope").is_none(), "{written}");
+        assert!(
+            serde_json::to_value(instance.account_limits())
+                .unwrap()
+                .get("limit_scope")
+                .is_none()
+        );
+        let read: ResolvedLimits = serde_json::from_value(written).unwrap();
+        assert_eq!(read.limit_scope(), LimitScope::Instance);
+
+        let fleet = instance.with_limit_scope(LimitScope::Fleet);
+        let written = serde_json::to_value(fleet).unwrap();
+        assert_eq!(written["limit_scope"], "fleet");
+        let read: ResolvedLimits = serde_json::from_value(written).unwrap();
+        assert_eq!(read, fleet);
+        assert_ne!(read, instance, "the scope is part of the limits");
+
+        let account = fleet.account_limits();
+        assert_eq!(account.scope(), LimitScope::Fleet);
+        let read: AccountLimits =
+            serde_json::from_value(serde_json::to_value(account).unwrap()).unwrap();
+        assert_eq!(read, account);
+        // The scope is the account's, so it follows the account's limits onto
+        // a principal's.
+        assert_eq!(
+            instance.with_account_limits(account).unwrap().limit_scope(),
+            LimitScope::Fleet
+        );
     }
 
     #[test]

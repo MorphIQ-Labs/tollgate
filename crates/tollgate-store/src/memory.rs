@@ -503,6 +503,8 @@ impl SnapshotRecord {
 struct Inner {
     accounts: HashMap<AccountId, AccountRecord>,
     leases: Leases,
+    /// Fleet-scoped limit shares, by account and holder (#208).
+    shares: crate::shares::Shares,
     snapshots: HashMap<Principal, SnapshotRecord>,
     usage: HashMap<tollgate_core::RequestId, UsageEvent>,
     /// One compensating credit per credited event, never replaced (#98).
@@ -2304,6 +2306,63 @@ fn apply_grant(
         fencing_token: plan.fencing_token,
         units: plan.granted,
         expires_at,
+    }
+}
+
+#[async_trait]
+impl crate::shares::ShareAllocator for MemoryStore {
+    async fn claim_shares(
+        &self,
+        holder: tollgate_core::HolderId,
+        claims: &[crate::shares::ShareClaim],
+        ttl: SignedDuration,
+        now: Timestamp,
+    ) -> Result<Vec<crate::shares::ShareOutcome>, crate::shares::ShareError> {
+        use crate::shares::{ShareAnswer, ShareError, ShareOutcome};
+
+        // Every refusal is decided before any record moves.
+        crate::shares::validate_claims(claims)?;
+        let expires_at = self.grant_expiry(ttl, now).map_err(|error| match error {
+            AllocateError::Storage(error) => ShareError::Storage(error),
+            _ => ShareError::InvalidTtl,
+        })?;
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.shares.prune(self.policy.reclaim_cutoff(now));
+        Ok(claims
+            .iter()
+            .map(|claim| {
+                let fleet = inner
+                    .accounts
+                    .get(&claim.account)
+                    .filter(|record| record.status != AccountStatus::Closed)
+                    .and_then(|record| Some((record.limits?, record.limits_revision)))
+                    .filter(|(limits, _)| limits.scope() == tollgate_core::LimitScope::Fleet);
+                let answer = match fleet {
+                    Some((limits, revision)) => ShareAnswer::Granted(
+                        inner
+                            .shares
+                            .claim(limits, revision, holder, claim, expires_at, now),
+                    ),
+                    None => {
+                        inner.shares.forget(claim.account, holder);
+                        ShareAnswer::Unshared
+                    }
+                };
+                ShareOutcome {
+                    account: claim.account,
+                    answer,
+                }
+            })
+            .collect())
+    }
+
+    async fn release_shares(
+        &self,
+        holder: tollgate_core::HolderId,
+    ) -> Result<(), crate::shares::ShareError> {
+        self.lock().shares.release(holder);
+        Ok(())
     }
 }
 

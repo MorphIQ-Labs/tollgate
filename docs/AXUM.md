@@ -74,6 +74,13 @@ store
     .expect("the account exists");
 
 let config = InstanceRuntimeConfig {
+    // Fleet-scoped limits: how often this instance claims its share of
+    // them, and how long a share stands if it stops claiming.
+    shares: ShareClaimConfig {
+        claim_interval: Duration::from_secs(1),
+        share_ttl: Duration::from_secs(10),
+        claim_timeout: Duration::from_secs(1),
+    },
     snapshots: SnapshotManagerConfig {
         // Serve every principal the store knows about.
         principals: TrackedPrincipals::All { seed: vec![caller] },
@@ -114,6 +121,7 @@ let config = InstanceRuntimeConfig {
 // One store plays all three control-plane roles here: the snapshot
 // source, the lease allocator, and the usage sink.
 let (runtime, handle) = InstanceRuntime::spawn(
+    store.clone(),
     store.clone(),
     store.clone(),
     store.clone(),

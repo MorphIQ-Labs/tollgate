@@ -21,15 +21,15 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use jiff::Timestamp;
 
 use tollgate_admission::{
-    AdmissionEngine, ArcSwapSnapshotMap, CapacityGate, ExecutionCapacityGate,
+    AdmissionEngine, ArcSwapSnapshotMap, CapacityGate, EnforcedShare, ExecutionCapacityGate,
     ExecutionCapacityMode, LeaseSlot, MapEntry, MokaSnapshotMap, NoGate, Pending, Principal,
     PublishableSnapshotUpdate, SnapshotMap,
 };
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, BalanceExhaustion, BalanceShortfall, CostTable,
-    CostUnits, EnforcementMode, FencingToken, Generation, KeyId, LeaseGrant, LeaseId, LocalLease,
-    LocalSharding, Locality, MAX_RATE_PER_SECOND, OpIndex, PermissionBits, PublishableSnapshot,
-    RequestId, ResolvedLimits, UsageEvent, UsageSlot,
+    CostUnits, EnforcementMode, FencingToken, Generation, KeyId, LeaseGrant, LeaseId, LimitScope,
+    LocalLease, LocalSharding, Locality, MAX_RATE_PER_SECOND, OpIndex, PermissionBits,
+    PublishableSnapshot, RateShare, RequestId, ResolvedLimits, UsageEvent, UsageSlot,
 };
 
 #[derive(Debug)]
@@ -477,6 +477,38 @@ fn contention_engine(sharding: LocalSharding) -> AdmissionEngine<ArcSwapSnapshot
 fn engine_with_limits(limits: ResolvedLimits) -> AdmissionEngine<ArcSwapSnapshotMap> {
     let engine = AdmissionEngine::new(ArcSwapSnapshotMap::new());
     populate_with_limits(engine.map(), limits);
+    engine
+}
+
+/// `engine_with_limits` with the limits scoped to the fleet and the whole of
+/// each enforced as this instance's share (#208): the same limits and the
+/// same fixture, decided by the share's state instead of the published
+/// limit's.
+fn engine_with_whole_share(limits: ResolvedLimits) -> AdmissionEngine<ArcSwapSnapshotMap> {
+    let engine = engine_with_limits(limits.with_limit_scope(LimitScope::Fleet));
+    let MapEntry::Present(state) = engine.map().get(&Principal(97)).unwrap() else {
+        unreachable!("the fixture installs the principal");
+    };
+    let report = state.share_report().expect("the limits are fleet-scoped");
+    let enforced = state.enforce_share(EnforcedShare {
+        limits_revision: report.limits_revision,
+        requests: limits.request_rate().map(|limit| {
+            let (rate, burst) = (
+                u64::from(limit.requests_per_second().get()),
+                u64::from(limit.burst_requests().get()),
+            );
+            RateShare::of(rate, rate, burst)
+        }),
+        weighted: limits.weighted_rate().map(|limit| {
+            RateShare::of(
+                limit.units_per_second(),
+                limit.units_per_second(),
+                limit.burst_units(),
+            )
+        }),
+        concurrency: limits.max_concurrent_requests().map(NonZeroU32::get),
+    });
+    assert!(enforced, "the account carries share state");
     engine
 }
 
@@ -985,6 +1017,51 @@ fn bench_full_check(c: &mut Criterion) {
             std::iter::repeat_n(Principal(97), 7),
         );
         group.bench_function("concurrency_acquire", |b| {
+            b.iter(|| admit_once(contended.engine(), black_box(Principal(97)), now))
+        });
+    }
+
+    // Fleet-scoped limits (#208). Each row is the row above it of the same
+    // name with the limit enforced through this instance's share of it: the
+    // same fixture, limits and harness, so the ratio between the two is what
+    // the share's own state costs. The first is the default weighted bucket.
+    let weighted_share = engine_with_whole_share(
+        ResolvedLimits::new(4_096).with_weighted_rate(MAX_RATE_PER_SECOND, u64::from(u32::MAX)),
+    );
+    group.bench_function("full_check_fleet_share", |b| {
+        b.iter(|| admit_once(&weighted_share, black_box(Principal(97)), now))
+    });
+    {
+        // The share's bucket is one cell for the account, where the published
+        // limit's can be split by locality: this is what that costs the
+        // default topology under the sustained eight-thread harness.
+        let contended = spawn_contenders(
+            engine_with_whole_share(
+                ResolvedLimits::new(4_096)
+                    .with_weighted_rate(MAX_RATE_PER_SECOND, u64::from(u32::MAX)),
+            ),
+            std::iter::repeat_n(Principal(97), 7),
+        );
+        group.bench_function("full_check_fleet_share_contended_8", |b| {
+            b.iter(|| admit_once(contended.engine(), black_box(Principal(97)), now))
+        });
+    }
+    let request_share = engine_with_whole_share(ResolvedLimits::new(4_096).with_request_rate(
+        NonZeroU32::new(u32::try_from(MAX_RATE_PER_SECOND).unwrap()).unwrap(),
+        NonZeroU32::new(u32::MAX).unwrap(),
+    ));
+    group.bench_function("request_rate_token_fleet", |b| {
+        b.iter(|| admit_once(&request_share, black_box(Principal(97)), now))
+    });
+    {
+        let limits = ResolvedLimits::new(4_096)
+            .with_concurrency(NonZeroU32::new(u32::MAX).unwrap(), None)
+            .unwrap();
+        let contended = spawn_contenders(
+            engine_with_whole_share(limits),
+            std::iter::repeat_n(Principal(97), 7),
+        );
+        group.bench_function("concurrency_acquire_fleet", |b| {
             b.iter(|| admit_once(contended.engine(), black_box(Principal(97)), now))
         });
     }

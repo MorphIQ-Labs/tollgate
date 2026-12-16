@@ -11,8 +11,8 @@ use std::time::Duration;
 use jiff::SignedDuration;
 use tollgate_admission::NoGate;
 use tollgate_client::{
-    AccountLeaseConfig, Clock, InstanceRuntime, InstanceRuntimeConfig, SnapshotManagerConfig,
-    SystemClock, TrackedPrincipals, UsageWriterConfig,
+    AccountLeaseConfig, Clock, InstanceRuntime, InstanceRuntimeConfig, ShareClaimConfig,
+    SnapshotManagerConfig, SystemClock, TrackedPrincipals, UsageWriterConfig,
 };
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, CapacityClass, CostTable, CostUnits, DenyReason,
@@ -83,6 +83,13 @@ async fn getting_started() {
         .expect("the account exists");
 
     let config = InstanceRuntimeConfig {
+        // Fleet-scoped limits: how often this instance claims its share of
+        // them, and how long a share stands if it stops claiming.
+        shares: ShareClaimConfig {
+            claim_interval: Duration::from_secs(1),
+            share_ttl: Duration::from_secs(10),
+            claim_timeout: Duration::from_secs(1),
+        },
         snapshots: SnapshotManagerConfig {
             // Serve every principal the store knows about.
             principals: TrackedPrincipals::All { seed: vec![caller] },
@@ -123,6 +130,7 @@ async fn getting_started() {
     // One store plays all three control-plane roles here: the snapshot
     // source, the lease allocator, and the usage sink.
     let (runtime, handle) = InstanceRuntime::spawn(
+        store.clone(),
         store.clone(),
         store.clone(),
         store.clone(),

@@ -4,4 +4,4 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
-cc 82fcff192fc0517d9597b47823e13ebe3f29156593ab4e5bf671d3d06891f2c4 # shrinks to steps = [Advance { seconds: 23 }, Advance { seconds: 37 }, Advance { seconds: 27 }, Negative { principal: 0, deadline: 103 }, Advance { seconds: 16 }]
+cc 6ce7d4649523bd3b6d08c4e6cc1a43511ce5daad0eadfd5af87b259293ee9a12 # shrinks to rate = 1, burst = 1, concurrency = 1, demands = [ShareDemand { requests: 0, weighted: 1, weighted_needed: 11, concurrency: 0 }]

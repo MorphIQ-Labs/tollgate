@@ -1197,6 +1197,29 @@ impl ControlPlane {
         .await;
     }
 
+    /// Bound the account's request rate across every instance (INVARIANTS.md
+    /// 50): `rate` requests a second with a burst of `burst`, scoped to the
+    /// fleet, beside the weighted limit every published policy carries. The
+    /// store republishes the account's snapshots, which is how it reaches the
+    /// instances.
+    pub async fn set_fleet_request_rate(&self, customer: &Customer, rate: u32, burst: u32) {
+        let limits = ResolvedLimits::new(1_024)
+            .with_weighted_rate(5_000_000, 10_000_000)
+            .with_request_rate(
+                std::num::NonZeroU32::new(rate).expect("a positive rate"),
+                std::num::NonZeroU32::new(burst).expect("a positive burst"),
+            )
+            .with_limit_scope(tollgate_core::LimitScope::Fleet)
+            .account_limits();
+        self.operator(
+            Method::POST,
+            &format!("/accounts/{:032x}/limits", customer.account.0),
+            Some(serde_json::to_value(limits).expect("wire types serialize")),
+            StatusCode::OK,
+        )
+        .await;
+    }
+
     /// Give the account a monthly allowance. The server's next maintenance
     /// pass deposits the first one.
     pub async fn set_allowance(&self, account: AccountId, allowance: u64) {

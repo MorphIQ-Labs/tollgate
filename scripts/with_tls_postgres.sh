@@ -14,7 +14,8 @@
 #   TOLLGATE_PG_PLAINTEXT_URL  the server without TLS
 #   TOLLGATE_REQUIRE_PG_TLS=1  so no TLS scenario can pass by skipping
 #
-# Needs docker and openssl.
+# Needs docker and openssl. CI supplies TOLLGATE_TEST_PG_IMAGE to reuse
+# the exact PostgreSQL image already pulled for the service.
 set -eu
 
 if [ "$#" -eq 0 ]; then
@@ -22,7 +23,7 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
-IMAGE=postgres:16-alpine
+IMAGE=${TOLLGATE_TEST_PG_IMAGE:-postgres:16-alpine}
 # A public fixture for databases that live only as long as this script.
 PASSWORD=tollgate-tls-fixture-password
 

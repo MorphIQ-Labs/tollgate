@@ -18,9 +18,9 @@ use tokio::sync::Mutex;
 
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, BudgetSchedule, BudgetView, CapacityClass,
-    CostTable, CostUnits, FailureCode, FencingToken, Generation, KeyId, LeaseId, PermissionBits,
-    PolicyRevision, Principal, PublishableSnapshot, RequestId, ResolvedLimits, UsageEvent,
-    UsageSource,
+    CostTable, CostUnits, FailureCode, FencingToken, Generation, HolderId, KeyId, LeaseId,
+    LimitScope, LimitShare, PermissionBits, PolicyRevision, Principal, PublishableSnapshot,
+    RateShare, RequestId, ResolvedLimits, UsageEvent, UsageSource,
 };
 use tollgate_store::{
     AccountConfig, AdminAuthority, AdminReceipt, AdminState, AdminStore, AllocateError,
@@ -30,7 +30,8 @@ use tollgate_store::{
     IngestReport, KeyDirectory, KeyError, KeyRecord, KeySnapshotError, LeaseAllocator,
     MAX_BILLING_PERIOD, PublishSnapshotError, RecordedCharge, ReportedFailures, Reporter,
     RestoreError, RestoreOutcome, RestoredAmounts, Revocation, RolledAccount, SetLimitsError,
-    SetStatusError, SnapshotPush, SnapshotResolution, SnapshotSource, UsageSink,
+    SetStatusError, ShareAllocator, ShareAnswer, ShareClaim, ShareDemand, ShareError, ShareGrant,
+    ShareOutcome, SnapshotPush, SnapshotResolution, SnapshotSource, UsageSink,
 };
 use tollgate_store_postgres::test_support::{queue_nothing, wait_patiently};
 use tollgate_store_postgres::{PoolConfig, PostgresStore};
@@ -17358,4 +17359,705 @@ async fn billing_closes_ending_together_are_taken_lowest_account_first() {
     assert_eq!(page(FEB).await, vec![ACCOUNT]);
     assert_eq!(page(FEB).await, vec![SECOND]);
     assert_conserved(&store).await;
+}
+
+// Fleet-scoped limit shares (#208).
+
+const SHARE_TTL: SignedDuration = SignedDuration::from_secs(10);
+
+fn fleet_limits(rate: u32, burst: u32, ceiling: u32) -> ResolvedLimits {
+    ResolvedLimits::new(64)
+        .with_weighted_rate(u64::from(rate) * 10, 10_000)
+        .with_request_rate(
+            std::num::NonZeroU32::new(rate).unwrap(),
+            std::num::NonZeroU32::new(burst).unwrap(),
+        )
+        .with_concurrency(std::num::NonZeroU32::new(ceiling).unwrap(), None)
+        .unwrap()
+        .with_limit_scope(LimitScope::Fleet)
+}
+
+/// One holder's side of the protocol: it enforces what it was last answered
+/// and attests exactly that.
+struct Holder {
+    id: HolderId,
+    enforcing: LimitShare,
+    /// The number its last claim carried; each claim carries the next.
+    sequence: u64,
+}
+
+impl Holder {
+    fn new(id: u128) -> Self {
+        Holder {
+            id: HolderId(id),
+            enforcing: LimitShare::ZERO,
+            sequence: 0,
+        }
+    }
+
+    async fn claim(
+        &mut self,
+        store: &impl ShareAllocator,
+        concurrency: u64,
+        now: Timestamp,
+    ) -> ShareGrant {
+        self.sequence += 1;
+        let claim = ShareClaim {
+            account: ACCOUNT,
+            sequence: self.sequence,
+            enforcing: self.enforcing,
+            demand: ShareDemand {
+                requests: concurrency,
+                weighted: concurrency,
+                weighted_needed: 0,
+                concurrency,
+            },
+        };
+        let outcomes = ShareAllocator::claim_shares(store, self.id, &[claim], SHARE_TTL, now)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].account, ACCOUNT);
+        let ShareAnswer::Granted(grant) = outcomes[0].answer else {
+            panic!("a fleet-scoped account is granted a share");
+        };
+        self.enforcing = grant.share;
+        grant
+    }
+}
+
+/// Two instances serving one fleet-scoped account are each granted part of
+/// its limits, the parts sum to the limits, and share moves between them only
+/// once its holder has attested giving it up.
+#[tokio::test]
+async fn fleet_limits_are_divided_between_holders_and_sum_to_the_limit() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 10)))
+        .await
+        .unwrap();
+    let now = t(0);
+    let (mut first, mut second) = (Holder::new(1), Holder::new(2));
+
+    let alone = first.claim(&*store, 1, now).await;
+    assert_eq!(alone.share.concurrency, 10);
+    assert_eq!(alone.share.requests, RateShare::of(50, 50, 150));
+    assert_eq!(alone.limits_revision, 1);
+    assert_eq!(alone.expires_at, now + SHARE_TTL);
+    assert!(!alone.pending.any());
+
+    // Everything is held: the newcomer is granted nothing and told to wait.
+    let arrival = second.claim(&*store, 1, now).await;
+    assert!(arrival.share.is_zero());
+    assert!(arrival.pending.concurrency && arrival.pending.requests);
+
+    // The first holder is told to shrink; until it attests, nothing moves.
+    assert_eq!(first.claim(&*store, 1, now).await.share.concurrency, 5);
+    assert!(second.claim(&*store, 1, now).await.share.is_zero());
+    first.claim(&*store, 1, now).await;
+
+    let settled = second.claim(&*store, 1, now).await;
+    assert_eq!(settled.share.concurrency, 5);
+    assert!(!settled.pending.any());
+    assert_eq!(
+        first.enforcing.concurrency + second.enforcing.concurrency,
+        10
+    );
+    assert_eq!(
+        first.enforcing.requests.rate() + second.enforcing.requests.rate(),
+        50
+    );
+    assert_eq!(
+        first.enforcing.requests.burst() + second.enforcing.requests.burst(),
+        150
+    );
+}
+
+/// Only a fleet-scoped account is divided. An account with instance-scoped
+/// limits, with none, or that does not exist is answered `Unshared`, and one
+/// batch answers every claim in order.
+#[tokio::test]
+async fn an_account_that_is_not_fleet_scoped_is_answered_unshared() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, owned_limits(10, 4)))
+        .await
+        .unwrap();
+    let claim = |account| ShareClaim {
+        account,
+        sequence: 0,
+        enforcing: LimitShare::ZERO,
+        demand: ShareDemand {
+            concurrency: 1,
+            ..ShareDemand::default()
+        },
+    };
+    let outcomes = ShareAllocator::claim_shares(
+        &*store,
+        HolderId(1),
+        &[claim(ACCOUNT), claim(AccountId(404))],
+        SHARE_TTL,
+        t(0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcomes,
+        vec![
+            ShareOutcome {
+                account: ACCOUNT,
+                answer: ShareAnswer::Unshared
+            },
+            ShareOutcome {
+                account: AccountId(404),
+                answer: ShareAnswer::Unshared
+            },
+        ]
+    );
+
+    // Scoping the account to the fleet makes the same claim a grant, and
+    // scoping it back withdraws the division.
+    AdminStore::set_account_limits(&*store, ACCOUNT, fleet_limits(50, 150, 10).account_limits())
+        .await
+        .unwrap();
+    let mut holder = Holder::new(1);
+    assert_eq!(holder.claim(&*store, 1, t(0)).await.share.concurrency, 10);
+    AdminStore::set_account_limits(&*store, ACCOUNT, owned_limits(10, 4).account_limits())
+        .await
+        .unwrap();
+    let outcomes =
+        ShareAllocator::claim_shares(&*store, HolderId(1), &[claim(ACCOUNT)], SHARE_TTL, t(0))
+            .await
+            .unwrap();
+    assert_eq!(outcomes[0].answer, ShareAnswer::Unshared);
+
+    // That answer dropped what the holder held, so nothing of the old
+    // division is reserved when the account is scoped to the fleet again:
+    // another holder is granted the whole limit at once.
+    AdminStore::set_account_limits(&*store, ACCOUNT, fleet_limits(50, 150, 10).account_limits())
+        .await
+        .unwrap();
+    let whole = Holder::new(2).claim(&*store, 1, t(0)).await;
+    assert_eq!(whole.share.concurrency, 10);
+    assert!(!whole.pending.any());
+}
+
+/// A holder that stops claiming keeps its share reserved through the reclaim
+/// grace. Once its grant lapses the survivor is told the rest is pending, and
+/// once the grace runs out the survivor is granted it.
+#[tokio::test]
+async fn a_dead_holders_share_is_pending_at_lapse_and_granted_after_the_grace() {
+    let policy = GrantPolicy {
+        reclaim_grace: SignedDuration::from_secs(30),
+        ..full_grant_policy()
+    };
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(policy, 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 10)))
+        .await
+        .unwrap();
+    let (mut dead, mut survivor) = (Holder::new(1), Holder::new(2));
+    for _ in 0..3 {
+        dead.claim(&*store, 9, t(0)).await;
+        survivor.claim(&*store, 1, t(0)).await;
+    }
+    assert_eq!(
+        (dead.enforcing.concurrency, survivor.enforcing.concurrency),
+        (9, 1)
+    );
+
+    // Still inside the dead holder's grant: it is taken at its word.
+    let before = survivor.claim(&*store, 1, t(9)).await;
+    assert_eq!(before.share.concurrency, 1);
+    assert!(!before.pending.any());
+
+    // Lapsed, inside the grace. A survivor that needs no more than it holds
+    // waits for nothing.
+    let content = survivor.claim(&*store, 1, t(10)).await;
+    assert_eq!(content.share.concurrency, 1);
+    assert!(!content.pending.any());
+    // The dead holder's traffic reaches it: what it now needs is reserved,
+    // and no longer deferred to.
+    let lapsed = survivor.claim(&*store, 10, t(10)).await;
+    assert_eq!(lapsed.share.concurrency, 1);
+    assert!(lapsed.pending.concurrency && lapsed.pending.requests);
+
+    // The grace has run out.
+    let after = survivor.claim(&*store, 10, t(40)).await;
+    assert_eq!(after.share.concurrency, 10);
+    assert_eq!(after.share.requests, RateShare::of(50, 50, 150));
+    assert!(!after.pending.any());
+}
+
+/// A holder that releases gives everything up at once, on every account.
+#[tokio::test]
+async fn released_shares_are_grantable_at_once() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 10)))
+        .await
+        .unwrap();
+    let (mut leaving, mut staying) = (Holder::new(1), Holder::new(2));
+    leaving.claim(&*store, 1, t(0)).await;
+    assert!(staying.claim(&*store, 1, t(0)).await.share.is_zero());
+
+    ShareAllocator::release_shares(&*store, leaving.id)
+        .await
+        .unwrap();
+    let granted = staying.claim(&*store, 1, t(0)).await;
+    assert_eq!(granted.share.concurrency, 10);
+    assert!(!granted.pending.any());
+    // Releasing nothing is not an error.
+    ShareAllocator::release_shares(&*store, leaving.id)
+        .await
+        .unwrap();
+}
+
+/// A claim delayed past its sender's patience can arrive after the claim that
+/// followed it. It attests what the holder enforced then; applied late it
+/// would free share the holder has since been granted and is enforcing. It
+/// changes nothing.
+#[tokio::test]
+async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 10)))
+        .await
+        .unwrap();
+    let (mut holder, mut leaving, mut arriving) = (Holder::new(1), Holder::new(2), Holder::new(3));
+    for _ in 0..3 {
+        holder.claim(&*store, 5, t(0)).await;
+        leaving.claim(&*store, 5, t(0)).await;
+    }
+    assert_eq!(holder.enforcing.concurrency, 5);
+    // The claim that will be delayed: the holder's next, enforcing five.
+    holder.sequence += 1;
+    let delayed = ShareClaim {
+        account: ACCOUNT,
+        sequence: holder.sequence,
+        enforcing: holder.enforcing,
+        demand: ShareDemand {
+            requests: 5,
+            weighted: 5,
+            weighted_needed: 0,
+            concurrency: 5,
+        },
+    };
+    // Meanwhile the other holder leaves, and the claim after the delayed one
+    // is granted everything.
+    ShareAllocator::release_shares(&*store, leaving.id)
+        .await
+        .unwrap();
+    let grown = holder.claim(&*store, 10, t(2)).await;
+    assert_eq!(grown.share.concurrency, 10);
+
+    // The delayed claim arrives, after its successor and stamped later than
+    // it: the allocator stamps arrival, and it is the number that orders
+    // them. It is answered with what stands, and frees nothing of what the
+    // holder now enforces.
+    let outcomes = ShareAllocator::claim_shares(&*store, holder.id, &[delayed], SHARE_TTL, t(3))
+        .await
+        .unwrap();
+    let ShareAnswer::Granted(standing) = outcomes[0].answer else {
+        panic!("a fleet-scoped account is granted a share");
+    };
+    assert_eq!(standing.share, grown.share);
+    assert_eq!(standing.expires_at, grown.expires_at);
+    assert!(!standing.pending.any());
+    let newcomer = arriving.claim(&*store, 5, t(2)).await;
+    assert!(newcomer.share.is_zero(), "{newcomer:?}");
+
+    // The claim on record delivered a second time is no different. It
+    // attested five and was granted ten; settled again it would attest five
+    // against the ten and free the rest.
+    let again = ShareClaim {
+        sequence: holder.sequence,
+        demand: ShareDemand {
+            requests: 10,
+            weighted: 10,
+            weighted_needed: 0,
+            concurrency: 10,
+        },
+        ..delayed
+    };
+    let outcomes = ShareAllocator::claim_shares(&*store, holder.id, &[again], SHARE_TTL, t(3))
+        .await
+        .unwrap();
+    let ShareAnswer::Granted(standing) = outcomes[0].answer else {
+        panic!("a fleet-scoped account is granted a share");
+    };
+    assert_eq!(standing.share, grown.share);
+    assert!(arriving.claim(&*store, 5, t(2)).await.share.is_zero());
+
+    // The holder's next claim is its latest, and is settled.
+    holder.enforcing.concurrency = 4;
+    let attested = holder.claim(&*store, 4, t(2)).await;
+    assert_eq!(attested.share.concurrency, 4);
+    assert!(!arriving.claim(&*store, 5, t(2)).await.share.is_zero());
+}
+
+/// A limit of one slot seats one holder. Another that wants the slot is
+/// answered none and told it is waiting, for as long as the seated holder
+/// wants it, so that it serves against the published limit and does not
+/// refuse.
+#[tokio::test]
+async fn a_holder_with_no_seat_is_told_it_is_waiting() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 1)))
+        .await
+        .unwrap();
+    let (mut seated, mut waiting) = (Holder::new(1), Holder::new(2));
+    assert_eq!(seated.claim(&*store, 1, t(0)).await.share.concurrency, 1);
+    let mut answer = waiting.claim(&*store, 1, t(0)).await;
+    for _ in 0..4 {
+        assert_eq!(answer.share.concurrency, 0);
+        assert!(answer.pending.concurrency, "{answer:?}");
+        assert_eq!(seated.claim(&*store, 1, t(0)).await.share.concurrency, 1);
+        answer = waiting.claim(&*store, 1, t(0)).await;
+    }
+    // The rate divides: once it has settled it is not waiting for that.
+    assert!(!answer.share.requests.is_zero(), "{answer:?}");
+    assert!(!answer.pending.requests, "{answer:?}");
+    assert!(answer.pending.concurrency, "{answer:?}");
+    // Its claim delivered a second time changes nothing and says the same:
+    // it is still waiting. Told otherwise it would enforce the nothing it
+    // holds, and refuse.
+    let again = ShareClaim {
+        account: ACCOUNT,
+        sequence: waiting.sequence,
+        enforcing: waiting.enforcing,
+        demand: ShareDemand {
+            requests: 1,
+            weighted: 1,
+            weighted_needed: 0,
+            concurrency: 1,
+        },
+    };
+    let outcomes = ShareAllocator::claim_shares(&*store, waiting.id, &[again], SHARE_TTL, t(0))
+        .await
+        .unwrap();
+    let ShareAnswer::Granted(repeated) = outcomes[0].answer else {
+        panic!("a fleet-scoped account is granted a share");
+    };
+    assert_eq!(repeated.share, answer.share);
+    assert!(repeated.pending.concurrency, "{repeated:?}");
+    assert!(!repeated.pending.requests, "{repeated:?}");
+    // A number past what a backend can record is recorded as the highest it
+    // can, on every backend alike, and is then the holder's last.
+    waiting.sequence = u64::MAX - 1;
+    let last = waiting.claim(&*store, 1, t(0)).await;
+    assert!(last.pending.concurrency);
+    waiting.sequence = tollgate_store::MAX_SEQUENCE - 1;
+    let repeated = waiting.claim(&*store, 0, t(0)).await;
+    assert!(
+        repeated.pending.concurrency,
+        "numbered as the record: not settled, so still as it stood"
+    );
+}
+
+#[tokio::test]
+async fn share_replay_preserves_the_shrink_and_the_settled_fair_part() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(10, 30, 10)))
+        .await
+        .unwrap();
+    let (mut a, mut b) = (Holder::new(1), Holder::new(2));
+    a.claim(&*store, 100, t(0)).await;
+    b.claim(&*store, 100, t(0)).await;
+    // First answer shrinks the share while the full ten remain reserved.
+    for demand in [100, 100, 5] {
+        let previous = a.enforcing;
+        let answer = a.claim(&*store, demand, t(1)).await;
+        assert_eq!(answer.share.requests.rate(), 5);
+        assert!(!answer.pending.requests);
+        let retry = ShareClaim {
+            account: ACCOUNT,
+            sequence: a.sequence,
+            enforcing: previous,
+            demand: ShareDemand {
+                requests: demand,
+                weighted: demand,
+                weighted_needed: 0,
+                concurrency: demand,
+            },
+        };
+        let replay = ShareAllocator::claim_shares(&*store, a.id, &[retry], SHARE_TTL, t(2))
+            .await
+            .unwrap();
+        assert_eq!(replay[0].answer, ShareAnswer::Granted(answer));
+        b.claim(&*store, 100, t(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn share_revision_can_advance_while_work_remains_in_flight() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let limits = |rate| {
+        ResolvedLimits::new(64)
+            .with_weighted_rate(rate, 1000)
+            .with_limit_scope(LimitScope::Fleet)
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, limits(50)))
+        .await
+        .unwrap();
+    let mut holder = Holder::new(1);
+    holder.claim(&*store, 10, t(0)).await;
+    AdminStore::set_account_limits(&*store, ACCOUNT, limits(20).account_limits())
+        .await
+        .unwrap();
+    let stale = holder.claim(&*store, 10, t(1)).await;
+    assert!(stale.share.is_zero());
+    assert!(stale.pending.weighted);
+    holder.enforcing.concurrency = 3;
+    let fresh = holder.claim(&*store, 10, t(2)).await;
+    assert_eq!(fresh.limits_revision, 2);
+    assert_eq!(fresh.share.weighted.rate(), 20);
+    assert!(!fresh.pending.any());
+}
+
+/// Changing an account's limits starts the division again: a holder gives up
+/// the share cut from the old limits before it is granted any of the new.
+#[tokio::test]
+async fn a_limits_change_is_divided_again_from_nothing() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 10)))
+        .await
+        .unwrap();
+    let mut holder = Holder::new(1);
+    holder.claim(&*store, 1, t(0)).await;
+
+    AdminStore::set_account_limits(&*store, ACCOUNT, fleet_limits(20, 60, 4).account_limits())
+        .await
+        .unwrap();
+    let stale = holder.claim(&*store, 1, t(1)).await;
+    assert_eq!(stale.limits_revision, 2);
+    assert!(stale.share.is_zero());
+    assert!(stale.pending.concurrency && stale.pending.requests && stale.pending.weighted);
+
+    // The stale answer names the new revision even while the record
+    // still reserves the old rates. Replaying must preserve that answer.
+    let duplicate = ShareClaim {
+        account: ACCOUNT,
+        sequence: holder.sequence,
+        enforcing: LimitShare::ZERO,
+        demand: ShareDemand::default(),
+    };
+    let replay = ShareAllocator::claim_shares(&*store, holder.id, &[duplicate], SHARE_TTL, t(2))
+        .await
+        .unwrap();
+    assert_eq!(replay[0].answer, ShareAnswer::Granted(stale));
+
+    // Six requests remain active across a drop to four. New rates can
+    // settle now. Only the ceiling surplus must wait for drain.
+    holder.enforcing.concurrency = 6;
+    let fresh = holder.claim(&*store, 1, t(1)).await;
+    assert_eq!(fresh.share.concurrency, 4);
+    assert_eq!(fresh.share.requests, RateShare::of(20, 20, 60));
+    assert!(!fresh.pending.any());
+    let mut other = Holder::new(2);
+    assert_eq!(other.claim(&*store, 2, t(2)).await.share.concurrency, 0);
+    holder.enforcing.concurrency = 6;
+    assert_eq!(holder.claim(&*store, 2, t(2)).await.share.concurrency, 2);
+    assert_eq!(other.claim(&*store, 2, t(2)).await.share.concurrency, 0);
+    holder.claim(&*store, 2, t(2)).await;
+    assert_eq!(other.claim(&*store, 2, t(2)).await.share.concurrency, 2);
+}
+
+/// Each old reservation fits individually. Their sum no longer fits.
+#[tokio::test]
+async fn a_lower_fleet_ceiling_shrinks_every_busy_holder() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let policy = |slots| {
+        ResolvedLimits::new(1)
+            .with_concurrency(std::num::NonZeroU32::new(slots).unwrap(), None)
+            .unwrap()
+            .with_limit_scope(LimitScope::Fleet)
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, policy(10)))
+        .await
+        .unwrap();
+    let mut holders = [Holder::new(1), Holder::new(2)];
+    for _ in 0..3 {
+        for holder in &mut holders {
+            holder.claim(&*store, 5, t(0)).await;
+        }
+    }
+    assert!(holders.iter().all(|h| h.enforcing.concurrency == 5));
+    AdminStore::set_account_limits(&*store, ACCOUNT, policy(6).account_limits())
+        .await
+        .unwrap();
+    // The old work remains in flight for two rounds, then drains.
+    for occupied in [5, 5, 3, 3] {
+        for holder in &mut holders {
+            holder.enforcing.concurrency = occupied;
+            let grant = holder.claim(&*store, 5, t(1)).await;
+            assert_eq!(grant.limits_revision, 2);
+            assert_eq!(grant.share.concurrency, 3);
+            assert!(!grant.pending.any());
+        }
+    }
+}
+
+/// A claim that cannot be answered changes nothing.
+#[tokio::test]
+async fn an_invalid_share_claim_changes_nothing() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 10)))
+        .await
+        .unwrap();
+    let claim = ShareClaim {
+        account: ACCOUNT,
+        sequence: 0,
+        enforcing: LimitShare::ZERO,
+        demand: ShareDemand {
+            concurrency: 1,
+            ..ShareDemand::default()
+        },
+    };
+    for ttl in [SignedDuration::ZERO, SignedDuration::from_secs(-1)] {
+        assert_eq!(
+            ShareAllocator::claim_shares(&*store, HolderId(1), &[claim], ttl, t(0))
+                .await
+                .unwrap_err(),
+            ShareError::InvalidTtl
+        );
+    }
+    assert_eq!(
+        ShareAllocator::claim_shares(&*store, HolderId(1), &[claim, claim], SHARE_TTL, t(0))
+            .await
+            .unwrap_err(),
+        ShareError::DuplicateAccount(ACCOUNT)
+    );
+    // A grant that would expire past the end of representable time is a
+    // failure of the store, not a judgement of the lifetime asked for.
+    assert!(matches!(
+        ShareAllocator::claim_shares(&*store, HolderId(1), &[claim], SHARE_TTL, Timestamp::MAX)
+            .await
+            .unwrap_err(),
+        ShareError::Storage(_)
+    ));
+    // Nothing was reserved for the refused holder.
+    assert_eq!(
+        Holder::new(2)
+            .claim(&*store, 1, t(0))
+            .await
+            .share
+            .concurrency,
+        10
+    );
+}
+
+/// Holders arriving together are settled one at a time: none is granted what
+/// another was granted in the same instant, so the first claims already sum
+/// to no more than the limit. A row lock cannot give this, because a
+/// newcomer's row does not exist to be locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holders_arriving_together_are_never_granted_past_the_limit() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(50, 150, 10)))
+        .await
+        .unwrap();
+    for round in 0..8_u128 {
+        let arrivals = (0..8_u128).map(|index| {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                Holder::new(round * 100 + index + 1)
+                    .claim(&*store, 1, t(0))
+                    .await
+            })
+        });
+        let mut granted = Vec::new();
+        for arrival in arrivals.collect::<Vec<_>>() {
+            granted.push(arrival.await.unwrap());
+        }
+        let concurrency: u32 = granted.iter().map(|grant| grant.share.concurrency).sum();
+        let rate: u64 = granted
+            .iter()
+            .map(|grant| grant.share.requests.rate())
+            .sum();
+        let burst: u64 = granted
+            .iter()
+            .map(|grant| grant.share.requests.burst())
+            .sum();
+        assert!(
+            concurrency <= 10,
+            "round {round}: {concurrency} slots granted"
+        );
+        assert!(rate <= 50 && burst <= 150, "round {round}: {rate}/{burst}");
+        // Every round starts from nothing held.
+        for index in 0..8_u128 {
+            ShareAllocator::release_shares(&*store, HolderId(round * 100 + index + 1))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// Rows from migration 0035 or an older writer lack a matching answer.
+/// Refuse replay, preserve the reservation, and let a new claim renew it.
+#[tokio::test]
+async fn share_replay_across_a_legacy_writer_requires_a_fresh_sequence() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(10, 30, 10)))
+        .await
+        .unwrap();
+    let mut holder = Holder::new(1);
+    holder.claim(&*store, 10, t(0)).await;
+    let pool = corruption_pool().await;
+    for legacy in [
+        "UPDATE tollgate_limit_shares SET answer_sequence = NULL, answer = NULL WHERE account_id = $1 RETURNING claim_sequence",
+        "UPDATE tollgate_limit_shares SET claim_sequence = claim_sequence + 1 WHERE account_id = $1 RETURNING claim_sequence",
+    ] {
+        let sequence: i64 = sqlx::query_scalar(legacy)
+            .bind(account_bytes())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        holder.sequence = sequence as u64;
+        let replay = ShareClaim {
+            account: ACCOUNT,
+            sequence: holder.sequence,
+            enforcing: holder.enforcing,
+            demand: ShareDemand::default(),
+        };
+        assert!(matches!(
+            ShareAllocator::claim_shares(&*store, holder.id, &[replay], SHARE_TTL, t(1)).await,
+            Err(ShareError::Storage(_))
+        ));
+        assert_eq!(holder.claim(&*store, 10, t(1)).await.share.concurrency, 10);
+    }
 }

@@ -16,6 +16,7 @@
 - [Lease timing](LEASE_TIMING.md)
 - [Lease ownership and test support](LEASE_OWNERSHIP.md)
 - [Instance-local sharding](LOCAL_SHARDING.md)
+- [Fleet-scoped limits](FLEET_LIMITS.md)
 - [Credential projection](CREDENTIAL_PROJECTION.md)
 - [Credential activity](CREDENTIAL_ACTIVITY.md)
 

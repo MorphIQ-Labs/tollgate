@@ -66,3 +66,15 @@ Fixed in GL-65 by ordering the sweep on `(expires_at_floor_us,
 expires_at_submicro_ns)` — the index's own columns — with
 `the_expiry_sweep_stops_at_its_batch_instead_of_sorting_the_backlog` pinning the
 plan. See `docs/DESIGN.md`, "The sweep's ORDER BY defeated its own index (GL-65)".
+
+### 0035 — keep the share table during rollback
+
+**Disregard the recovery commands in `0035_limit_shares.sql`.** Dropping
+the table breaks claims. Grants then expire and instances fence affected
+accounts. Older servers cannot decode persisted fleet limits.
+
+With the current control plane, set every account to `instance` scope and
+verify that all serving instances have refreshed and stopped claiming.
+Keep the schema and migration history intact. An older migration catalogue
+cannot restart against this database. See the
+[rollback procedure](../../../docs/FLEET_LIMITS.md#rolling-it-out).

@@ -14,10 +14,11 @@ use tollgate_admission::{AdmissionCounters, AdmissionEngine, ArcSwapSnapshotMap,
 use tollgate_core::{
     AccountId, BudgetView, DenyReason, LocalSharding, PermissionBits, Principal, ShardOccupancy,
 };
-use tollgate_store::{Clock, LeaseAllocator, SnapshotSource, UsageSink};
+use tollgate_store::{Clock, LeaseAllocator, ShareAllocator, SnapshotSource, UsageSink};
 
 use crate::registry::AccountBinding;
 pub use crate::registry::RuntimeFundingReport;
+use crate::share_manager::{ShareClaimConfig, ShareCounters, ShareManager, ShareStats};
 use crate::{
     AccountLeaseConfig, LeaseCounters, LeaseManager, LeaseManagerReport, LeaseStats, SlotRegistry,
     SnapshotCounters, SnapshotManager, SnapshotManagerConfig, SnapshotManagerReport, SnapshotStats,
@@ -48,6 +49,10 @@ pub struct InstanceRuntimeConfig {
     /// [`UsageWriterConfig::validate`]. Its `shutdown_drain_deadline` is the
     /// other phase `shutdown_deadline` must cover.
     pub usage: UsageWriterConfig,
+    /// How this instance claims its share of fleet-scoped limits
+    /// (INVARIANTS.md 50). Validated by [`ShareClaimConfig::validate`]. An
+    /// instance that serves no fleet-scoped account makes no claims.
+    pub shares: ShareClaimConfig,
     /// Instance-local shard layout for the snapshot map and every account's
     /// lease slot. [`LocalSharding::SINGLE`] is the unsharded layout; more
     /// shards trade per-account memory for less cache-line sharing between
@@ -93,6 +98,8 @@ pub struct InstanceRuntimeConfig {
     /// account's lease release; a background failure that triggers shutdown
     /// starts it too. Must be at least
     /// `usage.shutdown_drain_deadline + leases.shutdown_release_deadline`.
+    /// After a clean drain, limit shares are returned alongside lease
+    /// retirement. Unresolved work leaves shares to lapse.
     /// Too short leaves usage unresolved and leases abandoned to TTL reclaim
     /// (INVARIANTS.md 9), reported in [`RuntimeShutdownReport`]; the value is
     /// also how long an orchestrator must allow the process to stop.
@@ -136,6 +143,7 @@ impl InstanceRuntimeConfig {
         }
         self.leases.validate().map_err(|e| error(e.to_string()))?;
         self.usage.validate().map_err(|e| error(e.to_string()))?;
+        self.shares.validate().map_err(error)?;
         let phases = self
             .usage
             .shutdown_drain_deadline
@@ -162,6 +170,8 @@ impl InstanceRuntimeConfig {
             self.usage.flush_interval,
             self.usage.retry_backoff,
             self.usage.ingest_timeout,
+            self.shares.claim_interval,
+            self.shares.claim_timeout,
         ] {
             if Instant::now().checked_add(duration).is_none() {
                 return Err(error(
@@ -261,9 +271,12 @@ pub struct RuntimeReadiness {
     pub eligible_accounts: usize,
     /// Eligible accounts that cannot fund work now: no usable lease with
     /// units remaining and no elastic overage headroom. With `Fixed`
-    /// tracking any such account withdraws readiness; with `All`, readiness
-    /// needs only some eligible account to be fundable.
+    /// tracking any such account withdraws readiness. With `All`, one
+    /// eligible account must have both usable funding and a usable share.
     pub unfundable_accounts: usize,
+    /// Eligible accounts whose fleet grant has lapsed or blocks all work,
+    /// including accounts whose selected principal moved during the probe.
+    pub fenced_accounts: usize,
     /// Eligible accounts without a healthy running or lingering lease
     /// manager: starting, backing off after a crash, retiring or faulted.
     /// Nonzero withdraws readiness through `background_healthy`.
@@ -324,6 +337,10 @@ pub struct RuntimeReport {
     pub refill: Option<LeaseStats>,
     /// The snapshot task's counters.
     pub snapshots: SnapshotStats,
+    /// Limit-share claiming for fleet-scoped accounts (INVARIANTS.md 50).
+    /// `consecutive_claim_failures` above zero means the shares this instance
+    /// enforces are not being renewed.
+    pub shares: ShareStats,
     /// The usage writer's accounting health.
     pub accounting: WriterHealth,
     /// What this instance's shard layout is carrying (GL-124).
@@ -476,6 +493,7 @@ struct Shared {
     recorder: UsageRecorder,
     snapshots_ready: watch::Receiver<bool>,
     snapshot_counters: Arc<SnapshotCounters>,
+    share_counters: Arc<ShareCounters>,
     observations: Mutex<BTreeMap<AccountId, Observation>>,
     stop: watch::Sender<Option<Instant>>,
     stopping: AtomicBool,
@@ -599,11 +617,25 @@ impl RuntimeHandle {
                 unresolved == 0
             };
         let bindings = self.shared.slots.bindings();
-        let eligible_accounts = bindings.iter().filter(|b| b.eligible(now)).count();
-        let unfundable_accounts = bindings
-            .iter()
-            .filter(|b| b.eligible(now) && !b.fundable(now))
-            .count();
+        let mut eligible_accounts = 0;
+        let mut unfundable_accounts = 0;
+        let mut fenced_accounts = 0;
+        let mut usable_accounts = 0;
+        for binding in bindings.iter().filter(|binding| binding.eligible(now)) {
+            eligible_accounts += 1;
+            let funded = binding.fundable(now);
+            let usable = binding.fleet_principal.is_none_or(|principal| {
+                crate::share_manager::account_state(
+                    self.shared.engine.map(),
+                    binding.account,
+                    principal,
+                )
+                .is_some_and(|state| state.share_usable(now))
+            });
+            unfundable_accounts += usize::from(!funded);
+            fenced_accounts += usize::from(!usable);
+            usable_accounts += usize::from(funded && usable);
+        }
         let observations = self
             .shared
             .observations
@@ -634,9 +666,9 @@ impl RuntimeHandle {
         let funded = if bindings.is_empty() {
             true
         } else if self.shared.all {
-            eligible_accounts > unfundable_accounts
+            usable_accounts > 0
         } else {
-            eligible_accounts > 0 && unfundable_accounts == 0
+            eligible_accounts > 0 && usable_accounts == eligible_accounts
         };
         let ready =
             !stopping && snapshots_ready && background_healthy && accounting_healthy && funded;
@@ -647,6 +679,7 @@ impl RuntimeHandle {
             accounting_healthy,
             eligible_accounts,
             unfundable_accounts,
+            fenced_accounts,
             unmanaged_accounts,
             unresolved_principals: unresolved as u64,
             ready,
@@ -707,6 +740,7 @@ impl RuntimeHandle {
             counter_overflow: false,
             refill: Some(LeaseStats::ZERO),
             snapshots: self.shared.snapshot_counters.snapshot(),
+            shares: self.shared.share_counters.snapshot(),
             accounting: self.shared.recorder.health(),
             sharding: self.shared.slots.sharding().occupancy(),
             contention: ContentionReport::collect(self.shared.slots.slots()),
@@ -776,6 +810,7 @@ impl InstanceRuntime {
     pub fn spawn(
         source: Arc<dyn SnapshotSource>,
         allocator: Arc<dyn LeaseAllocator>,
+        shares: Arc<dyn ShareAllocator>,
         sink: Arc<dyn UsageSink>,
         clock: Arc<dyn Clock>,
         config: InstanceRuntimeConfig,
@@ -797,6 +832,13 @@ impl InstanceRuntime {
             config.snapshots.clone(),
         )
         .map_err(|e| InstanceRuntimeConfigError(e.to_string()))?;
+        let shares = ShareManager::spawn(
+            shares,
+            Arc::clone(&map),
+            Arc::clone(&slots),
+            Arc::clone(&clock),
+            config.shares,
+        );
         let (stop, stopping) = watch::channel(None);
         let shared = Arc::new(Shared {
             engine: AdmissionEngine::new(map),
@@ -804,6 +846,7 @@ impl InstanceRuntime {
             recorder,
             snapshots_ready: snapshots.ready(),
             snapshot_counters: snapshots.counters(),
+            share_counters: shares.counters(),
             observations: Mutex::new(BTreeMap::new()),
             stop,
             stopping: AtomicBool::new(false),
@@ -816,7 +859,7 @@ impl InstanceRuntime {
             budget: config.shutdown_deadline,
         };
         let task = tokio::spawn(supervise(
-            shared, allocator, clock, config, snapshots, writer, changes, stopping,
+            shared, allocator, clock, config, snapshots, shares, writer, changes, stopping,
         ));
         Ok((
             Self {
@@ -1129,12 +1172,14 @@ async fn supervise(
     clock: Arc<dyn Clock>,
     config: InstanceRuntimeConfig,
     snapshots: SnapshotManager,
+    shares: ShareManager,
     writer: UsageWriter,
     mut changes: watch::Receiver<()>,
     mut stop: watch::Receiver<Option<Instant>>,
 ) -> RuntimeShutdownReport {
     let _liveness = SupervisorLiveness(Arc::clone(&shared));
     let mut ready = snapshots.ready();
+    let mut sharing = shares.health();
     let mut supervisor = Supervisor {
         shared: Arc::clone(&shared),
         allocator,
@@ -1168,6 +1213,7 @@ async fn supervise(
             changed = stop.changed() => { if changed.is_err() { break shared.request_shutdown(supervisor.config.shutdown_deadline); } }
             changed = changes.changed() => { if changed.is_err() { shared.failed.store(true, Ordering::Release); break shared.request_shutdown(supervisor.config.shutdown_deadline); } }
             () = async { while ready.changed().await.is_ok() {} } => { shared.failed.store(true, Ordering::Release); break shared.request_shutdown(supervisor.config.shutdown_deadline); }
+            () = async { while sharing.changed().await.is_ok() {} } => { shared.failed.store(true, Ordering::Release); break shared.request_shutdown(supervisor.config.shutdown_deadline); }
             () = shared.recorder.closed() => { shared.failed.store(true, Ordering::Release); break shared.request_shutdown(supervisor.config.shutdown_deadline); }
             exit = supervisor.cleanup.join_next(), if !supervisor.cleanup.is_empty() => {
                 match exit {
@@ -1215,6 +1261,14 @@ async fn supervise(
         Ok(Err(error)) => Err(RuntimeWriterError::Task(error)),
         Err(_) => Err(RuntimeWriterError::Deadline(shared.recorder.health())),
     };
+    // Shares are claimed for until the drain ends, so work still running
+    // keeps its slots attested, and are released only if it all finished: a
+    // request holds its usage permit for as long as it runs. The release runs
+    // beside the lease cleanup below and is joined after it: returning shares
+    // is a courtesy to the rest of the fleet, and an allocator that does not
+    // answer must not spend the time leases were given.
+    let drained = usage.as_ref().is_ok_and(|stats| stats.unresolved == 0);
+    let shares = shares.stop(deadline, drained);
     let accounts: Vec<_> = supervisor.accounts.keys().copied().collect();
     for account in accounts {
         supervisor.retire(account, deadline);
@@ -1236,6 +1290,7 @@ async fn supervise(
             }
         }
     }
+    shares.joined().await;
     let unfinished_accounts = shared
         .observations
         .lock()
@@ -1282,6 +1337,7 @@ mod health_tests {
                 recorder,
                 snapshots_ready,
                 snapshot_counters: Arc::new(SnapshotCounters::default()),
+                share_counters: Arc::new(ShareCounters::default()),
                 observations: Mutex::new(BTreeMap::new()),
                 stop,
                 stopping: AtomicBool::new(false),

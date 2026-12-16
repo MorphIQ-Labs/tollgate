@@ -124,10 +124,22 @@ type AccountKeysHook<S> =
 type InsertKeyWithinHook<S> = Hook<S, (KeyRecord, NonZeroUsize, Timestamp), Result<(), KeyError>>;
 type InsertKeyWithinAuditedHook<S> =
     Hook<S, (KeyRecord, NonZeroUsize, Timestamp), Result<AdminReceipt<()>, KeyError>>;
+type ClaimSharesHook<S> = Hook<
+    S,
+    (
+        tollgate_core::HolderId,
+        Vec<tollgate_store::ShareClaim>,
+        SignedDuration,
+        Timestamp,
+    ),
+    Result<Vec<tollgate_store::ShareOutcome>, tollgate_store::ShareError>,
+>;
 type PingHook<S> = Hook<S, (), Result<(), StoreError>>;
 
 pub struct DelegatingStore<S> {
     inner: Arc<S>,
+    // ShareAllocator
+    claim_shares: Option<ClaimSharesHook<S>>,
     // LeaseAllocator
     acquire: Option<AcquireHook<S>>,
     release: Option<ReleaseHook<S>>,
@@ -172,6 +184,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     pub fn wrapping(inner: Arc<S>) -> Self {
         Self {
             inner,
+            claim_shares: None,
             acquire: None,
             release: None,
             consolidate: None,
@@ -208,6 +221,29 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     /// The wrapped store, for a hook that wants it outside a call.
     pub fn inner(&self) -> &Arc<S> {
         &self.inner
+    }
+
+    /// Replace [`ShareAllocator::claim_shares`](tollgate_store::ShareAllocator::claim_shares).
+    pub fn on_claim_shares<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(
+                Arc<S>,
+                tollgate_core::HolderId,
+                Vec<tollgate_store::ShareClaim>,
+                SignedDuration,
+                Timestamp,
+            ) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = Result<Vec<tollgate_store::ShareOutcome>, tollgate_store::ShareError>>
+            + Send
+            + 'static,
+    {
+        self.claim_shares = Some(Arc::new(move |inner, (holder, claims, ttl, now)| {
+            Box::pin(f(inner, holder, claims, ttl, now))
+        }));
+        self
     }
 
     /// Replace [`LeaseAllocator::acquire`].
@@ -575,6 +611,33 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
     {
         self.ping = Some(Arc::new(move |inner, ()| Box::pin(f(inner))));
         self
+    }
+}
+
+// A release carries no hook yet: nothing substitutes it, so it delegates.
+#[async_trait]
+impl<S> tollgate_store::ShareAllocator for DelegatingStore<S>
+where
+    S: tollgate_store::ShareAllocator + Send + Sync + 'static,
+{
+    async fn claim_shares(
+        &self,
+        holder: tollgate_core::HolderId,
+        claims: &[tollgate_store::ShareClaim],
+        ttl: SignedDuration,
+        now: Timestamp,
+    ) -> Result<Vec<tollgate_store::ShareOutcome>, tollgate_store::ShareError> {
+        match &self.claim_shares {
+            Some(hook) => hook(Arc::clone(&self.inner), (holder, claims.to_vec(), ttl, now)).await,
+            None => self.inner.claim_shares(holder, claims, ttl, now).await,
+        }
+    }
+
+    async fn release_shares(
+        &self,
+        holder: tollgate_core::HolderId,
+    ) -> Result<(), tollgate_store::ShareError> {
+        self.inner.release_shares(holder).await
     }
 }
 
@@ -1186,6 +1249,26 @@ impl RejectingStore {
 /// A double that rejects every store call it is not explicitly given.
 pub fn rejecting(reason: &'static str) -> DelegatingStore<RejectingStore> {
     DelegatingStore::wrapping(Arc::new(RejectingStore::new(reason)))
+}
+
+#[async_trait]
+impl tollgate_store::ShareAllocator for RejectingStore {
+    async fn claim_shares(
+        &self,
+        _holder: tollgate_core::HolderId,
+        _claims: &[tollgate_store::ShareClaim],
+        _ttl: SignedDuration,
+        _now: Timestamp,
+    ) -> Result<Vec<tollgate_store::ShareOutcome>, tollgate_store::ShareError> {
+        unreachable!("{}: ShareAllocator::claim_shares", self.reason)
+    }
+
+    async fn release_shares(
+        &self,
+        _holder: tollgate_core::HolderId,
+    ) -> Result<(), tollgate_store::ShareError> {
+        unreachable!("{}: ShareAllocator::release_shares", self.reason)
+    }
 }
 
 #[async_trait]

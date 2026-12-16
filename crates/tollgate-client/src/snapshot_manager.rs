@@ -45,6 +45,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::Instrument as _;
 
+use tollgate_admission::FleetRateSupport;
 use tollgate_admission::{
     PublicationError, PublishableSnapshotUpdate, RefreshBatch, Refreshed, SnapshotMap,
     SnapshotRefresh, Watermark, accept_positive, accept_revoked, accept_unknown, accept_unreadable,
@@ -648,6 +649,46 @@ impl Publications {
             Self::Refreshed(updates) => updates.iter().map(Refreshed::principal).collect(),
         }
     }
+
+    /// What of this a host can enforce, and the principals it cannot. A map
+    /// refuses a batch whole, so one account this host cannot serve would
+    /// otherwise keep every principal read beside it from being refreshed.
+    fn enforceable(self, support: FleetRateSupport) -> (Self, Vec<Principal>) {
+        if let FleetRateSupport::LockFree = support {
+            return (self, Vec::new());
+        }
+        let can = |update: &PublishableSnapshotUpdate| match update {
+            PublishableSnapshotUpdate::Present { snapshot, .. } => support.allows(&snapshot.limits),
+            _ => true,
+        };
+        let mut refused = Vec::new();
+        let kept = match self {
+            Self::Push(mut updates) => {
+                updates.retain(|update| {
+                    let keep = can(update);
+                    if !keep {
+                        refused.push(update.principal());
+                    }
+                    keep
+                });
+                Self::Push(updates)
+            }
+            Self::Refreshed(updates) => Self::Refreshed(
+                updates
+                    .into_iter()
+                    .filter_map(|read| {
+                        let principal = read.principal();
+                        let kept = read.filter_map(|update| can(&update).then_some(update));
+                        if kept.is_none() {
+                            refused.push(principal);
+                        }
+                        kept
+                    })
+                    .collect(),
+            ),
+        };
+        (kept, refused)
+    }
 }
 
 /// The running manager's sole publication boundary. Runtime membership is
@@ -655,6 +696,8 @@ impl Publications {
 struct Publication {
     map: Arc<dyn SnapshotMap>,
     slots: Arc<SlotRegistry>,
+    /// Whether this host can enforce a snapshot's limits.
+    support: FleetRateSupport,
 }
 
 impl std::fmt::Debug for Publication {
@@ -929,35 +972,50 @@ impl Resolutions {
     ) -> Self {
         let mut resolutions = Self::new(tracked);
         slots.retain(&resolutions.tracked);
-        resolutions.publication = Some(Publication { map, slots });
+        resolutions.publication = Some(Publication {
+            map,
+            slots,
+            support: FleetRateSupport::current(),
+        });
         resolutions
     }
 
+    /// Publish `updates`, and return the principals refused: those this host
+    /// cannot enforce, and, if the map refuses the rest, all of them.
     fn publish(
         &mut self,
         updates: Publications,
         now: jiff::Timestamp,
         counters: &SnapshotCounters,
-    ) -> bool {
-        let principals = updates.principals();
-        let result = self
+    ) -> Vec<Principal> {
+        let publication = self
             .publication
             .as_ref()
-            .expect("a running manager owns publication")
-            .apply(updates, now);
-        if let Err(error) = result {
+            .expect("a running manager owns publication");
+        let (updates, mut refused) = updates.enforceable(publication.support);
+        if let Some(first) = refused.first() {
+            tracing::error!(
+                principals = refused.len(),
+                first_principal = ?first,
+                error = %PublicationError::FleetAtomicsUnavailable,
+                "snapshots this host cannot enforce were not published; serve these accounts elsewhere or scope their limits to the instance"
+            );
+        }
+        let principals = updates.principals();
+        if let Err(error) = publication.apply(updates, now) {
+            tracing::warn!(%error, "snapshot publication refused; affected principals remain unresolved and retry");
+            refused.extend(principals);
+        }
+        if !refused.is_empty() {
             counters
                 .publication_failures
                 .fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(%error, "snapshot publication refused; affected principals remain unresolved and retry");
-            for principal in principals {
-                self.discard(principal);
-                self.fetch_failed(principal);
-            }
-            false
-        } else {
-            true
         }
+        for &principal in &refused {
+            self.discard(principal);
+            self.fetch_failed(principal);
+        }
+        refused
     }
 
     fn discard(&mut self, principal: Principal) {
@@ -2111,11 +2169,10 @@ fn apply_fetches(
         }
     }
     if !updates.is_empty() {
-        let published = updates.iter().map(Refreshed::principal).collect::<Vec<_>>();
-        if !resolutions.publish(Publications::Refreshed(updates), clock.now(), counters) {
-            for principal in published {
-                completed.remove(&principal);
-            }
+        for principal in
+            resolutions.publish(Publications::Refreshed(updates), clock.now(), counters)
+        {
+            completed.remove(&principal);
         }
     }
     if pass == Pass::Beside {
@@ -2498,6 +2555,7 @@ mod tests {
         let publication = Publication {
             map: Arc::clone(&map) as Arc<dyn SnapshotMap>,
             slots,
+            support: FleetRateSupport::LockFree,
         };
         let principal = Principal(7);
         let snapshot = PublishableSnapshot::try_new(Arc::new(
@@ -2566,14 +2624,20 @@ mod tests {
                     watermark: None,
                 },
             );
-            assert!(resolutions.publish(
-                Publications::Refreshed(vec![read.read(|| PublishableSnapshotUpdate::Unknown {
-                    principal,
-                    until: t(10)
-                })]),
-                t(0),
-                &counters
-            ));
+            assert!(
+                resolutions
+                    .publish(
+                        Publications::Refreshed(vec![read.read(|| {
+                            PublishableSnapshotUpdate::Unknown {
+                                principal,
+                                until: t(10),
+                            }
+                        })]),
+                        t(0),
+                        &counters
+                    )
+                    .is_empty()
+            );
             let retained = ((principal.0 + 1) as usize).min(7);
             assert_eq!(resolutions.by_principal.len(), retained);
             assert_eq!(resolutions.negative.len(), retained);
@@ -2632,15 +2696,21 @@ mod tests {
                 generation: Generation(1),
             },
         );
-        assert!(resolutions.publish(
-            Publications::Refreshed(vec![read.read(|| PublishableSnapshotUpdate::Present {
-                principal: Principal(1),
-                snapshot,
-                lease: slots.slot(AccountId(1)),
-            })]),
-            t(0),
-            &counters
-        ));
+        assert!(
+            resolutions
+                .publish(
+                    Publications::Refreshed(vec![read.read(|| {
+                        PublishableSnapshotUpdate::Present {
+                            principal: Principal(1),
+                            snapshot,
+                            lease: slots.slot(AccountId(1)),
+                        }
+                    })]),
+                    t(0),
+                    &counters
+                )
+                .is_empty()
+        );
         assert_eq!(slots.bindings().len(), 1);
         changed.borrow_and_update();
         slots.drain_changes(t(0));
@@ -2657,6 +2727,91 @@ mod tests {
         assert!(!retired[0].eligible(t(0)));
         assert_eq!(resolutions.unresolved(t(0)), 2);
         assert_eq!(counters.snapshot().history_evictions, 1);
+    }
+
+    /// One account this host cannot enforce costs nobody else a refresh: it
+    /// alone is refused and retried, and what was read beside it is served.
+    #[test]
+    fn a_snapshot_this_host_cannot_enforce_is_refused_alone() {
+        use tollgate_admission::ArcSwapSnapshotMap;
+        use tollgate_core::{
+            AccountId, AccountSnapshot, AccountStatus, CostTable, CostUnits, LimitScope,
+            LocalSharding, PermissionBits, PublishableSnapshot, ResolvedLimits,
+        };
+        let (served, refused) = (Principal(1), Principal(2));
+        let map = Arc::new(ArcSwapSnapshotMap::new());
+        let (slots, _changed) = SlotRegistry::observed(LocalSharding::SINGLE);
+        let mut resolutions =
+            Resolutions::publishing([served, refused], map.clone(), slots.clone());
+        resolutions.publication.as_mut().unwrap().support = FleetRateSupport::Unavailable;
+        let counters = SnapshotCounters::new();
+        let present = |principal: Principal, generation: u64| {
+            let limits = if principal == refused {
+                ResolvedLimits::new(16)
+                    .with_weighted_rate(100, 100)
+                    .with_limit_scope(LimitScope::Fleet)
+            } else {
+                ResolvedLimits::new(16)
+            };
+            PublishableSnapshotUpdate::Present {
+                principal,
+                snapshot: PublishableSnapshot::try_new(Arc::new(
+                    AccountSnapshot::builder(
+                        AccountId(principal.0),
+                        Generation(generation),
+                        AccountStatus::Active,
+                        t(3_600),
+                        PermissionBits::bit(0),
+                        limits,
+                        Arc::new(CostTable::builder(CostUnits(1), CostUnits(1)).build()),
+                    )
+                    .build(),
+                ))
+                .unwrap(),
+                lease: slots.slot(AccountId(principal.0)),
+            }
+        };
+        let resolve = |resolutions: &mut Resolutions, generation| {
+            for principal in [served, refused] {
+                resolutions.insert(
+                    principal,
+                    Resolution::Present {
+                        deadline: t(3_600),
+                        generation: Generation(generation),
+                    },
+                );
+            }
+        };
+        let reads = resolutions
+            .prepare_refreshes(&[served, refused], &counters)
+            .unwrap()
+            .reads;
+        resolve(&mut resolutions, 1);
+        let updates = reads
+            .into_iter()
+            .map(|read| {
+                let principal = read.principal();
+                read.read(|| present(principal, 1))
+            })
+            .collect();
+        assert_eq!(
+            resolutions.publish(Publications::Refreshed(updates), t(0), &counters),
+            [refused]
+        );
+        assert!(map.get(&served).is_some());
+        assert!(map.get(&refused).is_none());
+        assert_eq!(resolutions.unresolved(t(0)), 1);
+        assert_eq!(counters.snapshot().publication_failures, 1);
+
+        // A push is judged the same way.
+        resolve(&mut resolutions, 2);
+        let pushed = vec![present(refused, 2), present(served, 2)];
+        assert_eq!(
+            resolutions.publish(Publications::Push(pushed), t(0), &counters),
+            [refused]
+        );
+        assert_eq!(resolutions.unresolved(t(0)), 1);
+        assert_eq!(counters.snapshot().publication_failures, 2);
     }
 
     #[test]
@@ -2693,14 +2848,20 @@ mod tests {
                 watermark: None,
             },
         );
-        assert!(!resolutions.publish(
-            Publications::Refreshed(vec![stale.read(|| PublishableSnapshotUpdate::Unknown {
-                principal: Principal(1),
-                until: t(10)
-            })]),
-            t(0),
-            &counters
-        ));
+        assert!(
+            !resolutions
+                .publish(
+                    Publications::Refreshed(vec![stale.read(|| {
+                        PublishableSnapshotUpdate::Unknown {
+                            principal: Principal(1),
+                            until: t(10),
+                        }
+                    })]),
+                    t(0),
+                    &counters
+                )
+                .is_empty()
+        );
         assert_eq!(resolutions.unresolved(t(0)), 2);
         assert!(resolutions.by_principal.is_empty());
         assert!(resolutions.negative.is_empty());
