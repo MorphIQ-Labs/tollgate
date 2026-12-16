@@ -191,10 +191,6 @@ pub(crate) struct ShareState {
 }
 
 impl ShareState {
-    pub(crate) fn limits_revision(&self) -> u32 {
-        self.enforced.limits_revision
-    }
-
     pub(crate) fn requests(&self) -> Option<&ShareBucket> {
         self.requests.as_ref()
     }
@@ -343,13 +339,13 @@ impl FleetState {
         self.wanted.swap(0, Ordering::Relaxed)
     }
 
-    /// Whether the share of the ceiling enforced now, cut from limits
-    /// `revision`, allows fewer than `ceiling` slots.
-    pub(crate) fn ceiling_is_below(&self, revision: u32, ceiling: u32) -> bool {
-        self.share.load().as_deref().is_some_and(|state| {
-            state.enforced.limits_revision == revision
-                && state.enforced.concurrency.is_some_and(|now| now < ceiling)
-        })
+    /// Whether the share of the ceiling enforced now allows fewer than
+    /// `ceiling` slots.
+    pub(crate) fn ceiling_is_below(&self, ceiling: u32) -> bool {
+        self.share
+            .load()
+            .as_deref()
+            .is_some_and(|state| state.enforced.concurrency.is_some_and(|now| now < ceiling))
     }
 
     /// The heaviest quote that reached the weighted limit since this was last
@@ -696,7 +692,7 @@ mod tests {
         fleet.enforce(first);
         assert_eq!(fleet.enforced(), Some(first));
         let state = fleet.load().clone().expect("a share is enforced");
-        assert_eq!(state.limits_revision(), 3);
+        assert_eq!(state.enforced.limits_revision, 3);
         assert_eq!(state.concurrency(), Some(4));
         assert!(state.weighted().is_none());
         assert!(

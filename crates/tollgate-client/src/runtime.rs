@@ -1256,16 +1256,19 @@ async fn supervise(
     let snapshot_report = tokio::time::timeout_at(deadline, snapshots.shutdown())
         .await
         .ok();
-    // After discovery stops, so no claim follows the release. The release
-    // runs beside the phases below and is joined after them: returning shares
-    // is a courtesy to the rest of the fleet, and an allocator that does not
-    // answer must not spend the time usage and leases were given.
-    let shares = shares.stop(deadline);
     let usage = match tokio::time::timeout_at(deadline, writer.shutdown()).await {
         Ok(Ok(stats)) => Ok(stats),
         Ok(Err(error)) => Err(RuntimeWriterError::Task(error)),
         Err(_) => Err(RuntimeWriterError::Deadline(shared.recorder.health())),
     };
+    // Shares are claimed for until the drain ends, so work still running
+    // keeps its slots attested, and are released only if it all finished: a
+    // request holds its usage permit for as long as it runs. The release runs
+    // beside the lease cleanup below and is joined after it: returning shares
+    // is a courtesy to the rest of the fleet, and an allocator that does not
+    // answer must not spend the time leases were given.
+    let drained = usage.as_ref().is_ok_and(|stats| stats.unresolved == 0);
+    let shares = shares.stop(deadline, drained);
     let accounts: Vec<_> = supervisor.accounts.keys().copied().collect();
     for account in accounts {
         supervisor.retire(account, deadline);

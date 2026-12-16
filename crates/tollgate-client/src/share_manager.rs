@@ -55,7 +55,8 @@ pub struct ShareClaimConfig {
     /// How long a granted share stands without being claimed again. It is
     /// how long the rest of the fleet waits for the share of an instance that
     /// died, so keep it a small multiple of `claim_interval`; it must be at
-    /// least twice it, or one late batch lapses every share.
+    /// least twice it and one `claim_timeout`, or one claim that hangs until
+    /// its timeout lapses every share.
     pub share_ttl: Duration,
     /// How long one batch may take before it counts as failed.
     pub claim_timeout: Duration,
@@ -74,8 +75,15 @@ impl ShareClaimConfig {
         if self.claim_timeout.is_zero() {
             return Err("shares.claim_timeout must be positive".into());
         }
-        if self.share_ttl < self.claim_interval.saturating_mul(2) {
-            return Err("shares.share_ttl must be at least twice shares.claim_interval".into());
+        let least = self
+            .claim_interval
+            .saturating_mul(2)
+            .saturating_add(self.claim_timeout);
+        if self.share_ttl < least {
+            return Err(
+                "shares.share_ttl must be at least twice shares.claim_interval plus shares.claim_timeout"
+                    .into(),
+            );
         }
         if SignedDuration::try_from(self.share_ttl).is_err() {
             return Err("shares.share_ttl is out of range".into());
@@ -432,6 +440,14 @@ fn renewal(lifetime: Duration, interval: Duration) -> Option<Duration> {
     (lifetime < interval.saturating_mul(2)).then_some(lifetime / 2)
 }
 
+/// How soon to claim again for an account whose claim went unanswered, if
+/// that is sooner than every `interval`: judged as a grant's renewal is, from
+/// what is left of the grant it still holds. `None` once nothing is left.
+fn retry(lapses_at: Option<Timestamp>, now: Timestamp, interval: Duration) -> Option<Duration> {
+    let left = Duration::try_from(lapses_at?.duration_since(now)).ok()?;
+    renewal(left, interval)
+}
+
 /// Whether a count of accounts in some state is the first above none: the
 /// moment to say so in the log, once, and not at every claim while it lasts.
 const fn began(now: u64, before: u64) -> bool {
@@ -558,11 +574,17 @@ fn apply(
             && (share == 0
                 || (u128::from(share) * 8 < u128::from(wanted) * 7 && wanted - share > 1))
     };
+    // A share too small to hold the heaviest quote presented refuses that
+    // quote however little of the rate it is short of.
     let rate = |pending: bool,
                 share: tollgate_core::RateShare,
                 whole: Option<tollgate_core::RateShare>,
-                wanted: u64| {
-        if starved(pending, share.rate(), wanted) || (share.is_zero() && wanted == 0) {
+                wanted: u64,
+                needed: u64| {
+        if starved(pending, share.rate(), wanted)
+            || (pending && share.burst() < needed)
+            || (share.is_zero() && wanted == 0)
+        {
             // A dimension the account does not limit has no bucket.
             whole.filter(|whole| !whole.is_zero())
         } else {
@@ -576,12 +598,14 @@ fn apply(
             grant.share.requests,
             published.map(|published| published.requests),
             demand.requests,
+            0,
         ),
         weighted: rate(
             grant.pending.weighted,
             grant.share.weighted,
             published.map(|published| published.weighted),
             demand.weighted,
+            demand.weighted_needed,
         ),
         concurrency: (!starved(
             grant.pending.concurrency,
@@ -626,6 +650,8 @@ struct Task {
     counters: Arc<ShareCounters>,
     held: BTreeMap<AccountId, Held>,
     quotes: BTreeMap<AccountId, QuoteWindow>,
+    /// The accounts claimed for in the last round.
+    serving: BTreeMap<AccountId, Arc<AccountAdmissionState>>,
     /// How long to wait before the next claim: the configured interval, or
     /// less where the allocator grants a shorter lifetime than was asked.
     wait: Duration,
@@ -651,6 +677,20 @@ impl Task {
             };
             if let Some(report) = state.share_report() {
                 states.insert(account, (state, report));
+            }
+        }
+        // An account claimed for until now and not any more keeps nothing
+        // that can lapse while nobody renews it. It may return between two
+        // rounds, and is then waited for as a new account is, from its first
+        // request and not from the next round.
+        let served = states
+            .iter()
+            .map(|(&account, (state, _))| (account, Arc::clone(state)))
+            .collect();
+        for (account, state) in std::mem::replace(&mut self.serving, served) {
+            if !states.contains_key(&account) {
+                state.reset_share();
+                state.share_stands_until(Timestamp::MAX);
             }
         }
         // An account this instance no longer serves as fleet-scoped is
@@ -878,7 +918,15 @@ impl Task {
         self.counters
             .accounts_without_share
             .store(without, Ordering::Relaxed);
-        // Half the shortest lifetime granted, so a grant is renewed before
+        // A claim that failed leaves the grant it would have renewed running
+        // out: try again in time for it, not a whole interval later.
+        for account in planned.keys() {
+            let lapses_at = self.held.get(account).and_then(|held| held.lapses_at);
+            if let Some(sooner) = retry(lapses_at, now, self.config.claim_interval) {
+                wait = wait.min(sooner);
+            }
+        }
+        // Half the shortest lifetime left, so a grant is renewed before
         // it lapses, but never more often than sixteen times the configured
         // rate: a lifetime that reads as nothing, because this instance's
         // clock runs ahead of the allocator's, must not become a claim every
@@ -928,7 +976,7 @@ impl Task {
     ) {
         let mut lapsed = 0u64;
         for account in unanswered {
-            let Some((state, _)) = states.get(account) else {
+            let Some((state, report)) = states.get(account) else {
                 continue;
             };
             let Some(held) = self.held.get_mut(account) else {
@@ -944,7 +992,8 @@ impl Task {
                     state.reset_share();
                     held.share = LimitShare::ZERO;
                 }
-                lapsed += 1;
+                // With nothing limited there is nothing to refuse for.
+                lapsed += u64::from(!report.published.is_zero());
             }
         }
         if began(
@@ -965,7 +1014,7 @@ impl Task {
 /// The running share manager.
 pub(crate) struct ShareManager {
     task: JoinHandle<()>,
-    stop: watch::Sender<Option<Instant>>,
+    stop: watch::Sender<Option<Stop>>,
     health: watch::Receiver<bool>,
     counters: Arc<ShareCounters>,
     /// The most the release at shutdown may take: one claim's allowance.
@@ -982,7 +1031,7 @@ impl ShareManager {
     ) -> Self {
         let counters = Arc::new(ShareCounters::default());
         let (health, alive) = TaskHealth::channel(true);
-        let (stop, mut stopping) = watch::channel(None::<Instant>);
+        let (stop, mut stopping) = watch::channel(None::<Stop>);
         let mut task = Task {
             // Drawn here, once: a restart is another holder, and what the
             // old one held lapses like a lease.
@@ -995,15 +1044,16 @@ impl ShareManager {
             counters: Arc::clone(&counters),
             held: BTreeMap::new(),
             quotes: BTreeMap::new(),
+            serving: BTreeMap::new(),
             wait: config.claim_interval,
             sequence: 0,
             claimed: false,
         };
         let task = tokio::spawn(async move {
             let _health = health;
-            let deadline = loop {
-                if let Some(deadline) = *stopping.borrow() {
-                    break deadline;
+            let Stop { deadline, drained } = loop {
+                if let Some(stop) = *stopping.borrow() {
+                    break stop;
                 }
                 // An answer that shrinks this instance frees nothing until
                 // the next claim attests it, so that claim does not wait.
@@ -1026,6 +1076,15 @@ impl ShareManager {
                 }
             };
             if !task.claimed {
+                return;
+            }
+            if !drained {
+                // Released, the slots of work still running here would be
+                // granted to others at once. Left, they stand until the grant
+                // lapses, which is the most that can be promised for them.
+                tracing::warn!(
+                    "requests still running at shutdown; limit shares are left to lapse at their expiry"
+                );
                 return;
             }
             // Give everything back, so the rest of the fleet does not wait
@@ -1054,23 +1113,34 @@ impl ShareManager {
         Arc::clone(&self.counters)
     }
 
-    /// Stop claiming and start releasing what is held, to finish by
+    /// Stop claiming and, if every request has finished, start releasing what
+    /// is held. `drained` says so; with work still running the shares are
+    /// left to lapse, because a release makes its slots grantable at once.
+    ///
+    /// Called once nothing more is admitted. The release is to finish by
     /// `deadline` or within two claim allowances, whichever is sooner.
     ///
     /// Returns at once. The release runs on the manager's task while the
     /// caller goes on with its own shutdown; [`Stopping::joined`] waits for
     /// it. A share not released lapses.
-    pub(crate) fn stop(self, deadline: Instant) -> Stopping {
+    pub(crate) fn stop(self, deadline: Instant, drained: bool) -> Stopping {
         // A claim in flight is waited for, then the release: two allowances.
         let deadline = Instant::now()
             .checked_add(self.release_timeout.saturating_mul(2))
             .map_or(deadline, |end| end.min(deadline));
-        self.stop.send_replace(Some(deadline));
+        self.stop.send_replace(Some(Stop { deadline, drained }));
         Stopping {
             task: self.task,
             deadline,
         }
     }
+}
+
+/// What a share manager is told when it is stopped.
+#[derive(Clone, Copy)]
+struct Stop {
+    deadline: Instant,
+    drained: bool,
 }
 
 /// A share manager that has been told to stop.

@@ -663,18 +663,13 @@ pub(crate) struct AccountPolicyState {
     /// Whether these limits bound the fleet, so that a share of them may be
     /// enforced in their place.
     fleet: bool,
-    /// The store revision these limits were installed at; a share is
-    /// enforced only when it was cut from the same one.
+    /// The store revision these limits were installed at.
     limits_revision: u32,
 }
 
 impl AccountPolicyState {
     pub(crate) fn is_fleet(&self) -> bool {
         self.fleet
-    }
-
-    pub(crate) fn limits_revision(&self) -> u32 {
-        self.limits_revision
     }
 
     pub(crate) fn rate(&self) -> &RateState {
@@ -1374,10 +1369,9 @@ impl AccountAdmissionState {
     /// A refusal hands the state back, because the staged caller still needs
     /// it to tally the denial against the map-owned counters.
     ///
-    /// `share` is the limits revision `account_limit` was read from, for an
-    /// account whose limits are fleet-scoped: whether the ceiling is a share
-    /// or the published ceiling the instance enforces while it has none. The
-    /// share is read again once the slot is taken, and a slot taken under a
+    /// `fleet` is whether the account's limits are fleet-scoped: whether the
+    /// ceiling is a share or the published ceiling the instance enforces
+    /// while it has none, the share is read again once the slot is taken, and a slot taken under a
     /// ceiling that has since been lowered is given back and refused. A share is lowered before the
     /// control plane reads what is in flight to attest it, so a request
     /// either is in flight when that is read, and is attested, or takes its
@@ -1387,7 +1381,7 @@ impl AccountAdmissionState {
     pub(crate) fn acquire_concurrency(
         state: Arc<Self>,
         account_limit: Option<std::num::NonZeroU32>,
-        share: Option<u32>,
+        fleet: bool,
         locality: Locality,
     ) -> Result<ConcurrencyGuard, (ConcurrencyRefusal, Arc<Self>)> {
         let principal_limit = state.snapshot.limits.principal_max_concurrent_requests();
@@ -1415,19 +1409,15 @@ impl AccountAdmissionState {
             return Err((ConcurrencyRefusal::Account, state));
         };
         state.lease.note_contention(lost);
-        if let (Some(revision), Some(ceiling)) = (share, account_limit)
-            && state
-                .limiter
-                .fleet()
-                .is_some_and(|fleet| fleet.ceiling_is_below(revision, ceiling.get()))
+        let fleet = state.limiter.fleet().filter(|_| fleet);
+        if let (Some(fleet), Some(ceiling)) = (fleet, account_limit)
+            && fleet.ceiling_is_below(ceiling.get())
         {
             state.limiter.concurrency.release(account_permit);
             state.principal_gauge.0.release(principal_permit);
             return Err((ConcurrencyRefusal::Lowered, state));
         }
-        if share.is_some()
-            && let Some(fleet) = state.limiter.fleet()
-        {
+        if let Some(fleet) = fleet {
             // What is held now, this request included: evidence of how many
             // slots the account wants here at once.
             fleet.occupy(state.limiter.concurrency.central.load());
@@ -1520,14 +1510,23 @@ impl AccountAdmissionState {
         if !config.fleet {
             return true;
         }
-        !fleet.lapsed(now)
-            && fleet.enforced().is_some_and(|share| {
-                (config.policy.request_rate().is_none()
-                    || !share.requests.is_some_and(|s| s.is_zero()))
-                    && (config.policy.weighted_rate().is_none()
-                        || !share.weighted.is_some_and(|s| s.is_zero()))
-                    && (config.max_concurrent_requests.is_none() || share.concurrency != Some(0))
-            })
+        // As admission judges it: a lapse, like a share of nothing, refuses
+        // in the dimensions the account limits and in no other.
+        let lapsed = fleet.lapsed(now);
+        let Some(share) = fleet.enforced() else {
+            return false;
+        };
+        let refuses = |limited: bool, nothing: bool| limited && (lapsed || nothing);
+        !(refuses(
+            config.policy.request_rate().is_some(),
+            share.requests.is_some_and(|s| s.is_zero()),
+        ) || refuses(
+            config.policy.weighted_rate().is_some(),
+            share.weighted.is_some_and(|s| s.is_zero()),
+        ) || refuses(
+            config.max_concurrent_requests.is_some(),
+            share.concurrency == Some(0),
+        ))
     }
 
     /// Forget active and deferred grants on resumption or release. Keep the

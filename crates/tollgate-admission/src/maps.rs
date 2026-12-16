@@ -365,6 +365,20 @@ fn requires_fleet_atomics(limits: &tollgate_core::ResolvedLimits) -> bool {
         && (limits.weighted_rate().is_some() || limits.request_rate().is_some())
 }
 
+/// Whether this host can enforce `limits`.
+///
+/// A fleet-scoped rate needs a lock-free double-width counter, which some
+/// CPUs lack. A map refuses a whole batch that holds one such snapshot, so a
+/// publisher asks this first and leaves out only what cannot be enforced.
+#[must_use]
+pub fn enforceable_here(limits: &tollgate_core::ResolvedLimits) -> bool {
+    enforceable_with(portable_atomic::AtomicU128::is_lock_free(), limits)
+}
+
+fn enforceable_with(lock_free: bool, limits: &tollgate_core::ResolvedLimits) -> bool {
+    lock_free || !requires_fleet_atomics(limits)
+}
+
 impl InstallBatch {
     fn prepare(
         self,
@@ -1017,6 +1031,9 @@ mod tests {
             (requests.with_weighted_rate(1, 1), true),
         ] {
             assert!(!requires_fleet_atomics(&limits));
+            let fleet = limits.with_limit_scope(LimitScope::Fleet);
+            assert!(enforceable_with(true, &fleet));
+            assert_eq!(enforceable_with(false, &fleet), !needs_atomic);
             assert_eq!(
                 requires_fleet_atomics(&limits.with_limit_scope(LimitScope::Fleet)),
                 needs_atomic
@@ -2093,7 +2110,7 @@ mod tests {
         let held = AccountAdmissionState::acquire_concurrency(
             Arc::clone(&first),
             first_account.max_concurrent_requests(),
-            None,
+            false,
             Locality::current(),
         )
         .unwrap();
@@ -2119,7 +2136,7 @@ mod tests {
             AccountAdmissionState::acquire_concurrency(
                 Arc::clone(&replacement),
                 replacement.limiter.current().max_concurrent_requests(),
-                None,
+                false,
                 Locality::current(),
             )
             .unwrap_err()
@@ -2133,7 +2150,7 @@ mod tests {
             AccountAdmissionState::acquire_concurrency(
                 replacement,
                 replacement_account.max_concurrent_requests(),
-                None,
+                false,
                 Locality::current(),
             )
             .unwrap(),
