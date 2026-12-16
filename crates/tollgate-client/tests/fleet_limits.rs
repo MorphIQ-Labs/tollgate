@@ -1439,19 +1439,25 @@ async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
     }
     let clock = clock();
     let down = Arc::new(AtomicBool::new(false));
+    let stall_last = Arc::new(AtomicBool::new(false));
     let fail_first = Arc::new(AtomicBool::new(false));
     let allocator: Arc<dyn ShareAllocator> = Arc::new(
         DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
             let down = Arc::clone(&down);
+            let stall_last = Arc::clone(&stall_last);
             let fail_first = Arc::clone(&fail_first);
             move |store, holder, claims, ttl, now| {
                 let down = Arc::clone(&down);
+                let stall = stall_last.load(Ordering::SeqCst) && claims[0].account == last;
                 let failing = if fail_first.load(Ordering::SeqCst) {
                     ACCOUNT
                 } else {
                     last
                 };
                 async move {
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
                     if down.load(Ordering::SeqCst)
                         && claims.iter().any(|claim| claim.account == failing)
                     {
@@ -1462,7 +1468,9 @@ async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
             }
         }),
     );
-    let mut instance = Instance::start_claiming(&store, allocator, &clock).await;
+    let mut cfg = config();
+    cfg.shares.share_ttl = CLAIM_INTERVAL * 2;
+    let mut instance = Instance::start_with(&store, allocator, &clock, cfg).await;
     let every = accounts as u64;
     for _ in 0..600 {
         if instance.handle.report().shares.accounts == every {
@@ -1471,6 +1479,19 @@ async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(instance.handle.report().shares.accounts, every);
+    instance.rounds(2).await;
+
+    // The last batch never returns, and its configured timeout alone
+    // exceeds a TTL. Keep advancing both clocks across several renewals.
+    stall_last.store(true, Ordering::SeqCst);
+    for _ in 0..120 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        clock.advance(SignedDuration::from_millis(1));
+        assert_eq!(instance.request_at(clock.now()), Ok(()));
+        instance.finish();
+    }
+    assert_eq!(instance.handle.readiness(clock.now()).fenced_accounts, 1);
+    stall_last.store(false, Ordering::SeqCst);
     instance.rounds(2).await;
 
     down.store(true, Ordering::SeqCst);

@@ -55,10 +55,10 @@ pub struct ShareClaimConfig {
     /// How long a granted share stands without being claimed again. It is
     /// how long the rest of the fleet waits for the share of an instance that
     /// died, so keep it a small multiple of `claim_interval`; it must be at
-    /// least twice it and one `claim_timeout`, or one claim that hangs until
-    /// its timeout lapses every share.
+    /// least twice it, or one late batch lapses every share.
     pub share_ttl: Duration,
-    /// How long one batch may take before it counts as failed.
+    /// Maximum time for one batch. Multiple batches also divide the time
+    /// until renewal so a stalled batch cannot consume another's turn.
     pub claim_timeout: Duration,
 }
 
@@ -75,15 +75,8 @@ impl ShareClaimConfig {
         if self.claim_timeout.is_zero() {
             return Err("shares.claim_timeout must be positive".into());
         }
-        let least = self
-            .claim_interval
-            .saturating_mul(2)
-            .saturating_add(self.claim_timeout);
-        if self.share_ttl < least {
-            return Err(
-                "shares.share_ttl must be at least twice shares.claim_interval plus shares.claim_timeout"
-                    .into(),
-            );
+        if self.share_ttl < self.claim_interval.saturating_mul(2) {
+            return Err("shares.share_ttl must be at least twice shares.claim_interval".into());
         }
         if SignedDuration::try_from(self.share_ttl).is_err() {
             return Err("shares.share_ttl is out of range".into());
@@ -438,6 +431,16 @@ fn published_for(report: &ShareReport, grant: &ShareGrant) -> Option<LimitShare>
 /// before the claim after next.
 fn renewal(lifetime: Duration, interval: Duration) -> Option<Duration> {
     (lifetime < interval.saturating_mul(2)).then_some(lifetime / 2)
+}
+
+/// Keep the configured timeout for a single batch. For multiple batches
+/// reserve an equal part of the renewal interval for each, even if every
+/// preceding batch hangs. No concurrent requests or extra claim copies.
+fn batch_timeout(maximum: Duration, interval: Duration, batches: usize) -> Duration {
+    if batches == 1 {
+        return maximum;
+    }
+    maximum.min(interval / u32::try_from(batches).unwrap_or(u32::MAX))
 }
 
 /// How soon to claim again for an account whose claim went unanswered, if
@@ -815,9 +818,11 @@ impl Task {
         let (mut short_lived, mut wait) = (0u64, self.config.claim_interval);
         // Give each independent batch one bounded attempt. Apply each
         // response immediately so a later timeout cannot age it out.
-        for batch in claims.chunks(MAX_SHARE_CLAIMS) {
+        let batches = claims.chunks(MAX_SHARE_CLAIMS);
+        let count = batches.len();
+        for batch in batches {
             let answers = tokio::time::timeout(
-                self.config.claim_timeout,
+                batch_timeout(self.config.claim_timeout, self.wait.min(wait), count),
                 self.allocator
                     .claim_shares(self.holder, batch, ttl, self.clock.now()),
             )
@@ -1063,6 +1068,7 @@ impl ShareManager {
                 // abandoned: one dropped here could still be settled by the
                 // allocator after the release below, and leave a grant
                 // standing for an instance that has gone.
+                let started = Instant::now();
                 if task.round(false).await {
                     task.round(true).await;
                 }
@@ -1072,7 +1078,7 @@ impl ShareManager {
                             return;
                         }
                     }
-                    () = tokio::time::sleep(task.wait) => {}
+                    () = tokio::time::sleep(task.wait.saturating_sub(started.elapsed())) => {}
                 }
             };
             if !task.claimed {
@@ -1213,6 +1219,28 @@ mod tests {
             weighted: RateShare::of(250, 500, 1500),
             concurrency: 5,
         }
+    }
+
+    #[test]
+    fn batches_share_the_renewal_interval_and_keep_their_timeout_cap() {
+        assert_eq!(batch_timeout(4 * SECOND, SECOND, 1), 4 * SECOND);
+        assert_eq!(batch_timeout(4 * SECOND, SECOND, 2), SECOND / 2);
+        assert_eq!(batch_timeout(4 * SECOND, SECOND, 3), SECOND / 3);
+        assert_eq!(batch_timeout(SECOND, 4 * SECOND, 2), SECOND);
+        let now = Timestamp::UNIX_EPOCH;
+        assert_eq!(retry(None, now, SECOND), None);
+        assert_eq!(
+            retry(Some(now - SignedDuration::from_secs(1)), now, SECOND),
+            None
+        );
+        assert_eq!(
+            retry(Some(now + SignedDuration::from_secs(1)), now, SECOND),
+            Some(SECOND / 2)
+        );
+        assert_eq!(
+            retry(Some(now + SignedDuration::from_secs(2)), now, SECOND),
+            None
+        );
     }
 
     #[test]
