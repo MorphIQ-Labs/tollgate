@@ -10914,8 +10914,9 @@ new sequence and leave an apparently current answer.
 Snapshot refresh and claims advance independently. A deferred grant can
 activate during a subsequent claim, so the holder must still attest it.
 Superseded rates are surrendered independently of occupied slots. Resuming
-after a gap resets enforcement and the deadline while keeping the demand
-history. A principal can move between registry selection and map lookup,
+after a gap resets enforcement, the deadline and the rate window. Keeping
+the old timestamp averaged active traffic over the suspension. The new
+window keeps the counter offsets, outstanding peaks and quote history. A principal can move between registry selection and map lookup,
 so claims and readiness check the resolved account identity. Readiness
 combines funding and grant usability for the same account, including
 expiry at the supplied timestamp. Each batch gets an independent timeout.
@@ -10931,16 +10932,31 @@ slots reserved but answers each holder with at most its fair part until drain.
 Rate reservations already restart on a revision change. A late central permit
 is rechecked against the current share even across revision changes and first
 activation. Sharded permits predate activation and are already counted.
+Removing the ceiling leaves the central gauge active. Old slot demand used
+to turn a zero answer into a closed gauge even though readiness saw no
+ceiling. Publication now resolves both immediate and deferred answers
+against the matching policy once, removing disabled dimensions before
+the permit recheck can observe them. Skipping the recheck for every caller
+that saw no ceiling would reopen the first-activation race.
 
 **Sampling and deadlines.** A one-second test concealed the oscillation of
 one request every other half-second. A four-sample window selects the span
 closest to a second before smoothing both rate dimensions. Demand still
 appears on first activity and clears on the fourth empty measurement.
 The window has constant work and storage per account on the claiming task.
-For several batches the renewal interval is divided among attempts and
-elapsed time counts toward the next wakeup. A failed store call that
-returns immediately cannot exercise a stalled batch, so the regression
-also holds the last call open past a TTL.
+Slot demand uses occupancy peaks. Summing refusals treated sequential
+attempts at a fence as concurrent work and inflated the first recovery
+claim. A peak is consumed by an answered measurement. A shrink in another
+batch can cause an immediate attestation after a failed measurement, but
+that attestation repeats the previous demand and leaves the peak intact.
+
+A single hung call previously held the task beyond grant expiry. Its timeout
+now accounts for the earliest live deadline. Several batches split the
+configured interval, with elapsed time counting toward the next wakeup.
+Using the shorter retry delay as the next timeout made recovery impossible
+for a healthy allocator whose latency fit the original budget. Tests use a
+hung call and delayed successful responses because immediate errors alone
+miss both timing failures.
 
 The publisher queries fleet rate support once and skips filtering on a
 capable host. Otherwise a refused principal is retried independently.

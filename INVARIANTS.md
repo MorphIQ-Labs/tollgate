@@ -4499,6 +4499,9 @@ suites, each at its backend's highest storable total),
     The surplus check uses the sum across holders, including occupied slots.
     For unstamped policies, a generation that changes limits updates the
     affected buckets. Unchanged reinstalls keep their balances (47).
+    At publication only dimensions enabled in the matching limits can
+    enforce a grant. This applies equally to immediate and deferred answers.
+    Removing a ceiling leaves no share ceiling, even on an active gauge.
 
     **Enforced locally.** In each dimension an instance enforces either the
     share it was last told or the whole published limit, and nothing between.
@@ -4589,11 +4592,11 @@ suites, each at its backend's highest storable total),
     none coming, enforces none: the limit is in use elsewhere. An answer that
     shrinks the instance is attested by a claim sent at once, which measures
     nothing, and a ceiling lowered below what is in flight is attested only
-    as that drains. What the task has read of an account is kept for as long
-    as the instance knows the account, served or not, so an account that is
-    suspended, or whose snapshot lapses, is measured from where it left off
-    when it returns; a tally that reads lower than it did has started again
-    and is read from its beginning. A grant that lapses in less than twice the
+    as that drains. The task keeps cumulative counter offsets, unreported
+    peaks and the quote window while the instance knows the account. After
+    suspension or a gap in snapshot coverage, the first measurement spans
+    one configured interval and starts fresh smoothing. Time away contributes
+    no samples. A tally that reads lower has restarted and is read from zero. A grant that lapses in less than twice the
     claim interval, because the allocator allows a shorter lifetime than was
     asked, is reported (`accounts_short_lived`) and claimed for again at half
     its lifetime, and never more than sixteen times as often as configured. At
@@ -4625,12 +4628,12 @@ suites, each at its backend's highest storable total),
     eighth of the previous report (at least one unit) must persist for
     sixteen readings. Larger drops apply immediately. Four quiet intervals
     clear demand. This bounds the margin on steady whole-unit traffic
-    without assigning a spare unit to every small holder. For the ceiling it is the most slots wanted at once: what
-    is in flight with what was refused, or one more than the share that
-    refused a request, or the most held together, if either is more, since
-    requests that came together and are gone leave nothing in flight; that
-    reading is kept until a claim
-    that reports it is answered. It is held
+    without assigning a spare unit to every small holder. Slot demand is
+    the maximum of current occupancy, measured peak occupancy, occupancy
+    plus one at a known refusal, and one if any request reached the ceiling.
+    Refusals without known occupancy count in telemetry only. The task
+    retains the peak until a measured claim carrying it receives an answer.
+    A successful shrink attestation cannot clear it. Demand is held
     as a peak that is let go an eighth an interval, with no margin: it rises
     with the peak and follows it down once the peak has fallen by more than a
     quarter.
@@ -4687,7 +4690,7 @@ suites, each at its backend's highest storable total),
     grant says nothing by then. An account the allocator answers it does not
     divide has no grant while that answer applies. A gap in claiming or
     a new fleet policy ends that exemption. Resumption clears old grants,
-    deferred answers and fences while retaining measurement history.
+    deferred answers and fences while retaining the counter offsets.
     Readiness evaluates grant usability at the probe time. With no limited
     dimension, expiry blocks neither admission nor readiness. Fixed tracking
     requires every eligible account to be usable and funded, All requires
@@ -4697,8 +4700,12 @@ suites, each at its backend's highest storable total),
     instant each request states, so it takes effect at the lapse whether the
     claiming task is slow, stuck or gone; a grant that has lapsed by the
     time its answer arrives counts as a failed renewal and a short-lived
-    grant. Multiple batches divide the renewal interval equally, each
-    capped by the configured timeout. Successful answers apply immediately. The claiming task reports failure,
+    grant. Every call is capped by the configured timeout. A single batch
+    also uses at most the time until the earliest live grant or initial
+    patience deadline, or one configured interval if none remains. Multiple
+    batches divide the configured claim interval equally. An accelerated
+    retry never reduces that allowance. Successful answers apply immediately.
+    The claiming task reports failure
     for the accounts whose own claim went unanswered and no others, and
     surrenders the grant while continuing to attest occupied slots. A grant's lapse is stated on the allocator's
     clock and read on the instance's, as a lease's expiry is: an instance
@@ -4846,6 +4853,15 @@ suites, each at its backend's highest storable total),
     `an_instance_that_cannot_claim_stops_serving_when_its_grant_lapses`,
     `an_instance_never_answered_stops_serving_after_one_share_lifetime`,
     `a_failed_batch_does_not_fence_the_accounts_of_an_answered_one`,
+    `a_retry_keeps_the_batch_budget_after_a_shortened_wait`,
+    `another_batch_attesting_a_shrink_cannot_erase_an_unreported_peak`,
+    `a_hung_single_batch_cannot_block_renewal_past_the_grant`,
+    `only_a_live_grant_bounds_the_next_attempt`,
+    `resumption_preserves_counter_offsets_and_unreported_peaks`,
+    `a_returning_account_reports_its_first_interval_at_full_rate`,
+    `a_lapse_counts_every_refusal_but_requests_only_one_slot_on_recovery`,
+    `removed_dimensions_ignore_zero_grants_in_either_publication_order`,
+    `removing_a_fleet_ceiling_keeps_the_rate_limited_account_usable`,
     `an_account_that_returns_after_its_grant_lapsed_is_waited_for_like_a_new_one`,
     `an_account_the_allocator_does_not_divide_is_never_fenced`,
     `a_grant_with_almost_no_life_left_is_not_claimed_for_without_limit`,

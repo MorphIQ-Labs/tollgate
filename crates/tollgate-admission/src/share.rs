@@ -389,32 +389,38 @@ impl FleetState {
     /// the published limit an instance serves before it is told a share is
     /// spent from the bucket the share will be cut from, so nothing spent
     /// before the answer can be spent again after it.
-    pub(crate) fn begin(
-        &self,
-        revision: u32,
-        requests: Option<RateShare>,
-        weighted: Option<RateShare>,
-    ) {
-        self.enforce(EnforcedShare {
-            limits_revision: revision,
-            requests,
-            weighted,
-            concurrency: None,
-        });
-        // The control plane may have answered for these limits before they
-        // were installed. That share is cut from the bucket just begun.
+    pub(crate) fn begin(&self, revision: u32, whole: LimitShare) {
+        // Publish once. A grant that arrived first must already apply
+        // when a reader sees the new revision.
         let ahead = self
             .ahead
             .lock()
             .expect("deferred share poisoned")
             .take_if(|share| share.limits_revision <= revision);
-        if let Some(share) = ahead.filter(|share| share.limits_revision == revision) {
-            self.enforce(EnforcedShare {
-                requests: share.requests.or(requests),
-                weighted: share.weighted.or(weighted),
-                ..share
+        let share = ahead
+            .filter(|share| share.limits_revision == revision)
+            .unwrap_or(EnforcedShare {
+                limits_revision: revision,
+                requests: None,
+                weighted: None,
+                concurrency: None,
             });
-        }
+        self.install(share, whole);
+    }
+
+    /// Resolve both immediate and deferred answers against the limits they
+    /// were cut from. Demand can outlive a dimension. A zero grant for a
+    /// removed ceiling must never close a previously activated central gauge.
+    pub(crate) fn install(&self, share: EnforcedShare, whole: LimitShare) {
+        let rate = |part: Option<RateShare>, published: RateShare| {
+            (!published.is_zero()).then_some(part.unwrap_or(published))
+        };
+        self.enforce(EnforcedShare {
+            requests: rate(share.requests, whole.requests),
+            weighted: rate(share.weighted, whole.weighted),
+            concurrency: std::num::NonZeroU32::new(whole.concurrency).and(share.concurrency),
+            ..share
+        });
     }
 
     /// Keep `share`, cut from limits not installed here, until they are.

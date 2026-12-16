@@ -57,8 +57,9 @@ pub struct ShareClaimConfig {
     /// died, so keep it a small multiple of `claim_interval`; it must be at
     /// least twice it, or one late batch lapses every share.
     pub share_ttl: Duration,
-    /// Maximum time for one batch. Multiple batches also divide the time
-    /// until renewal so a stalled batch cannot consume another's turn.
+    /// Maximum time for one batch. A single batch is bounded by the
+    /// earliest live deadline. Multiple batches divide the configured
+    /// interval equally, even when a failure brings the next retry forward.
     pub claim_timeout: Duration,
 }
 
@@ -242,6 +243,26 @@ impl QuoteWindow {
 }
 
 impl Held {
+    /// Start a fresh measurement without replaying cumulative totals or
+    /// dropping peaks that haven't reached the allocator. Retain the new
+    /// revision so occupancy still attests work that survived the gap.
+    fn resumed(&self, limits_revision: u32) -> Self {
+        Self {
+            limits_revision,
+            asked: self.asked,
+            refused: self.refused,
+            slots: self.slots,
+            heaviest: self.heaviest,
+            ..Self::default()
+        }
+    }
+
+    /// An expired grant has no time left to protect. Recovery still needs
+    /// a usable timeout, including at the exact instant of lapse.
+    fn live_deadline(&self, now: Timestamp) -> Option<Timestamp> {
+        self.lapses_at.filter(|&at| at > now)
+    }
+
     /// Advance a live window even on quiet rounds. Accounts without
     /// weighted work need no entry in the window index.
     fn record_quote(
@@ -260,7 +281,6 @@ impl Held {
     /// still waiting for its own snapshot when a second revision arrives.
     fn renew(mut self, report: &ShareReport, grant: &ShareGrant) -> (Self, EnforcedShare, bool) {
         let prior = (self.limits_revision, self.share);
-        self.slots = 0;
         let (enforced, shrank) = apply(&mut self, grant, published_for(report, grant));
         if grant.share.is_zero()
             && (report.limits_revision..grant.limits_revision).contains(&prior.0)
@@ -415,7 +435,6 @@ fn released(next: &Held, limits_revision: u32) -> Held {
     Held {
         limits_revision,
         share: LimitShare::ZERO,
-        slots: 0,
         // Not divided, so not the allocator's to take back.
         lapses_at: None,
         unshared: true,
@@ -436,14 +455,21 @@ fn renewal(lifetime: Duration, interval: Duration) -> Option<Duration> {
     (lifetime < interval.saturating_mul(2)).then_some(lifetime / 2)
 }
 
-/// Keep the configured timeout for a single batch. For multiple batches
-/// reserve an equal part of the renewal interval for each, even if every
-/// preceding batch hangs. No concurrent requests or extra claim copies.
-fn batch_timeout(maximum: Duration, interval: Duration, batches: usize) -> Duration {
-    if batches == 1 {
-        return maximum;
-    }
-    maximum.min(interval / u32::try_from(batches).unwrap_or(u32::MAX))
+/// A lone call cannot hold up recovery past the earliest live grant or
+/// initial patience deadline. With several independent batches, give each
+/// a stable turn. A failing batch may accelerate retries but must never
+/// shorten the time available to the other calls or its own next attempt.
+fn batch_timeout(
+    config: ShareClaimConfig,
+    batches: usize,
+    remaining: Option<Duration>,
+) -> Duration {
+    let allowance = if batches == 1 {
+        remaining.unwrap_or(config.claim_interval)
+    } else {
+        config.claim_interval / u32::try_from(batches).unwrap_or(u32::MAX)
+    };
+    config.claim_timeout.min(allowance)
 }
 
 /// How soon to claim again for an account whose claim went unanswered, if
@@ -534,7 +560,6 @@ fn track_rate(
 /// The claim for one account, and the record it will be answered against.
 /// `interval` is the time since the last claim was planned.
 fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, ShareDemand, Held) {
-    let refused = refused_since(held, report);
     let sample = RateSample {
         elapsed: interval,
         requests: since(report.asked.requests, held.asked.requests),
@@ -557,17 +582,12 @@ fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, S
         window.weighted,
         window.elapsed,
     );
-    // Slots wanted now: what is in flight, what was refused for want of
-    // one, and at least one if anything arrived at all, even if it has
-    // already finished.
-    let wanted = u64::from(report.in_flight)
-        .saturating_add(refused.concurrency)
-        // Requests that came together and are gone left nothing in flight:
-        // a share of one slot that refused one of two was wanted twice.
-        .max(held.slots)
-        .max(u64::from(
-            since(report.asked.concurrency, held.asked.concurrency) > 0,
-        ));
+    // The gauge records a known refusal as occupancy plus one. Sequential
+    // refusals (especially at a fence) are not simultaneous requests.
+    // An arrival with unknown occupancy establishes only a need for one.
+    let wanted = u64::from(report.in_flight).max(held.slots).max(u64::from(
+        since(report.asked.concurrency, held.asked.concurrency) > 0,
+    ));
     let (concurrency, quiet_concurrency) =
         track_peak(held.level.concurrency, held.quiet.concurrency, wanted);
     let level = ShareTally {
@@ -590,6 +610,9 @@ fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, S
     };
     let enforcing = attest(held, report);
     let next = Held {
+        // Committed only on an answer to this measurement. An intervening
+        // attestation repeats old demand and cannot acknowledge the peak.
+        slots: 0,
         recent: [sample, held.recent[0], held.recent[1]],
         asked: report.asked,
         refused: report.refused,
@@ -766,9 +789,8 @@ impl Task {
         // An account this instance no longer serves as fleet-scoped is
         // claimed for no longer; what the allocator reserved lapses. What was
         // read of it is kept while the instance knows the account at all,
-        // because the tallies it was read from are: an account that is
-        // suspended, or whose snapshot lapses for a round, comes back
-        // measured from where it left off and not from the beginning.
+        // because the tallies it was read from are. A returning account
+        // starts a fresh sampling window at its previous counter offsets.
         #[allow(
             clippy::disallowed_methods,
             reason = "pure, total predicate over an ordered map"
@@ -784,6 +806,7 @@ impl Task {
         let ttl = SignedDuration::try_from(self.config.share_ttl)
             .expect("the configuration was validated before the task started");
         let patience = now.checked_add(ttl).unwrap_or(Timestamp::MAX);
+        let mut earliest = None;
         let mut claims = Vec::with_capacity(states.len());
         let mut planned = BTreeMap::new();
         for (&account, (state, report)) in &states {
@@ -795,12 +818,7 @@ impl Task {
                 || (held.unshared && held.limits_revision != report.limits_revision)
             {
                 state.reset_share();
-                held.lapses_at = None;
-                held.unshared = false;
-                held.share = LimitShare::ZERO;
-                // A returning holder can still have occupied slots under
-                // its old reservation. Attest those even after a gap.
-                held.limits_revision = report.limits_revision;
+                *held = held.resumed(report.limits_revision);
             }
             held.round = self.sequence;
             // An instance that is never answered is given one share lifetime
@@ -811,6 +829,9 @@ impl Task {
             } else {
                 *held.lapses_at.get_or_insert(patience)
             };
+            if let Some(at) = held.live_deadline(now) {
+                earliest = Some(earliest.map_or(at, |first: Timestamp| first.min(at)));
+            }
             // Admission judges the lapse itself, from the instant each
             // request states: it does not wait for this task to notice.
             state.share_stands_until(lapses_at);
@@ -823,6 +844,11 @@ impl Task {
                 // Over the time that actually passed: a claim that failed
                 // left the tallies where they were, so this one measures
                 // several intervals' traffic over several intervals.
+                // A failed first attempt still starts the clock for the
+                // next measurement, including on resumption.
+                if held.measured.is_none() {
+                    held.measured = measuring.checked_sub(self.config.claim_interval);
+                }
                 let elapsed = held.measured.map_or(self.config.claim_interval, |at| {
                     measuring.duration_since(at)
                 });
@@ -886,10 +912,12 @@ impl Task {
         // Give each independent batch one bounded attempt. Apply each
         // response immediately so a later timeout cannot age it out.
         let batches = claims.chunks(MAX_SHARE_CLAIMS);
-        let count = batches.len();
+        let remaining = earliest
+            .map(|at| Duration::try_from(at.duration_since(self.clock.now())).unwrap_or_default());
+        let timeout = batch_timeout(self.config, batches.len(), remaining);
         for batch in batches {
             let answers = tokio::time::timeout(
-                batch_timeout(self.config.claim_timeout, self.wait.min(wait), count),
+                timeout,
                 self.allocator
                     .claim_shares(self.holder, batch, ttl, self.clock.now()),
             )
@@ -938,7 +966,6 @@ impl Task {
                 let before = state.enforced_share();
                 match outcome.answer {
                     ShareAnswer::Granted(grant) => {
-                        // Answered: the slots it reported wanting were heard.
                         let (held, enforced, told_to_shrink) = next.renew(report, &grant);
                         shrank |= told_to_shrink;
                         // The allocator may allow less than the lifetime asked
@@ -954,7 +981,6 @@ impl Task {
                         state.enforce_share(enforced);
                         state.share_stands_until(grant.expires_at);
                         pending += u64::from(grant.pending.any());
-                        without += u64::from(without_share(&enforced));
                     }
                     // The allocator does not divide this account: its limits
                     // bound each instance, whatever this instance's snapshot
@@ -966,7 +992,9 @@ impl Task {
                         state.share_stands_until(Timestamp::MAX);
                     }
                 }
-                if state.enforced_share() != before {
+                let after = state.enforced_share();
+                without += u64::from(after.as_ref().is_some_and(without_share));
+                if after != before {
                     self.counters.share_changes.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1289,11 +1317,59 @@ mod tests {
     }
 
     #[test]
+    fn resumption_preserves_counter_offsets_and_unreported_peaks() {
+        let first = report(7, 2, 40, 12);
+        let (_, _, mut held) = plan(&Held::default(), &first, SECOND);
+        held.heaviest = 71;
+        held.slots = 3;
+        held.measured = Some(Instant::now());
+        let fresh = held.resumed(8);
+        assert!(fresh.measured.is_none());
+        let current = report(8, 2, 44, 13);
+        assert_eq!(refused_since(&fresh, &current).concurrency, 1);
+        let (attested, demand, _) = plan(&fresh, &current, SECOND);
+        assert_eq!(attested.concurrency, 2);
+        assert_eq!(demand.requests, 4);
+        assert_eq!(demand.weighted, 204 + 12);
+        assert_eq!(demand.weighted_needed, 71);
+        assert_eq!(demand.concurrency, 3);
+    }
+
+    #[test]
+    fn only_a_live_grant_bounds_the_next_attempt() {
+        let expiry = Timestamp::UNIX_EPOCH;
+        let held = Held {
+            lapses_at: Some(expiry),
+            ..Held::default()
+        };
+        assert_eq!(
+            held.live_deadline(expiry - SignedDuration::from_micros(1)),
+            Some(expiry)
+        );
+        assert_eq!(held.live_deadline(expiry), None);
+        assert_eq!(
+            held.live_deadline(expiry + SignedDuration::from_micros(1)),
+            None
+        );
+    }
+
+    #[test]
     fn batches_share_the_renewal_interval_and_keep_their_timeout_cap() {
-        assert_eq!(batch_timeout(4 * SECOND, SECOND, 1), 4 * SECOND);
-        assert_eq!(batch_timeout(4 * SECOND, SECOND, 2), SECOND / 2);
-        assert_eq!(batch_timeout(4 * SECOND, SECOND, 3), SECOND / 3);
-        assert_eq!(batch_timeout(SECOND, 4 * SECOND, 2), SECOND);
+        let config = ShareClaimConfig {
+            claim_timeout: 4 * SECOND,
+            claim_interval: SECOND,
+            share_ttl: 10 * SECOND,
+        };
+        assert_eq!(batch_timeout(config, 1, None), SECOND);
+        assert_eq!(batch_timeout(config, 1, Some(SECOND / 4)), SECOND / 4);
+        assert_eq!(batch_timeout(config, 1, Some(8 * SECOND)), 4 * SECOND);
+        assert_eq!(batch_timeout(config, 2, Some(SECOND / 4)), SECOND / 2);
+        assert_eq!(batch_timeout(config, 3, None), SECOND / 3);
+        let short = ShareClaimConfig {
+            claim_timeout: SECOND / 8,
+            ..config
+        };
+        assert_eq!(batch_timeout(short, 2, None), SECOND / 8);
         let now = Timestamp::UNIX_EPOCH;
         assert_eq!(retry(None, now, SECOND), None);
         assert_eq!(
@@ -1546,7 +1622,7 @@ mod tests {
             let report = report(installed, 0, 0, 0);
             let answer = grant(answered, LimitShare::ZERO, SharePending::default());
             let (held, enforcement, shrank) = previous.renew(&report, &answer);
-            assert_eq!(held.slots, 0);
+            assert_eq!(held.slots, 5, "renewal alone reports no peak");
             assert_eq!(held.lapses_at, Some(answer.expires_at));
             assert_eq!(enforcement.limits_revision, answered);
             assert_eq!(shrank, answered == 7);
@@ -1676,21 +1752,23 @@ mod tests {
         let together = Held { slots: 2, ..held };
         let (_, demand, _) = plan(&together, &report(7, 0, 2, 1), SECOND);
         assert_eq!(demand.concurrency, 2);
-        // Without the reading it is the one refusal.
+        // Without a known peak only the arrivals establish a need.
         let (_, demand, _) = plan(&held, &report(7, 0, 2, 1), SECOND);
         assert_eq!(demand.concurrency, 1);
-        // What is in flight with what was refused is more: that is wanted.
+        // Current occupancy can be higher than an earlier refusal.
         let (_, demand, _) = plan(&together, &report(7, 3, 5, 1), SECOND);
-        assert_eq!(demand.concurrency, 4);
+        assert_eq!(demand.concurrency, 3);
     }
 
     #[test]
     fn a_refused_slot_is_a_slot_wanted() {
         let (_, first, held) = plan(&Held::default(), &report(7, 2, 4, 0), SECOND);
         assert_eq!(first.concurrency, 2);
-        // Five refused for want of a slot, two in flight: seven wanted.
+        // Five successive refusals at two occupied slots require three.
+        let held = Held { slots: 3, ..held };
         let (_, demand, next) = plan(&held, &report(7, 2, 9, 5), SECOND);
-        assert_eq!(demand.concurrency, 7);
+        assert_eq!(demand.concurrency, 3);
+        assert_eq!(next.slots, 0);
         // Refusals of slots say nothing about the rate.
         assert_eq!(
             demand.requests,
@@ -1698,14 +1776,14 @@ mod tests {
         );
         // A lull of an interval does not give the peak up.
         let (_, lull, _) = plan(&next, &report(7, 1, 10, 5), SECOND);
-        assert_eq!(lull.concurrency, 7);
+        assert_eq!(lull.concurrency, 3);
     }
 
     #[test]
     fn a_refusal_is_wanted_once_not_at_every_claim_after_it() {
         let (_, _, held) = plan(&Held::default(), &report(7, 0, 4, 0), SECOND);
         let (_, demand, mut held) = plan(&held, &report(7, 0, 9, 5), SECOND);
-        assert_eq!(demand.concurrency, 5);
+        assert_eq!(demand.concurrency, 1);
         // The tally of refusals is a running total. Nothing arrives and
         // nothing more is refused, so the slots are given up.
         let mut last = demand;
@@ -1807,11 +1885,10 @@ mod tests {
         let after = released(&held, 8);
         assert_eq!(after.limits_revision, 8);
         assert_eq!(after.share, LimitShare::ZERO);
-        // Nothing of it is granted, so nothing lapses; and the slots it
-        // reported wanting were heard.
+        // A release changes the grant without measuring outstanding peaks.
         assert_eq!(after.lapses_at, None);
         assert!(after.unshared);
-        assert_eq!(after.slots, 0);
+        assert_eq!(after.slots, 3);
         // A grant, later, is a grant again.
         let mut granted = after;
         apply(

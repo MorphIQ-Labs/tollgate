@@ -5679,6 +5679,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn removed_dimensions_ignore_zero_grants_in_either_publication_order() {
+        for deferred in [false, true] {
+            let (engine, state) = fleet_engine(
+                request_limited(4)
+                    .with_concurrency(NonZeroU32::MIN, None)
+                    .unwrap(),
+            );
+            let answer = crate::EnforcedShare {
+                limits_revision: FLEET_REVISION + 1,
+                requests: None,
+                weighted: Some(tollgate_core::RateShare::ZERO),
+                concurrency: Some(0),
+            };
+            if deferred {
+                assert!(state.enforce_share(answer));
+            }
+            let mut next = (*snapshot(AccountStatus::Active)).clone();
+            next.generation = Generation(2);
+            next.limits = ResolvedLimits::new(64)
+                .with_request_rate(NonZeroU32::MIN, NonZeroU32::new(4).unwrap())
+                .with_limit_scope(tollgate_core::LimitScope::Fleet);
+            next.limits_revision = answer.limits_revision;
+            engine
+                .map()
+                .install(Principal(1), Arc::new(next), Arc::clone(&state.lease))
+                .unwrap();
+            let current = account_state(&engine);
+            if !deferred {
+                assert!(current.enforce_share(answer));
+            }
+            let installed = current.enforced_share().unwrap();
+            assert_eq!(installed.concurrency, None);
+            assert_eq!(installed.weighted, None);
+            assert_eq!(installed.requests, rate_share(1, 4));
+            let _first = engine.admit_one(request(1), t(0)).unwrap();
+            let _second = engine.admit_one(request(1), t(0)).unwrap();
+        }
+    }
+
     /// A refusal by the principal's own ceiling is not one a larger share of
     /// the account ceiling would have admitted, and is not counted as one.
     #[test]
@@ -5813,7 +5853,14 @@ mod tests {
         );
         let fleet = state.limiter.fleet().unwrap();
         let next = FLEET_REVISION + 1;
-        fleet.begin(next, rate_share(1, 2), rate_share(1_000_000, 1_000_000));
+        fleet.begin(
+            next,
+            tollgate_core::LimitShare {
+                requests: tollgate_core::RateShare::of(1, 1, 2),
+                weighted: tollgate_core::RateShare::of(1_000_000, 1_000_000, 1_000_000),
+                concurrency: 4,
+            },
+        );
         for _ in 0..2 {
             drop(engine.admit_one(request(1), t(0)).unwrap());
         }

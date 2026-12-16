@@ -1121,11 +1121,7 @@ impl AccountLimiter {
         let state = if fleet {
             let state = FleetState::new();
             let whole = published_share(policy, max_concurrent_requests);
-            state.begin(
-                order.revision,
-                Some(whole.requests).filter(|share| !share.is_zero()),
-                Some(whole.weighted).filter(|share| !share.is_zero()),
-            );
+            state.begin(order.revision, whole);
             std::sync::OnceLock::from(Box::new(state))
         } else {
             std::sync::OnceLock::new()
@@ -1228,11 +1224,7 @@ impl AccountLimiter {
                 let whole = published_share(policy, max_concurrent_requests);
                 self.fleet
                     .get_or_init(|| Box::new(FleetState::new()))
-                    .begin(
-                        limits_revision,
-                        Some(whole.requests).filter(|share| !share.is_zero()),
-                        Some(whole.weighted).filter(|share| !share.is_zero()),
-                    );
+                    .begin(limits_revision, whole);
             }
             if max_concurrent_requests != config.max_concurrent_requests {
                 // Close or relax the stable occupancy state before publishing
@@ -1537,11 +1529,7 @@ impl AccountAdmissionState {
             fleet.defer(None);
             if config.fleet {
                 let whole = published_share(config.policy, config.max_concurrent_requests);
-                fleet.begin(
-                    config.order.revision,
-                    Some(whole.requests).filter(|s| !s.is_zero()),
-                    Some(whole.weighted).filter(|s| !s.is_zero()),
-                );
+                fleet.begin(config.order.revision, whole);
             }
         }
     }
@@ -1577,15 +1565,7 @@ impl AccountAdmissionState {
         }
         let whole = published_share(config.policy, config.max_concurrent_requests);
         fleet.defer(None);
-        fleet.enforce(EnforcedShare {
-            requests: share
-                .requests
-                .or(Some(whole.requests).filter(|share| !share.is_zero())),
-            weighted: share
-                .weighted
-                .or(Some(whole.weighted).filter(|share| !share.is_zero())),
-            ..share
-        });
+        fleet.install(share, whole);
         true
     }
 

@@ -636,6 +636,32 @@ fn rate_limited() -> ResolvedLimits {
         .with_limit_scope(LimitScope::Fleet)
 }
 
+#[tokio::test(start_paused = true)]
+async fn removing_a_fleet_ceiling_keeps_the_rate_limited_account_usable() {
+    let store = store_limited(
+        rate_limited()
+            .with_concurrency(NonZeroU32::MIN, None)
+            .unwrap(),
+    );
+    let clock = clock();
+    let mut instance = Instance::start(&store, &clock).await;
+    instance.request().unwrap();
+    instance.rounds(2).await;
+    assert_eq!(instance.request(), Err(DenyReason::ConcurrencyLimited));
+
+    AdminStore::set_account_limits(&*store, ACCOUNT, rate_limited().account_limits())
+        .await
+        .unwrap();
+    instance.rounds(5).await;
+    assert!(instance.handle.readiness(clock.now()).is_ready());
+    for _ in 0..4 {
+        instance.request().unwrap();
+    }
+    assert_eq!(instance.handle.report().shares.accounts_without_share, 0);
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+}
+
 /// Offer every instance in `busy` a request about every half millisecond for
 /// `window`, and count what the fleet served.
 async fn served(busy: &mut [&mut Instance], window: Duration) -> u64 {
@@ -1152,6 +1178,76 @@ async fn a_lifetime_the_allocator_shortens_is_claimed_for_before_it_lapses() {
     instance.runtime.shutdown().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_returning_account_reports_its_first_interval_at_full_rate() {
+    let store = store_limited(rate_limited());
+    let clock = clock();
+    let rates = Arc::new(Mutex::new(Vec::new()));
+    let recording = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+        let rates = Arc::clone(&rates);
+        move |store, holder, claims, ttl, now| {
+            rates.lock().unwrap().push(claims[0].demand.requests);
+            async move { store.claim_shares(holder, &claims, ttl, now).await }
+        }
+    });
+    let mut cfg = config();
+    cfg.shares.claim_interval = Duration::from_secs(1);
+    let mut instance = Instance::start_with(&store, Arc::new(recording), &clock, cfg).await;
+    assert!(instance.serve());
+    instance.rounds(1).await;
+    store
+        .set_account_status(ACCOUNT, AccountStatus::Suspended)
+        .await
+        .unwrap();
+    wait(|| instance.handle.report().shares.accounts == 0).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    rates.lock().unwrap().clear();
+    store
+        .set_account_status(ACCOUNT, AccountStatus::Active)
+        .await
+        .unwrap();
+    wait(|| instance.handle.readiness(clock.now()).is_ready()).await;
+    for _ in 0..10 {
+        assert!(instance.serve());
+    }
+    instance.rounds(1).await;
+    assert_eq!(rates.lock().unwrap().first(), Some(&10));
+    instance.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_single_batch_cannot_block_renewal_past_the_grant() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let stalled = Arc::new(AtomicBool::new(false));
+    let allocator = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+        let stalled = Arc::clone(&stalled);
+        move |store, holder, claims, ttl, now| {
+            let hang = stalled.swap(false, Ordering::SeqCst);
+            async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                store.claim_shares(holder, &claims, ttl, now).await
+            }
+        }
+    });
+    let mut cfg = config();
+    cfg.shares.share_ttl = CLAIM_INTERVAL * 2;
+    cfg.shares.claim_timeout = Duration::from_secs(5);
+    let instance = Instance::start_with(&store, Arc::new(allocator), &clock, cfg).await;
+    instance.rounds(2).await;
+    // At the next attempt there are only five milliseconds of cover left.
+    clock.advance(SignedDuration::from_millis(35));
+    stalled.store(true, Ordering::SeqCst);
+    wait(|| !stalled.load(Ordering::SeqCst)).await;
+    tokio::time::timeout(Duration::from_millis(10), instance.rounds(1))
+        .await
+        .unwrap();
+    assert_eq!(instance.handle.report().shares.claim_failures, 1);
+    instance.runtime.shutdown().await.unwrap();
+}
+
 /// An allocator that answers until `stalled` is set and never after.
 struct Stalling {
     store: Arc<MemoryStore>,
@@ -1362,6 +1458,50 @@ async fn an_instance_never_answered_stops_serving_after_one_share_lifetime() {
     instance.runtime.shutdown().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_lapse_counts_every_refusal_but_requests_only_one_slot_on_recovery() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let wanted = Arc::new(Mutex::new(Vec::new()));
+    let recording = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+        let down = Arc::clone(&down);
+        let wanted = Arc::clone(&wanted);
+        move |store, holder, claims, ttl, now| {
+            let failed = down.load(Ordering::SeqCst);
+            if !failed {
+                wanted.lock().unwrap().push(claims[0].demand.concurrency);
+            }
+            async move {
+                if failed {
+                    return Err(ShareError::Storage(StoreError("partitioned".into())));
+                }
+                store.claim_shares(holder, &claims, ttl, now).await
+            }
+        }
+    });
+    let mut instance = Instance::start_claiming(&store, Arc::new(recording), &clock).await;
+    assert!(instance.serve());
+    instance.rounds(2).await;
+    down.store(true, Ordering::SeqCst);
+    clock.advance(SignedDuration::from_secs(11));
+    wait(|| instance.handle.report().shares.accounts_fenced == 1).await;
+    for _ in 0..500 {
+        assert_eq!(
+            instance.request_at(clock.now()),
+            Err(DenyReason::ConcurrencyLimited)
+        );
+    }
+    wanted.lock().unwrap().clear();
+    down.store(false, Ordering::SeqCst);
+    instance.rounds(1).await;
+    assert_eq!(instance.handle.report().shares.refused.concurrency, 500);
+    assert_eq!(wanted.lock().unwrap().first(), Some(&1));
+    instance.request_at(clock.now()).unwrap();
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+}
+
 /// Slots wanted together are remembered until a claim that reports them is
 /// answered. A claim that fails has reported nothing, and the reading it
 /// took must not be lost with it.
@@ -1437,12 +1577,7 @@ async fn slots_wanted_together_survive_a_claim_that_fails() {
     instance.runtime.shutdown().await.unwrap();
 }
 
-/// An instance serving more accounts than one claim carries sends several
-/// batches. One that fails says nothing of the batches answered before it:
-/// their grants were renewed, and they are not fenced when the failing
-/// batch's lapse.
-#[tokio::test(start_paused = true)]
-async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
+fn store_with_two_batches() -> (Arc<MemoryStore>, AccountId) {
     let accounts = tollgate_store::MAX_SHARE_CLAIMS as u128 + 1;
     let last = AccountId(accounts);
     let store = store_with(4, LimitScope::Fleet);
@@ -1474,6 +1609,109 @@ async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
             )
             .unwrap();
     }
+    (store, last)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_keeps_the_batch_budget_after_a_shortened_wait() {
+    let (store, last) = store_with_two_batches();
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let allocator = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+        let down = Arc::clone(&down);
+        move |store, holder, claims, ttl, now| {
+            let failed = down.load(Ordering::SeqCst);
+            async move {
+                if failed {
+                    return Err(ShareError::Storage(StoreError("partitioned".into())));
+                }
+                tokio::time::sleep(Duration::from_millis(6)).await;
+                store.claim_shares(holder, &claims, ttl, now).await
+            }
+        }
+    });
+    let mut cfg = config();
+    cfg.shares.share_ttl = CLAIM_INTERVAL * 2;
+    let instance = Instance::start_with(&store, Arc::new(allocator), &clock, cfg).await;
+    wait(|| instance.handle.report().shares.accounts == last.0 as u64).await;
+    instance.rounds(2).await;
+    down.store(true, Ordering::SeqCst);
+    clock.advance(SignedDuration::from_millis(25));
+    wait(|| instance.handle.report().shares.consecutive_claim_failures >= 2).await;
+    down.store(false, Ordering::SeqCst);
+    tokio::time::timeout(CLAIM_INTERVAL * 2, instance.rounds(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        instance.handle.report().shares.consecutive_claim_failures,
+        0
+    );
+    instance.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_batch_attesting_a_shrink_cannot_erase_an_unreported_peak() {
+    let (store, last) = store_with_two_batches();
+    let clock = clock();
+    let fail_once = Arc::new(AtomicBool::new(false));
+    let wanted = Arc::new(Mutex::new(Vec::new()));
+    let allocator = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+        let fail_once = Arc::clone(&fail_once);
+        let wanted = Arc::clone(&wanted);
+        move |store, holder, claims, ttl, now| {
+            let failed = claims[0].account == last && fail_once.swap(false, Ordering::SeqCst);
+            if claims[0].account == last && !failed {
+                wanted.lock().unwrap().push(claims[0].demand.concurrency);
+            }
+            async move {
+                if failed {
+                    return Err(ShareError::Storage(StoreError("lost measurement".into())));
+                }
+                store.claim_shares(holder, &claims, ttl, now).await
+            }
+        }
+    });
+    let mut instance = Instance::start_claiming(&store, Arc::new(allocator), &clock).await;
+    wait(|| instance.handle.report().shares.accounts == last.0 as u64).await;
+    // The first account will surrender its slot on its fourth quiet reading.
+    assert!(instance.serve());
+    instance.rounds(4).await;
+    let mut work = Vec::new();
+    for _ in 0..3 {
+        work.push(
+            instance
+                .handle
+                .begin(
+                    Principal(1_000 + last.0),
+                    PermissionBits::bit(0),
+                    clock.now(),
+                )
+                .unwrap()
+                .admit(
+                    &[(Op, 1)],
+                    instance.handle.recorder().try_reserve().unwrap(),
+                    clock.now(),
+                )
+                .unwrap(),
+        );
+    }
+    drop(work);
+    wanted.lock().unwrap().clear();
+    fail_once.store(true, Ordering::SeqCst);
+    instance.rounds(2).await;
+    // The immediate attestation repeated the old demand. Only the next
+    // measured claim could carry the three requests that finished together.
+    assert_eq!(&*wanted.lock().unwrap(), &[0, 3]);
+    instance.runtime.shutdown().await.unwrap();
+}
+
+/// An instance serving more accounts than one claim carries sends several
+/// batches. One that fails says nothing of the batches answered before it:
+/// their grants were renewed, and they are not fenced when the failing
+/// batch's lapse.
+#[tokio::test(start_paused = true)]
+async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
+    let (store, last) = store_with_two_batches();
     let clock = clock();
     let down = Arc::new(AtomicBool::new(false));
     let stall_last = Arc::new(AtomicBool::new(false));
@@ -1508,7 +1746,7 @@ async fn a_failed_batch_does_not_fence_the_accounts_of_an_answered_one() {
     let mut cfg = config();
     cfg.shares.share_ttl = CLAIM_INTERVAL * 2;
     let mut instance = Instance::start_with(&store, allocator, &clock, cfg).await;
-    let every = accounts as u64;
+    let every = last.0 as u64;
     for _ in 0..600 {
         if instance.handle.report().shares.accounts == every {
             break;
