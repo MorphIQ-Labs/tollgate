@@ -4192,9 +4192,12 @@ sweeps the workspace and requires `TOLLGATE_PG_URL`.
 Every scope accepts `MUTANTS_SHARD=k/n` (0-based `k`), which passes
 `--shard k/n` to cargo-mutants: the shards partition one deterministic mutant
 list, so running every `k` tests exactly what one unsharded run would. CI runs
-the diff gate as eight `assurance / mutation shard k/8` jobs, each with its own
-PostgreSQL service because the backend suite truncates its database, and one
-required aggregate, `assurance / mutation`. The aggregate runs under
+the diff gate as twelve jobs, or 24 for pull requests adding at least
+10,000 lines. Additions are a scheduling heuristic only. The fleet integration
+diff had 731 mutants and one 33-mutant shard on #215 already took 70 of
+90 minutes. Each job takes its divisor from the matrix size and has its own
+PostgreSQL service because the backend suite truncates its database.
+The required aggregate, `assurance / mutation`, runs under
 `always()` and fails unless every shard succeeded: GitHub reports a job
 skipped behind a failed dependency as passing, so an aggregate without
 `always()` would go green exactly when a shard failed. Sharding exists because
