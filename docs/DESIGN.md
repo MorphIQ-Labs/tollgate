@@ -10646,8 +10646,8 @@ share's bucket holds a single atomic debt counter.
 whole nanoseconds lost throughput. Rounding elapsed refill to sixty-fourths
 of a unit then charging a fraction at a full bucket lost burst capacity and
 kept the wrong refill phase. Tests that checked only cumulative upper bounds
-missed both. The current implementation uses a line `t × rate` in billionths
-of a unit, where `t` is elapsed monotonic nanoseconds. Debt above the line is
+missed both. The refill line is `t × ticks`, where `t` is elapsed monotonic
+nanoseconds and each tick is 1/256 unit per second. Debt above the line is
 the missing balance. A take raises the larger of debt and line by its cost
 only if the result fits within one capacity above the line. Thus idle time
 cannot earn excess credit. An independent elapsed-time simulation checks
@@ -10658,9 +10658,11 @@ of intervening withdrawals. A writer now allocates the successor, exchanges
 the predecessor's debt for a closed sentinel, samples time, transfers the
 remaining balance up to the new capacity, then publishes. Every successful
 CAS precedes the exchange or targets the successor. A stale reader can
-refuse during handoff without waiting. A `u64` time times a rate bounded by
-`u64::MAX / 10^9` plus a `u64` burst scaled by `10^9` fits below `u128::MAX`.
-The supported rates fit well inside this bound.
+refuse during handoff without waiting. For a `u64` clock and burst, the
+upper bound on debt is `u64::MAX × 256 × (floor(u64::MAX / 10^9) + 10^9)`,
+below `2^108`. The closed sentinel stays unreachable. The scale is folded
+into the cost and capacity constants. The take still uses a single atomic
+counter with no division or added allocation.
 
 The pinned Rust standard library has no stable portable 128-bit atomic.
 `portable-atomic` (MIT or Apache-2.0) was already in the locked graph.
@@ -10724,8 +10726,37 @@ second with the fleet under its limit. Refusal as the only signal to raise also
 meant an instance learned its share was too small by refusing.
 
 Rounding every margin up by one displaced four requests a second from
-the busy holder of a sixteen-a-second fleet. The margin now buys one unit
-per complete sixteen. A small drop must persist for sixteen measurements
+the busy holder of a sixteen-a-second fleet. Even after that correction,
+rounding each measured need to whole units lost throughput. Four holders
+at half a request per second each reserved four of a five-per-second
+limit. A fifth offering 2.5/s got only 1/s. The earlier closed-loop model
+generated integer offers and refilled in whole units. It could not expose
+that steady loss.
+
+The planner now keeps its 256ths through demand, including one tick of
+margin per sixteen measured ticks, and the allocator divides those ticks.
+At most one counted request per interval uses all four recent intervals,
+so gaps enter the rate even with a one-second claim interval. The burst
+minimum is independent. Making a slow holder buy a proportional rate
+to hold one quote would recreate the defect when its interarrival time
+exceeds the bucket refill time. First reserve one tick and one whole
+quote per seat in priority order. Max-min division uses the remaining
+refill. Each seated holder gets its quote plus its fraction of the spare
+burst, rounded down, with leftovers assigned once in seating order.
+The same sorted index serves both steps. Each claim takes O(n log n)
+time and O(n) scratch space for n holders, with at most 64 linear passes
+to find the level. Rate and burst growth each consume only room left
+by other reservations. A simultaneous shrink remains reserved until
+the next attestation.
+
+The wire keeps whole-rate fields for existing peers. PostgreSQL migration
+0037 records exact demand and reservation ticks beside the whole-rate
+ceilings, guarded by the writing claim sequence. An older writer leaves
+no matching sequence, so the next reader uses its whole-rate values.
+Reading fractional state adds no SQL round trip or JSON decoding to
+a fresh claim.
+
+A small drop must persist for sixteen measurements
 before the report falls. Applying every drop immediately made noisy reports
 move shares too frequently. The generated closed-loop tests retain the
 failing traffic sequences. A monotone queue keeps the greatest quote of
@@ -10743,7 +10774,7 @@ holder is short of what it needs.
 **Why small moves do not wait.** A report that follows use moves share a little
 and often. If every gain left the gainer serving the published limit until it
 arrived, following use would cost over-admission each time. An instance that
-already holds most of what it needs, seven eighths or all but a unit, goes on
+already holds most of what it needs, seven eighths or all but one tick or slot, goes on
 enforcing its share while the rest arrives, and is short by that little for a
 claim or two. Only an instance holding less than that, the case of traffic
 arriving where there was none, serves against the published limit.

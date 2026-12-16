@@ -704,6 +704,31 @@ async fn limit_shares_are_claimed_and_released_over_http() {
         .unwrap();
     assert_eq!(share_of(again), alone.share);
 
+    // Fractional demand, a fractional grant and its attestation all
+    // cross HTTP. A rounded attestation would strand half a request/s.
+    for holder in [1, 2] {
+        http.release_shares(HolderId(holder)).await.unwrap();
+    }
+    let mut shares = [LimitShare::ZERO; 2];
+    for seq in 1..=4 {
+        for (i, ticks) in [128, 50 * 256 - 128].into_iter().enumerate() {
+            let mut request = numbered(seq, shares[i]);
+            request.demand.rates_256 = Some(tollgate_store::RateDemand {
+                requests: ticks,
+                weighted: 0,
+            });
+            request.demand.requests = ticks.div_ceil(256);
+            shares[i] = share_of(
+                http.claim_shares(HolderId(4 + i as u128), &[request], ttl, at(0))
+                    .await
+                    .unwrap(),
+            );
+            if seq >= 3 {
+                assert_eq!(shares[i].requests.ticks(), ticks);
+            }
+        }
+    }
+
     // A refusal arrives in the domain's words, and an account that is not
     // fleet-scoped is answered as such.
     let malformed = ShareClaim {

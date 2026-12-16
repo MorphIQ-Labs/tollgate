@@ -9644,6 +9644,7 @@ impl Holder {
             sequence: self.sequence,
             enforcing: self.enforcing,
             demand: ShareDemand {
+                rates_256: None,
                 requests: concurrency,
                 weighted: concurrency,
                 weighted_needed: 0,
@@ -9869,6 +9870,7 @@ async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
         sequence: holder.sequence,
         enforcing: holder.enforcing,
         demand: ShareDemand {
+            rates_256: None,
             requests: 5,
             weighted: 5,
             weighted_needed: 0,
@@ -9905,6 +9907,7 @@ async fn a_claim_overtaken_by_a_later_one_frees_nothing() {
     let again = ShareClaim {
         sequence: holder.sequence,
         demand: ShareDemand {
+            rates_256: None,
             requests: 10,
             weighted: 10,
             weighted_needed: 0,
@@ -9959,6 +9962,7 @@ async fn a_holder_with_no_seat_is_told_it_is_waiting() {
         sequence: waiting.sequence,
         enforcing: waiting.enforcing,
         demand: ShareDemand {
+            rates_256: None,
             requests: 1,
             weighted: 1,
             weighted_needed: 0,
@@ -9988,6 +9992,61 @@ async fn a_holder_with_no_seat_is_told_it_is_waiting() {
 }
 
 #[tokio::test]
+async fn fractional_shares_survive_renewal_and_replay() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(5, 10, 10)))
+        .await
+        .unwrap();
+    let mut shares = [LimitShare::ZERO; 2];
+    for sequence in 1..=5 {
+        for (index, ticks) in [128u64, 1152].into_iter().enumerate() {
+            let holder = HolderId(index as u128 + 1);
+            let claim = ShareClaim {
+                account: ACCOUNT,
+                sequence,
+                enforcing: shares[index],
+                demand: ShareDemand {
+                    requests: ticks.div_ceil(256),
+                    weighted: (ticks * 10).div_ceil(256),
+                    rates_256: Some(tollgate_store::RateDemand {
+                        requests: ticks,
+                        weighted: ticks * 10 + 1,
+                    }),
+                    weighted_needed: 100,
+                    concurrency: 0,
+                },
+            };
+            let attempt = || {
+                ShareAllocator::claim_shares(
+                    &*store,
+                    holder,
+                    std::slice::from_ref(&claim),
+                    SHARE_TTL,
+                    t(0),
+                )
+            };
+            let answer = attempt().await.unwrap();
+            assert_eq!(attempt().await.unwrap(), answer);
+            let ShareAnswer::Granted(grant) = answer[0].answer else {
+                panic!("expected fleet grant")
+            };
+            shares[index] = grant.share;
+            assert!(shares.iter().map(|s| s.requests.ticks()).sum::<u64>() <= 5 * 256);
+            assert!(shares.iter().map(|s| s.weighted.ticks()).sum::<u64>() <= 50 * 256);
+            if sequence >= 3 {
+                assert!(!grant.pending.any());
+                assert_eq!(grant.share.requests.ticks(), ticks);
+                assert_eq!(
+                    grant.share.weighted.ticks(),
+                    if index == 0 { 1281 } else { 11519 }
+                );
+                assert!(grant.share.weighted.burst() >= 100);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn share_replay_preserves_the_shrink_and_the_settled_fair_part() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     AdminStore::publish_snapshot(&*store, Principal(1), limited(1, fleet_limits(10, 30, 10)))
@@ -10007,6 +10066,7 @@ async fn share_replay_preserves_the_shrink_and_the_settled_fair_part() {
             sequence: a.sequence,
             enforcing: previous,
             demand: ShareDemand {
+                rates_256: None,
                 requests: demand,
                 weighted: demand,
                 weighted_needed: 0,

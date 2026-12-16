@@ -681,6 +681,49 @@ fn limit_over(window: Duration) -> u64 {
     u64::from(BURST) + u64::from(RATE) * window.as_millis() as u64 / 1_000
 }
 
+/// Drive real admission tallies, runtime claims and store settlement. The
+/// paused clock controls claim cadence only. Observe what the holders attest
+/// next, so initial tokens cannot hide insufficient steady refill.
+#[tokio::test(start_paused = true)]
+async fn five_runtimes_keep_fractional_refill_for_uneven_traffic() {
+    let store = store_limited(
+        limits(1, LimitScope::Fleet)
+            .with_request_rate(NonZeroU32::new(5).unwrap(), NonZeroU32::new(10).unwrap()),
+    );
+    let clock = clock();
+    let mut cfg = config();
+    cfg.shares.claim_interval = Duration::from_secs(2);
+    let mut fleet = Vec::new();
+    let rates = Arc::new(Mutex::new([0; 5]));
+    for index in 0..5 {
+        let recording = DelegatingStore::wrapping(Arc::clone(&store)).on_claim_shares({
+            let rates = Arc::clone(&rates);
+            move |store, holder, claims, ttl, now| {
+                rates.lock().unwrap()[index] = claims[0].enforcing.requests.ticks();
+                async move { store.claim_shares(holder, &claims, ttl, now).await }
+            }
+        });
+        fleet.push(Instance::start_with(&store, Arc::new(recording), &clock, cfg.clone()).await);
+    }
+    for round in 0..12 {
+        for (instance, count) in fleet.iter_mut().zip([1, 1, 1, 1, 5]) {
+            for _ in 0..count {
+                instance.serve();
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if round >= 8 {
+            let ticks = *rates.lock().unwrap();
+            assert!(ticks[..4].iter().all(|&rate| rate >= 128), "{ticks:?}");
+            assert!(ticks[4] >= 640, "{ticks:?}");
+            assert!(ticks.iter().sum::<u64>() <= 5 * 256, "{ticks:?}");
+        }
+    }
+    for instance in fleet {
+        instance.runtime.shutdown().await.unwrap();
+    }
+}
+
 /// Three instances under sustained pressure serve the published rate between
 /// them: about once, where copying the limit would serve it three times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

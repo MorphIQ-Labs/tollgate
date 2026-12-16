@@ -4431,9 +4431,22 @@ suites, each at its backend's highest storable total),
     **The sum.** In every dimension, the shares reserved for an account's live
     holders stay within a fixed limit under any interleaving of claims
     starting within that limit. Revision reductions are covered below. A
-    grant grows only out of what no live holder has reserved, and a rate
-    share's capacity is the same proportion of the bucket's as its rate,
-    rounded down, so capacities sum within the bucket whenever rates do.
+    grant grows only out of what no live holder has reserved. Rate and
+    burst each have their own bound. Fractional holders divide refill in
+    ticks of 1/256 unit per second. Each seat needs one tick and capacity
+    for one request or the reported maximum quote. After those minima,
+    spare burst follows the allocated rates, with integer remainders in
+    seating order. No holder has to reserve a whole unit per second to
+    receive one unit of capacity. A decrease in either coordinate waits
+    for attestation even when the other increases.
+
+    While a busy holder still reports whole rates only, the allocator
+    uses the whole-rate division with proportional burst rounded down.
+    It counts each outstanding fractional reservation at its ceiling.
+    A holder moving back to this division surrenders an incompatible
+    grant before receiving a whole one. The fractional throughput
+    guarantees apply once all active rate holders and allocators support
+    fractional grants.
 
     **Shrink before grow.** A claim changes only the claimant's record. Share
     leaves a holder by its own attestation and no other way while it is alive:
@@ -4451,7 +4464,8 @@ suites, each at its backend's highest storable total),
 
     **Pending is reported.** A claimant still short of what it needs, whose
     fair part exceeds what could be granted, is told so, per dimension, and a
-    pending answer means the limit is fully reserved. So is a claimant that
+    pending answer can reflect a shortage of refill, burst or slots, or
+    a required surrender during a transition. So is a claimant that
     needs a part of a limit that cannot seat it: one slot wanted by two
     holders, or a weighted quote that what remains of the bucket cannot
     hold. A lone holder is granted the whole limit in one claim.
@@ -4527,7 +4541,8 @@ suites, each at its backend's highest storable total),
 
     **A bucket refills at its rate.** What a share's bucket has refilled is
     the elapsed nanoseconds multiplied by its rate in units per second,
-    expressed exactly in billionths of a unit. Only whole units can be spent. A full bucket refills nothing, so a
+    expressed exactly in 256ths of a billionth of a unit. Only whole units
+    can be spent. A full bucket refills nothing, so a
     take that finds it full starts the next unit's refill from that moment:
     over any stretch of time, wherever it begins, a bucket admits at most its
     capacity and what its rate refills in that stretch.
@@ -4576,7 +4591,7 @@ suites, each at its backend's highest storable total),
     a holder id drawn when the runtime starts. It applies each answer per
     dimension. With nothing more coming, it enforces the granted share. With
     more coming, it goes on enforcing the share it holds if that is most of
-    what it needs, seven eighths or all but a unit, and is short by that
+    what it needs, seven eighths or all but one tick or slot, and is short by that
     little until the rest arrives. A pending weighted share must also fit
     the heaviest quote requested. Otherwise the instance enforces
     the whole published limit, through the share's own bucket for a rate, so
@@ -4619,15 +4634,17 @@ suites, each at its backend's highest storable total),
     using, measured over the time that actually passed since its last
     answered claim. For a rate that is a running average of what it was
     offered each second, kept in 256ths of a unit so that traffic slower than
-    one a second is still traffic and never read as quiet, and the report is
-    rounded up to a whole unit plus one per complete sixteen units.
-    After first activity each rate sample spans the suffix closest to one
-    second of the last four measurement intervals, preferring fewer readings
-    on ties. Silence is counted from the actual interval, independently.
+    one a second is still traffic and never read as quiet. A positive sample
+    has at least one tick. The report adds one tick per complete sixteen
+    ticks. Measurement, allocation, grant and enforcement use this precision.
+    After first activity the sample uses the last four intervals when each
+    has at most one counted request. Otherwise it uses the suffix closest
+    to one second, preferring fewer readings on ties. Silence is counted
+    from the actual interval, independently.
     Increases past the report apply immediately. A drop of at most an
-    eighth of the previous report (at least one unit) must persist for
+    eighth of the previous report (at least one tick) must persist for
     sixteen readings. Larger drops apply immediately. Four quiet intervals
-    clear demand. This bounds the margin on steady whole-unit traffic
+    clear demand. This bounds the margin on steady traffic
     without assigning a spare unit to every small holder. Slot demand is
     the maximum of current occupancy, measured peak occupancy, occupancy
     plus one at a known refusal, and one if any request reached the ceiling.
@@ -4643,10 +4660,8 @@ suites, each at its backend's highest storable total),
     It admits more only through instances enforcing the published limit, and
     then at most the limit once more for each such instance. An instance
     waiting for a seat is in that state for as long as it waits, so a limit
-    smaller than the number of instances busy on the account, or a weighted
-    bucket that cannot hold each one's heaviest quote, is served once for
-    each of them: what it was before the scope, and never refused below the
-    limit. An instance
+    with too few slots, refill ticks or whole quotes can be exceeded by up
+    to one copy per unseated instance in that dimension. An instance
     whose grant has lapsed enforces nothing, so no share is ever enforced
     that the allocator has granted to another. Once shares have settled under traffic that
     holds its level within a fifth:
@@ -4744,7 +4759,18 @@ suites, each at its backend's highest storable total),
     `a_share_that_covers_its_need_is_left_alone_unless_another_is_short`,
     `a_holder_given_exactly_its_need_waits_for_nothing` and
     `a_holder_with_no_seat_for_its_quote_is_told_it_is_waiting`.
-    Fair parts, burst coupling, lifetimes and SQL also use test evidence. *Tests:* the properties
+    The scalar bounds apply independently to refill ticks and whole
+    burst units. Fair division, finite precision, lifetimes and SQL also
+    use test evidence. Witnesses include
+    `fractional_grants_compare_exactly_within_one_rate_ceiling`,
+    `fractional_seating_requires_both_a_tick_and_a_whole_quote`,
+    `fractional_headroom_waits_for_real_need_and_attestation`,
+    `a_legacy_join_waits_for_the_fractional_reservations`,
+    `fractional_shares_survive_renewal_and_replay` on both backends,
+    `fractional_refill_survives_resize_without_rounding_or_a_second_burst`,
+    `fractional_fleet_rates_cover_skew_and_the_overload_floor` and
+    `five_runtimes_keep_fractional_refill_for_uneven_traffic`.
+    *Tests:* the properties
     `reservations_never_sum_past_the_limit`,
     `steady_demand_settles_within_three_rounds`,
     `fair_parts_sum_to_the_limit_and_respect_every_least`,

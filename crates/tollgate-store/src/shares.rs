@@ -49,6 +49,16 @@ use crate::traits::StoreError;
 /// bounds one allocator transaction, not what an instance may serve.
 pub const MAX_SHARE_CLAIMS: usize = 1024;
 
+/// Exact rate demand in 256ths of a unit per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
+pub struct RateDemand {
+    /// Request-count refill ticks per second.
+    pub requests: u64,
+    /// Cost-weighted refill ticks per second.
+    pub weighted: u64,
+}
+
 /// How much of each limit a holder needs, in the limit's own units.
 ///
 /// The allocator gives each holder what it needs where the limit can, and
@@ -61,6 +71,13 @@ pub const MAX_SHARE_CLAIMS: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShareDemand {
+    /// Presence opts into fractional grants. Whole rates below remain
+    /// available to older allocators during a rolling upgrade.
+    #[cfg_attr(
+        feature = "wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub rates_256: Option<RateDemand>,
     /// Requests a second the holder needs of the request-count bucket.
     #[cfg_attr(feature = "wire", serde(default))]
     pub requests: u64,
@@ -88,6 +105,10 @@ impl ShareDemand {
     #[must_use]
     pub fn bounded(self) -> Self {
         ShareDemand {
+            rates_256: self.rates_256.map(|rates| RateDemand {
+                requests: rates.requests.min(Self::MAX_WEIGHT),
+                weighted: rates.weighted.min(Self::MAX_WEIGHT),
+            }),
             requests: self.requests.min(Self::MAX_WEIGHT),
             weighted: self.weighted.min(Self::MAX_WEIGHT),
             weighted_needed: self.weighted_needed.min(Self::MAX_WEIGHT),
@@ -337,6 +358,22 @@ struct Party {
     least: u64,
 }
 
+/// Common seating priority for slots, whole rates and fractional rates.
+fn priority(parties: &[Party]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..parties.len())
+        .filter(|&index| parties[index].demand > 0 && parties[index].least > 0)
+        .collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&parties[a], &parties[b]);
+        b.demand
+            .cmp(&a.demand)
+            .then(b.granted.cmp(&a.granted))
+            .then(a.holder.cmp(&b.holder))
+    });
+
+    order
+}
+
 /// Each party's fair part of `limit`, in the order given.
 ///
 /// Parties with demand are seated neediest first — an incumbent before a
@@ -350,17 +387,7 @@ struct Party {
 /// too small to use, and no party is short of its need while another holds
 /// more than its own.
 fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
-    let mut order: Vec<usize> = (0..parties.len())
-        .filter(|&index| parties[index].demand > 0 && parties[index].least > 0)
-        .collect();
-    order.sort_by(|&a, &b| {
-        let (a, b) = (&parties[a], &parties[b]);
-        b.demand
-            .cmp(&a.demand)
-            .then(b.granted.cmp(&a.granted))
-            .then(a.holder.cmp(&b.holder))
-    });
-
+    let order = priority(parties);
     let mut seated = Vec::with_capacity(order.len());
     let mut rest = limit;
     for index in order {
@@ -371,6 +398,11 @@ fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
         }
     }
 
+    divide(limit, parties, &seated)
+}
+
+/// Divide a scalar once all of the seated minima are known to fit.
+fn divide(limit: u64, parties: &[Party], seated: &[usize]) -> Vec<u64> {
     // Max-min: the highest level at which giving every seated party the
     // level, but no less than its least and no more than its need, stays
     // within the limit. A party that needs less than the level takes its
@@ -386,9 +418,9 @@ fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
     };
     // The seated leasts fit the limit, so level zero does. What a level uses
     // never falls as the level rises, so the highest that fits is built one
-    // bit at a time from the top: a fixed number of steps, whatever the limit.
+    // bit at a time from the highest bit of the limit, at most 64 steps.
     let mut level = 0u64;
-    for bit in (0..u64::BITS).rev() {
+    for bit in (0..u64::BITS - limit.leading_zeros()).rev() {
         // The bit is not yet set, so this cannot overflow.
         let higher = level + (1 << bit);
         if used(higher) <= u128::from(limit) {
@@ -396,7 +428,7 @@ fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
         }
     }
     let mut parts = vec![0u64; parties.len()];
-    for &index in &seated {
+    for &index in seated {
         parts[index] = at(level, index);
     }
     // The level is whole, so it can leave units over: fewer than there are
@@ -425,7 +457,7 @@ fn fair_parts(limit: u64, parties: &[Party]) -> Vec<u64> {
         return parts;
     }
     let mut handed = 0u64;
-    for &index in &seated {
+    for &index in seated {
         // Floor of a proportion of `rest`: at most `rest`, so it fits.
         let extra = (u128::from(rest) * u128::from(parties[index].demand) / weight) as u64;
         parts[index] += extra;
@@ -443,6 +475,90 @@ fn fair_part(limit: u64, own: Party, others: impl Iterator<Item = Party>) -> u64
     let mut parties = vec![own];
     parties.extend(others);
     fair_parts(limit, &parties)[0]
+}
+
+/// Reserve a whole quote and one refill tick per seat, in the same
+/// priority order as for slots. Requiring a proportional rate for that
+/// first quote would still strand refill on lightly loaded holders.
+fn fractional_target(rate: u64, burst: u64, parties: &mut [Party]) -> RateShare {
+    let mut seats = priority(parties);
+    let mut spare = burst;
+    let mut remaining = rate;
+    let minimum = parties[0].least;
+    seats.retain(|&index| {
+        let party = &mut parties[index];
+        if party.least > spare || remaining == 0 {
+            return false;
+        }
+        spare -= party.least;
+        remaining -= 1;
+        party.least = 1;
+        true
+    });
+    if !seats.contains(&0) {
+        return RateShare::ZERO;
+    }
+    let parts = divide(rate, parties, &seats);
+    // Distribute spare burst in proportion to the resulting rates. Assign
+    // the fewer-than-one-per-seat leftovers in the same stable order.
+    let extra = |i: usize| (u128::from(spare) * u128::from(parts[i]) / u128::from(rate)) as u64;
+    let left = spare - seats.iter().map(|&i| extra(i)).sum::<u64>();
+    let bonus = seats.iter().take(left as usize).any(|&i| i == 0);
+    RateShare::from_ticks(parts[0], minimum + extra(0) + u64::from(bonus))
+}
+
+/// Rate and burst can move in opposite directions. Each coordinate grows
+/// only into unreserved space and stays reserved through a requested shrink.
+fn settle_fractional(
+    limit: (u64, u64),
+    holder: HolderId,
+    own: RateShare,
+    demand: u64,
+    needed: u64,
+    others: &[(HolderId, RateShare, u64, u64)],
+) -> (RateShare, RateShare, bool) {
+    let (rate, burst) = limit;
+    let rate = rate.saturating_mul(RateShare::SCALE);
+    let party = |holder, share: RateShare, demand, needed: u64| Party {
+        holder,
+        granted: share.ticks(),
+        demand,
+        least: needed.max(1),
+    };
+    let mut parties = Vec::with_capacity(others.len() + 1);
+    parties.push(party(holder, own, demand, needed));
+    let mut room = (rate, burst);
+    let covers =
+        |share: RateShare, wanted, quote| share.ticks() >= wanted && share.burst() >= quote;
+    let mut short = false;
+    for &(id, share, wanted, quote) in others {
+        parties.push(party(id, share, wanted, quote));
+        room.0 = room.0.saturating_sub(share.ticks());
+        room.1 = room.1.saturating_sub(share.burst());
+        short |= wanted > 0 && !covers(share, wanted, quote);
+    }
+    let target = fractional_target(rate, burst, &mut parties);
+    if target.is_zero() {
+        return (own, target, demand > 0 && needed <= burst);
+    }
+    // Keep unused headroom in place if nobody needs it. A holder
+    // can still take any free part up to its target.
+    let mut grant = RateShare::from_ticks(
+        target.ticks().min(room.0.max(own.ticks())),
+        target.burst().min(room.1.max(own.burst())),
+    );
+    if !short && covers(own, demand, needed) {
+        grant = RateShare::from_ticks(
+            grant.ticks().max(own.ticks().min(room.0)),
+            grant.burst().max(own.burst().min(room.1)),
+        );
+    }
+    let reserved = RateShare::from_ticks(
+        own.ticks().max(grant.ticks()),
+        own.burst().max(grant.burst()),
+    );
+    let pending = !covers(grant, target.ticks().min(demand), needed);
+    (reserved, grant, pending)
 }
 
 /// Settle one rate bucket. `own` is what the claimant attests it holds.
@@ -672,8 +788,63 @@ pub fn settle_claim(
         .filter(|own| own.limits_revision == limits_revision)
         .map_or(LimitShare::ZERO, |own| own.granted);
 
-    let own_requests = attested_rate(reserved.requests, claim.enforcing.requests, requests_limit);
-    let own_weighted = attested_rate(reserved.weighted, claim.enforcing.weighted, weighted_limit);
+    // A whole-rate peer can only enforce a whole-rate answer. While
+    // upgrading, use whole targets for everyone and round outstanding
+    // reservations up. An old holder never receives a fractional grant.
+    let fractional = claim.demand.rates_256.is_some()
+        && others.iter().all(|peer| {
+            matches!(
+                peer.demand,
+                ShareDemand {
+                    rates_256: Some(_),
+                    ..
+                } | ShareDemand {
+                    requests: 0,
+                    weighted: 0,
+                    ..
+                }
+            )
+        });
+    let rates = |d: ShareDemand| {
+        let whole = RateDemand {
+            requests: d.requests,
+            weighted: d.weighted,
+        };
+        if fractional {
+            d.rates_256.unwrap_or(whole)
+        } else {
+            whole
+        }
+    };
+    let demand = rates(claim.demand);
+    let settle = |limit, reserved: RateShare, enforcing: RateShare, demand, needed, peers: &[_]| {
+        let Some(bucket) = limit else {
+            return (RateShare::ZERO, RateShare::ZERO, false);
+        };
+        if fractional {
+            return settle_fractional(
+                bucket,
+                holder,
+                reserved.min(enforcing),
+                demand,
+                needed,
+                peers,
+            );
+        }
+        let own = if claim.demand.rates_256.is_some() {
+            // A returning legacy peer can force a transition back to whole
+            // targets. Surrender any non-proportional grant before recutting.
+            let held = reserved.min(enforcing);
+            let (r, b) = bucket;
+            if held != RateShare::of(held.rate(), r, b) {
+                return (held, RateShare::ZERO, demand > 0);
+            }
+            held
+        } else {
+            attested_rate(reserved, enforcing, limit)
+        };
+        settle_rate(limit, holder, own, demand, needed, peers)
+    };
     // Occupancy remains reserved across revisions, even when rates
     // have already been relinquished. settle_concurrency limits the
     // new answer to the new ceiling while the excess drains.
@@ -687,7 +858,7 @@ pub fn settle_claim(
             (
                 other.holder,
                 other.granted.requests,
-                other.demand.requests,
+                rates(other.demand).requests,
                 0,
             )
         })
@@ -698,7 +869,7 @@ pub fn settle_claim(
             (
                 other.holder,
                 other.granted.weighted,
-                other.demand.weighted,
+                rates(other.demand).weighted,
                 other.demand.weighted_needed,
             )
         })
@@ -714,19 +885,19 @@ pub fn settle_claim(
         })
         .collect();
 
-    let (requests, requests_share, requests_pending) = settle_rate(
+    let (requests, requests_share, requests_pending) = settle(
         requests_limit,
-        holder,
-        own_requests,
-        claim.demand.requests,
+        reserved.requests,
+        claim.enforcing.requests,
+        demand.requests,
         0,
         &other_requests,
     );
-    let (weighted, weighted_share, weighted_pending) = settle_rate(
+    let (weighted, weighted_share, weighted_pending) = settle(
         weighted_limit,
-        holder,
-        own_weighted,
-        claim.demand.weighted,
+        reserved.weighted,
+        claim.enforcing.weighted,
+        demand.weighted,
         claim.demand.weighted_needed,
         &other_weighted,
     );
@@ -871,6 +1042,7 @@ mod tests {
 
     fn hungry() -> ShareDemand {
         ShareDemand {
+            rates_256: None,
             requests: 1,
             weighted: 1,
             weighted_needed: 0,
@@ -971,6 +1143,7 @@ mod tests {
         let answer = fleet.claim(
             1,
             ShareDemand {
+                rates_256: None,
                 requests: 50,
                 weighted: 500,
                 weighted_needed: 0,
@@ -1108,9 +1281,9 @@ mod tests {
         fn reserved(&self) -> (u64, u64, u64, u64, u64) {
             self.records.iter().fold((0, 0, 0, 0, 0), |sum, held| {
                 (
-                    sum.0 + held.granted.requests.rate(),
+                    sum.0 + held.granted.requests.ticks(),
                     sum.1 + held.granted.requests.burst(),
-                    sum.2 + held.granted.weighted.rate(),
+                    sum.2 + held.granted.weighted.ticks(),
                     sum.3 + held.granted.weighted.burst(),
                     sum.4 + u64::from(held.granted.concurrency),
                 )
@@ -1120,9 +1293,9 @@ mod tests {
         fn enforced(&self) -> (u64, u64, u64, u64, u64) {
             self.enforcing.values().fold((0, 0, 0, 0, 0), |sum, share| {
                 (
-                    sum.0 + share.requests.rate(),
+                    sum.0 + share.requests.ticks(),
                     sum.1 + share.requests.burst(),
-                    sum.2 + share.weighted.rate(),
+                    sum.2 + share.weighted.ticks(),
                     sum.3 + share.weighted.burst(),
                     sum.4 + u64::from(share.concurrency),
                 )
@@ -1134,9 +1307,9 @@ mod tests {
             let requests = rate.request_rate().expect("the fixture limits requests");
             let weighted = rate.weighted_rate().expect("the fixture limits cost");
             (
-                u64::from(requests.requests_per_second().get()),
+                u64::from(requests.requests_per_second().get()) * RateShare::SCALE,
                 u64::from(requests.burst_requests().get()),
-                weighted.units_per_second(),
+                weighted.units_per_second() * RateShare::SCALE,
                 weighted.burst_units(),
                 u64::from(
                     self.limits
@@ -1175,9 +1348,9 @@ mod tests {
                 let Some(&share) = self.enforcing.get(&held.holder) else {
                     continue;
                 };
-                assert!(share.requests.rate() <= held.granted.requests.rate());
+                assert!(share.requests.ticks() <= held.granted.requests.ticks());
                 assert!(share.requests.burst() <= held.granted.requests.burst());
-                assert!(share.weighted.rate() <= held.granted.weighted.rate());
+                assert!(share.weighted.ticks() <= held.granted.weighted.ticks());
                 assert!(share.weighted.burst() <= held.granted.weighted.burst());
                 assert!(share.concurrency <= held.granted.concurrency);
             }
@@ -1260,12 +1433,14 @@ mod tests {
     fn share_follows_demand_and_a_dead_holders_share_returns_at_expiry() {
         let mut fleet = Fleet::new(fleet_limits(50, 150, 10));
         let heavy = ShareDemand {
+            rates_256: None,
             requests: 90,
             weighted: 900,
             weighted_needed: 0,
             concurrency: 9,
         };
         let light = ShareDemand {
+            rates_256: None,
             requests: 10,
             weighted: 100,
             weighted_needed: 0,
@@ -1494,6 +1669,7 @@ mod tests {
     fn a_holders_record_carries_its_latest_demand_bounded() {
         let mut fleet = Fleet::new(fleet_limits(50, 150, 10));
         let greedy = ShareDemand {
+            rates_256: None,
             requests: u64::MAX,
             weighted: u64::MAX,
             weighted_needed: 0,
@@ -1557,12 +1733,150 @@ mod tests {
     fn demand() -> impl Strategy<Value = ShareDemand> {
         (0u64..200, 0u64..2000, 0u64..40, 0u64..12).prop_map(
             |(requests, weighted, weighted_needed, concurrency)| ShareDemand {
+                rates_256: None,
                 requests,
                 weighted,
                 weighted_needed,
                 concurrency,
             },
         )
+    }
+
+    #[test]
+    fn fractional_seating_requires_both_a_tick_and_a_whole_quote() {
+        // An oversized quote is skipped. A one-tick budget seats only the
+        // highest remaining demand, even when there is capacity for both.
+        let parties = [party(1, 0, 1, 2), party(2, 0, 3, 2), party(3, 0, 4, 9)];
+        assert_eq!(
+            fractional_target(1, 8, &mut parties.clone()),
+            RateShare::ZERO
+        );
+        assert_eq!(
+            fractional_target(2, 8, &mut parties.clone()),
+            RateShare::from_ticks(1, 4)
+        );
+        // One spare capacity unit goes to the greater demand.
+        assert_eq!(
+            fractional_target(2, 7, &mut parties.clone()),
+            RateShare::from_ticks(1, 3)
+        );
+        let mut swapped = parties;
+        swapped.swap(0, 1);
+        assert_eq!(
+            fractional_target(2, 7, &mut swapped),
+            RateShare::from_ticks(1, 4)
+        );
+        for (want, quote, pending) in [(0, 1, false), (1, 9, false), (1, 8, true)] {
+            let (_, grant, waiting) = settle_fractional(
+                (1, 8),
+                HolderId(1),
+                RateShare::ZERO,
+                want,
+                quote,
+                &[(HolderId(2), RateShare::ZERO, 3, 8)],
+            );
+            assert!(grant.is_zero());
+            assert_eq!(waiting, pending);
+        }
+    }
+
+    #[test]
+    fn fractional_headroom_waits_for_real_need_and_attestation() {
+        let own = RateShare::from_ticks(192, 6);
+        let other = RateShare::from_ticks(64, 2);
+        let claim = |wanted, quote| {
+            settle_fractional(
+                (1, 8),
+                HolderId(1),
+                own,
+                32,
+                1,
+                &[
+                    (HolderId(2), other, wanted, quote),
+                    (HolderId(3), RateShare::ZERO, 0, 7),
+                ],
+            )
+        };
+        // Equal need, both covered. The idle peer's old quote does not count.
+        assert_eq!(claim(32, 2), (own, own, false));
+        for (wanted, quote) in [(65, 2), (32, 3)] {
+            let (held, grant, pending) = claim(wanted, quote);
+            assert_eq!(held, own);
+            assert!(grant.ticks() < own.ticks());
+            assert!(grant.burst() < own.burst());
+            assert!(!pending);
+        }
+        // Free refill alone cannot make a heavy quote usable.
+        let (_, grant, pending) = settle_fractional(
+            (1, 8),
+            HolderId(2),
+            other,
+            64,
+            3,
+            &[(HolderId(1), RateShare::from_ticks(100, 6), 32, 1)],
+        );
+        assert!(grant.ticks() >= 64 && grant.burst() == 2 && pending);
+    }
+
+    #[test]
+    fn a_legacy_join_waits_for_the_fractional_reservations() {
+        for idle in [true, false] {
+            let mut fleet = Fleet::new(fleet_limits(5, 10, 10));
+            let modern = ShareDemand {
+                rates_256: Some(RateDemand {
+                    requests: 128,
+                    weighted: 0,
+                }),
+                requests: 1,
+                ..ShareDemand::default()
+            };
+            for _ in 0..3 {
+                for holder in 1..=2 {
+                    fleet.claim(holder, modern);
+                }
+            }
+            assert_eq!(fleet.enforcing[&HolderId(1)].requests.ticks(), 640);
+            let arrival = fleet.claim(3, hungry());
+            assert!(arrival.pending.requests && arrival.share.requests.is_zero());
+            let demand = if idle {
+                ShareDemand {
+                    requests: 0,
+                    rates_256: Some(RateDemand::default()),
+                    ..modern
+                }
+            } else {
+                modern
+            };
+            let shrink = fleet.claim(1, demand);
+            assert!(shrink.share.requests.is_zero());
+            assert_eq!(shrink.pending.requests, !idle);
+            assert_eq!(shrink.held.granted.requests.ticks(), 640);
+            assert!(fleet.claim(3, hungry()).share.requests.is_zero());
+            for _ in 0..4 {
+                fleet.claim(1, demand);
+                fleet.claim(2, modern);
+                let legacy = fleet.claim(3, hungry());
+                assert_eq!(legacy.share.requests.ticks() % 256, 0);
+                fleet.assert_bounded();
+            }
+            assert_eq!(fleet.enforced().0, 5 * 256);
+            assert!(!fleet.enforcing[&HolderId(3)].requests.is_zero());
+            fleet.expire(3);
+            for _ in 0..4 {
+                fleet.claim(1, modern);
+                fleet.claim(2, modern);
+                fleet.assert_bounded();
+            }
+            assert_eq!(fleet.enforced().0, 5 * 256);
+        }
+    }
+
+    fn with_fractional_rates(mut demand: ShareDemand) -> ShareDemand {
+        demand.rates_256 = Some(RateDemand {
+            requests: demand.requests * 17,
+            weighted: demand.weighted * 29,
+        });
+        demand
     }
 
     fn party(holder: u128, granted: u64, demand: u64, least: u64) -> Party {
@@ -1628,6 +1942,7 @@ mod tests {
                     concurrency: slots,
                 },
                 demand: ShareDemand {
+                    rates_256: None,
                     requests: need,
                     weighted: 0,
                     weighted_needed: 0,
@@ -1639,6 +1954,7 @@ mod tests {
             sequence: 0,
             enforcing: held.granted,
             demand: ShareDemand {
+                rates_256: None,
                 requests: need,
                 weighted: 0,
                 weighted_needed: 0,
@@ -1707,6 +2023,7 @@ mod tests {
                 concurrency: 8,
             },
             demand: ShareDemand {
+                rates_256: None,
                 requests: 30,
                 weighted: 0,
                 weighted_needed: 0,
@@ -1718,6 +2035,7 @@ mod tests {
             sequence: 0,
             enforcing: LimitShare::ZERO,
             demand: ShareDemand {
+                rates_256: None,
                 requests,
                 weighted: 0,
                 weighted_needed: 0,
@@ -1862,9 +2180,11 @@ mod tests {
             burst in 1u32..400,
             concurrency in 1u32..16,
             steps in proptest::collection::vec((0u128..4, demand(), 0u8..6), 1..60),
+            fractional in 0u8..=15,
         ) {
             let mut fleet = Fleet::new(fleet_limits(rate, burst, concurrency));
             for (holder, demand, fate) in steps {
+                let demand = if fractional & (1 << holder) != 0 { with_fractional_rates(demand) } else { demand };
                 match fate {
                     0 => fleet.lapse(holder),
                     1 => fleet.expire(holder),
@@ -1883,9 +2203,11 @@ mod tests {
             rate in 1u32..200,
             burst in 1u32..400,
             concurrency in 1u32..16,
-            demands in proptest::collection::vec(demand(), 1..5),
+            mut demands in proptest::collection::vec(demand(), 1..5),
+            fractional in any::<bool>(),
         ) {
             let mut fleet = Fleet::new(fleet_limits(rate, burst, concurrency));
+            if fractional { demands.iter_mut().for_each(|d| *d = with_fractional_rates(*d)); }
             for _ in 0..3 {
                 for (holder, demand) in demands.iter().enumerate() {
                     fleet.claim(holder as u128, *demand);
