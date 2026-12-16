@@ -2528,7 +2528,7 @@ mod tests {
         let manifest_ids: BTreeSet<&String> =
             manifest.benchmarks.iter().map(|entry| &entry.id).collect();
 
-        assert_eq!(baseline.host.id, "mistral-apple-m1-pro");
+        assert_eq!(baseline.host.id, "1e0b70599af0-apple-m5-pro");
         let unknown: Vec<_> = entries
             .keys()
             .filter(|id| !manifest_ids.contains(id))
