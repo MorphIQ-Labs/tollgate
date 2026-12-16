@@ -8,6 +8,12 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.40.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.39.0...v0.40.0) - 2026-12-16
+
+### Added
+
+- *(limits)* [**breaking**] share account rates and concurrency across the fleet (#216)
+
 ## [0.39.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.38.1...v0.39.0) - 2026-12-12
 
 ### Added
