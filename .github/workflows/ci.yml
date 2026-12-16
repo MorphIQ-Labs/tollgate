@@ -133,7 +133,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo:ro" \
-            zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            mirror.gcr.io/zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
             git /repo --config /repo/.gitleaks.toml --redact --no-banner \
             --log-opts="$BASE..HEAD"
 
@@ -315,7 +315,9 @@ jobs:
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:16-alpine
+        # PostgreSQL 16 Alpine, pinned to the manifest used by #215.
+        # The TLS fixtures must use the same image as the service.
+        image: &pg_image mirror.gcr.io/library/postgres@sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585
         env:
           POSTGRES_USER: tollgate
           POSTGRES_PASSWORD: tollgate
@@ -327,6 +329,7 @@ jobs:
     env:
       TOLLGATE_PG_URL: postgres://tollgate:tollgate@localhost:5432/tollgate
       TOLLGATE_REQUIRE_PG: "1"
+      TOLLGATE_TEST_PG_IMAGE: *pg_image
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -350,7 +353,7 @@ jobs:
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:16-alpine
+        image: *pg_image
         env:
           POSTGRES_USER: tollgate
           POSTGRES_PASSWORD: tollgate
@@ -449,7 +452,7 @@ jobs:
         shard: [0, 1, 2, 3]
     services:
       postgres:
-        image: postgres:16-alpine
+        image: *pg_image
         env:
           POSTGRES_USER: tollgate
           POSTGRES_PASSWORD: tollgate
@@ -517,7 +520,7 @@ jobs:
             || '[0,1,2,3,4,5,6,7,8,9,10,11]') }}
     services:
       postgres:
-        image: postgres:16-alpine
+        image: *pg_image
         env:
           POSTGRES_USER: tollgate
           POSTGRES_PASSWORD: tollgate
@@ -529,6 +532,7 @@ jobs:
     env:
       TOLLGATE_PG_URL: postgres://tollgate:tollgate@localhost:5432/tollgate
       TOLLGATE_REQUIRE_PG: "1"
+      TOLLGATE_TEST_PG_IMAGE: *pg_image
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
