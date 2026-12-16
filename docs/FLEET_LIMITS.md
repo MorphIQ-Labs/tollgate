@@ -187,7 +187,12 @@ The runtime report's `shares` section, published by the example under
   working; they are the place to look when a customer reports refusals below
   their published limit.
 
-**Readiness.** A lapsed grant or a zero share that blocks admission
+**Shutdown.** Renewal continues through the usage drain. With unresolved
+requests the instance leaves its shares reserved until expiry. After a
+clean drain the instance returns shares alongside lease retirement.
+
+**Readiness.** Expiry has no effect if the account has no fleet rate or
+concurrency limit. A lapsed grant or a zero share that blocks admission
 makes that account unavailable at the probe timestamp. `Fixed` requires
 every eligible account to be funded and available. `All` needs one eligible
 account meeting both conditions when accounts are present. Check
@@ -204,7 +209,8 @@ all allocators before relying on exact replay.
 
 Upgrade every serving instance before enabling fleet scope. Older instances
 enforce a full limit each. Fleet rates require lock-free 128-bit atomic
-operations on the serving CPU. Unsupported installations return
+operations on the serving CPU. The runtime filters and retries unsupported
+principals separately so others continue refreshing. Direct unsupported installations return
 `PublicationError::FleetAtomicsUnavailable`. The HTTP claim shape is
 unchanged. Rust consumers that match publication errors exhaustively must
 handle the new variant. The Rust store helper `overtaken` now tests sequence

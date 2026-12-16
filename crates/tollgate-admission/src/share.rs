@@ -340,12 +340,14 @@ impl FleetState {
     }
 
     /// Whether the share of the ceiling enforced now allows fewer than
-    /// `ceiling` slots.
-    pub(crate) fn ceiling_is_below(&self, ceiling: u32) -> bool {
-        self.share
-            .load()
-            .as_deref()
-            .is_some_and(|state| state.enforced.concurrency.is_some_and(|now| now < ceiling))
+    /// `ceiling` slots. An unbounded caller may have raced activation.
+    pub(crate) fn ceiling_is_below(&self, ceiling: Option<std::num::NonZeroU32>) -> bool {
+        self.share.load().as_deref().is_some_and(|state| {
+            state
+                .enforced
+                .concurrency
+                .is_some_and(|now| ceiling.is_none_or(|before| now < before.get()))
+        })
     }
 
     /// The heaviest quote that reached the weighted limit since this was last

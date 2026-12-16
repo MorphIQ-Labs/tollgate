@@ -17885,6 +17885,44 @@ async fn a_limits_change_is_divided_again_from_nothing() {
     assert_eq!(other.claim(&*store, 2, t(2)).await.share.concurrency, 2);
 }
 
+/// Each old reservation fits individually. Their sum no longer fits.
+#[tokio::test]
+async fn a_lower_fleet_ceiling_shrinks_every_busy_holder() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let policy = |slots| {
+        ResolvedLimits::new(1)
+            .with_concurrency(std::num::NonZeroU32::new(slots).unwrap(), None)
+            .unwrap()
+            .with_limit_scope(LimitScope::Fleet)
+    };
+    AdminStore::publish_snapshot(&*store, Principal(1), limited(1, policy(10)))
+        .await
+        .unwrap();
+    let mut holders = [Holder::new(1), Holder::new(2)];
+    for _ in 0..3 {
+        for holder in &mut holders {
+            holder.claim(&*store, 5, t(0)).await;
+        }
+    }
+    assert!(holders.iter().all(|h| h.enforcing.concurrency == 5));
+    AdminStore::set_account_limits(&*store, ACCOUNT, policy(6).account_limits())
+        .await
+        .unwrap();
+    // The old work remains in flight for two rounds, then drains.
+    for occupied in [5, 5, 3, 3] {
+        for holder in &mut holders {
+            holder.enforcing.concurrency = occupied;
+            let grant = holder.claim(&*store, 5, t(1)).await;
+            assert_eq!(grant.limits_revision, 2);
+            assert_eq!(grant.share.concurrency, 3);
+            assert!(!grant.pending.any());
+        }
+    }
+}
+
 /// A claim that cannot be answered changes nothing.
 #[tokio::test]
 async fn an_invalid_share_claim_changes_nothing() {

@@ -562,14 +562,20 @@ fn settle_concurrency(
     );
     // A part of a `u32` limit.
     let target = u32::try_from(target).unwrap_or(limit);
-    // As for a rate: a ceiling that covers its holder's need stays where it
-    // is unless another holder is short.
+    // A reduction can leave every holder individually below the new
+    // ceiling while their combined occupancy exceeds it. Only retain
+    // surplus when the whole fleet fits. Distinguish exactly full (Some(0))
+    // from overcommitted (None), even at the maximum u32 ceiling.
+    let free = others
+        .iter()
+        .try_fold(own, |sum, other| sum.checked_add(other.1))
+        .and_then(|held| limit.checked_sub(held));
     let met = demand > 0 && u64::from(own) >= demand;
     let another_is_short = others
         .iter()
         .any(|&(_, granted, demand)| u64::from(granted) < demand);
     if target <= own {
-        let share = if own <= limit && met && !another_is_short {
+        let share = if free.is_some() && met && !another_is_short {
             own
         } else {
             target
@@ -577,10 +583,7 @@ fn settle_concurrency(
         // As for a rate: wanting a slot and having no seat is waiting.
         return (own, share, target == 0 && demand > 0);
     }
-    let held = others
-        .iter()
-        .fold(own, |sum, other| sum.saturating_add(other.1));
-    let grown = own + (target - own).min(limit.saturating_sub(held));
+    let grown = own + (target - own).min(free.unwrap_or_default());
     (grown, grown, grown < target && u64::from(grown) < demand)
 }
 

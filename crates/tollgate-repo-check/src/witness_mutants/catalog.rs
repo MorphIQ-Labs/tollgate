@@ -507,7 +507,7 @@ pub const CATALOG: &[Mutant] = &[
         id: "snapshot-refused-publication-retry",
         disables: "scheduling a retry after a refused publication",
         file: CLIENT_SNAPSHOT_MANAGER,
-        find: "                self.fetch_failed(principal);
+        find: "            self.fetch_failed(principal);
 ",
         replace: "",
         witnesses: &[

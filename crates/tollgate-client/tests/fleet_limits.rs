@@ -542,6 +542,43 @@ async fn an_unreachable_allocator_leaves_the_last_share_enforced() {
     second.runtime.shutdown().await.unwrap();
 }
 
+/// Hold each instance exactly at its share. A refused sixth request would
+/// mask the bug by making the allocator see another holder as short.
+#[tokio::test(start_paused = true)]
+async fn a_lower_ceiling_applies_to_fresh_work_after_both_holders_drain() {
+    let store = store_with(10, LimitScope::Fleet);
+    let clock = clock();
+    let mut a = Instance::start(&store, &clock).await;
+    let mut b = Instance::start(&store, &clock).await;
+    for _ in 0..40 {
+        for holder in [&mut a, &mut b] {
+            while holder.held.len() < 5 && holder.request().is_ok() {}
+        }
+        a.rounds(1).await;
+    }
+    assert_eq!((a.held.len(), b.held.len()), (5, 5));
+    AdminStore::set_account_limits(
+        &*store,
+        ACCOUNT,
+        limits(6, LimitScope::Fleet).account_limits(),
+    )
+    .await
+    .unwrap();
+    a.rounds(10).await;
+    assert_eq!((a.held.len(), b.held.len()), (5, 5));
+    for _ in 0..10 {
+        for holder in [&mut a, &mut b] {
+            assert_eq!(holder.handle.report().shares.accounts_pending, 0);
+            assert_eq!(holder.saturate(), 3);
+        }
+        a.rounds(1).await;
+    }
+    for mut holder in [a, b] {
+        holder.finish();
+        holder.runtime.shutdown().await.unwrap();
+    }
+}
+
 /// A limits change reaches the fleet through the store alone: the old shares
 /// are given up, and the instances settle on the new ceiling.
 #[tokio::test(start_paused = true)]
@@ -1790,6 +1827,76 @@ async fn a_grant_with_almost_no_life_left_is_not_claimed_for_without_limit() {
         "{claimed} claims in a hundred seconds"
     );
 
+    instance.finish();
+    instance.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_keeps_undrained_slots_reserved_until_expiry() {
+    let store = store_with(4, LimitScope::Fleet);
+    let clock = clock();
+    let mut instance = Instance::start(&store, &clock).await;
+    assert_eq!(instance.saturate(), 4);
+    instance.rounds(3).await;
+    instance.runtime.shutdown().await.unwrap();
+    let claim = ShareClaim {
+        account: ACCOUNT,
+        sequence: 1,
+        enforcing: tollgate_core::LimitShare::ZERO,
+        demand: tollgate_store::ShareDemand {
+            concurrency: 4,
+            ..Default::default()
+        },
+    };
+    let answer = store
+        .claim_shares(
+            HolderId(999),
+            &[claim],
+            SignedDuration::from_secs(10),
+            clock.now(),
+        )
+        .await
+        .unwrap();
+    let ShareAnswer::Granted(grant) = answer[0].answer else {
+        panic!("expected fleet grant")
+    };
+    assert_eq!(grant.share.concurrency, 0);
+    assert!(grant.pending.concurrency);
+    drop(instance.held);
+    clock.advance(SignedDuration::from_secs(3700));
+    let answer = store
+        .claim_shares(
+            HolderId(999),
+            &[ShareClaim {
+                sequence: 2,
+                ..claim
+            }],
+            SignedDuration::from_secs(10),
+            clock.now(),
+        )
+        .await
+        .unwrap();
+    let ShareAnswer::Granted(grant) = answer[0].answer else {
+        panic!("expected fleet grant")
+    };
+    assert_eq!(grant.share.concurrency, 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fleet_scope_without_limits_stays_usable_past_lapse() {
+    let store = store_limited(ResolvedLimits::new(100).with_limit_scope(LimitScope::Fleet));
+    let clock = clock();
+    let down = Arc::new(AtomicBool::new(false));
+    let mut instance = Instance::start_claiming(&store, failing_when(&store, &down), &clock).await;
+    instance.rounds(2).await;
+    down.store(true, Ordering::SeqCst);
+    clock.advance(SignedDuration::from_secs(11));
+    wait(|| instance.handle.report().shares.consecutive_claim_failures >= 2).await;
+    let readiness = instance.handle.readiness(clock.now());
+    assert!(readiness.is_ready());
+    assert_eq!(readiness.fenced_accounts, 0);
+    assert_eq!(instance.handle.report().shares.accounts_fenced, 0);
+    assert_eq!(instance.request_at(clock.now()), Ok(()));
     instance.finish();
     instance.runtime.shutdown().await.unwrap();
 }

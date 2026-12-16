@@ -1409,17 +1409,17 @@ impl AccountAdmissionState {
             return Err((ConcurrencyRefusal::Account, state));
         };
         state.lease.note_contention(lost);
-        let fleet = state.limiter.fleet().filter(|_| fleet);
-        if let (Some(fleet), Some(ceiling)) = (fleet, account_limit)
-            && fleet.ceiling_is_below(ceiling.get())
+        // Sharded permits were already counted before first activation.
+        // Only central permits can have been acquired after a shrink.
+        if fleet
+            && account_permit.shard_index().is_none()
+            && let Some(fleet) = state.limiter.fleet()
         {
-            state.limiter.concurrency.release(account_permit);
-            state.principal_gauge.0.release(principal_permit);
-            return Err((ConcurrencyRefusal::Lowered, state));
-        }
-        if let Some(fleet) = fleet {
-            // What is held now, this request included: evidence of how many
-            // slots the account wants here at once.
+            if fleet.ceiling_is_below(account_limit) {
+                state.limiter.concurrency.release(account_permit);
+                state.principal_gauge.0.release(principal_permit);
+                return Err((ConcurrencyRefusal::Lowered, state));
+            }
             fleet.occupy(state.limiter.concurrency.central.load());
         }
 

@@ -5642,6 +5642,43 @@ mod tests {
         assert_eq!(state.account_concurrency_in_flight(), 0);
     }
 
+    #[test]
+    fn a_late_slot_cannot_escape_a_new_revision_even_on_first_activation() {
+        let limits = ResolvedLimits::new(64);
+        let (engine, stale) = fleet_engine(limits);
+        let mut next = (*snapshot(AccountStatus::Active)).clone();
+        next.generation = Generation(2);
+        next.limits = limits
+            .with_limit_scope(tollgate_core::LimitScope::Fleet)
+            .with_concurrency(NonZeroU32::new(4).unwrap(), None)
+            .unwrap();
+        next.limits_revision = FLEET_REVISION + 1;
+        engine
+            .map()
+            .install(Principal(1), Arc::new(next), Arc::clone(&stale.lease))
+            .unwrap();
+        let current = account_state(&engine);
+        assert!(current.enforce_share(crate::EnforcedShare {
+            limits_revision: FLEET_REVISION + 1,
+            concurrency: Some(1),
+            ..NO_SHARE
+        }));
+        let _working = engine.admit_one(request(1), t(0)).unwrap();
+        for old_limit in [None, NonZeroU32::new(4)] {
+            let late = crate::state::AccountAdmissionState::acquire_concurrency(
+                Arc::clone(&stale),
+                old_limit,
+                true,
+                Locality::current(),
+            );
+            assert_eq!(
+                late.unwrap_err().0,
+                crate::state::ConcurrencyRefusal::Lowered
+            );
+            assert_eq!(current.account_concurrency_in_flight(), 1);
+        }
+    }
+
     /// A refusal by the principal's own ceiling is not one a larger share of
     /// the account ceiling would have admitted, and is not counted as one.
     #[test]

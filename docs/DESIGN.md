@@ -2600,8 +2600,8 @@ duration of the drain made publishing a ceiling an account-wide outage bounded
 only by the longest request already running — and, because the drain waits on
 permits held for the entire execution lifetime, one slow handler denied every
 principal of the account with the ordinary saturation reason. Draining now
-admits: an acquisition whose own policy carries no ceiling is never refused by
-another policy's activation, and one carrying the activated ceiling takes a
+admits unbounded acquisitions at the gauge. A fleet permit is separately
+rechecked against the active share. A bounded acquisition takes a
 central permit bounded by that ceiling less the shard residue. The residue is
 live work that occupies the ceiling being published, and shards only shrink
 while draining, so a scan that races a release is conservative in the safe
@@ -10921,6 +10921,32 @@ combines funding and grant usability for the same account, including
 expiry at the supplied timestamp. Each batch gets an independent timeout.
 An unusable answer leaves its account unrenewed and counts as a round
 failure even when other batches succeed.
+
+**Ceiling reductions and occupied slots.** A check against one reservation
+missed two busy holders retaining five slots apiece after ten dropped to six.
+The previous runtime test raised the ceiling and saturation tests signalled
+unmet demand, disabling retention. Settlement now computes free capacity by
+checked addition and subtraction once. An overcommitted fleet keeps occupied
+slots reserved but answers each holder with at most its fair part until drain.
+Rate reservations already restart on a revision change. A late central permit
+is rechecked against the current share even across revision changes and first
+activation. Sharded permits predate activation and are already counted.
+
+**Sampling and deadlines.** A one-second test concealed the oscillation of
+one request every other half-second. A four-sample window selects the span
+closest to a second before smoothing both rate dimensions. Demand still
+appears on first activity and clears on the fourth empty measurement.
+The window has constant work and storage per account on the claiming task.
+For several batches the renewal interval is divided among attempts and
+elapsed time counts toward the next wakeup. A failed store call that
+returns immediately cannot exercise a stalled batch, so the regression
+also holds the last call open past a TTL.
+
+The publisher queries fleet rate support once and skips filtering on a
+capable host. Otherwise a refused principal is retried independently.
+Readiness follows exactly the dimensions admission enforces. At shutdown
+the manager keeps renewing through the usage drain. Unresolved work leaves
+reservations to expire so a release cannot grant occupied slots elsewhere.
 
 **What an older control plane cannot read.** Stored account limits are decoded
 strictly, so a server from before the scope refuses a stored `limit_scope`.

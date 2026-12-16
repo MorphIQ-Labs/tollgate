@@ -172,6 +172,9 @@ struct Held {
     /// The tallies read for the last claim sent.
     asked: ShareTally,
     refused: ShareTally,
+    /// Prior short intervals for estimating rates without rounding each
+    /// partial second separately. Advanced only by an answered measurement.
+    recent: [RateSample; 3],
     /// The demand last sent.
     demand: ShareDemand,
     /// The running level of what each interval measured, in 256ths: of a
@@ -477,19 +480,82 @@ fn attest(held: &Held, report: &ShareReport) -> LimitShare {
     enforcing
 }
 
+/// Average adjacent readings closest to a second before smoothing. Counting
+/// one request on alternate half-seconds as 2/s then 0/s leaves the smoothed
+/// rate oscillating across 1/s. Rounding and the decline band then pin it
+/// at 2/s. Never include more than the four intervals that define silence.
+#[derive(Clone, Copy, Debug, Default)]
+struct RateSample {
+    elapsed: Duration,
+    requests: u64,
+    weighted: u64,
+}
+
+impl RateSample {
+    fn window(mut self, recent: &[Self]) -> Self {
+        for prior in recent {
+            let combined = self.elapsed.saturating_add(prior.elapsed);
+            // Prefer the shorter window on a tie. Timer jitter just below
+            // 500 ms must not turn two samples into three.
+            let second = Duration::from_secs(1);
+            if combined.abs_diff(second) >= self.elapsed.abs_diff(second) {
+                break;
+            }
+            self.elapsed = combined;
+            self.requests = self.requests.saturating_add(prior.requests);
+            self.weighted = self.weighted.saturating_add(prior.weighted);
+        }
+        self
+    }
+}
+
+/// Quiet counts actual empty intervals. On first activity use the current
+/// reading immediately, without diluting it with time spent idle.
+fn track_rate(
+    level: u64,
+    quiet: u64,
+    count: u64,
+    elapsed: Duration,
+    total: u64,
+    span: Duration,
+) -> (u64, u64) {
+    if level == 0 {
+        return track(level, quiet, per_second(count, elapsed));
+    }
+    let (next, _) = track(level, quiet, per_second(total, span));
+    let empty = if count == 0 {
+        quiet.saturating_add(1)
+    } else {
+        0
+    };
+    (next, empty)
+}
+
 /// The claim for one account, and the record it will be answered against.
 /// `interval` is the time since the last claim was planned.
 fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, ShareDemand, Held) {
     let refused = refused_since(held, report);
-    let (requests, quiet_requests) = track(
+    let sample = RateSample {
+        elapsed: interval,
+        requests: since(report.asked.requests, held.asked.requests),
+        weighted: since(report.asked.weighted, held.asked.weighted),
+    };
+    let window = sample.window(&held.recent);
+    let (requests, quiet_requests) = track_rate(
         held.level.requests,
         held.quiet.requests,
-        per_second(since(report.asked.requests, held.asked.requests), interval),
+        sample.requests,
+        interval,
+        window.requests,
+        window.elapsed,
     );
-    let (weighted, quiet_weighted) = track(
+    let (weighted, quiet_weighted) = track_rate(
         held.level.weighted,
         held.quiet.weighted,
-        per_second(since(report.asked.weighted, held.asked.weighted), interval),
+        sample.weighted,
+        interval,
+        window.weighted,
+        window.elapsed,
     );
     // Slots wanted now: what is in flight, what was refused for want of
     // one, and at least one if anything arrived at all, even if it has
@@ -524,6 +590,7 @@ fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, S
     };
     let enforcing = attest(held, report);
     let next = Held {
+        recent: [sample, held.recent[0], held.recent[1]],
         asked: report.asked,
         refused: report.refused,
         demand,
@@ -1315,6 +1382,42 @@ mod tests {
         assert_eq!(per_second(5, Duration::ZERO), 5_000_000_000 * LEVEL_ONE);
     }
 
+    #[test]
+    fn a_rate_window_uses_the_nearest_second_and_breaks_ties_toward_recent_work() {
+        let sample = |ms, count| RateSample {
+            elapsed: Duration::from_millis(ms),
+            requests: count,
+            weighted: count * 7,
+        };
+        let prior = [sample(500, 2), sample(500, 3), sample(500, 4)];
+        for (ms, expected) in [(499, 3), (500, 3), (501, 3), (749, 3), (750, 1), (1000, 1)] {
+            let window = sample(ms, 1).window(&prior);
+            assert_eq!(window.requests, expected);
+            assert_eq!(window.weighted, expected * 7);
+        }
+    }
+
+    #[test]
+    fn short_rate_samples_preserve_weight_and_quiet_intervals() {
+        let mut held = Held::default();
+        let mut asked = 0;
+        for tick in 0..100 {
+            asked += tick % 2;
+            let (_, demand, after) = plan(&held, &report(7, 0, asked, 0), SECOND / 2);
+            assert_eq!(after.quiet.requests, if tick % 2 == 0 { 1 } else { 0 });
+            if tick >= 80 {
+                assert_eq!((demand.requests, demand.weighted), (1, 54));
+            }
+            held = after;
+        }
+        for quiet in 1..=QUIET_INTERVALS {
+            let (_, demand, after) = plan(&held, &report(7, 0, asked, 0), SECOND / 4);
+            assert_eq!(after.quiet.weighted, quiet);
+            assert_eq!(demand.weighted == 0, quiet == QUIET_INTERVALS);
+            held = after;
+        }
+    }
+
     /// One request in every claim interval of two seconds is traffic, not
     /// quiet: the instance reports a need and is not taken for idle.
     #[test]
@@ -1874,6 +1977,19 @@ mod tests {
             granted
         );
 
+        // The rate covers demand, but a quote one unit beyond the
+        // granted burst needs the pending fallback. Equality fits.
+        for (pending, extra, expected) in [
+            (all, 0, half().weighted),
+            (all, 1, published().weighted),
+            (SharePending::default(), 1, half().weighted),
+        ] {
+            let mut held = needing(1, 1, 1);
+            held.demand.weighted_needed = half().weighted.burst() + extra;
+            let enforced = apply(&mut held, &grant(7, half(), pending), Some(published())).0;
+            assert_eq!(enforced.weighted, Some(expected));
+        }
+
         // Exactly seven eighths, and more than a unit short, is most: the
         // boundary is on the side of keeping to the share.
         let mut held = needing(32, 320, 16);
@@ -2261,12 +2377,14 @@ mod tests {
         pub(super) struct Fleet {
             instances: Vec<Instance>,
             limit: u64,
+            interval: Duration,
         }
 
         impl Fleet {
             pub(super) fn new(size: usize) -> Self {
                 Fleet {
                     limit: LIMIT,
+                    interval: Duration::from_secs(1),
                     instances: (0..size).map(|_| Instance::default()).collect(),
                 }
             }
@@ -2298,7 +2416,7 @@ mod tests {
                     plan(
                         &instance.held,
                         &report,
-                        Duration::from_secs(1) * (instance.missed + 1),
+                        self.interval * (instance.missed + 1),
                     )
                 };
                 let others: Vec<HeldShare> = self
@@ -2390,6 +2508,40 @@ mod tests {
                     round.moved += u64::from(self.instances[index].enforced != before);
                 }
                 round
+            }
+        }
+
+        /// Drive the production planner and allocator with actual counts
+        /// per subsecond interval. Inspect the granted rates directly, as
+        /// the one-second token simulation would overstate refill here.
+        #[test]
+        fn subsecond_claims_leave_the_busy_holder_its_steady_rate() {
+            for periods in [2u64, 4] {
+                let mut fleet = Fleet::new(6);
+                fleet.limit = 16;
+                fleet.interval = Duration::from_millis(1000 / periods);
+                for tick in 0..200 {
+                    for (index, instance) in fleet.instances.iter_mut().enumerate() {
+                        let load = if index == 5 { 10 } else { 1 };
+                        let phase = tick + index as u64;
+                        instance.asked += ((phase + 1) * load / periods) - (phase * load / periods);
+                    }
+                    for index in 0..6 {
+                        if fleet.claim(index, false) {
+                            fleet.claim(index, true);
+                        }
+                    }
+                    if tick >= 80 {
+                        for index in 0..6 {
+                            let rate = fleet.share(index).unwrap().rate();
+                            assert!(
+                                rate >= if index == 5 { 10 } else { 1 },
+                                "tick {tick}, holder {index}, rate {rate}"
+                            );
+                            assert!(!fleet.instances[index].waiting);
+                        }
+                    }
+                }
             }
         }
 

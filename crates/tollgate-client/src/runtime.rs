@@ -98,8 +98,8 @@ pub struct InstanceRuntimeConfig {
     /// account's lease release; a background failure that triggers shutdown
     /// starts it too. Must be at least
     /// `usage.shutdown_drain_deadline + leases.shutdown_release_deadline`.
-    /// Limit shares are returned beside those phases, not before them, and
-    /// take none of their time.
+    /// After a clean drain, limit shares are returned alongside lease
+    /// retirement. Unresolved work leaves shares to lapse.
     /// Too short leaves usage unresolved and leases abandoned to TTL reclaim
     /// (INVARIANTS.md 9), reported in [`RuntimeShutdownReport`]; the value is
     /// also how long an orchestrator must allow the process to stop.

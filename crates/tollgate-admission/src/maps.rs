@@ -365,18 +365,33 @@ fn requires_fleet_atomics(limits: &tollgate_core::ResolvedLimits) -> bool {
         && (limits.weighted_rate().is_some() || limits.request_rate().is_some())
 }
 
-/// Whether this host can enforce `limits`.
-///
-/// A fleet-scoped rate needs a lock-free double-width counter, which some
-/// CPUs lack. A map refuses a whole batch that holds one such snapshot, so a
-/// publisher asks this first and leaves out only what cannot be enforced.
-#[must_use]
-pub fn enforceable_here(limits: &tollgate_core::ResolvedLimits) -> bool {
-    enforceable_with(portable_atomic::AtomicU128::is_lock_free(), limits)
+/// Host support for enforcing fleet rate buckets. A snapshot publisher
+/// can skip filtering entirely on hosts with lock-free double-width CAS.
+/// Map installation always checks the actual host independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FleetRateSupport {
+    /// Double-width CAS is lock-free.
+    LockFree,
+    /// Only instance limits and fleet ceilings are supported.
+    Unavailable,
 }
 
-fn enforceable_with(lock_free: bool, limits: &tollgate_core::ResolvedLimits) -> bool {
-    lock_free || !requires_fleet_atomics(limits)
+impl FleetRateSupport {
+    /// Query once when starting a publisher.
+    #[must_use]
+    pub fn current() -> Self {
+        if portable_atomic::AtomicU128::is_lock_free() {
+            Self::LockFree
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    /// Whether these limits can be enforced with this capability.
+    #[must_use]
+    pub fn allows(self, limits: &tollgate_core::ResolvedLimits) -> bool {
+        self == Self::LockFree || !requires_fleet_atomics(limits)
+    }
 }
 
 impl InstallBatch {
@@ -1032,8 +1047,8 @@ mod tests {
         ] {
             assert!(!requires_fleet_atomics(&limits));
             let fleet = limits.with_limit_scope(LimitScope::Fleet);
-            assert!(enforceable_with(true, &fleet));
-            assert_eq!(enforceable_with(false, &fleet), !needs_atomic);
+            assert!(FleetRateSupport::LockFree.allows(&fleet));
+            assert_eq!(FleetRateSupport::Unavailable.allows(&fleet), !needs_atomic);
             assert_eq!(
                 requires_fleet_atomics(&limits.with_limit_scope(LimitScope::Fleet)),
                 needs_atomic

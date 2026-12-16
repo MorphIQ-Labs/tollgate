@@ -45,11 +45,12 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::Instrument as _;
 
+use tollgate_admission::FleetRateSupport;
 use tollgate_admission::{
     PublicationError, PublishableSnapshotUpdate, RefreshBatch, Refreshed, SnapshotMap,
     SnapshotRefresh, Watermark, accept_positive, accept_revoked, accept_unknown, accept_unreadable,
 };
-use tollgate_core::{Generation, Locality, Principal, ResolvedLimits};
+use tollgate_core::{Generation, Locality, Principal};
 use tollgate_store::{Clock, SnapshotResolution, SnapshotSource, StoreError};
 
 pub use crate::registry::SlotRegistry;
@@ -652,9 +653,12 @@ impl Publications {
     /// What of this a host can enforce, and the principals it cannot. A map
     /// refuses a batch whole, so one account this host cannot serve would
     /// otherwise keep every principal read beside it from being refreshed.
-    fn enforceable(self, can: fn(&ResolvedLimits) -> bool) -> (Self, Vec<Principal>) {
+    fn enforceable(self, support: FleetRateSupport) -> (Self, Vec<Principal>) {
+        if let FleetRateSupport::LockFree = support {
+            return (self, Vec::new());
+        }
         let can = |update: &PublishableSnapshotUpdate| match update {
-            PublishableSnapshotUpdate::Present { snapshot, .. } => can(&snapshot.limits),
+            PublishableSnapshotUpdate::Present { snapshot, .. } => support.allows(&snapshot.limits),
             _ => true,
         };
         let mut refused = Vec::new();
@@ -693,7 +697,7 @@ struct Publication {
     map: Arc<dyn SnapshotMap>,
     slots: Arc<SlotRegistry>,
     /// Whether this host can enforce a snapshot's limits.
-    enforceable: fn(&ResolvedLimits) -> bool,
+    support: FleetRateSupport,
 }
 
 impl std::fmt::Debug for Publication {
@@ -971,7 +975,7 @@ impl Resolutions {
         resolutions.publication = Some(Publication {
             map,
             slots,
-            enforceable: tollgate_admission::enforceable_here,
+            support: FleetRateSupport::current(),
         });
         resolutions
     }
@@ -988,10 +992,11 @@ impl Resolutions {
             .publication
             .as_ref()
             .expect("a running manager owns publication");
-        let (updates, mut refused) = updates.enforceable(publication.enforceable);
-        if !refused.is_empty() {
+        let (updates, mut refused) = updates.enforceable(publication.support);
+        if let Some(first) = refused.first() {
             tracing::error!(
                 principals = refused.len(),
+                first_principal = ?first,
                 error = %PublicationError::FleetAtomicsUnavailable,
                 "snapshots this host cannot enforce were not published; serve these accounts elsewhere or scope their limits to the instance"
             );
@@ -2550,7 +2555,7 @@ mod tests {
         let publication = Publication {
             map: Arc::clone(&map) as Arc<dyn SnapshotMap>,
             slots,
-            enforceable: |_| true,
+            support: FleetRateSupport::LockFree,
         };
         let principal = Principal(7);
         let snapshot = PublishableSnapshot::try_new(Arc::new(
@@ -2731,19 +2736,20 @@ mod tests {
         use tollgate_admission::ArcSwapSnapshotMap;
         use tollgate_core::{
             AccountId, AccountSnapshot, AccountStatus, CostTable, CostUnits, LimitScope,
-            LocalSharding, PermissionBits, PublishableSnapshot,
+            LocalSharding, PermissionBits, PublishableSnapshot, ResolvedLimits,
         };
         let (served, refused) = (Principal(1), Principal(2));
         let map = Arc::new(ArcSwapSnapshotMap::new());
         let (slots, _changed) = SlotRegistry::observed(LocalSharding::SINGLE);
         let mut resolutions =
             Resolutions::publishing([served, refused], map.clone(), slots.clone());
-        resolutions.publication.as_mut().unwrap().enforceable =
-            |limits| limits.limit_scope() != LimitScope::Fleet;
+        resolutions.publication.as_mut().unwrap().support = FleetRateSupport::Unavailable;
         let counters = SnapshotCounters::new();
         let present = |principal: Principal, generation: u64| {
             let limits = if principal == refused {
-                ResolvedLimits::new(16).with_limit_scope(LimitScope::Fleet)
+                ResolvedLimits::new(16)
+                    .with_weighted_rate(100, 100)
+                    .with_limit_scope(LimitScope::Fleet)
             } else {
                 ResolvedLimits::new(16)
             };

@@ -2154,8 +2154,9 @@ The checker is witnessed by `a_stale_witness_and_a_wrong_qualifier_both_fail`,
     is direct-indexed by request locality so opt-in sharding does not recreate
     a shared cache line. Activation publishes a `draining` phase before the
     new policy. Draining seals the shards to new permits; it does not suspend
-    admission. An acquisition carrying no ceiling of its own is never refused
-    by another policy's activation, and one carrying the activated ceiling is
+    admission. The gauge accepts an unbounded acquisition during activation.
+    A central permit still undergoes the separate fleet recheck (50).
+    An acquisition carrying the activated ceiling is
     admitted on the central counter bounded by that ceiling less the undrained
     shard residue — that residue is live work and occupies the ceiling being
     published, so total occupancy never passes it. Enabling a ceiling therefore
@@ -4428,7 +4429,8 @@ suites, each at its backend's highest storable total),
     enforce.
 
     **The sum.** In every dimension, the shares reserved for an account's live
-    holders never sum past the limit, under any interleaving of claims. A
+    holders stay within a fixed limit under any interleaving of claims
+    starting within that limit. Revision reductions are covered below. A
     grant grows only out of what no live holder has reserved, and a rate
     share's capacity is the same proportion of the bucket's as its rate,
     rounded down, so capacities sum within the bucket whenever rates do.
@@ -4472,7 +4474,8 @@ suites, each at its backend's highest storable total),
     cannot be seated is answered none and told it is waiting, for as long as
     it wants a part and has no seat: it serves against the published limit
     and does not refuse. A share that covers its holder's
-    need is left where it is unless another holder is short: headroom is not
+    need is left where it is while all reservations fit and no other holder
+    is short. Headroom is not
     taken from one holder to be handed to another that has no use for it, so
     a change in one holder's report moves no share that nobody needed moved.
     Under steady need the division
@@ -4490,6 +4493,10 @@ suites, each at its backend's highest storable total),
     attest it. A newer installed revision supersedes older rates. Occupied
     slots remain reserved up to the existing reservation while the new
     ceiling takes effect. Work in flight cannot block rate settlement.
+    After a reduction, outstanding reservations may exceed the new ceiling
+    until their holders attest drain. During that time no reservation grows
+    and no holder keeps surplus above its fair part in a fresh answer.
+    The surplus check uses the sum across holders, including occupied slots.
     For unstamped policies, a generation that changes limits updates the
     affected buckets. Unchanged reinstalls keep their balances (47).
 
@@ -4567,7 +4574,8 @@ suites, each at its backend's highest storable total),
     dimension. With nothing more coming, it enforces the granted share. With
     more coming, it goes on enforcing the share it holds if that is most of
     what it needs, seven eighths or all but a unit, and is short by that
-    little until the rest arrives; if it holds less, or nothing, it enforces
+    little until the rest arrives. A pending weighted share must also fit
+    the heaviest quote requested. Otherwise the instance enforces
     the whole published limit, through the share's own bucket for a rate, so
     that work the account is entitled to is not refused while share moves. An
     instance that needs nothing and was granted nothing enforces the whole
@@ -4589,12 +4597,12 @@ suites, each at its backend's highest storable total),
     claim interval, because the allocator allows a shorter lifetime than was
     asked, is reported (`accounts_short_lived`) and claimed for again at half
     its lifetime, and never more than sixteen times as often as configured. At
-    shutdown the task waits for a claim in flight, so that it cannot be
-    settled after the release and leave a grant standing for an instance
-    that has gone, and then releases what it holds: both within two claims'
-    allowance, beside the usage drain and the lease release and not ahead of
-    them, so an allocator that does not answer takes none of the time the
-    leases are returned in. A task that never claimed releases nothing.
+    shutdown claims continue through the usage drain. The task waits for
+    an outstanding claim and returns shares only after a successful drain
+    with no unresolved permits. Otherwise reservations lapse. Stopping and
+    release share two claim allowances, bounded by the runtime deadline,
+    in parallel with lease retirement. A task that never claimed releases
+    nothing.
 
     **A weighted share holds the quotes presented.** The capacity a weighted
     share is asked to hold is the heaviest quote presented to the instance in
@@ -4610,6 +4618,9 @@ suites, each at its backend's highest storable total),
     offered each second, kept in 256ths of a unit so that traffic slower than
     one a second is still traffic and never read as quiet, and the report is
     rounded up to a whole unit plus one per complete sixteen units.
+    After first activity each rate sample spans the suffix closest to one
+    second of the last four measurement intervals, preferring fewer readings
+    on ties. Silence is counted from the actual interval, independently.
     Increases past the report apply immediately. A drop of at most an
     eighth of the previous report (at least one unit) must persist for
     sixteen readings. Larger drops apply immediately. Four quiet intervals
@@ -4677,7 +4688,8 @@ suites, each at its backend's highest storable total),
     divide has no grant while that answer applies. A gap in claiming or
     a new fleet policy ends that exemption. Resumption clears old grants,
     deferred answers and fences while retaining measurement history.
-    Readiness evaluates grant usability at the probe time. Fixed tracking
+    Readiness evaluates grant usability at the probe time. With no limited
+    dimension, expiry blocks neither admission nor readiness. Fixed tracking
     requires every eligible account to be usable and funded, All requires
     at least one such account when bindings exist. This
     is the rule a lease has (8): usable while it stands, failing closed
@@ -4685,8 +4697,8 @@ suites, each at its backend's highest storable total),
     instant each request states, so it takes effect at the lapse whether the
     claiming task is slow, stuck or gone; a grant that has lapsed by the
     time its answer arrives counts as a failed renewal and a short-lived
-    grant. Each batch has its own timeout and successful answers apply
-    without waiting for later batches. The claiming task reports failure,
+    grant. Multiple batches divide the renewal interval equally, each
+    capped by the configured timeout. Successful answers apply immediately. The claiming task reports failure,
     for the accounts whose own claim went unanswered and no others, and
     surrenders the grant while continuing to attest occupied slots. A grant's lapse is stated on the allocator's
     clock and read on the instance's, as a lease's expiry is: an instance
@@ -4699,7 +4711,7 @@ suites, each at its backend's highest storable total),
     finishes. The next answered
     claim lifts it, measures everything since the last one over all the time
     since, and the division is restored within a few claim intervals.
-    Shutting down releases everything the instance holds, so the survivors
+    A drained shutdown releases everything the instance holds, so the survivors
     are granted it at their next claim.
 
     The elastic overage cap (1) and the execution capacity reserve (30) are
@@ -4739,6 +4751,7 @@ suites, each at its backend's highest storable total),
     `an_attestation_never_frees_more_than_was_reserved` and
     `a_malformed_batch_is_refused_whole`; mirrored in both store suites,
     `share_replay_preserves_the_shrink_and_the_settled_fair_part`,
+    `a_lower_fleet_ceiling_shrinks_every_busy_holder`,
     `share_revision_can_advance_while_work_remains_in_flight`,
     `a_claim_overtaken_by_a_later_one_frees_nothing`,
     `a_holder_with_no_seat_is_told_it_is_waiting`,
@@ -4846,6 +4859,17 @@ suites, each at its backend's highest storable total),
     `a_reply_for_a_different_account_leaves_the_claim_unanswered`,
     `a_busy_rate_holder_keeps_deferred_grants_and_surrenders_superseded_rates`,
     `share_replay_across_a_legacy_writer_requires_a_fresh_sequence` (PostgreSQL),
+    `a_lower_ceiling_applies_to_fresh_work_after_both_holders_drain`,
+    `a_late_slot_cannot_escape_a_new_revision_even_on_first_activation`,
+    `a_request_between_a_share_and_its_policy_is_held_to_the_share`,
+    `a_share_is_unusable_exactly_when_admission_would_refuse_for_it`,
+    `a_fleet_scope_without_limits_stays_usable_past_lapse`,
+    `a_snapshot_this_host_cannot_enforce_is_refused_alone`,
+    `shutdown_keeps_undrained_slots_reserved_until_expiry`,
+    `batches_share_the_renewal_interval_and_keep_their_timeout_cap`,
+    `subsecond_claims_leave_the_busy_holder_its_steady_rate`,
+    `short_rate_samples_preserve_weight_and_quiet_intervals`,
+    `a_rate_window_uses_the_nearest_second_and_breaks_ties_toward_recent_work`,
     `small_holders_do_not_displace_steady_demand`,
     `expired_share_answers_are_failed_renewals`,
     `readiness_tracks_share_lapse_at_probe_time_and_recovers_on_renewal`,
