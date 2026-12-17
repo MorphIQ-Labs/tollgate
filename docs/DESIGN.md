@@ -4810,8 +4810,8 @@ its one-nanosecond token quantum; the normal 114-unit fixture exhausted even
 the maximum bucket under eight workers on a fast shared runner and turned a
 contention witness into a delayed `RateLimited` panic. One unit keeps the
 mechanism present without making the benchmark its own workload limiter. The
-uncontended and refusal fixtures retain the original 114-unit quote and their
-recorded baseline.
+uncontended and refusal fixtures originally kept the 114-unit quote. The
+strict refusals could drain that bucket silently, as #212 later showed.
 
 Current laptop numbers (Apple Silicon, 2026-08). The `full_check*` rows were
 re-measured at load average 17–26, so they are ranges and backstops, not
@@ -11021,3 +11021,49 @@ instance is told it is waiting and serves against the published limit. The
 cost is that such a limit is held per instance, as it was before the scope,
 for as long as more instances are busy than it can seat. A deployment that
 needs a ceiling held exactly needs it to be at least its instance count.
+
+## 2026-12-17 — What the strict refusals measured (#212)
+
+The three strict funding benchmarks spend the weighted token before the
+lease check. At 65 ns per attempt, 114 units consume about 1.75 billion
+units/s against a refill of one billion. Even a full `u32::MAX` burst
+lasts only about 5.7 s, including warmup. Once it empties, some requests
+return early with `RateLimited`. An initial refusal check and a timed
+`unwrap_err()` both let that pass.
+
+We ran each fixture on the M1 Pro with the code before and after #199
+using a filter for the three strict refusals. Both revisions refilled at
+one unit/ns.
+The old fixture used the enforceable ceiling for the comparison because
+#199 rejects the old configured rate. The original parent fixture gave the
+same result. These are Criterion means in ns with default sampling.
+
+| Revision | Quote | Lease exhausted | Balance exhausted | Balance insufficient |
+|---|---:|---:|---:|---:|
+| `2a2965fe` | 114 | 57.51 | 58.12 | 58.60 |
+| `a786b7ac` | 114 | 57.49 | 58.56 | 58.02 |
+| `2a2965fe` | 2 | 64.89 | 67.72 | 65.76 |
+| `a786b7ac` | 2 | 65.45 | 66.09 | 66.23 |
+
+On the old calibration revision `569169b4`, counter snapshots after
+each timed batch found the first rate refusals in samples 52–54 of 100.
+They accounted for 40–42% of measured attempts. For lease exhaustion the
+first ten samples averaged 65.8 ns and the last ten 49.1 ns. Criterion's
+displayed slope, weighted toward the larger late batches, was 51.1 ns.
+The gate’s statistic was a 57.2 ns mean for those samples. The recorded 61.2 ns
+was a median of full-run means. The drain point depends on throughput
+and warmup, and the historical runs lack counters to reconstruct their
+exact mix. With a 0.5 s warmup and 1.5 s measurement, the same binary
+recorded zero rate refusals across all three rows and means of 64.1,
+65.5 and 65.2 ns. In those short runs both quote sizes on either side
+of #199 measured 65.0–67.4 ns.
+
+A two-unit quote keeps the weighted check and permits a positive one-unit
+remainder. The baseline recorded for #208 already uses that fixture, so
+the allowance stays at 10%. The benchmark checks the actual denial
+counters outside the timer for every batch, including warmup. In a
+negative control, overriding only the empty-lease fixture with a burst
+of two units and a refill of one unit/s let preflight pass and caused
+each strict benchmark to reject the first mixed batch. The capacity
+refusal rows separately reconcile admissions with sheds once their
+workers have stopped.
