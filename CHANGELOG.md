@@ -8,6 +8,12 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.41.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.40.0...v0.41.0) - 2026-12-17
+
+### Fixed
+
+- *(limits)* [**breaking**] preserve fractional fleet refill through allocation and admission (#218)
+
 ## [0.40.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.39.0...v0.40.0) - 2026-12-16
 
 ### Added
