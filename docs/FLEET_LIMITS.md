@@ -230,7 +230,8 @@ principals separately so others continue refreshing. Direct unsupported installa
 `fraction` fields. Rust callers constructing `ShareDemand` literals need
 `rates_256: None` for whole-rate behavior or `Some(RateDemand { … })`
 for fractional grants. Use `RateShare::ticks()` for sums and enforcement.
-`rate()` returns the whole ceiling. Rust consumers that match publication errors exhaustively must
+`rate()` returns the whole ceiling. All valid limits fit. A synthetic
+whole rate above `u64::MAX / 256` saturates at `u64::MAX` ticks. Rust consumers that match publication errors exhaustively must
 handle the new variant. The Rust store helper `overtaken` now tests sequence
 order and callers retain the last settled answer.
 

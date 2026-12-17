@@ -10749,7 +10749,12 @@ to find the level. Rate and burst growth each consume only room left
 by other reservations. A simultaneous shrink remains reserved until
 the next attestation.
 
-The wire keeps whole-rate fields for existing peers. PostgreSQL migration
+A local rate share occupies two 64-bit words, one for exact ticks and
+one for burst. All enabled rates fit, including the largest legacy
+32-bit rate. The first fractional implementation kept the whole ceiling
+and residue separately in memory. It widened a share from 16 to 24 bytes
+and missed three strict refusal performance gates. Keeping those fields
+at the wire boundary restored the original layout. PostgreSQL migration
 0037 records exact demand and reservation ticks beside the whole-rate
 ceilings, guarded by the writing claim sequence. An older writer leaves
 no matching sequence, so the next reader uses its whole-rate values.
