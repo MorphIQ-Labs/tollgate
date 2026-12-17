@@ -8,6 +8,12 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.41.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.41.0...v0.41.1) - 2026-12-17
+
+### Other
+
+- *(admission)* verify refusal outcomes throughout benchmark sampling (#221)
+
 ## [0.41.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.40.0...v0.41.0) - 2026-12-17
 
 ### Fixed
