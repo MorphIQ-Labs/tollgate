@@ -12,7 +12,7 @@ keywords = ["quota", "rate-limiting", "admission-control", "metering", "lock-fre
 categories = ["concurrency", "web-programming"]
 
 [dependencies]
-tollgate-core = { path = "../tollgate-core", version = "=0.41.0" }
+tollgate-core = { path = "../tollgate-core", version = "=0.41.1" }
 portable-atomic = { workspace = true }
 arc-swap = { workspace = true }
 foldhash = { workspace = true }
