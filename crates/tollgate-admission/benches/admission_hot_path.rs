@@ -17,7 +17,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{
+    BenchmarkGroup, Criterion, criterion_group, criterion_main, measurement::WallTime,
+};
 use jiff::Timestamp;
 
 use tollgate_admission::{
@@ -27,8 +29,8 @@ use tollgate_admission::{
 };
 use tollgate_core::{
     AccountId, AccountSnapshot, AccountStatus, BalanceExhaustion, BalanceShortfall, CostTable,
-    CostUnits, EnforcementMode, FencingToken, Generation, KeyId, LeaseGrant, LeaseId, LimitScope,
-    LocalLease, LocalSharding, Locality, MAX_RATE_PER_SECOND, OpIndex, PermissionBits,
+    CostUnits, DenyReason, EnforcementMode, FencingToken, Generation, KeyId, LeaseGrant, LeaseId,
+    LimitScope, LocalLease, LocalSharding, Locality, MAX_RATE_PER_SECOND, OpIndex, PermissionBits,
     PublishableSnapshot, RateShare, RequestId, ResolvedLimits, UsageEvent, UsageSlot,
 };
 
@@ -555,7 +557,7 @@ fn staged_admission(
     principal: Principal,
     items: u64,
     now: Timestamp,
-) -> Result<Pending<BenchUsageSlot>, tollgate_core::DenyReason> {
+) -> Result<Pending<BenchUsageSlot>, DenyReason> {
     engine
         .begin(principal, PermissionBits::bit(0), now)
         .and_then(|context| context.admit(&[(PriceOp, items)], BenchUsageSlot, now))
@@ -833,6 +835,35 @@ fn distinct_account_contended_engine(sharding: LocalSharding) -> Contended {
     spawn_contenders(distinct_engine(sharding), (1..=7).map(Principal))
 }
 
+/// Each engine here has only one denial class. A preflight checks the
+/// payload, but a bucket can drain during warmup or sampling (#212).
+/// Check the cumulative counters after each batch, outside Criterion's
+/// timer, so a cheaper refusal cannot silently replace the intended one.
+fn bench_denial(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    name: &str,
+    engine: &AdmissionEngine<ArcSwapSnapshotMap>,
+    principal: Principal,
+    now: Timestamp,
+    expected: DenyReason,
+) {
+    let refuse = || staged_admission(engine, black_box(principal), 64, now).unwrap_err();
+    assert_eq!(refuse(), expected, "{name}");
+    group.bench_function(name, |b| {
+        b.iter(|| black_box(refuse()));
+        let counts = engine.counters().snapshot();
+        assert_eq!(
+            counts.denials[expected.index()],
+            counts.denied(),
+            "{name} measured a refusal other than {expected:?}: {:?}",
+            counts
+                .denials_by_name()
+                .filter(|&(_, n)| n != 0)
+                .collect::<Vec<_>>(),
+        );
+    });
+}
+
 fn bench_full_check(c: &mut Criterion) {
     let mut group = c.benchmark_group("admission");
     let now = Timestamp::from_second(1_755_600_000).unwrap();
@@ -922,12 +953,14 @@ fn bench_full_check(c: &mut Criterion) {
     // return, with no quote, no rate token and no lease debit to hide behind.
     // That makes it the most sensitive place to detect the per-outcome
     // counter, since it is the largest fraction of the smallest path.
-    group.bench_function("full_check_denied", |b| {
-        b.iter(|| {
-            let denied = staged_admission(&uncontended, black_box(Principal(9_999)), 64, now);
-            black_box(denied.unwrap_err())
-        })
-    });
+    bench_denial(
+        &mut group,
+        "full_check_denied",
+        &uncontended,
+        Principal(9_999),
+        now,
+        DenyReason::UnknownPrincipal,
+    );
 
     // The lease-exhausted path, which nothing measured before GL-1: `admit_once`
     // deliberately uses a giant lease and cancels, so the quota step's failure
@@ -939,50 +972,50 @@ fn bench_full_check(c: &mut Criterion) {
     // the new work actually costs, an atomic compare-exchange on a counter
     // that is warm in the same cache line as the slot the lookup just read.
     let strict = exhausted_engine(EnforcementMode::Strict);
-    group.bench_function("full_check_lease_exhausted_strict", |b| {
-        b.iter(|| {
-            let denied = staged_admission(&strict, black_box(Principal(97)), 64, now);
-            black_box(denied.unwrap_err())
-        })
-    });
+    bench_denial(
+        &mut group,
+        "full_check_lease_exhausted_strict",
+        &strict,
+        Principal(97),
+        now,
+        DenyReason::LeaseExhausted {
+            remaining: CostUnits::ZERO,
+        },
+    );
 
     // GL-128 classifies a failed local funding step as `BalanceExhausted` when
     // the allocator has confirmed the account is empty. The strict row above
     // pays the one atomic load and finds no evidence; this one finds it, so
     // the reclassification and its distinct denial counter are measured too.
     let confirmed = attested_engine(BalanceExhaustion { period_end: None }.into());
-    // A fixture that silently fell through to `LeaseExhausted` would measure
-    // the row above under a second name.
-    assert_eq!(
-        staged_admission(&confirmed, Principal(97), 64, now).unwrap_err(),
-        tollgate_core::DenyReason::BalanceExhausted
+    bench_denial(
+        &mut group,
+        "full_check_balance_exhausted_strict",
+        &confirmed,
+        Principal(97),
+        now,
+        DenyReason::BalanceExhausted,
     );
-    group.bench_function("full_check_balance_exhausted_strict", |b| {
-        b.iter(|| {
-            let denied = staged_admission(&confirmed, black_box(Principal(97)), 64, now);
-            black_box(denied.unwrap_err())
-        })
-    });
 
     // GL-130 reads a live `(deadline, remaining)` pair when the allocator has
     // attested a positive remainder too small for the quote, and refuses with
     // `BalanceInsufficient`. The row above is the zero-remaining case; this is
     // the seqlock-guarded pair read and the quote-against-remaining branch
-    // (GL-135). The same assertion keeps it from measuring a neighbour.
+    // (GL-135).
     let insufficient = attested_engine(BalanceShortfall {
         remaining: CostUnits(1),
         period_end: None,
     });
-    assert!(matches!(
-        staged_admission(&insufficient, Principal(97), 64, now).unwrap_err(),
-        tollgate_core::DenyReason::BalanceInsufficient { .. }
-    ));
-    group.bench_function("full_check_balance_insufficient_strict", |b| {
-        b.iter(|| {
-            let denied = staged_admission(&insufficient, black_box(Principal(97)), 64, now);
-            black_box(denied.unwrap_err())
-        })
-    });
+    bench_denial(
+        &mut group,
+        "full_check_balance_insufficient_strict",
+        &insufficient,
+        Principal(97),
+        now,
+        DenyReason::BalanceInsufficient {
+            remaining: CostUnits(1),
+        },
+    );
 
     let elastic = exhausted_engine(EnforcementMode::Elastic {
         overage_cap: CostUnits(u64::MAX),
@@ -1092,7 +1125,7 @@ fn bench_capacity(c: &mut Criterion) {
     };
     let units = |units: u32| NonZeroU32::new(units).unwrap();
 
-    // The same engine and the same 114-unit quote as `admission/full_check`,
+    // The same engine and the same two-unit quote as `admission/full_check`,
     // so the only difference between that row and `capacity/disabled` is the
     // gate call itself.
     let uncontended = engine(LocalSharding::SINGLE);
@@ -1261,7 +1294,14 @@ fn bench_capacity(c: &mut Criterion) {
                 )
             })
         });
+        // Count only after joining the background workers. The eight
+        // requests holding permits are the only admissions that may pass.
+        let background = Arc::clone(&contended.engine);
         drop(contended);
+        let solo = shedding.counters().snapshot();
+        assert_eq!(solo.admitted, solo.capacity_shed + holding.len() as u64);
+        let busy = background.counters().snapshot();
+        assert_eq!(busy.admitted, busy.capacity_shed);
         drop(holding);
     }
 

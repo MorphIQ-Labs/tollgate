@@ -15,6 +15,14 @@ Keep baseline and candidate build directories separate; shared Cargo artifacts
 previously caused an invalid comparison. Run the full scripts for acceptance:
 filtered benchmarks are useful diagnostics but do not replace the full workload.
 
+For comparisons use `mean.point_estimate` from each row's
+`new/estimates.json`, the statistic the gate reads. With linear sampling
+Criterion prints the regression slope, which gives more weight to later,
+larger batches. The two can diverge if a fixture changes behavior mid-run.
+The admission denial benchmarks check the expected refusal before timing
+and inspect the denial counters after each batch. A mixed outcome invalidates
+the run. Check the fixture's refill and quote before adjusting any bounds.
+
 ```sh
 ./scripts/check_perf_thresholds.sh
 ./scripts/check_load_thresholds.sh
