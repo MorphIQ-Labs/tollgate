@@ -21,8 +21,8 @@ use tollgate_core::{
     AccountId, AccountLimits, AccountStatus, HolderId, LimitScope, LimitShare, RateShare,
 };
 use tollgate_store::{
-    AllocateError, HeldShare, ShareAllocator, ShareAnswer, ShareClaim, ShareDemand, ShareError,
-    ShareGrant, ShareOutcome, StoreError, overtaken, settle_claim, validate_claims,
+    AllocateError, HeldShare, RateDemand, ShareAllocator, ShareAnswer, ShareClaim, ShareDemand,
+    ShareError, ShareGrant, ShareOutcome, StoreError, overtaken, settle_claim, validate_claims,
 };
 
 use super::instant::StoredInstant;
@@ -60,7 +60,7 @@ fn decode_share(
     row: &sqlx::postgres::PgRow,
 ) -> Result<(AccountId, HeldShare, Timestamp), StoreError> {
     let account = AccountId(stored_id(row.get::<&[u8], _>(0), "share account_id")?);
-    let held = HeldShare {
+    let mut held = HeldShare {
         holder: HolderId(stored_id(row.get::<&[u8], _>(1), "share holder_id")?),
         limits_revision: decode_limits_revision(row.get(2))?,
         sequence: stored_amount(row.get(14), "claim_sequence")?,
@@ -76,12 +76,29 @@ fn decode_share(
             concurrency: stored_ceiling(row.get(7))?,
         },
         demand: ShareDemand {
+            rates_256: None,
             requests: stored_amount(row.get(8), "demand_requests")?,
             weighted: stored_amount(row.get(9), "demand_weighted")?,
             weighted_needed: stored_amount(row.get(10), "demand_weighted_needed")?,
             concurrency: stored_amount(row.get(11), "demand_concurrency")?,
         },
     };
+    if row.get::<Option<i64>, _>(16) == Some(row.get(14)) {
+        let exact = |index: usize, whole: RateShare| -> Result<RateShare, StoreError> {
+            let ticks = stored_amount(row.try_get(index).map_err(storage)?, "share ticks")?;
+            let share = RateShare::from_ticks(ticks, whole.burst());
+            if share.rate() != whole.rate() {
+                return Err(StoreError("share ticks disagree with rate ceiling".into()));
+            }
+            Ok(share)
+        };
+        held.granted.requests = exact(17, held.granted.requests)?;
+        held.granted.weighted = exact(18, held.granted.weighted)?;
+        held.demand.rates_256 = Some(RateDemand {
+            requests: stored_amount(row.try_get(19).map_err(storage)?, "request demand ticks")?,
+            weighted: stored_amount(row.try_get(20).map_err(storage)?, "weighted demand ticks")?,
+        });
+    }
     let expires_at = StoredInstant {
         micros: row.get(12),
         submicro_nanos: row.get(13),
@@ -170,7 +187,9 @@ impl PostgresStore {
                     demand_weighted, demand_weighted_needed, demand_concurrency,
                     expires_at_us, expires_at_submicro_ns, claim_sequence,
                     CASE WHEN holder_id = $2 AND answer_sequence = claim_sequence
-                              AND claim_sequence >= $3 THEN answer END
+                              AND claim_sequence >= $3 THEN answer END,
+                    rate_sequence, request_ticks, weighted_ticks,
+                    demand_request_ticks, demand_weighted_ticks
              FROM tollgate_limit_shares WHERE account_id = ANY($1::bytea[])",
         )
         .bind(&accounts)
@@ -276,18 +295,23 @@ impl PostgresStore {
                      (account_id, holder_id, limits_revision, request_rate, request_burst,
                       weighted_rate, weighted_burst, concurrency, demand_requests,
                       demand_weighted, demand_weighted_needed, demand_concurrency,
-                      expires_at_us, expires_at_submicro_ns, claim_sequence, answer_sequence, answer)
+                      expires_at_us, expires_at_submicro_ns, claim_sequence, answer_sequence, answer,
+                      rate_sequence, request_ticks, weighted_ticks, demand_request_ticks, demand_weighted_ticks)
                  SELECT account_id, $1, limits_revision, request_rate, request_burst,
                         weighted_rate, weighted_burst, concurrency, demand_requests,
                         demand_weighted, demand_weighted_needed, demand_concurrency, $2, $3,
-                        claim_sequence, claim_sequence, answer
+                        claim_sequence, claim_sequence, answer,
+                        CASE WHEN fractional THEN claim_sequence END, request_ticks, weighted_ticks,
+                        demand_request_ticks, demand_weighted_ticks
                  FROM UNNEST($4::bytea[], $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[],
                              $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[],
-                             $13::bigint[], $14::bigint[], $15::bigint[], $16::jsonb[])
+                             $13::bigint[], $14::bigint[], $15::bigint[], $16::jsonb[],
+                             $17::bool[], $18::bigint[], $19::bigint[], $20::bigint[], $21::bigint[])
                       AS claimed(account_id, limits_revision, request_rate, request_burst,
                                  weighted_rate, weighted_burst, concurrency, demand_requests,
                                  demand_weighted, demand_weighted_needed, demand_concurrency,
-                                 claim_sequence, answer)
+                                 claim_sequence, answer, fractional, request_ticks, weighted_ticks,
+                                 demand_request_ticks, demand_weighted_ticks)
                  ON CONFLICT (account_id, holder_id) DO UPDATE SET
                      limits_revision = EXCLUDED.limits_revision,
                      request_rate = EXCLUDED.request_rate,
@@ -302,7 +326,11 @@ impl PostgresStore {
                      expires_at_us = EXCLUDED.expires_at_us,
                      expires_at_submicro_ns = EXCLUDED.expires_at_submicro_ns,
                      claim_sequence = EXCLUDED.claim_sequence,
-                     answer_sequence = EXCLUDED.answer_sequence, answer = EXCLUDED.answer",
+                     answer_sequence = EXCLUDED.answer_sequence, answer = EXCLUDED.answer,
+                     rate_sequence = EXCLUDED.rate_sequence,
+                     request_ticks = EXCLUDED.request_ticks, weighted_ticks = EXCLUDED.weighted_ticks,
+                     demand_request_ticks = EXCLUDED.demand_request_ticks,
+                     demand_weighted_ticks = EXCLUDED.demand_weighted_ticks",
             )
             .bind(id_bytes(holder.0))
             .bind(stored.micros)
@@ -344,6 +372,11 @@ impl PostgresStore {
             )?)
             .bind(column(|share| share.sequence, "claim_sequence")?)
             .bind(&recorded_answers)
+            .bind(recorded.iter().map(|s| s.demand.rates_256.is_some()).collect::<Vec<_>>())
+            .bind(column(|s| s.granted.requests.ticks(), "request_ticks")?)
+            .bind(column(|s| s.granted.weighted.ticks(), "weighted_ticks")?)
+            .bind(column(|s| s.demand.rates_256.unwrap_or_default().requests, "demand_request_ticks")?)
+            .bind(column(|s| s.demand.rates_256.unwrap_or_default().weighted, "demand_weighted_ticks")?)
             .execute(&mut **tx)
             .await
             .map_err(storage)?;

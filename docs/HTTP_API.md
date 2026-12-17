@@ -249,6 +249,16 @@ second, and in-flight slots. Each instance is given its need where the limit
 allows and an equal part where it does not; zero gives the share up. `weighted_needed` is the largest single quote the weighted share must
 hold: the heaviest the instance has been presented lately.
 
+A fractional client includes `demand.rates_256` with integer `requests`
+and `weighted` counts in 256ths of a unit per second. It also supplies
+whole demand for older peers. Omitting the object requests whole grants.
+For fractional grants and attestations, `rate` is the whole ceiling and
+`fraction` is the number of 256ths in the last partial unit. An absent
+or zero fraction means an exact whole rate. For example,
+`{"rate":1,"fraction":128,"burst":1}` refills one request every two
+seconds. Echo both fields when attesting that share. Burst, quote bounds
+and concurrency remain whole counts.
+
 ```json
 {"holder_id": "…", "ttl_seconds": 10, "claims": [
   {"account": "…", "sequence": 41,

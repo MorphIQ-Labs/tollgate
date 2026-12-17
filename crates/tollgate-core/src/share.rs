@@ -15,18 +15,61 @@
 /// it.
 ///
 /// The two move together. A rate with no capacity admits nothing and capacity
-/// with no rate never refills, so the allocator derives the capacity from the
-/// rate ([`RateShare::of`]) and a share is either wholly zero or usable.
+/// with no rate never refills, so a share is either wholly zero or usable. Whole-rate
+/// clients receive proportional capacity. Fractional clients can hold a
+/// whole request even when they refill less than one unit per second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "WireRate", into = "WireRate"))]
 pub struct RateShare {
-    rate: u64,
+    ticks: u64,
     burst: u64,
 }
 
+/// Keep the legacy ceiling at the wire boundary. The optional fraction
+/// describes the last partial unit. Local grants need only two words.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WireRate {
+    rate: u64,
+    burst: u64,
+    #[serde(default)]
+    fraction: u8,
+}
+
+#[cfg(feature = "serde")]
+impl From<RateShare> for WireRate {
+    fn from(share: RateShare) -> Self {
+        Self {
+            rate: share.rate(),
+            burst: share.burst(),
+            fraction: share.ticks() as u8,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<WireRate> for RateShare {
+    fn from(wire: WireRate) -> Self {
+        match (wire.rate, wire.fraction) {
+            (0, _) => Self::ZERO,
+            (rate, 0) => Self::recorded(rate, wire.burst),
+            (rate, fraction) => Self::from_ticks(
+                (rate - 1)
+                    .saturating_mul(Self::SCALE)
+                    .saturating_add(u64::from(fraction)),
+                wire.burst,
+            ),
+        }
+    }
+}
+
 impl RateShare {
+    /// Number of refill ticks in one unit per second.
+    pub const SCALE: u64 = 256;
+
     /// No share: the holder admits nothing through this bucket.
-    pub const ZERO: Self = Self { rate: 0, burst: 0 };
+    pub const ZERO: Self = Self { ticks: 0, burst: 0 };
 
     /// The share of a `limit_rate`/`limit_burst` bucket that refills at
     /// `rate` per second.
@@ -46,24 +89,14 @@ impl RateShare {
         // Widened: `limit_burst * rate` can exceed `u64`, the quotient cannot
         // exceed `limit_burst`.
         let burst = (limit_burst as u128 * rate as u128 / limit_rate as u128) as u64;
-        if burst == 0 {
-            return Self::ZERO;
-        }
-        Self { rate, burst }
+        Self::recorded(rate, burst)
     }
 
-    /// A share read back from where a backend recorded it.
-    ///
-    /// [`RateShare::of`] is how a share is cut; this only restores one that
-    /// was. A pair with either half zero admits nothing and is
-    /// [`RateShare::ZERO`].
+    /// Restore a whole-rate grant. All supported limits fit in ticks.
+    /// Out-of-domain whole rates saturate at the largest representable refill.
     #[must_use]
     pub const fn recorded(rate: u64, burst: u64) -> Self {
-        if rate == 0 || burst == 0 {
-            Self::ZERO
-        } else {
-            Self { rate, burst }
-        }
+        Self::from_ticks(rate.saturating_mul(Self::SCALE), burst)
     }
 
     /// The smallest rate whose share of a `limit_rate`/`limit_burst` bucket
@@ -81,10 +114,26 @@ impl RateShare {
         Some(if rate == 0 { 1 } else { rate })
     }
 
-    /// Units the share refills per second.
+    /// Restore a grant in ticks per second and whole units of capacity.
+    #[must_use]
+    pub const fn from_ticks(ticks: u64, burst: u64) -> Self {
+        if ticks == 0 || burst == 0 {
+            return Self::ZERO;
+        }
+        Self { ticks, burst }
+    }
+
+    /// Exact refill in 256ths of a unit per second.
+    #[must_use]
+    pub const fn ticks(self) -> u64 {
+        self.ticks
+    }
+
+    /// Units per second rounded up for whole-rate peers. Use [`Self::ticks`]
+    /// for enforcement and summation.
     #[must_use]
     pub const fn rate(self) -> u64 {
-        self.rate
+        self.ticks.div_ceil(Self::SCALE)
     }
 
     /// The share's capacity: the most it admits at once.
@@ -96,16 +145,14 @@ impl RateShare {
     /// Whether the share admits nothing.
     #[must_use]
     pub const fn is_zero(self) -> bool {
-        self.rate == 0
+        self.ticks == 0
     }
 
     /// The most that both shares allow: the smaller rate with the smaller
-    /// capacity. For shares cut from one bucket that is the smaller share;
-    /// for shares cut from different buckets it exceeds neither in either
-    /// half.
+    /// capacity. Either can be smaller independently of the other.
     #[must_use]
     pub fn min(self, other: Self) -> Self {
-        Self::recorded(self.rate.min(other.rate), self.burst.min(other.burst))
+        Self::from_ticks(self.ticks.min(other.ticks), self.burst.min(other.burst))
     }
 }
 
@@ -158,6 +205,34 @@ impl LimitShare {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn whole_and_fractional_wire_grants_preserve_exact_refill() {
+        let old: RateShare = serde_json::from_str(r#"{"rate":5,"burst":9}"#).unwrap();
+        assert_eq!(old, RateShare::from_ticks(1280, 9));
+        for ticks in [0, 1, 127, 128, 255, 256, 257, 1152, u64::MAX] {
+            let grant = RateShare::from_ticks(ticks, 9);
+            let json = serde_json::to_value(grant).unwrap();
+            assert_eq!(json["rate"], ticks.div_ceil(256));
+            assert_eq!(json["fraction"], ticks % 256);
+            assert_eq!(serde_json::from_value::<RateShare>(json).unwrap(), grant);
+        }
+    }
+
+    #[test]
+    fn fractional_grants_compare_exactly_within_one_rate_ceiling() {
+        for ticks in [1, 127, 128, 255, 256, 257, 511, 512, u64::MAX] {
+            let part = RateShare::from_ticks(ticks, 2);
+            assert_eq!(part.ticks(), ticks);
+            assert_eq!(part.rate(), ticks.div_ceil(256));
+            let smaller = RateShare::from_ticks(ticks - 1, 3);
+            assert_eq!(part.min(smaller), RateShare::from_ticks(ticks - 1, 2));
+            assert_eq!(smaller.min(part), part.min(smaller));
+        }
+        assert_eq!(RateShare::from_ticks(1, 0), RateShare::ZERO);
+        assert_eq!(RateShare::recorded(u64::MAX, 1).ticks(), u64::MAX);
+    }
 
     #[test]
     fn a_recorded_share_with_either_half_missing_is_no_share() {

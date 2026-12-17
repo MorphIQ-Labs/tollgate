@@ -35,7 +35,8 @@ use tollgate_admission::{
 };
 use tollgate_core::{AccountId, HolderId, LimitShare, Locality, Principal};
 use tollgate_store::{
-    Clock, MAX_SHARE_CLAIMS, ShareAllocator, ShareAnswer, ShareClaim, ShareDemand, ShareGrant,
+    Clock, MAX_SHARE_CLAIMS, RateDemand, ShareAllocator, ShareAnswer, ShareClaim, ShareDemand,
+    ShareGrant,
 };
 
 use crate::registry::SlotRegistry;
@@ -293,7 +294,7 @@ impl Held {
 }
 
 /// Fixed point for [`Held::level`].
-const LEVEL_ONE: u64 = 256;
+const LEVEL_ONE: u64 = tollgate_core::RateShare::SCALE;
 
 /// Intervals with nothing offered after which an account is taken to have
 /// gone quiet on this instance, and its need to be none.
@@ -519,12 +520,18 @@ struct RateSample {
 
 impl RateSample {
     fn window(mut self, recent: &[Self]) -> Self {
+        // One arrival can be separated from the next by up to three
+        // quiet intervals. Include the gaps in a sparse sample. Full
+        // silence is still counted separately for each dimension.
+        let sparse = std::iter::once(&self)
+            .chain(recent)
+            .all(|s| s.requests <= 1);
         for prior in recent {
             let combined = self.elapsed.saturating_add(prior.elapsed);
             // Prefer the shorter window on a tie. Timer jitter just below
             // 500 ms must not turn two samples into three.
             let second = Duration::from_secs(1);
-            if combined.abs_diff(second) >= self.elapsed.abs_diff(second) {
+            if !sparse && combined.abs_diff(second) >= self.elapsed.abs_diff(second) {
                 break;
             }
             self.elapsed = combined;
@@ -601,9 +608,17 @@ fn plan(held: &Held, report: &ShareReport, interval: Duration) -> (LimitShare, S
         concurrency: quiet_concurrency,
     };
     let mut below = held.below;
+    let last = held.demand.rates_256.unwrap_or_default();
+    let rates = RateDemand {
+        requests: need(requests, last.requests, &mut below.requests),
+        weighted: need(weighted, last.weighted, &mut below.weighted),
+    };
     let demand = ShareDemand {
-        requests: need(units(requests), held.demand.requests, &mut below.requests),
-        weighted: need(units(weighted), held.demand.weighted, &mut below.weighted),
+        rates_256: Some(rates),
+        // Older allocators get at least the measured rate, with only
+        // whole units of extra margin.
+        requests: units(requests).max(rates.requests / LEVEL_ONE),
+        weighted: units(weighted).max(rates.weighted / LEVEL_ONE),
         // Never more than a share can be asked to hold, whatever was read.
         weighted_needed: held.heaviest.min(report.heaviest_quote),
         concurrency: need_slots(units(concurrency), held.demand.concurrency),
@@ -646,10 +661,9 @@ fn apply(
     published: Option<LimitShare>,
 ) -> (EnforcedShare, bool) {
     let same = held.limits_revision == grant.limits_revision;
-    let shrank = same
-        && (grant.share.requests.rate() < held.share.requests.rate()
-            || grant.share.weighted.rate() < held.share.weighted.rate()
-            || grant.share.concurrency < held.share.concurrency);
+    // Rate and burst can shrink independently, even when the rounded
+    // refill ceiling has not changed.
+    let shrank = same && held.share.min(grant.share) != held.share;
     held.limits_revision = grant.limits_revision;
     held.share = grant.share;
     held.lapses_at = Some(grant.expires_at);
@@ -660,8 +674,7 @@ fn apply(
     // eighth for a claim or two, and nothing is over-admitted. One that holds
     // less than that would refuse work the account is entitled to, so it
     // serves against the whole published limit until its share arrives.
-    // Short by one unit is not starved either, whatever fraction that is:
-    // a need of three with two in hand is rounding, not a move.
+    // Allow one tick of rounding for rates, or one slot for concurrency.
     let starved = |pending: bool, share: u64, wanted: u64| {
         pending
             && (share == 0
@@ -674,7 +687,12 @@ fn apply(
                 whole: Option<tollgate_core::RateShare>,
                 wanted: u64,
                 needed: u64| {
-        if starved(pending, share.rate(), wanted)
+        let refill = if demand.rates_256.is_some() {
+            share.ticks()
+        } else {
+            share.rate()
+        };
+        if starved(pending, refill, wanted)
             || (pending && share.burst() < needed)
             || (share.is_zero() && wanted == 0)
         {
@@ -690,14 +708,18 @@ fn apply(
             grant.pending.requests,
             grant.share.requests,
             published.map(|published| published.requests),
-            demand.requests,
+            demand
+                .rates_256
+                .map_or(demand.requests, |rates| rates.requests),
             0,
         ),
         weighted: rate(
             grant.pending.weighted,
             grant.share.weighted,
             published.map(|published| published.weighted),
-            demand.weighted,
+            demand
+                .rates_256
+                .map_or(demand.weighted, |rates| rates.weighted),
             demand.weighted_needed,
         ),
         concurrency: (!starved(
@@ -1687,6 +1709,10 @@ mod tests {
         assert_eq!(
             demand,
             ShareDemand {
+                rates_256: Some(RateDemand {
+                    requests: 17 * LEVEL_ONE,
+                    weighted: 867 * LEVEL_ONE
+                }),
                 requests: 17,
                 weighted: 867,
                 // No quote has been read yet: the least any share can hold.
@@ -2023,6 +2049,7 @@ mod tests {
         };
         let needing = |requests: u64, weighted: u64, concurrency: u64| Held {
             demand: ShareDemand {
+                rates_256: None,
                 requests,
                 weighted,
                 weighted_needed: 0,
@@ -2305,6 +2332,20 @@ mod tests {
         );
         for smaller in [
             LimitShare {
+                requests: RateShare::from_ticks(
+                    half().requests.ticks() - 1,
+                    half().requests.burst(),
+                ),
+                ..half()
+            },
+            LimitShare {
+                weighted: RateShare::from_ticks(
+                    half().weighted.ticks(),
+                    half().weighted.burst() - 1,
+                ),
+                ..half()
+            },
+            LimitShare {
                 requests: RateShare::of(10, 50, 150),
                 ..half()
             },
@@ -2367,17 +2408,17 @@ mod tests {
 
         pub(super) const LIMIT: u64 = 1_000;
 
-        fn limits(limit: u64) -> AccountLimits {
+        fn limits(limit: u64, burst: u64) -> AccountLimits {
             let limit = NonZeroU32::new(limit as u32).expect("positive");
             ResolvedLimits::new(1)
-                .with_request_rate(limit, limit)
+                .with_request_rate(limit, NonZeroU32::new(burst as u32).unwrap())
                 .with_limit_scope(LimitScope::Fleet)
                 .account_limits()
         }
 
-        fn published(limit: u64) -> LimitShare {
+        fn published(limit: u64, burst: u64) -> LimitShare {
             LimitShare {
-                requests: RateShare::of(limit, limit, limit),
+                requests: RateShare::of(limit, limit, burst),
                 ..LimitShare::ZERO
             }
         }
@@ -2417,17 +2458,18 @@ mod tests {
                     // Resized: what was held is still held, up to the new
                     // capacity, and nothing is handed out for growing. A
                     // share applied where there was none starts full.
-                    let held = self
-                        .bucket
-                        .map_or(share.burst(), |before| before.burst() - self.spent);
-                    self.spent = share.burst() - held.min(share.burst());
+                    let held = self.bucket.map_or(share.burst() * LEVEL_ONE, |before| {
+                        before.burst() * LEVEL_ONE - self.spent
+                    });
+                    self.spent = (share.burst() * LEVEL_ONE).saturating_sub(held);
                     self.bucket = Some(share);
                 }
                 // A round's traffic arrives across the round, so it draws on
                 // what the bucket held and on what refills meanwhile.
-                let available = share.burst() - self.spent + share.rate();
+                let available =
+                    (share.burst() * LEVEL_ONE - self.spent + share.ticks()) / LEVEL_ONE;
                 let admitted = offered.min(available);
-                self.spent = (self.spent + admitted).saturating_sub(share.rate());
+                self.spent = (self.spent + admitted * LEVEL_ONE).saturating_sub(share.ticks());
                 self.refused += offered - admitted;
                 (admitted, true)
             }
@@ -2454,6 +2496,7 @@ mod tests {
         pub(super) struct Fleet {
             instances: Vec<Instance>,
             limit: u64,
+            burst: u64,
             interval: Duration,
         }
 
@@ -2461,6 +2504,7 @@ mod tests {
             pub(super) fn new(size: usize) -> Self {
                 Fleet {
                     limit: LIMIT,
+                    burst: LIMIT,
                     interval: Duration::from_secs(1),
                     instances: (0..size).map(|_| Instance::default()).collect(),
                 }
@@ -2470,7 +2514,7 @@ mod tests {
                 let instance = &self.instances[index];
                 let report = ShareReport {
                     limits_revision: 1,
-                    published: published(self.limit),
+                    published: published(self.limit, self.burst),
                     in_flight: 0,
                     heaviest_quote: 0,
                     asked: ShareTally {
@@ -2504,7 +2548,7 @@ mod tests {
                     .filter_map(|(_, instance)| instance.record)
                     .collect();
                 let settled = settle_claim(
-                    limits(self.limit),
+                    limits(self.limit, self.burst),
                     1,
                     HolderId(index as u128 + 1),
                     self.instances[index].record.as_ref(),
@@ -2522,13 +2566,14 @@ mod tests {
                     pending: settled.pending,
                     expires_at: jiff::Timestamp::UNIX_EPOCH,
                 };
-                let (enforced, shrank) = apply(&mut next, &grant, Some(published(self.limit)));
+                let (enforced, shrank) =
+                    apply(&mut next, &grant, Some(published(self.limit, self.burst)));
                 let instance = &mut self.instances[index];
                 instance.record = Some(settled.held);
                 instance.held = next;
                 instance.enforced = Some(enforced);
                 instance.waiting = settled.pending.requests
-                    && enforced.requests == Some(published(self.limit).requests);
+                    && enforced.requests == Some(published(self.limit, self.burst).requests);
                 instance.missed = 0;
                 shrank
             }
@@ -2588,6 +2633,64 @@ mod tests {
             }
         }
 
+        /// Counts per period, including a quiet interval between offers.
+        /// Check rates against the rational offers, without using a rounded
+        /// grant or drawing on a full burst to disguise missing refill.
+        #[test]
+        fn fractional_fleet_rates_cover_skew_and_the_overload_floor() {
+            for (rate, burst, period, counts) in [
+                (5, 10, 3, vec![1, 13]),
+                (5, 10, 2, vec![1, 1, 1, 1, 5]),
+                (5, 10, 2, vec![1, 1, 1, 1, 8]),
+                (50, 150, 4, vec![1, 1, 1, 1, 1, 1, 1, 180]),
+                (5, 10, 4, vec![1, 1, 1, 1, 14]),
+                (5, 10, 2, vec![1; 10]),
+            ] {
+                for interval in [period, 1] {
+                    let mut fleet = Fleet::new(counts.len());
+                    fleet.limit = rate;
+                    fleet.burst = burst;
+                    fleet.interval = Duration::from_secs(interval);
+                    let offered = counts.iter().sum::<u64>();
+                    for round in 0..160 {
+                        for (i, &count) in counts.iter().enumerate() {
+                            fleet.instances[i].asked = (round + 1) * count * interval / period;
+                            if fleet.claim(i, false) {
+                                fleet.claim(i, true);
+                            }
+                        }
+                        if round < 100 {
+                            continue;
+                        }
+                        let mut served = 0;
+                        let mut allocated = 0;
+                        let mut capacity = 0;
+                        for (i, &count) in counts.iter().enumerate() {
+                            let share = fleet.share(i).unwrap();
+                            assert!(
+                                !fleet.instances[i].waiting,
+                                "{counts:?} interval {interval}, holder {i} at {round}"
+                            );
+                            assert!(share.burst() > 0);
+                            allocated += share.ticks();
+                            capacity += share.burst();
+                            served += (share.ticks() * period).min(count * LEVEL_ONE);
+                        }
+                        assert!(allocated <= rate * LEVEL_ONE && capacity <= burst);
+                        let floor = if offered * 16 <= rate * period * 15 {
+                            offered * LEVEL_ONE
+                        } else {
+                            rate * period * LEVEL_ONE * 7 / 8
+                        };
+                        assert!(
+                            served >= floor,
+                            "{counts:?} every {period}s, interval {interval}, round {round}: {served} < {floor}"
+                        );
+                    }
+                }
+            }
+        }
+
         /// Drive the production planner and allocator with actual counts
         /// per subsecond interval. Inspect the granted rates directly, as
         /// the one-second token simulation would overstate refill here.
@@ -2596,6 +2699,7 @@ mod tests {
             for periods in [2u64, 4] {
                 let mut fleet = Fleet::new(6);
                 fleet.limit = 16;
+                fleet.burst = 16;
                 fleet.interval = Duration::from_millis(1000 / periods);
                 for tick in 0..200 {
                     for (index, instance) in fleet.instances.iter_mut().enumerate() {
@@ -2610,9 +2714,9 @@ mod tests {
                     }
                     if tick >= 80 {
                         for index in 0..6 {
-                            let rate = fleet.share(index).unwrap().rate();
+                            let rate = fleet.share(index).unwrap().ticks();
                             assert!(
-                                rate >= if index == 5 { 10 } else { 1 },
+                                rate >= if index == 5 { 10 } else { 1 } * LEVEL_ONE,
                                 "tick {tick}, holder {index}, rate {rate}"
                             );
                             assert!(!fleet.instances[index].waiting);
@@ -2627,6 +2731,7 @@ mod tests {
             for limit in 16..=32 {
                 let mut fleet = Fleet::new(6);
                 fleet.limit = limit;
+                fleet.burst = limit;
                 let offered = [1, 1, 1, 1, 1, limit - limit.div_ceil(16) - 5];
                 for _ in 0..16 {
                     fleet.round(&offered);
@@ -2636,7 +2741,7 @@ mod tests {
                     assert_eq!(round.unbounded, 0);
                     assert_eq!(round.admitted, round.offered);
                     for (index, load) in offered.iter().enumerate() {
-                        assert!(fleet.share(index).unwrap().rate() >= *load);
+                        assert!(fleet.share(index).unwrap().ticks() >= *load * LEVEL_ONE);
                     }
                 }
             }
@@ -2886,13 +2991,13 @@ mod tests {
                 // offered, over the whole outage.
                 let floor: u64 = (0..size)
                     .map(|index| match held[index] {
-                        Some(share) => during[index].min(share.rate()),
-                        None => during[index].min(LIMIT),
+                        Some(share) => (rounds * during[index]).min(rounds * share.ticks() / LEVEL_ONE),
+                        None => rounds * during[index].min(LIMIT),
                     })
                     .sum();
                 prop_assert!(
-                    admitted >= rounds * floor,
-                    "{} admitted in {} rounds against a floor of {} a round",
+                    admitted >= floor,
+                    "{} admitted in {} rounds against a floor of {}",
                     admitted, rounds, floor
                 );
 

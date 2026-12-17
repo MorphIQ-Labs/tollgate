@@ -28,9 +28,10 @@ use tollgate_core::{LimitShare, RateShare};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-// One unit is a billion nanounits. Even a u64 nanosecond clock times a
-// u64 rate, plus a u64 burst in nanounits, fits below CLOSED with these
-// bounds. Published limits fit u32, including the largest stored legacy rate.
+// One unit is 256 billion ticks of debt. At the largest supported
+// rate and burst even (u64::MAX * MAX_BUCKET_RATE * 256 + u64::MAX *
+// DEBT_PER_UNIT) is below 2^108, leaving CLOSED unreachable.
+const DEBT_PER_UNIT: u128 = (NANOS_PER_SECOND * RateShare::SCALE) as u128;
 #[cfg(test)]
 const MAX_CAPACITY: u64 = u64::MAX;
 const MAX_BUCKET_RATE: u64 = u64::MAX / NANOS_PER_SECOND;
@@ -96,7 +97,7 @@ pub struct ShareReport {
 /// A token bucket whose rate and capacity can be replaced without forgetting
 /// what was spent.
 ///
-/// At time t the refill line is t * rate in nanounits. Debt above that
+/// At time t the refill line is t * rate in 256ths of a nanounit. Debt above that
 /// line is what the bucket lacks. A take raises debt from at least the
 /// line, discarding idle time exactly when full. A resize closes the old
 /// counter with one exchange, so every successful CAS enters the transfer.
@@ -111,8 +112,8 @@ pub(crate) struct ShareBucket {
 impl ShareBucket {
     pub(crate) fn new(share: RateShare) -> Self {
         Self {
-            rate: share.rate().min(MAX_BUCKET_RATE),
-            capacity: u128::from(share.burst()) * u128::from(NANOS_PER_SECOND),
+            rate: share.ticks().min(MAX_BUCKET_RATE * RateShare::SCALE),
+            capacity: u128::from(share.burst()) * DEBT_PER_UNIT,
             debt: AtomicU128::new(0),
         }
     }
@@ -144,7 +145,7 @@ impl ShareBucket {
 
     /// A closed bucket refuses stale readers. No reader waits for publication.
     pub(crate) fn try_take(&self, weight: u64, now: u64) -> bool {
-        let cost = u128::from(weight) * u128::from(NANOS_PER_SECOND);
+        let cost = u128::from(weight) * DEBT_PER_UNIT;
         if self.capacity == 0 || cost > self.capacity {
             return false;
         }
@@ -166,7 +167,7 @@ impl ShareBucket {
 
     #[cfg(test)]
     fn available(&self, now: u64) -> u64 {
-        (self.balance(now, self.debt.load(Ordering::Relaxed)) / u128::from(NANOS_PER_SECOND)) as u64
+        (self.balance(now, self.debt.load(Ordering::Relaxed)) / DEBT_PER_UNIT) as u64
     }
 }
 
@@ -474,6 +475,22 @@ mod tests {
 
     fn share(rate: u64, burst: u64) -> RateShare {
         RateShare::recorded(rate, burst)
+    }
+
+    #[test]
+    fn fractional_refill_survives_resize_without_rounding_or_a_second_burst() {
+        let half = ShareBucket::new(RateShare::from_ticks(128, 1));
+        assert!(half.try_take(1, 0));
+        assert!(!half.try_take(1, 2 * SECOND - 1));
+        assert!(half.try_take(1, 2 * SECOND));
+        // 1/2 refilled at the old rate. The remaining 1/2 takes 2s at 1/4.
+        let quarter = half.resized(RateShare::from_ticks(64, 2), 3 * SECOND);
+        assert!(!quarter.try_take(1, 5 * SECOND - 1));
+        assert!(quarter.try_take(1, 5 * SECOND));
+        assert!(!quarter.try_take(1, 5 * SECOND));
+        let weighted = quarter.resized(RateShare::from_ticks(1152, 9), 5 * SECOND);
+        assert!(!weighted.try_take(9, 7 * SECOND - 1));
+        assert!(weighted.try_take(9, 7 * SECOND));
     }
 
     #[test]
@@ -813,26 +830,28 @@ mod tests {
         fn takes_and_resizes_match_an_elapsed_time_balance(
             steps in proptest::collection::vec(step(), 1..100),
         ) {
-            let (mut rate, mut burst) = (7, 20);
-            let mut bucket = ShareBucket::new(share(rate, burst));
-            let (mut now, mut balance) = (0, burst * SECOND);
+            let unit = SECOND * 256;
+            let (mut rate, mut burst) = (7 * 256, 20);
+            let mut bucket = ShareBucket::new(RateShare::from_ticks(rate, burst));
+            let (mut now, mut balance) = (0, burst * unit);
             for event in steps {
                 let after = match event { Step::Take {after,..} | Step::Resize {after,..} => after };
                 now += after;
-                balance = (balance + after * rate).min(burst * SECOND);
+                balance = (balance + after * rate).min(burst * unit);
                 match event {
                     Step::Take {weight,..} => {
-                        let fits = weight * SECOND <= balance;
+                        let fits = weight * unit <= balance;
                         prop_assert_eq!(bucket.try_take(weight, now), fits);
-                        if fits { balance -= weight * SECOND; }
+                        if fits { balance -= weight * unit; }
                     }
                     Step::Resize {rate:r,burst:b,..} => {
-                        (rate,burst) = (r,b);
-                        balance = balance.min(burst * SECOND);
-                        bucket = bucket.resized(share(rate,burst), now);
+                        // Vary whole rates and fractional residues independently of the clock.
+                        (rate,burst) = (r * 251, b);
+                        balance = balance.min(burst * unit);
+                        bucket = bucket.resized(RateShare::from_ticks(rate,burst), now);
                     }
                 }
-                prop_assert_eq!(bucket.available(now), balance / SECOND);
+                prop_assert_eq!(bucket.available(now), balance / unit);
             }
         }
 

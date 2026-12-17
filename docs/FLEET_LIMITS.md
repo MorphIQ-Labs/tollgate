@@ -10,14 +10,15 @@ design is in the [design record](DESIGN.md#fleet-scoped-limits-208).
 
 ## What you get
 
-**The published limit is the least a deployment serves, and what it serves
-once it has settled.** Each instance enforces a share of the limit. The shares
-are sized to the traffic each instance is taking and sum to the limit, so
-traffic pinned to one instance is served the whole limit there, and traffic
-spread across instances is served the limit between them.
+**Steady throughput.** Each instance enforces a share sized to its
+traffic. When the fleet settles, the shares sum to the limit. The rate
+actually served depends on how traffic is spread and how much margin
+each holder needs. A holder receiving all the traffic can use the full
+rate.
 
-**How close to the limit.** Each instance adds one unit of margin per
-complete sixteen units of measured rate. Small declines must persist for
+**How close to the limit.** Request and weighted refill are divided in
+ticks of 1/256 unit per second. Each instance adds one tick of margin per
+complete sixteen ticks of measured rate. Small declines must persist for
 sixteen readings to keep ordinary variation from moving shares. Once shares
 have settled under traffic that holds its level:
 
@@ -33,7 +34,7 @@ rate follows average use. Traffic on one instance has the account's whole
 burst. Instances that are idle most of the time and burst at different moments
 each hold part of it.
 
-**A deployment serves more than the limit only while share is moving.** An
+**When a deployment can exceed the limit.** An
 instance that holds much less than it needs, because traffic has just reached
 it or has grown sharply, serves against the whole published limit until its
 share arrives. It does not refuse work the account is entitled to. An instance
@@ -58,15 +59,20 @@ to hold the heaviest request the instance has been presented in the last
 sixty-four claim intervals. The first request heavier than that is throttled
 once, and the next claim sizes the share to hold it.
 
-**Limits that cannot be divided.** A ceiling of one in-flight request cannot
-be split between two instances, and a weighted bucket seats only as many
-instances as its burst holds of the heaviest request in use. When more
-instances are busy on an account than its limit can seat, the ones without a
-seat are not refused: they serve against the published limit, so the
-deployment serves that limit once for each busy instance, as it did before
-the scope. They report the account under `accounts_pending` for as long as it
-lasts. A limit you need held to exactly its value across the deployment must
-be at least the number of instances that can take the account's traffic.
+**Limits that cannot be divided.** Each active holder needs one slot
+for concurrency. A request-rate seat needs one refill tick and one whole
+request of burst. A weighted seat needs one tick and enough burst for the
+heaviest quote that holder reports. The allocator divides spare burst in
+proportion to refill after reserving those minima.
+
+For example, five requests per second with burst ten can seat ten busy
+instances at half a request per second each. With twenty busy instances,
+ten remain unseated. Each unseated instance serves the published limit
+in that dimension and reports `accounts_pending` for as long as it waits.
+The seated instances together hold at most one copy of the limit. The
+same rule applies independently to a one-slot ceiling. Two busy instances
+can each admit one concurrent request indefinitely. Size each dimension
+for the number of instances that can receive the account's traffic.
 
 **What is not divided.** The elastic overage cap is per instance: it is a
 cumulative allowance, not a rate, and bringing it under a fleet-wide bound
@@ -207,12 +213,25 @@ columns. Old rows stay reserved. A replay without a saved answer returns a
 storage error until the holder sends a fresh sequence. Finish upgrading
 all allocators before relying on exact replay.
 
+Migration 0037 adds nullable rate columns. Roll out all allocators with
+that migration before upgrading clients. During the transition an active
+whole-rate client keeps the account on whole-rate division. Fractional
+reservations are counted at their ceilings until surrendered. A mixed
+fleet can still lose throughput to rounding. The steady fractional
+guarantees apply once every active rate holder supports the new format.
+Drain fractional clients and confirm release or expiry plus reclaim grace
+before rolling back allocators. Keep both migrations installed.
+
 Upgrade every serving instance before enabling fleet scope. Older instances
 enforce a full limit each. Fleet rates require lock-free 128-bit atomic
 operations on the serving CPU. The runtime filters and retries unsupported
 principals separately so others continue refreshing. Direct unsupported installations return
-`PublicationError::FleetAtomicsUnavailable`. The HTTP claim shape is
-unchanged. Rust consumers that match publication errors exhaustively must
+`PublicationError::FleetAtomicsUnavailable`. [HTTP claims](HTTP_API.md) add optional `rates_256` and
+`fraction` fields. Rust callers constructing `ShareDemand` literals need
+`rates_256: None` for whole-rate behavior or `Some(RateDemand { … })`
+for fractional grants. Use `RateShare::ticks()` for sums and enforcement.
+`rate()` returns the whole ceiling. All valid limits fit. A synthetic
+whole rate above `u64::MAX / 256` saturates at `u64::MAX` ticks. Rust consumers that match publication errors exhaustively must
 handle the new variant. The Rust store helper `overtaken` now tests sequence
 order and callers retain the last settled answer.
 
