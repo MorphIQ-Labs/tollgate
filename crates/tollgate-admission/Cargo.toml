@@ -7,6 +7,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 publish = true
 keywords = ["quota", "rate-limiting", "admission-control", "metering", "lock-free"]
 categories = ["concurrency", "web-programming"]
