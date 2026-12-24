@@ -277,7 +277,9 @@ and the API reference is on [docs.rs](https://docs.rs/tollgate-core).
   covers TLS, service identity, credential rotation and audit collection.
   Signals, what normal looks like, and the ledger reconciliation query are in
   [Observability](docs/DESIGN.md#observability).
-- **Why it's built this way:** the [design record](docs/DESIGN.md), and the
+- **Why it's built this way:** the [design record](docs/DESIGN.md), the
+  [open-source announcement and design note](https://research.morphiqlabs.com/posts/open-sourcing-tollgate)
+  on [MorphIQ Labs Research](https://research.morphiqlabs.com), and the
   [technique disclosures](docs/DISCLOSURES.md), published as prior art with no
   patent claims.
 
@@ -304,6 +306,8 @@ Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in Tollgate by you, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.
 
-Tollgate is a product of MorphIQ Labs, a trade name of Prophetizo LLC.
+Tollgate is a product of [MorphIQ Labs](https://www.morphiqlabs.com) (and powers
+quota admission for the [MorphIQ Labs API](https://developers.morphiqlabs.com)),
+a trade name of Prophetizo LLC.
 `cargo deny --locked check licenses` gates every dependency against
 [`deny.toml`](deny.toml), which admits only permissive licenses.

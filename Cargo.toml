@@ -25,6 +25,7 @@ edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/MorphIQ-Labs/tollgate"
+homepage = "https://www.morphiqlabs.com"
 # Refuses a stray `cargo publish` whatever tooling is driving. This is the plain
 # `false`, never a registry list: a list makes release-plz run
 # `cargo package --registry <name>`, which is what broke every main pipeline in
