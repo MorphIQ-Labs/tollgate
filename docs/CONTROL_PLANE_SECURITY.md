@@ -824,5 +824,7 @@ Upgrade servers before installing the new role in manifests and enabling
 clients. Old manifests keep their permissions. Older binaries cannot parse
 `reader`, so remove reader entries before rollback. Rust consumers matching
 `Role` exhaustively must handle `Role::Reader`. Custom `KeyDirectory`
-implementations default to an unavailable read until they implement the
-snapshot contract. No database migration is required.
+implementations must define `account_for_principal`. Return `Err(StoreError)`
+until the backend can supply the snapshot. The server maps the error to
+`503 storage`. Reserve `Ok(None)` for a successful lookup that found no live
+account. No database migration is required.

@@ -2839,15 +2839,17 @@ pub trait KeyDirectory: crate::KeySource {
     /// Resolve a verified principal against the live directory and read its
     /// ledger in one snapshot. Expiry is exclusive at the caller's `now`.
     /// Unknown, retired, expired and closed identities return `None`. No
-    /// compute policy, funding or reservation is required. A backend without
-    /// this optional capability fails closed.
+    /// compute policy, funding or reservation is required.
+    ///
+    /// # Errors
+    /// Return a store error if this backend cannot supply a consistent
+    /// snapshot, including when the backend does not support this read.
+    /// Only a successful lookup may establish absence.
     async fn account_for_principal(
         &self,
-        _principal: Principal,
-        _now: Timestamp,
-    ) -> Result<Option<AccountSummary>, StoreError> {
-        Err(StoreError("principal account reads unsupported".into()))
-    }
+        principal: Principal,
+        now: Timestamp,
+    ) -> Result<Option<AccountSummary>, StoreError>;
 
     /// Inspect requested keys in input order, including repeated IDs and
     /// retired keys. Every input has one explicit result or the read fails; a

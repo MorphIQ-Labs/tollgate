@@ -5144,6 +5144,43 @@ async fn principal_account_reads_follow_live_credentials_without_spending() {
 }
 
 #[tokio::test]
+async fn account_summary_checks_credential_status_billing_edges_and_credit_evidence() {
+    let store = store_with_balance(full_grant_policy(), 100).await;
+    let record = key(1, 9, 7, None);
+    let principal = record.principal;
+    store.insert_key(record).await.unwrap();
+    let mut summary = store
+        .account_for_principal(principal, t(1))
+        .await
+        .unwrap()
+        .unwrap();
+    summary.status = AccountStatus::Closed;
+    assert!(summary.validate().is_err());
+    summary.status = AccountStatus::Active;
+
+    // A manual balance cannot explain a billing-cycle end. An actual cycle
+    // must have positive duration, including at the start boundary.
+    summary.period_start = t(0);
+    summary.billing_period_end = Some(t(1));
+    assert!(summary.validate().is_err());
+    summary.schedule = Some(tollgate_core::BudgetSchedule {
+        period: tollgate_core::Period::BillingCycle,
+        ..tollgate_core::BudgetSchedule::monthly(CostUnits(100))
+    });
+    summary.validate().unwrap();
+    summary.billing_period_end = Some(t(0));
+    assert!(summary.validate().is_err());
+    summary.billing_period_end = None;
+    summary.validate().unwrap();
+
+    // The equation balances, but there was no leased usage to credit.
+    summary.conservation.restored = CostUnits(1);
+    summary.conservation.balance = CostUnits(101);
+    assert!(summary.conservation.holds());
+    assert!(summary.validate().is_err());
+}
+
+#[tokio::test]
 async fn principal_account_reads_preserve_credits_and_late_usage_across_rollover() {
     let store = store_with_balance(full_grant_policy(), 100).await;
     let record = key(1, 9, 7, None);

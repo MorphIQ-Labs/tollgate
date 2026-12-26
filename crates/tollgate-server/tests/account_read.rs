@@ -144,6 +144,31 @@ async fn principal_account_reads_cross_http_without_authority_or_secret_fields()
     task.abort();
 }
 
+#[tokio::test]
+async fn an_unsupported_directory_read_is_unavailable_across_http() {
+    let store = delegating::rejecting("a failed read cannot fall back to another lookup")
+        .on_principal_read(|_, _| async { Err(tollgate_store::StoreError("unsupported".into())) });
+    let app = router(ServerState {
+        store: Arc::new(store),
+        clock: Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH)),
+        security: common::security(),
+        issuer: None,
+    });
+    let response = app
+        .clone()
+        .oneshot(request(json!({"principal": PRINCIPAL})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem_code(response).await, "storage");
+    let (_, reader, task) = start(app).await;
+    assert_eq!(
+        reader.account_for_principal(PRINCIPAL).await,
+        Err(AccountReadError::Unavailable)
+    );
+    task.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn account_read_backpressure_deadline_and_cancellation_release_slots() {
     let started = Arc::new(tokio::sync::Semaphore::new(0));
@@ -232,7 +257,6 @@ async fn account_read_client_rejects_partial_malformed_and_unconfirmed_answers()
         (StatusCode::OK, unbalanced.to_string()),
         (StatusCode::OK, missing.to_string()),
         (StatusCode::OK, impossible.to_string()),
-        (StatusCode::OK, format!("{valid}{}", " ".repeat(4096))),
         (StatusCode::NOT_FOUND, "missing route".into()),
         (
             StatusCode::NOT_FOUND,
@@ -241,9 +265,22 @@ async fn account_read_client_rejects_partial_malformed_and_unconfirmed_answers()
     ] {
         let app = Router::new().fallback(move || async move { (status, body) });
         let (_, reader, task) = start(app).await;
-        assert!(reader.account_for_principal(PRINCIPAL).await.is_err());
+        assert_eq!(
+            reader.account_for_principal(PRINCIPAL).await,
+            Err(AccountReadError::InvalidResponse)
+        );
         task.abort();
     }
+
+    // A body the client cannot read within the byte budget is a transport failure.
+    let oversized = format!("{valid}{}", " ".repeat(4096));
+    let app = Router::new().fallback(move || async move { oversized });
+    let (_, reader, task) = start(app).await;
+    assert_eq!(
+        reader.account_for_principal(PRINCIPAL).await,
+        Err(AccountReadError::Unavailable)
+    );
+    task.abort();
 }
 
 #[tokio::test]
