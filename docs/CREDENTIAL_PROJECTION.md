@@ -23,7 +23,7 @@ Each HTTP 200 response is a page:
 {"revision":12,"as_of":"2026-09-09T12:00:00Z","keys":[],"next_after":null}
 ```
 
-Records contain `key_id`, `principal` (32 lowercase hexadecimal characters),
+Records contain `key_id`, `account_id` and `principal` (each 32 lowercase hexadecimal characters),
 `digest` (64 lowercase hexadecimal characters), and required `not_after`
 (timestamp or explicit null). Account policy, customer secrets, and the HMAC
 secret are absent. `next_after` is required even when null. A continuation is
@@ -60,6 +60,30 @@ is an unbounded operator read answering `ActiveKeys`: the readable records and
 the withheld ids. Allocator/authentication APIs, HTTP page
 fields and error codes retain their contracts in this precision correction.
 Pin server/client consumers to the same tested Git tag.
+
+## Projected ownership and version adoption
+
+Every readable row includes its owning account. This lets the instance
+group multiple keys under one local rate limit even if compute policy is
+unavailable. A holder of the instance grant can now correlate active keys
+by account, including accounts without published compute snapshots. Treat
+the entire feed as sensitive and keep identifiers out of metric labels.
+
+Use `KeyVerifier::verify_account(credential, now)` with the presented key
+and the instance's current time. The result is `Some((principal, account_id))`
+only for a matching credential before both expiry and the refresh deadline.
+Apply the local limit using the full account ID. Pass only the verified
+principal to [the reader](HTTP_API.md#account-summary) on every admitted
+read. Never accept an account ID or principal from the customer. The
+projection can lag revocation and grants no authority to fetch data.
+
+Upgrade the servers before the consumers. New clients withhold records
+without an owner, so a new client pointed at an older server could install
+an empty table. Roll clients back first. A record grows by 48 bytes, to
+264 bytes at maximum width. Older clients with the old maximum page limit
+in bytes should use the default 256-record pages during rollout. Custom
+`KeySource` implementations must populate `CredentialRecord::account_id`
+from the same committed row as the digest. No database migration is needed.
 
 ## Expiry precision and upgrade
 

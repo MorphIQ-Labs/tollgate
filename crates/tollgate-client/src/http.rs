@@ -33,6 +33,37 @@ use tollgate_store::{
     SnapshotResolution, SnapshotSource, StoreError, UsageSink,
 };
 
+/// Failure of a principal-bound account lookup. A confirmed absence is
+/// returned separately as `Ok(None)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AccountReadError {
+    /// The server refused the reader identity.
+    Unauthorized,
+    /// All server read slots were occupied.
+    Busy,
+    /// The server's read deadline expired.
+    Timeout,
+    /// Transport, credential acquisition, local deadline or backend failure.
+    Unavailable,
+    /// A partial, unrecognized or inconsistent response.
+    InvalidResponse,
+}
+
+impl std::fmt::Display for AccountReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unauthorized => "account reader unauthorized",
+            Self::Busy => "account reader busy",
+            Self::Timeout => "account read timed out on server",
+            Self::Unavailable => "account read unavailable",
+            Self::InvalidResponse => "invalid account response",
+        })
+    }
+}
+
+impl std::error::Error for AccountReadError {}
+
 /// A `tollgate-server` client implementing [`LeaseAllocator`],
 /// [`SnapshotSource`], [`UsageSink`] and `KeySource` over HTTP(S).
 ///
@@ -122,6 +153,63 @@ impl HttpStore {
             request_timeout: config.request_timeout,
         }));
         Ok(())
+    }
+
+    /// Read the account of a principal authenticated by the embedding service.
+    /// Use a separate client with a reader credential. The server owns the clock
+    /// and checks current credential liveness independently of compute admission.
+    /// Only a confirmed absence returns `None`.
+    ///
+    /// # Errors
+    /// [`AccountReadError`] distinguishes server refusals from malformed
+    /// responses and unavailability. No response body is logged.
+    pub async fn account_for_principal(
+        &self,
+        principal: Principal,
+    ) -> Result<Option<tollgate_store::AccountSummary>, AccountReadError> {
+        use reqwest::StatusCode;
+        use tollgate_store::wire::{AccountReadRequest, MAX_ACCOUNT_READ_BYTES};
+        let response = self
+            .request(reqwest::Method::POST, "/account-read")
+            .json(&AccountReadRequest { principal })
+            .send()
+            .await
+            .map_err(|_| AccountReadError::Unavailable)?;
+        let status = response.status();
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(AccountReadError::Unauthorized);
+        }
+        if response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+        {
+            return Err(AccountReadError::InvalidResponse);
+        }
+        let body = bounded_body(response, MAX_ACCOUNT_READ_BYTES)
+            .await
+            .map_err(|_| AccountReadError::Unavailable)?;
+        if status != StatusCode::OK {
+            let problem = serde_json::from_slice::<Problem>(&body)
+                .ok()
+                .filter(|problem| problem.status == status.as_u16());
+            return match (status, problem.as_ref().map(|p| p.code.as_str())) {
+                (StatusCode::NOT_FOUND, Some("no-live-account")) => Ok(None),
+                (StatusCode::SERVICE_UNAVAILABLE, Some("account-read-busy")) => {
+                    Err(AccountReadError::Busy)
+                }
+                (StatusCode::SERVICE_UNAVAILABLE, Some("account-read-timeout")) => {
+                    Err(AccountReadError::Timeout)
+                }
+                _ if status.is_server_error() => Err(AccountReadError::Unavailable),
+                _ => Err(AccountReadError::InvalidResponse),
+            };
+        }
+        let summary: tollgate_store::AccountSummary =
+            serde_json::from_slice(&body).map_err(|_| AccountReadError::InvalidResponse)?;
+        summary
+            .validate()
+            .map_err(|_| AccountReadError::InvalidResponse)?;
+        Ok(Some(summary))
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> HttpRequest {
@@ -813,6 +901,7 @@ mod credential_page_tests {
         digest[..16].copy_from_slice(&id.to_be_bytes());
         serde_json::to_value(tollgate_store::CredentialRecord {
             key_id: KeyId(id),
+            account_id: tollgate_core::AccountId(1),
             principal: tollgate_core::Principal(id),
             digest,
             not_after: None,

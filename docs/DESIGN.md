@@ -39,6 +39,7 @@ control plane (tollgate-client tasks + tollgate-server + tollgate-store backend)
   lease acquire/release/reclaim (lease-scoped capability, TTL-bounded, adaptive grants)
   snapshot compilation & distribution (generation-monotonic)
   usage ingest (idempotent, batched) → billing ledger
+  reader-only lookup → live credential → owning account and active grants
   expiry reclaim sweeps
 ```
 
@@ -136,7 +137,7 @@ record. The [ledger contract](../INVARIANTS.md), implemented by
 `Conservation::holds` for both backends, states the exact per-account equation:
 
 ```
-deposited + overage_recorded
+deposited + overage_recorded + restored
     == balance + active lease grants + settled usage + settlement loss + expired
 ```
 
@@ -11067,3 +11068,86 @@ of two units and a refill of one unit/s let preflight pass and caused
 each strict benchmark to reject the first mixed batch. The capacity
 refusal rows separately reconcile admissions with sheds once their
 workers have stopped.
+
+## Principal-bound account inspection (#225)
+
+A suspended customer needs to see why work stops. A trusted application
+authenticates the key and uses a separate control-plane reader grant.
+`KeyDirectory::account_for_principal` checks the current credential and the
+account together. Compute admission, issuance authority and the ordinary
+instance grant stay separate. A withdrawn or expired compute policy leaves the
+read available until credential expiry, revocation or account closure.
+
+Memory holds the ledger mutex for the lookup. PostgreSQL joins the indexed
+principal with its account, then sums only that account’s active leases using
+the existing partial-index query. Both statements share a read-only repeatable
+snapshot. The transaction opener tightens the statement deadline without a
+separate network round trip. The cost depends on outstanding leases for this
+account. No instance fan-out, historical usage scan or reconciliation barrier
+is required. Both paths project the same validated funding equation and omit
+administrative fields. Recent charges can settle later.
+
+The [wire contract](HTTP_API.md#account-summary) describes observation time,
+absence and limits. The [reader runbook](CONTROL_PLANE_SECURITY.md#account-reader)
+covers the principal trust boundary, compromise scope and mixed versions.
+
+The PostgreSQL test
+`principal_account_reads_pin_one_snapshot_during_revocation` blocks the
+lease sum after the account lookup. It suspends the account, revokes the
+key and returns a grant using the store's release transaction. The reader
+sees the earlier grant and balance together. A local mutation changing
+`ACCOUNT_READ_BEGIN` to `READ COMMITTED` failed this test with an invalid
+summary. Restoring repeatable read passed. This exercises the implementation
+under one controlled interleaving.
+
+### Account read cost
+
+At `4811a6f88730005bd9fc21f133747015727d0403` on an Apple M1 Pro with
+Rust 1.100.1 and PostgreSQL 16.16 in local Docker, the optimized Criterion
+benchmark compared one call at a time over the same warm pool. The fixture
+has 256 other accounts and one target with 100 CU per active lease. The
+reference projects `AdminStore::account_view` into the same summary. The
+harness checks exact equality before timing each pair.
+
+| Active leases | Admin projection | Principal lookup | Admin reads/s | Principal reads/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.017 ms | 1.811 ms | 496 | 552 |
+| 16 | 2.078 ms | 1.986 ms | 481 | 504 |
+
+The lookup was comparable to the existing ledger read. The 16-lease
+estimate had a wide 95% interval (1.719–2.509 ms), overlapping the
+reference (2.059–2.094 ms). These are direct store measurements. HTTP,
+authentication, remote database latency, contention and fleet capacity
+require separate measurements.
+
+To repeat, set `TOLLGATE_PG_URL` for a disposable PostgreSQL database, then
+run the following with the bench profile (one codegen unit, 30 samples,
+one-second warmup and five-second measurement per case).
+
+```sh
+cargo bench --locked -p tollgate-store-postgres --bench ingest -- postgres_account_read --noplot
+```
+
+## Credential ownership for local rate limits (#226)
+
+Grouping keys before a ledger read cannot depend on an active compute
+snapshot. Both stores already load the owner with each credential. The
+instance feed now retains it. The manager builds a principal-to-owner
+index from exactly the entries installed into the HMAC registry and
+publishes both with one atomic swap. `KeyVerifier::verify_account` pins
+one revision through verification, expiry checking and owner lookup.
+See [version adoption](CREDENTIAL_PROJECTION.md#projected-ownership-and-version-adoption).
+
+The extra table costs one entry per projected key and linear work at refresh.
+The existing verification and session paths skip the lookup. On an M1 Pro
+with Rust 1.100.1, optimized Criterion, a single managed key and identical
+input bytes, ordinary verification took 191.84 ns and verification with
+expiry and owner lookup took 214.61 ns. This measures the incremental cost
+of the additional result on a warm table, excluding refresh and network I/O.
+Run the following on the #226 implementation to reproduce the comparison.
+
+```sh
+cargo bench --locked -p tollgate-client --bench managed_credentials -- \
+  'managed_credential/verify$|managed_credential/verify_account$' \
+  --sample-size 40 --warm-up-time 1 --measurement-time 4 --noplot
+```

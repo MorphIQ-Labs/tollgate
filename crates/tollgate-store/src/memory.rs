@@ -3209,50 +3209,7 @@ impl AdminStore for MemoryStore {
         // them separately could straddle a rollover or a status change and
         // describe a state this account was never in.
         let inner = self.lock();
-        let Some(record) = inner.accounts.get(&account) else {
-            return Ok(None);
-        };
-        let mut active_grants = CostUnits::ZERO;
-        let mut active_used = CostUnits::ZERO;
-        for lease in inner.leases.active_of(account) {
-            active_grants = active_grants
-                .checked_add(lease.granted)
-                .ok_or_else(|| StoreError(format!("grant sum overflow for account {account}")))?;
-            active_used = active_used
-                .checked_add(lease.used)
-                .ok_or_else(|| StoreError(format!("used sum overflow for account {account}")))?;
-        }
-        Ok(Some(AccountView {
-            billing_period_end: record.billing_period_end,
-            account_id: account,
-            status: record.status,
-            capacity_class: record.capacity_class,
-            origin: record.origin,
-            created_by: record.created_by.clone(),
-            status_set_by: record.status_set_by,
-            capacity_class_held: record.capacity_class_held,
-            limits_held: record.limits_held,
-            budget_held: record.budget_held,
-            key_policy_held: record.key_policy_held,
-            schedule: record.schedule,
-            period_start: record.period_start,
-            conservation: Conservation {
-                deposited: record.funding.deposited(),
-                overage_recorded: record.funding.overage_recorded(),
-                restored: record.funding.restored(),
-                balance: record.balance.total(),
-                active_lease_grants: active_grants,
-                settled_usage: record
-                    .usage_recorded
-                    .checked_sub(active_used)
-                    .ok_or_else(|| {
-                        StoreError(format!("active usage exceeds recorded for {account}"))
-                    })?,
-                settlement_loss: record.settlement_loss,
-                expired: record.expired,
-            },
-            overage_forgiven: record.overage_forgiven,
-        }))
+        account_view_locked(&inner, account)
     }
 
     async fn remove_snapshot(
@@ -3581,8 +3538,80 @@ impl MemoryStore {
     }
 }
 
+fn account_view_locked(
+    inner: &Inner,
+    account: AccountId,
+) -> Result<Option<AccountView>, StoreError> {
+    let Some(record) = inner.accounts.get(&account) else {
+        return Ok(None);
+    };
+    let mut active_grants = CostUnits::ZERO;
+    let mut active_used = CostUnits::ZERO;
+    for lease in inner.leases.active_of(account) {
+        active_grants = active_grants
+            .checked_add(lease.granted)
+            .ok_or_else(|| StoreError(format!("grant sum overflow for account {account}")))?;
+        active_used = active_used
+            .checked_add(lease.used)
+            .ok_or_else(|| StoreError(format!("used sum overflow for account {account}")))?;
+    }
+    Ok(Some(AccountView {
+        billing_period_end: record.billing_period_end,
+        account_id: account,
+        status: record.status,
+        capacity_class: record.capacity_class,
+        origin: record.origin,
+        created_by: record.created_by.clone(),
+        status_set_by: record.status_set_by,
+        capacity_class_held: record.capacity_class_held,
+        limits_held: record.limits_held,
+        budget_held: record.budget_held,
+        key_policy_held: record.key_policy_held,
+        schedule: record.schedule,
+        period_start: record.period_start,
+        conservation: Conservation {
+            deposited: record.funding.deposited(),
+            overage_recorded: record.funding.overage_recorded(),
+            restored: record.funding.restored(),
+            balance: record.balance.total(),
+            active_lease_grants: active_grants,
+            settled_usage: record
+                .usage_recorded
+                .checked_sub(active_used)
+                .ok_or_else(|| {
+                    StoreError(format!("active usage exceeds recorded for {account}"))
+                })?,
+            settlement_loss: record.settlement_loss,
+            expired: record.expired,
+        },
+        overage_forgiven: record.overage_forgiven,
+    }))
+}
+
 #[async_trait]
 impl KeyDirectory for MemoryStore {
+    async fn account_for_principal(
+        &self,
+        principal: Principal,
+        now: Timestamp,
+    ) -> Result<Option<crate::AccountSummary>, StoreError> {
+        let inner = self.lock();
+        let mut live = credentials_of(&inner, principal)
+            .filter(|key| inner.unrevoked_keys.contains(key))
+            .map(|key| &inner.keys[&key].record)
+            .filter(|record| active_at(record, now));
+        let Some(record) = live.next() else {
+            return Ok(None);
+        };
+        if live.next().is_some() {
+            return Err(crate::shared_principal_error());
+        }
+        crate::CredentialRecord::from(record.clone()).validate()?;
+        let view = account_view_locked(&inner, record.account_id)?
+            .ok_or_else(|| StoreError("credential owner unavailable".into()))?;
+        crate::AccountSummary::from_view(view, now)
+    }
+
     async fn credential_activity(
         &self,
         keys: &[KeyId],

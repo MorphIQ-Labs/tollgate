@@ -89,7 +89,8 @@ async fn only_instances_receive_active_keys_at_the_server_clock_without_caching(
         );
         assert_eq!(keys[1]["principal"], issued[2].principal.to_string());
         assert_eq!(keys[1]["not_after"], json!(t(101)));
-        assert!(keys[0].get("account_id").is_none() && keys[0]["key_id"] == json!(KeyId(1)));
+        assert_eq!(keys[0]["account_id"], json!(AccountId(1)));
+        assert_eq!(keys[0]["key_id"], json!(KeyId(1)));
         assert!(keys[0].get("secret").is_none());
         // With nothing withheld the page keeps its original shape.
         assert!(body.get("unreadable").is_none() && body.get("unnamed_unreadable").is_none());
@@ -161,7 +162,7 @@ async fn http_projection_refuses_partial_ambiguous_or_unsuccessful_responses() {
     });
     let http = common::http(format!("http://{address}"));
     let key = HmacRegistry::new(SECRET).mint(KeyId(1)).unwrap();
-    let record = json!({"key_id":key.key_id, "principal":key.principal,
+    let record = json!({"key_id":key.key_id, "account_id":AccountId(42), "principal":key.principal,
         "digest":key.digest.iter().map(|b| format!("{b:02x}")).collect::<String>(), "not_after":null});
     let envelope = |keys| json!({"revision":1,"as_of":t(100),"keys":keys,"next_after":null});
     let set = |status, body: String| {
@@ -176,6 +177,11 @@ async fn http_projection_refuses_partial_ambiguous_or_unsuccessful_responses() {
     assert_eq!(keys.as_of(), t(100)); // caller cannot backdate the server
     assert_eq!(keys.records().len(), 1);
     assert_eq!(keys.records()[0].digest, key.digest);
+    assert_eq!(keys.records()[0].account_id, AccountId(42));
+    let mut missing_owner = record.clone();
+    missing_owner.as_object_mut().unwrap().remove("account_id");
+    let mut wrong_owner = record.clone();
+    wrong_owner["account_id"] = json!(42);
     let mut missing_expiry = record.clone();
     missing_expiry.as_object_mut().unwrap().remove("not_after");
     let mut wrong_digest = record.clone();
@@ -186,7 +192,7 @@ async fn http_projection_refuses_partial_ambiguous_or_unsuccessful_responses() {
     nonadvancing["next_after"] = json!(KeyId(0));
     // A named record that does not decode, or does not identify its principal,
     // is withheld: it never verifies, and never reads as one without expiry.
-    for damaged in [missing_expiry, wrong_digest] {
+    for damaged in [missing_expiry, wrong_digest, missing_owner, wrong_owner] {
         set(StatusCode::OK, envelope(json!([damaged])).to_string());
         let page = http.active_keys_page(t(100), None, limit).await.unwrap();
         assert!(page.records().is_empty());

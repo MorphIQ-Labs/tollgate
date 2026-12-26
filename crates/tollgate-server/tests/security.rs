@@ -30,11 +30,13 @@ fn state(security: Arc<ServerSecurity>) -> ServerState<MemoryStore> {
 
 #[tokio::test]
 async fn every_control_plane_route_requires_its_own_role_before_decoding() {
+    const READER_ONLY: &[Role] = &[Role::Reader];
     const INSTANCE_ONLY: &[Role] = &[Role::Instance];
     const OPERATOR_ONLY: &[Role] = &[Role::Operator];
     const ADMIN: &[Role] = &[Role::Operator, Role::Provisioner];
     let app = router(state(common::security()));
     for (method, path, roles) in [
+        ("POST", "/v1/account-read", READER_ONLY),
         ("POST", "/v1/leases/acquire", INSTANCE_ONLY),
         ("POST", "/v1/leases/release", INSTANCE_ONLY),
         ("POST", "/v1/leases/consolidate", INSTANCE_ONLY),
@@ -79,6 +81,7 @@ async fn every_control_plane_route_requires_its_own_role_before_decoding() {
         for token in [
             None,
             Some("bad-token"),
+            Some(common::READER),
             Some(common::INSTANCE),
             Some(common::OPERATOR),
             Some(common::PROVISIONER),
@@ -97,6 +100,9 @@ async fn every_control_plane_route_requires_its_own_role_before_decoding() {
                 .unwrap();
             let expected = match token {
                 None | Some("bad-token") => Some(StatusCode::UNAUTHORIZED),
+                Some(common::READER) if !roles.contains(&Role::Reader) => {
+                    Some(StatusCode::FORBIDDEN)
+                }
                 Some(common::INSTANCE) if !roles.contains(&Role::Instance) => {
                     Some(StatusCode::FORBIDDEN)
                 }

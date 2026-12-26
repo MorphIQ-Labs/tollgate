@@ -26,6 +26,8 @@ use crate::transport::{PeerIdentity, TlsConfig};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    /// Read the ledger of a verified principal. No mutation or key listing.
+    Reader,
     /// A service instance: lease lifecycle, snapshot and principal reads,
     /// the active-credential projection (`GET /v1/keys`) and usage ingestion.
     Instance,
@@ -46,6 +48,7 @@ impl Role {
     /// The configuration spelling, which is also the audit spelling.
     pub fn as_str(self) -> &'static str {
         match self {
+            Role::Reader => "reader",
             Role::Instance => "instance",
             Role::Operator => "operator",
             Role::Provisioner => "provisioner",
@@ -238,6 +241,7 @@ impl ProvisionerLimits {
 /// unrepresentable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Grant {
+    Reader,
     Instance,
     Operator,
     /// The validated creator name its accounts record (#187), alongside the
@@ -264,7 +268,7 @@ pub struct ControlIdentity {
 }
 
 impl ControlIdentity {
-    /// An instance or operator identity named `name`. A provisioner needs its
+    /// A reader, instance or operator identity named `name`. A provisioner needs its
     /// limits, so it is built with [`ControlIdentity::provisioner`].
     ///
     /// # Errors
@@ -274,6 +278,7 @@ impl ControlIdentity {
     /// `@ . _ : / -`.
     pub fn new(name: impl Into<String>, role: Role) -> Result<Self, SecurityError> {
         let grant = match role {
+            Role::Reader => Grant::Reader,
             Role::Instance => Grant::Instance,
             Role::Operator => Grant::Operator,
             Role::Provisioner => {
@@ -316,6 +321,7 @@ impl ControlIdentity {
     /// The one role this identity holds.
     pub fn role(&self) -> Role {
         match &self.grant {
+            Grant::Reader => Role::Reader,
             Grant::Instance => Role::Instance,
             Grant::Operator => Role::Operator,
             Grant::Provisioner(..) => Role::Provisioner,
@@ -326,14 +332,14 @@ impl ControlIdentity {
     pub fn provisioner_identity(&self) -> Option<&tollgate_store::ProvisionerIdentity> {
         match &self.grant {
             Grant::Provisioner(creator, _) => Some(creator),
-            Grant::Instance | Grant::Operator => None,
+            Grant::Reader | Grant::Instance | Grant::Operator => None,
         }
     }
     /// The provisioner's limits; `None` for every other role.
     pub fn provisioner_limits(&self) -> Option<ProvisionerLimits> {
         match &self.grant {
             Grant::Provisioner(_, limits) => Some(limits.clone()),
-            Grant::Instance | Grant::Operator => None,
+            Grant::Reader | Grant::Instance | Grant::Operator => None,
         }
     }
 }
@@ -735,6 +741,9 @@ pub(crate) async fn authorize(
         "control-plane request authenticated"
     );
     match identity.grant.clone() {
+        Grant::Reader => {
+            request.extensions_mut().insert(ReaderIdentity(()));
+        }
         Grant::Instance => {
             request
                 .extensions_mut()
@@ -757,6 +766,8 @@ pub(crate) async fn authorize(
 
 // Requiring the proof in handler arguments also fails closed if someone wires
 // a handler without its router layer. Constructors stay private to this module.
+#[derive(Clone)]
+pub(crate) struct ReaderIdentity(());
 #[derive(Clone)]
 pub(crate) struct InstanceIdentity(pub ControlIdentity);
 #[derive(Clone)]
@@ -790,6 +801,7 @@ macro_rules! identity_extractor {
         }
     };
 }
+identity_extractor!(ReaderIdentity);
 identity_extractor!(InstanceIdentity);
 identity_extractor!(OperatorIdentity);
 identity_extractor!(AdminIdentity);

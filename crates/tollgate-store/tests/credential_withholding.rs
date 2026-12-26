@@ -18,6 +18,7 @@ fn record(id: u128, principal: u128) -> CredentialRecord {
     digest[..16].copy_from_slice(&principal.to_be_bytes());
     CredentialRecord {
         key_id: KeyId(id),
+        account_id: AccountId(1),
         principal: Principal(principal),
         digest,
         not_after: None,
@@ -27,13 +28,14 @@ fn record(id: u128, principal: u128) -> CredentialRecord {
 fn key_record(id: u128, principal: u128) -> KeyRecord {
     let CredentialRecord {
         key_id,
+        account_id,
         principal,
         digest,
         not_after,
     } = record(id, principal);
     KeyRecord {
         key_id,
-        account_id: AccountId(1),
+        account_id,
         principal,
         digest,
         not_after,

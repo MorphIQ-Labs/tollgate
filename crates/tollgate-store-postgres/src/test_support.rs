@@ -14,6 +14,20 @@ use crate::{
     instant::StoredInstant, storage,
 };
 
+/// Return a whole grant while holding the fixture's lock on the lease table.
+/// This lets a concurrent account read straddle a real settlement transaction.
+pub async fn release_unspent_in_tx(
+    store: &PostgresStore,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    grant: &tollgate_core::LeaseGrant,
+    now: jiff::Timestamp,
+) -> Result<(), tollgate_store::AllocateError> {
+    store
+        .release_in_tx(tx, grant.lease_id, grant.fencing_token, grant.units, now)
+        .await
+        .map(|_| ())
+}
+
 /// The plan PostgreSQL chooses for the active-lease sum inside
 /// [`PostgresStore::conservation`] — the query migration 0005's partial index
 /// exists to serve (GL-12).

@@ -144,6 +144,22 @@ fn digest_from(bytes: &[u8], key_id: KeyId) -> Result<[u8; 32], StoreError> {
 
 #[async_trait]
 impl KeyDirectory for PostgresStore {
+    async fn account_for_principal(
+        &self,
+        principal: Principal,
+        now: Timestamp,
+    ) -> Result<Option<tollgate_store::AccountSummary>, StoreError> {
+        // Set isolation and tighten the statement deadline in the BEGIN
+        // message. This saves two round trips and preserves any tighter bound.
+        let mut tx = self
+            .pool
+            .begin_with(ACCOUNT_READ_BEGIN)
+            .await
+            .map_err(storage)?;
+        let result = principal_summary_in_tx(&mut tx, principal, now).await;
+        finish_transaction(tx, result).await
+    }
+
     async fn credential_activity(
         &self,
         keys: &[KeyId],
@@ -2124,6 +2140,11 @@ macro_rules! tighten_timeout_sql {
 /// the one already in force when that is shorter. `$1` names the setting; zero,
 /// which PostgreSQL reads as disabled, counts as longer than any bound.
 const TIGHTEN_TIMEOUT_SQL: &str = tighten_timeout_sql!("$1", "$2");
+
+const ACCOUNT_READ_BEGIN: &str = concat!(
+    "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; ",
+    tighten_timeout_sql!("'statement_timeout'", "5000")
+);
 
 /// Put the statement timeout back to what the session started with.
 const RESTORE_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout TO DEFAULT";
@@ -6308,6 +6329,150 @@ async fn republish_patched_snapshots(
         unreadable,
     })
 }
+
+// Shared projection for both account reads. Keep credential columns first in
+// the joined query for credential_from_row, and decode account columns by name.
+macro_rules! account_columns {
+    () => {
+        "deposited, balance, usage_recorded, settlement_loss, overage_recorded,
+         expired, status, capacity_class, budget_allowance, budget_period,
+         budget_rollover, period_start_us, origin, status_set_by, restored,
+         overage_forgiven, created_by, capacity_class_held, budget_held,
+         key_policy_held, billing_period_end_us, limits_held"
+    };
+}
+
+// Keep the separately indexed active-lease sum in the same snapshot (GL-56).
+async fn account_view_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    row: &PgRow,
+) -> Result<AccountView, StoreError> {
+    let lease_row = sqlx::query(ACTIVE_LEASE_SUM_SQL)
+        .bind(id_bytes(account.0))
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(storage)?;
+    let active_grants = to_units(lease_row.get::<i64, _>(0), "active lease grants")?;
+    let active_used = to_units(lease_row.get::<i64, _>(1), "active lease usage")?;
+    let recorded = to_units(
+        row.try_get::<i64, _>("usage_recorded").map_err(storage)?,
+        "usage_recorded",
+    )?;
+    Ok(AccountView {
+        account_id: account,
+        status: decode_status(row.try_get::<String, _>("status").map_err(storage)?)?,
+        capacity_class: decode_capacity_class(
+            row.try_get::<String, _>("capacity_class")
+                .map_err(storage)?,
+        )?,
+        origin: decode_authority(row.try_get::<String, _>("origin").map_err(storage)?)?,
+        created_by: decode_creator(row.try_get("created_by").map_err(storage)?)?,
+        status_set_by: decode_authority(
+            row.try_get::<String, _>("status_set_by").map_err(storage)?,
+        )?,
+        capacity_class_held: row.try_get("capacity_class_held").map_err(storage)?,
+        budget_held: row.try_get("budget_held").map_err(storage)?,
+        key_policy_held: row.try_get("key_policy_held").map_err(storage)?,
+        limits_held: row.try_get("limits_held").map_err(storage)?,
+        schedule: decode_schedule(
+            row.try_get::<Option<i64>, _>("budget_allowance")
+                .map_err(storage)?,
+            row.try_get::<Option<String>, _>("budget_period")
+                .map_err(storage)?,
+            row.try_get::<Option<String>, _>("budget_rollover")
+                .map_err(storage)?,
+        )?,
+        period_start: StoredInstant {
+            micros: row.try_get::<i64, _>("period_start_us").map_err(storage)?,
+            submicro_nanos: 0,
+        }
+        .timestamp()?,
+        billing_period_end: row
+            .try_get::<Option<i64>, _>("billing_period_end_us")
+            .map_err(storage)?
+            .map(|micros| micros_ts(micros, "billing_period_end_us"))
+            .transpose()?,
+        conservation: Conservation {
+            deposited: to_units(
+                row.try_get::<i64, _>("deposited").map_err(storage)?,
+                "deposited",
+            )?,
+            overage_recorded: to_units(
+                row.try_get::<i64, _>("overage_recorded").map_err(storage)?,
+                "overage_recorded",
+            )?,
+            restored: to_units(
+                row.try_get::<i64, _>("restored").map_err(storage)?,
+                "restored",
+            )?,
+            balance: to_units(
+                row.try_get::<i64, _>("balance").map_err(storage)?,
+                "balance",
+            )?,
+            active_lease_grants: active_grants,
+            // Surfaced rather than panicked on, as `conservation` does:
+            // two stored columns from a database this process does not
+            // exclusively own, so this is corruption to report.
+            settled_usage: recorded.checked_sub(active_used).ok_or_else(|| {
+                StoreError(format!(
+                    "active lease usage {} exceeds recorded usage {} for account {account}",
+                    active_used.get(),
+                    recorded.get()
+                ))
+            })?,
+            settlement_loss: to_units(
+                row.try_get::<i64, _>("settlement_loss").map_err(storage)?,
+                "settlement_loss",
+            )?,
+            expired: to_units(
+                row.try_get::<i64, _>("expired").map_err(storage)?,
+                "expired",
+            )?,
+        },
+        overage_forgiven: to_units(
+            row.try_get::<i64, _>("overage_forgiven").map_err(storage)?,
+            "overage_forgiven",
+        )?,
+    })
+}
+
+async fn principal_summary_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: Principal,
+    now: Timestamp,
+) -> Result<Option<tollgate_store::AccountSummary>, StoreError> {
+    let cutoff = StoredInstant::from(now);
+    // The principal index is unique. Still withhold shared live identities if
+    // that constraint is damaged. Incomplete expiry evidence must reach the decoder.
+    let rows = sqlx::query(concat!(
+        "SELECT key_id, account_id, principal, digest, not_after_floor_us,
+                not_after_submicro_ns, not_after_is_lower_bound, ",
+        account_columns!(),
+        " FROM tollgate_credential_keys LEFT JOIN tollgate_accounts USING (account_id)
+         WHERE principal = $1 AND revoked_at_us IS NULL
+           AND (not_after_floor_us IS NULL OR not_after_submicro_ns IS NULL
+                OR (not_after_floor_us, not_after_submicro_ns) > ($2, $3))
+         LIMIT 2"
+    ))
+    .bind(id_bytes(principal.0))
+    .bind(cutoff.micros)
+    .bind(cutoff.submicro_nanos)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(storage)?;
+    let row = match rows.as_slice() {
+        [] => return Ok(None),
+        [row] => row,
+        _ => return Err(tollgate_store::shared_principal_error()),
+    };
+    let record = credential_from_row(row)?;
+    let account = record.account_id;
+    tollgate_store::CredentialRecord::from(record).validate()?;
+    let view = account_view_in_tx(tx, account, row).await?;
+    tollgate_store::AccountSummary::from_view(view, now)
+}
+
 #[async_trait]
 impl AdminStore for PostgresStore {
     async fn create_account(
@@ -6531,80 +6696,22 @@ impl AdminStore for PostgresStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(storage)?;
-            let account_row = sqlx::query(
-                "SELECT deposited, balance, usage_recorded, settlement_loss, overage_recorded,
-                        expired, status, capacity_class, budget_allowance, budget_period,
-                        budget_rollover, period_start_us, origin, status_set_by, restored,
-                        overage_forgiven, created_by, capacity_class_held, budget_held,
-                        key_policy_held, billing_period_end_us, limits_held
-                 FROM tollgate_accounts WHERE account_id = $1",
-            )
+            let row = sqlx::query(concat!(
+                "SELECT ",
+                account_columns!(),
+                " FROM tollgate_accounts WHERE account_id = $1"
+            ))
             .bind(id_bytes(account.0))
             .fetch_optional(&mut *tx)
             .await
             .map_err(storage)?;
-            let lease_row = sqlx::query(ACTIVE_LEASE_SUM_SQL)
-                .bind(id_bytes(account.0))
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage)?;
-            Ok::<_, StoreError>((account_row, lease_row))
+            match row {
+                Some(row) => account_view_in_tx(&mut tx, account, &row).await.map(Some),
+                None => Ok(None),
+            }
         }
         .await;
-        let (account_row, lease_row) = finish_transaction(tx, result).await?;
-
-        let Some(row) = account_row else {
-            return Ok(None);
-        };
-        let active_grants = to_units(lease_row.get::<i64, _>(0), "active lease grants")?;
-        let active_used = to_units(lease_row.get::<i64, _>(1), "active lease usage")?;
-        let recorded = to_units(row.get::<i64, _>(2), "usage_recorded")?;
-        Ok(Some(AccountView {
-            account_id: account,
-            status: decode_status(row.get::<String, _>(6))?,
-            capacity_class: decode_capacity_class(row.get::<String, _>(7))?,
-            origin: decode_authority(row.get::<String, _>(12))?,
-            created_by: decode_creator(row.get(16))?,
-            status_set_by: decode_authority(row.get::<String, _>(13))?,
-            capacity_class_held: row.get(17),
-            budget_held: row.get(18),
-            key_policy_held: row.get(19),
-            limits_held: row.get(21),
-            schedule: decode_schedule(
-                row.get::<Option<i64>, _>(8),
-                row.get::<Option<String>, _>(9),
-                row.get::<Option<String>, _>(10),
-            )?,
-            period_start: StoredInstant {
-                micros: row.get::<i64, _>(11),
-                submicro_nanos: 0,
-            }
-            .timestamp()?,
-            billing_period_end: row
-                .get::<Option<i64>, _>(20)
-                .map(|micros| micros_ts(micros, "billing_period_end_us"))
-                .transpose()?,
-            conservation: Conservation {
-                deposited: to_units(row.get::<i64, _>(0), "deposited")?,
-                overage_recorded: to_units(row.get::<i64, _>(4), "overage_recorded")?,
-                restored: to_units(row.get::<i64, _>(14), "restored")?,
-                balance: to_units(row.get::<i64, _>(1), "balance")?,
-                active_lease_grants: active_grants,
-                // Surfaced rather than panicked on, as `conservation` does:
-                // two stored columns from a database this process does not
-                // exclusively own, so this is corruption to report.
-                settled_usage: recorded.checked_sub(active_used).ok_or_else(|| {
-                    StoreError(format!(
-                        "active lease usage {} exceeds recorded usage {} for account {account}",
-                        active_used.get(),
-                        recorded.get()
-                    ))
-                })?,
-                settlement_loss: to_units(row.get::<i64, _>(3), "settlement_loss")?,
-                expired: to_units(row.get::<i64, _>(5), "expired")?,
-            },
-            overage_forgiven: to_units(row.get::<i64, _>(15), "overage_forgiven")?,
-        }))
+        finish_transaction(tx, result).await
     }
 
     async fn roll_due_periods(

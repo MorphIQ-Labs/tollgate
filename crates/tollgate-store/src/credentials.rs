@@ -5,12 +5,12 @@ use std::num::NonZeroUsize;
 
 use async_trait::async_trait;
 use jiff::Timestamp;
-use tollgate_core::{KeyId, Principal};
+use tollgate_core::{AccountId, KeyId, Principal};
 
 use crate::{KeyRecord, StoreError};
 
 /// A page bounds transport memory, not the total credential catalogue.
-/// At the maximum, the canonical wire page fits its derived ~1 MiB envelope.
+/// At the maximum, the canonical wire page fits its derived ~1.2 MiB envelope.
 pub const MAX_KEY_PAGE_LIMIT: usize = 4096;
 /// The page size used when a caller does not choose one: the server's default
 /// for an omitted `limit` query, and the client key manager's default.
@@ -37,6 +37,9 @@ pub fn validate_key_page_limit(limit: NonZeroUsize) -> Result<(), StoreError> {
 pub struct CredentialRecord {
     /// The credential's identifier: the page's sort key and pagination cursor.
     pub key_id: KeyId,
+    /// Owner at this revision, for grouping local limits across credentials.
+    /// This evidence grants no authority to select or access an account.
+    pub account_id: AccountId,
     /// The principal the credential authenticates as. [`CredentialSet::try_new`]
     /// requires it to equal the leading 128 bits of `digest`.
     pub principal: Principal,
@@ -64,6 +67,7 @@ impl From<KeyRecord> for CredentialRecord {
     fn from(record: KeyRecord) -> Self {
         Self {
             key_id: record.key_id,
+            account_id: record.account_id,
             principal: record.principal,
             digest: record.digest,
             not_after: record.not_after,
@@ -507,6 +511,7 @@ mod tests {
         digest[..16].copy_from_slice(&id.to_be_bytes());
         CredentialRecord {
             key_id: KeyId(id),
+            account_id: AccountId(1),
             principal: Principal(id),
             digest,
             not_after: None,

@@ -444,3 +444,119 @@ pub async fn listing_distinguishes_unknown_from_empty(store: &impl Backend) {
             .is_empty()
     );
 }
+
+/// The credential relationship alone determines which ledger can be read.
+/// Exercise both sides of an exclusive sub-microsecond deadline.
+pub async fn principal_reads(store: &(impl Backend + tollgate_store::LeaseAllocator)) {
+    accounts(store).await;
+    let now = Timestamp::new(10, 1).unwrap();
+    let expiry = Timestamp::new(10, 2).unwrap();
+    let a = key(1, 1, Some(expiry));
+    let sibling = key(1, 2, None);
+    let b = key(2, 3, None);
+    for record in [&a, &sibling, &b] {
+        store.insert_key(record.clone()).await.unwrap();
+    }
+    let feed = store.active_keys_page(now, None, limit(3)).await.unwrap();
+    let projected: Vec<_> = feed
+        .records()
+        .iter()
+        .map(|r| (r.principal, r.account_id))
+        .collect();
+    assert_eq!(
+        projected,
+        [&a, &sibling, &b].map(|r| (r.principal, r.account_id))
+    );
+    assert_eq!(
+        store
+            .account_for_principal(Principal(0), now)
+            .await
+            .unwrap(),
+        None
+    );
+    store
+        .set_budget_schedule(
+            a.account_id,
+            Some(tollgate_core::BudgetSchedule::monthly(CostUnits(125))),
+            t(0),
+        )
+        .await
+        .unwrap();
+    let grant = store
+        .acquire(
+            a.account_id,
+            CostUnits(1_000),
+            jiff::SignedDuration::from_secs(60),
+            now,
+        )
+        .await
+        .unwrap()
+        .grant;
+    assert_eq!(grant.units, CostUnits(1_000));
+    for status in [AccountStatus::Active, AccountStatus::Suspended] {
+        store
+            .set_account_status(a.account_id, status)
+            .await
+            .unwrap();
+        let reference = store.account_view(a.account_id).await.unwrap().unwrap();
+        for principal in [a.principal, sibling.principal] {
+            let read = store
+                .account_for_principal(principal, now)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.account_id, a.account_id);
+            assert_eq!(read.status, status);
+            assert_eq!(read.as_of, now);
+            assert_eq!(read.schedule, reference.schedule);
+            assert_eq!(read.period_start, reference.period_start);
+            assert_eq!(read.billing_period_end, reference.billing_period_end);
+            assert_eq!(read.conservation, reference.conservation);
+            assert_eq!(read.conservation.balance, CostUnits::ZERO);
+            assert_eq!(read.conservation.active_lease_grants, grant.units);
+            assert_eq!(read.overage_forgiven, reference.overage_forgiven);
+        }
+        assert_eq!(
+            store.account_view(a.account_id).await.unwrap().unwrap(),
+            reference
+        );
+        let other = store
+            .account_for_principal(b.principal, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.account_id, b.account_id);
+        assert_eq!(other.schedule, None);
+        assert_eq!(other.conservation.balance, CostUnits(1_000));
+    }
+    assert_eq!(
+        store
+            .account_for_principal(a.principal, expiry)
+            .await
+            .unwrap(),
+        None
+    );
+    store.revoke_key(sibling.key_id, now).await.unwrap();
+    assert_eq!(
+        store
+            .account_for_principal(sibling.principal, now)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        store
+            .account_for_principal(a.principal, now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    store
+        .set_account_status(b.account_id, AccountStatus::Closed)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.account_for_principal(b.principal, now).await.unwrap(),
+        None
+    );
+}

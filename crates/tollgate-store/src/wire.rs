@@ -129,7 +129,7 @@ fn is_zero(count: &u64) -> bool {
 
 /// Fixed-width identifiers/digest plus the widest timestamp and JSON framing.
 /// `wire_limits` measures a maximal record and page against these bounds.
-pub const MAX_KEY_RECORD_BYTES: usize = 216;
+pub const MAX_KEY_RECORD_BYTES: usize = 264;
 /// The envelope of a page that withholds nothing is 134 bytes and its first
 /// record needs no comma. A page can also name a page limit's worth of withheld
 /// ids, 34 bytes and a comma each, beside their field names and the widest
@@ -1233,3 +1233,16 @@ pub struct RevokeKeyResponse {
 fn operator_authority() -> crate::AdminAuthority {
     crate::AdminAuthority::Operator
 }
+
+/// One verified principal for a reader-authorized control-plane lookup.
+/// No caller-supplied account, clock or policy is accepted.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountReadRequest {
+    /// The principal returned by the application's credential verifier.
+    pub principal: tollgate_core::Principal,
+}
+
+/// A summary has fixed cardinality. Four KiB covers the identifiers, three
+/// timestamps, schedule and every counter at maximum width, or a problem.
+pub const MAX_ACCOUNT_READ_BYTES: usize = 4096;

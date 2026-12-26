@@ -6,7 +6,7 @@ and the ledger always balances. This page explains how each kind of claim is
 checked, maps the whole contract to its proofs, and states what is *not*
 established.
 
-The contract itself is [the invariants](../INVARIANTS.md): 50 numbered
+The contract itself is [the invariants](../INVARIANTS.md): 51 numbered
 statements, each naming how it is enforced and the tests that witness it.
 Violating one is a defect even if every test passes.
 
@@ -47,7 +47,7 @@ allocation counts.
 
 ## The invariant map
 
-Each invariant, and the Lean modules whose theorems it cites. 32 of the 50
+Each invariant, and the Lean modules whose theorems it cites. 32 of the 51
 rest partly on a machine-checked proof. The others are enforced by types, by
 their owning component, or by tested convention, as each one states. A dash
 means no proof is claimed, not that the invariant is unchecked.
@@ -109,6 +109,7 @@ theorem or invariant count stated on this page or in the README goes stale.
 | 48 | A failure the holder reports credits only the charge being recorded, and only while the holder could still have given its units back. | [UsageCredit](../formal/lean/Tollgate/UsageCredit.lean) |
 | 49 | Forfeited lease units return only by an operator's explicit restore, once per lease, and the lease then takes no more usage. | [Conservation](../formal/lean/Tollgate/Conservation.lean) |
 | 50 | A fleet-scoped account's limits are divided, never copied, between the instances that hold a share of them. | [LimitShares](../formal/lean/Tollgate/LimitShares.lean) |
+| 51 | A principal account read is one credential and ledger snapshot. | — |
 <!-- invariant-map:end -->
 
 ## What the proofs cover, and what they don't

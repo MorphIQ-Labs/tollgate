@@ -8849,6 +8849,151 @@ async fn credential_expiry_is_exact_in_directory_and_every_page() {
 mod account_keys;
 
 #[tokio::test]
+async fn principal_account_reads_follow_live_credentials_without_spending() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = empty_store(full_grant_policy()).await else {
+        return;
+    };
+    account_keys::principal_reads(&*store).await;
+}
+
+/// Hold the last query after the credential and account read. A concurrent
+/// suspension and revocation affect the next read, never the in-flight view.
+#[tokio::test]
+async fn principal_account_reads_pin_one_snapshot_during_revocation() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let record = key(1, 9, 7, None);
+    let principal = record.principal;
+    store.insert_key(record).await.unwrap();
+    let grant = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let before = store.account_view(ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(before.conservation.active_lease_grants, grant.units);
+    let pool = tollgate_store_postgres::test_support::pool(&store);
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE tollgate_leases IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let reader = Arc::clone(&store);
+    let task = tokio::spawn(async move { reader.account_for_principal(principal, t(1)).await });
+    wait_for_blocked_operations(&pool, pid, 1).await;
+    store
+        .set_account_status(ACCOUNT, AccountStatus::Suspended)
+        .await
+        .unwrap();
+    store.revoke_key(KeyId(1), t(2)).await.unwrap();
+    // A fresh snapshot for the lease sum would now combine the old,
+    // depleted balance with no active grant, violating conservation.
+    tollgate_store_postgres::test_support::release_unspent_in_tx(
+        &store,
+        &mut blocker,
+        &grant,
+        t(2),
+    )
+    .await
+    .unwrap();
+    blocker.commit().await.unwrap();
+    let summary = task.await.unwrap().unwrap().unwrap();
+    assert_eq!(summary.conservation, before.conservation);
+    let after = store.account_view(ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(after.conservation.active_lease_grants, CostUnits::ZERO);
+    assert_eq!(after.conservation.balance, CostUnits(100));
+    assert_eq!(after.status, AccountStatus::Suspended);
+    assert_eq!(summary.status, AccountStatus::Active);
+    assert_eq!(
+        store.account_for_principal(principal, t(3)).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn principal_account_reads_preserve_credits_and_late_usage_across_rollover() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(store) = store_with_balance(full_grant_policy(), 100).await else {
+        return;
+    };
+    let record = key(1, 9, 7, None);
+    let principal = record.principal;
+    store.insert_key(record).await.unwrap();
+    let read = async |now| {
+        let view = AdminStore::account_view(&*store, ACCOUNT)
+            .await
+            .unwrap()
+            .unwrap();
+        let summary = store
+            .account_for_principal(principal, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.conservation, view.conservation);
+        assert_eq!(summary.overage_forgiven, view.overage_forgiven);
+        assert_eq!(summary.schedule, view.schedule);
+        assert_eq!(summary.period_start, view.period_start);
+        summary
+    };
+    let grant = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    store
+        .ingest(
+            &[usage(&grant, 1, 40, 1), overage_usage(ACCOUNT, 2, 7, 1)],
+            t(1),
+        )
+        .await
+        .unwrap();
+    for id in [1, 2] {
+        assert!(credit(&store, id, 2).await.applied);
+    }
+    let active = read(t(3)).await;
+    assert_eq!(active.conservation.restored, CostUnits(40));
+    assert_eq!(active.overage_forgiven, CostUnits(7));
+    assert_eq!(active.conservation.settled_usage, CostUnits(7));
+    store.reclaim_expired(t(120)).await.unwrap();
+    assert_eq!(
+        read(t(120)).await.conservation.settlement_loss,
+        CostUnits(60)
+    );
+    store
+        .ingest(&[usage(&grant, 3, 10, 4)], t(121))
+        .await
+        .unwrap();
+    let late = read(t(121)).await;
+    assert_eq!(late.conservation.settlement_loss, CostUnits(50));
+    assert_eq!(late.conservation.settled_usage, CostUnits(57));
+    AdminStore::set_budget_schedule(
+        &*store,
+        ACCOUNT,
+        Some(tollgate_core::BudgetSchedule::monthly(CostUnits(200))),
+        t(122),
+    )
+    .await
+    .unwrap();
+    let february = t(31 * 86_400);
+    AdminStore::roll_due_periods(&*store, february, std::num::NonZeroUsize::new(1).unwrap())
+        .await
+        .unwrap();
+    let rolled = read(february).await;
+    assert_eq!(rolled.period_start, february);
+    assert_eq!(
+        rolled.conservation.settled_usage,
+        late.conservation.settled_usage
+    );
+}
+
+#[tokio::test]
 async fn account_key_listing_is_scoped_ordered_and_paged() {
     let _guard = DB_LOCK.lock().await;
     let Some(store) = store_with_balance(GrantPolicy::default(), 1_000).await else {

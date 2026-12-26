@@ -86,6 +86,13 @@ fn benchmark(c: &mut Criterion) {
     group.bench_function("verify", |b| {
         b.iter(|| black_box(verifier.verify(black_box(TOKEN))))
     });
+    assert_eq!(
+        verifier.verify_account(TOKEN, stamp(110)),
+        Some((principal, AccountId(1)))
+    );
+    group.bench_function("verify_account", |b| {
+        b.iter(|| black_box(verifier.verify_account(black_box(TOKEN), black_box(stamp(110)))))
+    });
     group.bench_function("verify_direct", |b| {
         b.iter(|| black_box(registry.verify(black_box(TOKEN))))
     });

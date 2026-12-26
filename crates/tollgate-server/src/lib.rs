@@ -7,6 +7,7 @@
 //! pluggability seam the Postgres backend drops into.
 //!
 //! Surface (`/v1`):
+//! - `POST /v1/account-read` — principal-bound account summary (reader only).
 //! - `POST /v1/leases/acquire`, `POST /v1/leases/release`,
 //!   `POST /v1/leases/consolidate`, `POST /v1/leases/reclaim` — fenced lease
 //!   lifecycle.
@@ -163,6 +164,22 @@ fn router_with_maintenance<S: Backend>(
         clock: Arc::clone(&state.clock),
         roles,
     };
+    // Keep reader concurrency to a quarter of the default 16-connection
+    // PostgreSQL pool. Smaller deployments must size upstream demand too.
+    let reader = Router::new()
+        .route(
+            "/account-read",
+            post(account_read::<S>).layer(DefaultBodyLimit::max(256)),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            bounded_read,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            authorization(&[Role::Reader]),
+            security::authorize,
+        ))
+        .route_layer(axum::middleware::from_fn(private_response));
     let instance = Router::new()
         .route("/leases/acquire", post(acquire::<S>))
         .route("/leases/release", post(release::<S>))
@@ -253,9 +270,61 @@ fn router_with_maintenance<S: Backend>(
             "/readyz",
             get(readyz::<S>).layer(axum::Extension(maintenance)),
         )
-        .nest(API_PREFIX, instance.nest("/admin", operator.merge(shared)))
+        .nest(
+            API_PREFIX,
+            instance
+                .merge(reader)
+                .nest("/admin", operator.merge(shared)),
+        )
         .with_state(state)
         .layer(axum::middleware::from_fn(error::report_http_failure))
+}
+
+async fn private_response(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn bounded_read(
+    State(slots): State<Arc<tokio::sync::Semaphore>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, ApiError> {
+    let unavailable = |code| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code,
+        title: "account read unavailable".into(),
+        generation: None,
+        balance_exhaustion: None,
+        balance_shortfall: None,
+    };
+    let _permit = slots
+        .try_acquire()
+        .map_err(|_| unavailable("account-read-busy"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), next.run(request))
+        .await
+        .map_err(|_| unavailable("account-read-timeout"))
+}
+
+async fn account_read<S: Backend>(
+    _reader: security::ReaderIdentity,
+    State(state): State<ServerState<S>>,
+    ApiJson(request): ApiJson<tollgate_store::wire::AccountReadRequest>,
+) -> Result<Json<tollgate_store::AccountSummary>, ApiError> {
+    let summary = state
+        .store
+        .account_for_principal(request.principal, state.clock.now())
+        .await?
+        .ok_or_else(|| ApiError::not_found("no-live-account", "no account for this credential"))?;
+    summary.validate()?;
+    Ok(Json(summary))
 }
 
 /// Serve until `shutdown` resolves, running the maintenance sweep every
