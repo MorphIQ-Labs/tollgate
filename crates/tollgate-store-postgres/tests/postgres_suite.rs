@@ -8868,6 +8868,13 @@ async fn principal_account_reads_pin_one_snapshot_during_revocation() {
     let record = key(1, 9, 7, None);
     let principal = record.principal;
     store.insert_key(record).await.unwrap();
+    let grant = store
+        .acquire(ACCOUNT, CostUnits(100), TTL, t(0))
+        .await
+        .unwrap()
+        .grant;
+    let before = store.account_view(ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(before.conservation.active_lease_grants, grant.units);
     let pool = tollgate_store_postgres::test_support::pool(&store);
     let mut blocker = pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE tollgate_leases IN ACCESS EXCLUSIVE MODE")
@@ -8886,8 +8893,23 @@ async fn principal_account_reads_pin_one_snapshot_during_revocation() {
         .await
         .unwrap();
     store.revoke_key(KeyId(1), t(2)).await.unwrap();
+    // A fresh snapshot for the lease sum would now combine the old,
+    // depleted balance with no active grant, violating conservation.
+    tollgate_store_postgres::test_support::release_unspent_in_tx(
+        &store,
+        &mut blocker,
+        &grant,
+        t(2),
+    )
+    .await
+    .unwrap();
     blocker.commit().await.unwrap();
     let summary = task.await.unwrap().unwrap().unwrap();
+    assert_eq!(summary.conservation, before.conservation);
+    let after = store.account_view(ACCOUNT).await.unwrap().unwrap();
+    assert_eq!(after.conservation.active_lease_grants, CostUnits::ZERO);
+    assert_eq!(after.conservation.balance, CostUnits(100));
+    assert_eq!(after.status, AccountStatus::Suspended);
     assert_eq!(summary.status, AccountStatus::Active);
     assert_eq!(
         store.account_for_principal(principal, t(3)).await.unwrap(),

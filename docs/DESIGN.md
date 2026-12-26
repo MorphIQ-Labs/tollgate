@@ -11090,3 +11090,40 @@ administrative fields. Recent charges can settle later.
 The [wire contract](HTTP_API.md#account-summary) describes observation time,
 absence and limits. The [reader runbook](CONTROL_PLANE_SECURITY.md#account-reader)
 covers the principal trust boundary, compromise scope and mixed versions.
+
+The PostgreSQL test
+`principal_account_reads_pin_one_snapshot_during_revocation` blocks the
+lease sum after the account lookup. It suspends the account, revokes the
+key and returns a grant using the store's release transaction. The reader
+sees the earlier grant and balance together. A local mutation changing
+`ACCOUNT_READ_BEGIN` to `READ COMMITTED` failed this test with an invalid
+summary. Restoring repeatable read passed. This exercises the implementation
+under one controlled interleaving.
+
+### Account read cost
+
+At `4811a6f88730005bd9fc21f133747015727d0403` on an Apple M1 Pro with
+Rust 1.100.1 and PostgreSQL 16.16 in local Docker, the optimized Criterion
+benchmark compared one call at a time over the same warm pool. The fixture
+has 256 other accounts and one target with 100 CU per active lease. The
+reference projects `AdminStore::account_view` into the same summary. The
+harness checks exact equality before timing each pair.
+
+| Active leases | Admin projection | Principal lookup | Admin reads/s | Principal reads/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.017 ms | 1.811 ms | 496 | 552 |
+| 16 | 2.078 ms | 1.986 ms | 481 | 504 |
+
+The lookup was comparable to the existing ledger read. The 16-lease
+estimate had a wide 95% interval (1.719–2.509 ms), overlapping the
+reference (2.059–2.094 ms). These are direct store measurements. HTTP,
+authentication, remote database latency, contention and fleet capacity
+require separate measurements.
+
+To repeat, set `TOLLGATE_PG_URL` for a disposable PostgreSQL database, then
+run the following with the bench profile (one codegen unit, 30 samples,
+one-second warmup and five-second measurement per case).
+
+```sh
+cargo bench --locked -p tollgate-store-postgres --bench ingest -- postgres_account_read --noplot
+```
