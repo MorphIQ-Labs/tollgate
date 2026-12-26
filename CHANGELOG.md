@@ -8,6 +8,16 @@ and the GitHub release from that section.
 
 ## [Unreleased]
 
+## [0.42.0](https://github.com/MorphIQ-Labs/tollgate/compare/v0.41.1...v0.42.0) - 2026-12-26
+
+### Added
+
+- *(control)* [**breaking**] read account status and usage by verified principal and project credential owners
+
+### Other
+
+- add morphiqlabs.com homepage metadata and README links (#223)
+
 ## [0.41.1](https://github.com/MorphIQ-Labs/tollgate/compare/v0.41.0...v0.41.1) - 2026-12-17
 
 ### Other
