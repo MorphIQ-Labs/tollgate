@@ -11127,3 +11127,27 @@ one-second warmup and five-second measurement per case).
 ```sh
 cargo bench --locked -p tollgate-store-postgres --bench ingest -- postgres_account_read --noplot
 ```
+
+## Credential ownership for local rate limits (#226)
+
+Grouping keys before a ledger read cannot depend on an active compute
+snapshot. Both stores already load the owner with each credential. The
+instance feed now retains it. The manager builds a principal-to-owner
+index from exactly the entries installed into the HMAC registry and
+publishes both with one atomic swap. `KeyVerifier::verify_account` pins
+one revision through verification, expiry checking and owner lookup.
+See [version adoption](CREDENTIAL_PROJECTION.md#projected-ownership-and-version-adoption).
+
+The extra table costs one entry per projected key and linear work at refresh.
+The existing verification and session paths skip the lookup. On an M1 Pro
+with Rust 1.100.1, optimized Criterion, a single managed key and identical
+input bytes, ordinary verification took 191.84 ns and verification with
+expiry and owner lookup took 214.61 ns. This measures the incremental cost
+of the additional result on a warm table, excluding refresh and network I/O.
+Run the following on the #226 implementation to reproduce the comparison.
+
+```sh
+cargo bench --locked -p tollgate-client --bench managed_credentials -- \
+  'managed_credential/verify$|managed_credential/verify_account$' \
+  --sample-size 40 --warm-up-time 1 --measurement-time 4 --noplot
+```

@@ -121,6 +121,7 @@ fn minted(id: u128, until: Option<Timestamp>) -> (Vec<u8>, CredentialRecord) {
         minted.secret.to_vec(),
         CredentialRecord {
             key_id: minted.key_id,
+            account_id: tollgate_core::AccountId(1),
             principal: minted.principal,
             digest: minted.digest,
             not_after: until,
@@ -146,6 +147,42 @@ async fn wait_for(
     })
     .await
     .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn projected_owners_follow_verified_keys_and_their_deadlines() {
+    use tollgate_core::AccountId;
+    let (first, a) = minted(1, None);
+    let (second, b) = minted(2, Some(t(103)));
+    let (third, mut c) = minted(3, None);
+    c.account_id = AccountId(u128::MAX);
+    let (source, pages) = Source::new(vec![a, b, c]);
+    let clock = Arc::new(ManualClock::new(t(100)));
+    let manager = KeyManager::spawn(pages, SECRET, clock.clone(), config()).unwrap();
+    let verifier = manager.verifier();
+    let mut monitor = manager.monitor();
+    assert_eq!(verifier.verify_account(&first, t(100)), None);
+    wait_for(&mut monitor, t(100), |r| r.ready).await;
+    assert_eq!(verifier.verify_account(b"unknown", t(100)), None);
+    for (secret, key) in [(&first, a), (&second, b), (&third, c)] {
+        assert_eq!(
+            verifier.verify_account(secret, t(103) - SignedDuration::from_nanos(1)),
+            Some((key.principal, key.account_id))
+        );
+    }
+    assert_eq!(verifier.verify_account(&second, t(103)), None);
+    assert_eq!(verifier.verify_account(&first, t(120)), None);
+    source.set(Reply::Keys(CredentialSet::try_new(vec![c]).unwrap()));
+    clock.set(t(105));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    wait_for(&mut monitor, t(105), |r| r.stats.refreshes == 2).await;
+    assert_eq!(verifier.verify_account(&first, t(105)), None);
+    assert_eq!(
+        verifier.verify_account(&third, t(105)),
+        Some((c.principal, c.account_id))
+    );
+    manager.shutdown().await;
+    assert_eq!(verifier.verify_account(&third, t(105)), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -356,6 +393,7 @@ async fn a_large_legitimate_projection_is_installed_without_truncation() {
             digest[..16].copy_from_slice(&id.to_be_bytes());
             CredentialRecord {
                 key_id: KeyId(id),
+                account_id: tollgate_core::AccountId(1),
                 principal: tollgate_core::Principal(id),
                 digest,
                 not_after: None,

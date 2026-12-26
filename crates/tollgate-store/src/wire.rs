@@ -129,7 +129,7 @@ fn is_zero(count: &u64) -> bool {
 
 /// Fixed-width identifiers/digest plus the widest timestamp and JSON framing.
 /// `wire_limits` measures a maximal record and page against these bounds.
-pub const MAX_KEY_RECORD_BYTES: usize = 216;
+pub const MAX_KEY_RECORD_BYTES: usize = 264;
 /// The envelope of a page that withholds nothing is 134 bytes and its first
 /// record needs no comma. A page can also name a page limit's worth of withheld
 /// ids, 34 bytes and a comma each, beside their field names and the widest

@@ -34,7 +34,9 @@ clock.
 
 For a customer account summary, configure a separate `HttpStore` with a
 [`reader` identity](https://github.com/MorphIQ-Labs/tollgate/blob/main/docs/CONTROL_PLANE_SECURITY.md#account-reader).
-Call `account_for_principal` with the principal from credential verification.
+Call `KeyVerifier::verify_account` with the credential and current time. Use
+the returned account ID to group local rate limits, then pass only the
+verified principal to `HttpStore::account_for_principal` for the live check.
 This explicit control-plane read is independent of compute admission.
 
 ## Shutdown

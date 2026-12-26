@@ -8,6 +8,7 @@
 //! after removal or an outage. Steady-state session
 //! authentication continues to use `SessionCredential` without another lookup.
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use arc_swap::ArcSwapOption;
 use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
 use tollgate_auth::{CredentialVerifier, HmacRegistry, Verified};
+use tollgate_core::{AccountId, Principal};
 use tollgate_store::{Clock, CredentialSet, KeySource, StoreError, UnreadableCredentials};
 use zeroize::Zeroizing;
 
@@ -153,6 +155,8 @@ impl KeyManagerConfig {
 struct Projection {
     revision: u64,
     registry: HmacRegistry,
+    // Published together. Ordinary verification never consults this index.
+    owners: HashMap<Principal, AccountId>,
     fetched_at: Timestamp,
     usable_until: Timestamp,
     projected_keys: usize,
@@ -163,6 +167,31 @@ struct Projection {
 #[derive(Clone, Default)]
 pub struct KeyVerifier {
     current: Arc<ArcSwapOption<Projection>>,
+}
+
+impl KeyVerifier {
+    /// Verify a presented credential and group it by its projected owner.
+    ///
+    /// Both identities come from one managed revision, independently of compute
+    /// policy. Returns `None` at credential expiry or the projection deadline.
+    /// Use the account ID only for local grouping such as a shared rate limit.
+    /// For every ledger read, pass the principal to the authority to check the
+    /// live binding again. Never authorize a read from this cached identity.
+    #[must_use]
+    pub fn verify_account(
+        &self,
+        credential: &[u8],
+        now: Timestamp,
+    ) -> Option<(Principal, AccountId)> {
+        let current = self.current.load();
+        let projection = current.as_ref()?;
+        let verified = projection.registry.verify(credential)?;
+        if !verified.is_reusable_at(now) {
+            return None;
+        }
+        let owner = projection.owners.get(&verified.principal)?;
+        Some((verified.principal, *owner))
+    }
 }
 
 impl CredentialVerifier for KeyVerifier {
@@ -469,11 +498,13 @@ fn projection(
     let registry = HmacRegistry::new(secret);
     // Validation was owned by CredentialSet. An expiry reached while reading
     // is normal, not malformed input; expired entries cannot receive fresh life.
+    let mut owners = HashMap::with_capacity(keys.records().len());
     registry.install(
         keys.records()
             .iter()
             .filter(|key| key.not_after.is_none_or(|end| now < end))
             .map(|key| {
+                owners.insert(key.principal, key.account_id);
                 (
                     key.principal,
                     key.digest,
@@ -492,6 +523,7 @@ fn projection(
     Ok(Projection {
         revision: 0, // The owning drain attaches its coherent revision.
         registry,
+        owners,
         fetched_at: started,
         usable_until: until,
         projected_keys,
@@ -737,6 +769,7 @@ mod tests {
             let key = HmacRegistry::new(secret).mint(KeyId(1)).unwrap();
             let keys = CredentialSet::try_new(vec![CredentialRecord {
                 key_id: key.key_id,
+                account_id: tollgate_core::AccountId(1),
                 principal: key.principal,
                 digest: key.digest,
                 not_after: expiry.map(stamp),

@@ -269,6 +269,7 @@ fn maximal_key_pages_fit_the_derived_envelope_and_digests_are_canonical() {
     // The negative year and maximum fractional precision are wider than MAX.
     let expiry: Timestamp = "-009998-01-02T01:02:03.123456789Z".parse().unwrap();
     let record = CredentialRecord {
+        account_id: tollgate_core::AccountId(u128::MAX),
         key_id: KeyId(u128::MAX),
         principal: Principal(u128::MAX),
         digest: [0xff; 32],
@@ -303,6 +304,9 @@ fn maximal_key_pages_fit_the_derived_envelope_and_digests_are_canonical() {
         invalid["digest"] = serde_json::json!(bad);
         assert!(serde_json::from_value::<CredentialRecord>(invalid).is_err());
     }
+    let mut absent = value.clone();
+    absent.as_object_mut().unwrap().remove("account_id");
+    assert!(serde_json::from_value::<CredentialRecord>(absent).is_err());
     let mut invalid = value;
     invalid.as_object_mut().unwrap().remove("not_after");
     assert!(serde_json::from_value::<CredentialRecord>(invalid).is_err());

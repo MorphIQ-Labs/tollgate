@@ -3248,6 +3248,15 @@ suites, each at its backend's highest storable total),
     earlier of its source expiry and fetch start plus configured `max_age`.
     Fetch time consumes freshness. Overflow cannot publish authority.
 
+    `KeyVerifier::verify_account` binds the verified principal and its
+    projected owner to that same publication and checks the evidence deadline
+    at the supplied instant. The owner groups local limits. Only the live
+    directory determines ledger access (51). Implementation witnesses are
+    `projected_owners_follow_verified_keys_and_their_deadlines`,
+    `principal_account_reads_follow_live_credentials_without_spending`
+    (both stores), `http_projection_refuses_partial_ambiguous_or_unsuccessful_responses`
+    and `principal_account_reads_cross_http_without_authority_or_secret_fields`.
+
     `KeyVerifier` exposes verification only. It cannot mint credentials or
     install an indefinite table. `SessionCredential` checks its evidence at
     caller-supplied time (23); cached sessions can survive removal only until

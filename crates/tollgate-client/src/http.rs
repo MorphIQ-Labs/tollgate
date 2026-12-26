@@ -901,6 +901,7 @@ mod credential_page_tests {
         digest[..16].copy_from_slice(&id.to_be_bytes());
         serde_json::to_value(tollgate_store::CredentialRecord {
             key_id: KeyId(id),
+            account_id: tollgate_core::AccountId(1),
             principal: tollgate_core::Principal(id),
             digest,
             not_after: None,

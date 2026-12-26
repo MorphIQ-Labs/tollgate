@@ -413,10 +413,14 @@ verifiers. Query: `after`, an exclusive key-ID cursor, and `limit`, 1–4096
 
 ```json
 {"revision": 12, "as_of": "2026-09-09T12:00:00Z",
- "keys": [{"key_id": "…", "principal": "…", "digest": "…64 hex…",
+ "keys": [{"key_id": "…", "account_id": "…", "principal": "…", "digest": "…64 hex…",
            "not_after": null}],
  "next_after": null}
 ```
+
+The required `account_id` identifies the owner for local rate limiting.
+See [projected ownership and version adoption](CREDENTIAL_PROJECTION.md#projected-ownership-and-version-adoption)
+before upgrading credential consumers.
 
 Two further fields appear only when there is damage to report. `unreadable` lists
 the ids of active credentials in the page's range that the server withholds,

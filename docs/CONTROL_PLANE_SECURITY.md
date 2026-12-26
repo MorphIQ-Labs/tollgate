@@ -808,6 +808,9 @@ possession. Keep the reader secret server-side. Revoke the customer credential
 to disable inspection even if a cached verifier still recognizes it. Withdrawal
 of compute policy alone leaves inspection enabled.
 
+Use [projected ownership](CREDENTIAL_PROJECTION.md#projected-ownership-and-version-adoption)
+to group API keys before contacting the reader. The instance role can now
+correlate active keys by owning account. It still cannot read ledger balances.
 Use a separate `HttpStore` with reader credentials. Share the client's
 connections across reads, set a request timeout and limit read rate and
 concurrency at the application boundary across keys for the same account.

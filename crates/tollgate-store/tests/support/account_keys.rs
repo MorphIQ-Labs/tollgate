@@ -457,6 +457,16 @@ pub async fn principal_reads(store: &(impl Backend + tollgate_store::LeaseAlloca
     for record in [&a, &sibling, &b] {
         store.insert_key(record.clone()).await.unwrap();
     }
+    let feed = store.active_keys_page(now, None, limit(3)).await.unwrap();
+    let projected: Vec<_> = feed
+        .records()
+        .iter()
+        .map(|r| (r.principal, r.account_id))
+        .collect();
+    assert_eq!(
+        projected,
+        [&a, &sibling, &b].map(|r| (r.principal, r.account_id))
+    );
     assert_eq!(
         store
             .account_for_principal(Principal(0), now)

@@ -56,14 +56,17 @@ async fn principal_account_reads_cross_http_without_authority_or_secret_fields()
         status: AccountStatus::Suspended,
         capacity_class: CapacityClass::BestEffort,
     });
-    let mut digest = [1; 32];
-    digest[..16].copy_from_slice(&PRINCIPAL.0.to_be_bytes());
+    let secret = b"fixture-account-reader-projection-secret";
     let key_id = KeyId(2);
+    let key = tollgate_auth::HmacRegistry::new(secret)
+        .mint(key_id)
+        .unwrap();
+    let principal = key.principal;
     store
         .insert_key(KeyRecord {
             account_id: account,
-            principal: PRINCIPAL,
-            digest,
+            principal,
+            digest: key.digest,
             key_id,
             not_after: None,
         })
@@ -79,7 +82,7 @@ async fn principal_account_reads_cross_http_without_authority_or_secret_fields()
     let before = store.account_view(account).await.unwrap();
     let response = app
         .clone()
-        .oneshot(request(json!({"principal": PRINCIPAL})))
+        .oneshot(request(json!({"principal": principal})))
         .await
         .unwrap();
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -100,25 +103,44 @@ async fn principal_account_reads_cross_http_without_authority_or_secret_fields()
         })
     );
     for extra in [
-        json!({"principal": PRINCIPAL, "account_id": AccountId(3)}),
-        json!({"principal": PRINCIPAL, "now": now}),
+        json!({"principal": principal, "account_id": AccountId(3)}),
+        json!({"principal": principal, "now": now}),
     ] {
         let refusal = app.clone().oneshot(request(extra)).await.unwrap();
         assert!(refusal.status().is_client_error());
         assert_eq!(refusal.headers()[header::CACHE_CONTROL], "no-store");
     }
     let (url, reader, task) = start(app).await;
+    let instance = common::http(url);
+    let manager = tollgate_client::KeyManager::spawn(
+        instance.clone(),
+        secret,
+        Arc::new(ManualClock::new(now)),
+        tollgate_client::KeyManagerConfig::default(),
+    )
+    .unwrap();
+    let mut monitor = manager.monitor();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !monitor.report(now).ready {
+            monitor.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let (verified, owner) = manager.verifier().verify_account(&key.secret, now).unwrap();
+    assert_eq!((verified, owner), (principal, account));
     assert_eq!(
-        common::http(url).account_for_principal(PRINCIPAL).await,
+        instance.account_for_principal(verified).await,
         Err(AccountReadError::Unauthorized)
     );
     assert_eq!(
-        reader.account_for_principal(PRINCIPAL).await.unwrap(),
-        store.account_for_principal(PRINCIPAL, now).await.unwrap()
+        reader.account_for_principal(verified).await.unwrap(),
+        store.account_for_principal(principal, now).await.unwrap()
     );
     assert_eq!(store.account_view(account).await.unwrap(), before);
     store.revoke_key(key_id, now).await.unwrap();
-    assert_eq!(reader.account_for_principal(PRINCIPAL).await.unwrap(), None);
+    assert_eq!(reader.account_for_principal(verified).await.unwrap(), None);
+    manager.shutdown().await;
     task.abort();
 }
 
