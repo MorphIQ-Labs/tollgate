@@ -34,6 +34,7 @@ pub fn http_client(ca_pem: Option<&[u8]>) -> reqwest::ClientBuilder {
     reqwest::Client::builder().use_preconfigured_tls(config)
 }
 
+pub const READER: &str = "fixture-reader-credential-225-only";
 pub const INSTANCE: &str = "fixture-instance-credential-98-only";
 pub const OPERATOR: &str = "fixture-operator-credential-98-only";
 pub const PROVISIONER: &str = "fixture-provisioner-credential-39-only";
@@ -62,12 +63,17 @@ pub fn paid_provisioner_template() -> ProvisionerPolicyTemplate {
 pub fn policy() -> SecurityPolicy {
     let verifier = Arc::new(HmacRegistry::new(b"fixture-server-secret"));
     verifier.install_credentials([
+        READER.as_bytes(),
         INSTANCE.as_bytes(),
         OPERATOR.as_bytes(),
         PROVISIONER.as_bytes(),
         ASSURED_PROVISIONER.as_bytes(),
     ]);
     let identities = [
+        (
+            verifier.verify(READER.as_bytes()).unwrap().principal,
+            ControlIdentity::new("test-reader", Role::Reader).unwrap(),
+        ),
         (
             verifier.verify(INSTANCE.as_bytes()).unwrap().principal,
             ControlIdentity::new("test-instance", Role::Instance).unwrap(),

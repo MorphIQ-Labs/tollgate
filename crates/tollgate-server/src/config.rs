@@ -542,8 +542,10 @@ fn identity(
         (Role::Provisioner, _, _) => Err(SecurityError(
             "a provisioner identity requires max_budget_allowance and allowed_policy_templates",
         )),
-        (Role::Instance | Role::Operator, None, None) => ControlIdentity::new(name, role),
-        (Role::Instance | Role::Operator, _, _) => Err(SecurityError(
+        (Role::Instance | Role::Operator | Role::Reader, None, None) => {
+            ControlIdentity::new(name, role)
+        }
+        (Role::Instance | Role::Operator | Role::Reader, _, _) => Err(SecurityError(
             "provisioner limits apply only to a provisioner identity",
         )),
     }
@@ -945,7 +947,7 @@ mod tests {
                 .owns_unattributed_accounts(),
             "no identity owns unattributed accounts unless the manifest says so"
         );
-        for role in [Role::Instance, Role::Operator] {
+        for role in [Role::Instance, Role::Operator, Role::Reader] {
             let other =
                 identity("ops".into(), role, None, None, None, None, &BTreeMap::new()).unwrap();
             assert_eq!(other.provisioner_limits(), None);

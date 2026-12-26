@@ -105,6 +105,8 @@ type RollDuePeriodsHook<S> =
 type PublishSnapshotHook<S> =
     Hook<S, (Principal, PublishableSnapshot), Result<AdminReceipt<()>, PublishSnapshotError>>;
 type RemoveSnapshotHook<S> = Hook<S, Principal, Result<AdminReceipt<()>, StoreError>>;
+type PrincipalReadHook<S> =
+    Hook<S, (Principal, Timestamp), Result<Option<tollgate_store::AccountSummary>, StoreError>>;
 type AccountViewHook<S> = Hook<S, AccountId, Result<Option<AccountView>, StoreError>>;
 type CreditUsageHook<S> = Hook<
     S,
@@ -163,6 +165,7 @@ pub struct DelegatingStore<S> {
     publish_snapshot: Option<PublishSnapshotHook<S>>,
     remove_snapshot: Option<RemoveSnapshotHook<S>>,
     account_view: Option<AccountViewHook<S>>,
+    principal_read: Option<PrincipalReadHook<S>>,
     credit_usage: Option<CreditUsageHook<S>>,
     // KeySource
     active_keys_page: Option<ActiveKeysPageHook<S>>,
@@ -204,6 +207,7 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
             publish_snapshot: None,
             remove_snapshot: None,
             account_view: None,
+            principal_read: None,
             credit_usage: None,
             active_keys_page: None,
             credential_activity: None,
@@ -488,6 +492,18 @@ impl<S: Send + Sync + 'static> DelegatingStore<S> {
         Fut: Future<Output = Result<AdminReceipt<CreditOutcome>, CreditError>> + Send + 'static,
     {
         self.credit_usage = Some(Arc::new(move |inner, args| Box::pin(f(inner, args))));
+        self
+    }
+
+    /// Replace [`KeyDirectory::account_for_principal`].
+    pub fn on_principal_read<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Arc<S>, (Principal, Timestamp)) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<tollgate_store::AccountSummary>, StoreError>>
+            + Send
+            + 'static,
+    {
+        self.principal_read = Some(Arc::new(move |inner, args| Box::pin(f(inner, args))));
         self
     }
 
@@ -1068,6 +1084,17 @@ impl<S> KeyDirectory for DelegatingStore<S>
 where
     S: KeyDirectory + Send + Sync + 'static,
 {
+    async fn account_for_principal(
+        &self,
+        principal: Principal,
+        now: Timestamp,
+    ) -> Result<Option<tollgate_store::AccountSummary>, StoreError> {
+        match &self.principal_read {
+            Some(hook) => hook(Arc::clone(&self.inner), (principal, now)).await,
+            None => KeyDirectory::account_for_principal(&*self.inner, principal, now).await,
+        }
+    }
+
     async fn credential_activity(
         &self,
         keys: &[KeyId],
@@ -1562,6 +1589,14 @@ impl KeySource for RejectingStore {
 
 #[async_trait]
 impl KeyDirectory for RejectingStore {
+    async fn account_for_principal(
+        &self,
+        _principal: Principal,
+        _now: Timestamp,
+    ) -> Result<Option<tollgate_store::AccountSummary>, StoreError> {
+        unreachable!("{}: KeyDirectory::account_for_principal", self.reason)
+    }
+
     async fn credential_activity(
         &self,
         _keys: &[KeyId],

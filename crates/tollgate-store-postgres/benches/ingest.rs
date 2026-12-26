@@ -1,4 +1,4 @@
-//! PostgreSQL usage-ingest scaling at the writer's production batch bound.
+//! PostgreSQL account reads and usage-ingest scaling on one isolated fixture.
 //!
 //! Deliberately not part of `testing/perf_thresholds.json`: database latency
 //! is host- and connection-dependent. Run the same benchmark against the base
@@ -104,6 +104,78 @@ fn bench_ingest(c: &mut Criterion) {
         }
         (admin_pool, schema, store, leases)
     });
+    // Same warm pool and projected output. Vary the number of grants for
+    // this one account, leaving all ingest fixtures untouched.
+    let account = AccountId(1_000);
+    let principal = Principal(1_001);
+    let now = timestamp(1);
+    runtime.block_on(async {
+        store
+            .create_account(AccountConfig {
+                account_id: account,
+                initial_balance: CostUnits(1_000_000),
+                status: AccountStatus::Active,
+                capacity_class: CapacityClass::Assured,
+            })
+            .await
+            .unwrap();
+        let mut digest = [0x55; 32];
+        digest[..16].copy_from_slice(&principal.0.to_be_bytes());
+        store
+            .insert_key(KeyRecord {
+                key_id: KeyId(1_002),
+                account_id: account,
+                principal,
+                digest,
+                not_after: None,
+            })
+            .await
+            .unwrap();
+    });
+    let reference = || async {
+        let view = store.account_view(account).await.unwrap().unwrap();
+        tollgate_store::AccountSummary::from_view(view, now)
+            .unwrap()
+            .unwrap()
+    };
+    let lookup = || async {
+        store
+            .account_for_principal(principal, now)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut reads = c.benchmark_group("postgres_account_read");
+    reads.sample_size(30);
+    reads.warm_up_time(Duration::from_secs(1));
+    reads.measurement_time(Duration::from_secs(5));
+    reads.throughput(criterion::Throughput::Elements(1));
+    for count in 1..=16 {
+        runtime
+            .block_on(store.acquire(
+                account,
+                CostUnits(100),
+                SignedDuration::from_secs(60),
+                timestamp(0),
+            ))
+            .unwrap();
+        if count == 1 || count == 16 {
+            let expected = runtime.block_on(reference());
+            assert_eq!(
+                expected.conservation.active_lease_grants,
+                CostUnits(count * 100)
+            );
+            assert_eq!(expected, runtime.block_on(lookup()));
+            reads.bench_function(format!("admin_projected/{count}"), |b| {
+                b.iter(|| runtime.block_on(reference()))
+            });
+            reads.bench_function(format!("verified_principal/{count}"), |b| {
+                b.iter(|| runtime.block_on(lookup()))
+            });
+        }
+    }
+    reads.finish();
+
     let next_batch = AtomicU64::new(0);
     let expected_accepted = u64::try_from(BATCH_SIZE).unwrap();
     let mut group = c.benchmark_group("postgres_ingest");

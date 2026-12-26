@@ -32,6 +32,11 @@ clock.
   traits against a [`tollgate-server`](https://crates.io/crates/tollgate-server)
   over authenticated TLS.
 
+For a customer account summary, configure a separate `HttpStore` with a
+[`reader` identity](https://github.com/MorphIQ-Labs/tollgate/blob/main/docs/CONTROL_PLANE_SECURITY.md#account-reader).
+Call `account_for_principal` with the principal from credential verification.
+This explicit control-plane read is independent of compute admission.
+
 ## Shutdown
 
 The runtime enforces one total shutdown deadline: it closes accounting

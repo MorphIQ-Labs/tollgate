@@ -86,7 +86,7 @@ pub use tollgate_store::{Clock, ManualClock, SystemClock};
 pub use zeroize::Zeroizing;
 
 #[cfg(feature = "http")]
-pub use http::HttpStore;
+pub use http::{AccountReadError, HttpStore};
 #[cfg(feature = "http")]
 pub use http_security::{
     BearerProvider, BearerToken, GoogleIdentity, HttpStoreConfig, StaticBearer,

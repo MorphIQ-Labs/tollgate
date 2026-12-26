@@ -26,8 +26,9 @@ authority for deployment; this is a summary.
   maps each certificate fingerprint, token file or token subject to a named
   identity with one role. A request that presents both a certificate and a
   bearer must resolve both to the same identity.
-- **Three disjoint roles.** `instance` calls the lease, snapshot,
-  credential-feed and usage routes. `operator` calls everything under
+- **Four disjoint roles.** `instance` calls the lease, snapshot,
+  credential-feed and usage routes. `reader` can only look up a verified
+  principal’s account. `operator` calls everything under
   `/v1/admin`. `provisioner` calls the self-service subset of `/v1/admin` —
   every account route except `deposit` and the usage and credit routes, and no
   principal-snapshot route — and
@@ -93,6 +94,7 @@ A provisioner's argument and account limits are listed under
 |---|---|---|
 | GET | /livez | none |
 | GET | /readyz | none |
+| POST | /v1/account-read | reader |
 | POST | /v1/leases/acquire | instance |
 | POST | /v1/leases/release | instance |
 | POST | /v1/leases/consolidate | instance |
@@ -138,6 +140,74 @@ have completed and their latest outcomes succeeded. Otherwise `503` with an
 empty body. No role. A router built with `tollgate_server::router` rather than
 `serve` has no maintenance task and always answers `503`. See
 [maintenance readiness and recovery](CONTROL_PLANE_SECURITY.md#maintenance-readiness-and-recovery).
+
+## Account summary
+
+### `POST /v1/account-read`
+
+Role `reader`. A trusted application verifies the customer credential and sends
+the resulting principal in the JSON body. POST keeps the principal out of URLs.
+The operation is read-only. It never admits work, modifies funding or records
+usage. Configure a [separate reader identity](CONTROL_PLANE_SECURITY.md#account-reader)
+for this call.
+
+```json
+{"principal":"00000000000000000000000000000011"}
+```
+
+The body accepts only `principal` and is limited to 256 bytes. The server chooses
+the clock and resolves the owner from the live credential directory. It needs
+no compute snapshot. A policy withdrawal or expiry can stop computations while
+leaving this read available. Revoke the key to stop both. Active and suspended
+accounts remain readable at zero balance. Unknown, revoked and expired credentials
+and closed accounts all yield `404 no-live-account`. An ambiguous or corrupt
+credential binding fails with `503 storage`.
+
+A successful response has this shape. All counters are exact unsigned integers.
+
+```json
+{
+  "account_id": "00000000000000000000000000000001",
+  "as_of": "2026-12-25T12:00:00Z",
+  "status": "Suspended",
+  "schedule": {"allowance": 1000, "period": "UtcCalendarMonth", "rollover": "None"},
+  "period_start": "2026-12-01T00:00:00Z",
+  "billing_period_end": null,
+  "conservation": {
+    "deposited": 1000, "balance": 600, "active_lease_grants": 300,
+    "settled_usage": 100, "settlement_loss": 0, "expired": 0,
+    "overage_recorded": 0, "restored": 0
+  },
+  "overage_forgiven": 0
+}
+```
+
+`as_of` is the server time sampled for credential expiry just before the store
+read. The credential, status, funding and grants share one store snapshot.
+A revocation or suspension committed after that snapshot affects subsequent
+reads. There is no wait for other instances to report or settle.
+
+`schedule` is null for manual funding. The period marker applies to scheduled
+funding. `billing_period_end` is present as a timestamp only for an open billing
+cycle. `balance` excludes all outstanding grants. `active_lease_grants` includes
+both consumed and unconsumed units. `settled_usage` is gross lifetime usage
+including overage and subsequently credited charges. `restored` counts lifetime
+leased-charge credits, which can arrive before settlement. `overage_forgiven`
+reduces the amount owed without increasing balance. Deposits, recorded overage
+and expired allowance are lifetime totals. Late usage can reduce
+`settlement_loss`. Treat usage as provisional while there are outstanding
+grants or settlement losses. These counters cannot determine monthly spend.
+
+The router admits four simultaneous reads, with no queue and a five-second
+deadline covering body and backend work after authentication. Saturation yields
+`503 account-read-busy`, deadline expiry `503 account-read-timeout`, and a
+backend error `503 storage`. Responses carry `Cache-Control: no-store`.
+`HttpStore::account_for_principal` bounds its response to 4096 bytes, validates
+funding conservation and returns `None` only for a confirmed `no-live-account`.
+The client reports server authorization, saturation and deadline refusals as
+`AccountReadError::{Unauthorized, Busy, Timeout}`. Backend and transport
+failures including local timeouts return `Unavailable`. An older server's
+unrecognized 404 returns `InvalidResponse`.
 
 ## Leases
 

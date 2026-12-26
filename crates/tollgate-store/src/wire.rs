@@ -1233,3 +1233,16 @@ pub struct RevokeKeyResponse {
 fn operator_authority() -> crate::AdminAuthority {
     crate::AdminAuthority::Operator
 }
+
+/// One verified principal for a reader-authorized control-plane lookup.
+/// No caller-supplied account, clock or policy is accepted.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountReadRequest {
+    /// The principal returned by the application's credential verifier.
+    pub principal: tollgate_core::Principal,
+}
+
+/// A summary has fixed cardinality. Four KiB covers the identifiers, three
+/// timestamps, schedule and every counter at maximum width, or a problem.
+pub const MAX_ACCOUNT_READ_BYTES: usize = 4096;

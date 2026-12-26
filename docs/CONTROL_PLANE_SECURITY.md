@@ -96,10 +96,11 @@ unique ID. `google`, `tls`, `client_ca` and `issuer` are optional; `bearers` and
 protected operations. Keep the TLS block when withdrawing all identities from
 an encrypted listener.
 
-Use separate instance, operator and provisioner identities. Roles are disjoint:
+Use separate instance, reader, operator and provisioner identities. Roles are disjoint:
 
 | Role | Routes under `/v1` |
 | --- | --- |
+| `reader` | Only `POST /account-read` for a live credential principal |
 | `instance` | `POST /leases/{acquire,release,consolidate,reclaim}`, `GET /snapshots`, `GET /snapshots/{principal}`, `GET /keys`, `POST /usage/ingest` |
 | `operator` | `POST /admin/accounts`, `GET /admin/accounts/{id}`, `POST /admin/accounts/{id}/{deposit,status,capacity-class,limits}`, `GET /admin/accounts/{id}/usage/{request}`, `POST /admin/accounts/{id}/usage/{request}/credit`, `POST /admin/accounts/{id}/leases/{lease}/restore-forfeited`, `POST /admin/accounts/{id}/restore-forfeited`, `PUT /admin/accounts/{id}/budget`, `POST`/`GET /admin/accounts/{id}/keys`, `DELETE /admin/accounts/{id}/keys/{key}`, `PUT`/`DELETE /admin/accounts/{id}/keys/{key}/snapshot`, `PUT /admin/snapshots/{principal}`, `DELETE /admin/snapshots/{principal}` |
 | `provisioner` | every `operator` route except `POST /admin/accounts/{id}/deposit`, the two `/admin/accounts/{id}/usage/…` routes and `/admin/snapshots/{principal}`, within the [provisioner scope](HTTP_API.md#the-provisioner-scope) |
@@ -786,3 +787,39 @@ independent instance credential to exercise `HttpStore`, or run the generated
 TLS/bearer/mTLS fixtures in `cargo test -p tollgate-server`. Keep local security
 material out of version control. `--help` and `--version` work without secrets or
 database configuration; `--` ends option processing.
+
+## Account reader
+
+Give a trusted backend that already authenticates API keys a separate
+`reader` identity for [account inspection](HTTP_API.md#account-summary).
+For example, add this entry to the manifest’s `bearers` array with a dedicated
+secret file protected like the other bearer files.
+
+```json
+{"identity":"account-inspection","role":"reader","token_file":"reader.token"}
+```
+
+The reader cannot enumerate credentials, read snapshots, spend, ingest or
+administer accounts. **A reader can look up any live principal it knows.**
+Tollgate authenticates the reader service. The service must verify the customer
+key for each lookup and use only the resulting principal. Never expose a
+principal selector to customers or treat a principal string as proof of key
+possession. Keep the reader secret server-side. Revoke the customer credential
+to disable inspection even if a cached verifier still recognizes it. Withdrawal
+of compute policy alone leaves inspection enabled.
+
+Use a separate `HttpStore` with reader credentials. Share the client's
+connections across reads, set a request timeout and limit read rate and
+concurrency at the application boundary across keys for the same account.
+Avoid polling on every computation. Each server router allows four concurrent
+lookups, a quarter of the default PostgreSQL pool. Deployments with smaller
+pools or multiple routers sharing one pool should budget their aggregate
+demand accordingly. The route has no independent capacity reservation in
+PostgreSQL. Report overload to clients and back off on transient failures.
+
+Upgrade servers before installing the new role in manifests and enabling
+clients. Old manifests keep their permissions. Older binaries cannot parse
+`reader`, so remove reader entries before rollback. Rust consumers matching
+`Role` exhaustively must handle `Role::Reader`. Custom `KeyDirectory`
+implementations default to an unavailable read until they implement the
+snapshot contract. No database migration is required.

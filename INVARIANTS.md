@@ -3083,7 +3083,7 @@ suites, each at its backend's highest storable total),
     `shutdown_distinguishes_settled_leases_from_unconfirmed_or_invalid_releases`.
 
 32. **Control-plane authority is verified before decoding or mutation.** Every
-    protected HTTP handler requires private instance, operator or admin
+    protected HTTP handler requires private reader, instance, operator or admin
     (operator-or-provisioner) evidence; middleware authenticates and authorizes
     before body/path extraction. The roles are disjoint: each route admits one
     fixed role set, and a credential outside it is refused with
@@ -4931,3 +4931,27 @@ suites, each at its backend's highest storable total),
     separate processes over HTTP and PostgreSQL,
     `a_fleet_scoped_rate_limit_is_served_once_across_the_deployment` and
     `a_fleet_scoped_limit_holds_through_a_server_outage_and_a_killed_instance`.
+
+51. **A principal account read is one credential and ledger snapshot.**
+    A trusted application supplies only the principal it verified. The
+    reader grant reaches only the summary route. The directory resolves one
+    live, unambiguous credential at the supplied clock instant, including
+    exclusive expiry, and reads its owner and active grants under one memory
+    guard or PostgreSQL repeatable-read snapshot. Later commits affect the next
+    read. Revocation, expiry, absence and closure disclose no account. Suspension,
+    zero balance and compute policy withdrawal leave inspection available.
+    Reads never reserve, ingest, or mutate funding. Credits can precede
+    settlement. Counters retain their exact ledger meanings and must conserve
+    funding. Failure, overload and malformed data cannot produce an empty
+    successful summary. Reader work is bounded independently of compute.
+
+    *Tests:* `principal_account_reads_follow_live_credentials_without_spending`,
+    `principal_account_reads_preserve_credits_and_late_usage_across_rollover`,
+    `credentials_sharing_a_principal_are_all_withheld` and
+    `unreadable_credentials_are_withheld_from_every_page` (both stores),
+    `principal_account_reads_pin_one_snapshot_during_revocation` (PostgreSQL),
+    `every_control_plane_route_requires_its_own_role_before_decoding`,
+    `principal_account_reads_cross_http_without_authority_or_secret_fields`,
+    `account_read_backpressure_deadline_and_cancellation_release_slots`,
+    `account_read_client_preserves_server_refusals` and
+    `account_read_client_rejects_partial_malformed_and_unconfirmed_answers`.

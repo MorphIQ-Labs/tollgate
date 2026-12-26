@@ -56,6 +56,12 @@ pub async fn unreadable_credentials_are_withheld(
             .unwrap()
     };
 
+    assert!(
+        directory
+            .account_for_principal(Principal(1002), now)
+            .await
+            .is_err()
+    );
     let first = read(None, two).await;
     assert_eq!(ids(&first), (vec![1, 4], vec![2, 3], Some(4)));
     assert_eq!(first.unreadable().unnamed, 0);
@@ -130,6 +136,12 @@ pub async fn shared_principals_are_withheld(
     // One on the first page and one on the third: each page withholds its own,
     // and is still filled.
     copy(KeyId(5), KeyId(1)).await;
+    assert!(
+        directory
+            .account_for_principal(Principal(1), now)
+            .await
+            .is_err()
+    );
     let first = read(None, two).await;
     assert!(first.revision() > before.revision());
     assert_eq!(ids(&first), (vec![2, 3], vec![1], Some(3)));

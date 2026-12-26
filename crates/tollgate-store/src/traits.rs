@@ -204,6 +204,7 @@ pub struct AccountConfig {
 /// term refuses a total that does not fit, so on a ledger that holds, every
 /// term and every sum of resting places fits too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
 pub struct Conservation {
     /// Every unit ever deposited: the opening balance, top-ups, and periodic
     /// allowances. Monotonic.
@@ -1535,6 +1536,87 @@ pub struct AccountView {
     pub overage_forgiven: CostUnits,
 }
 
+/// The customer-visible ledger for one live credential. The read carries no
+/// administrative ownership, hold flags, key material or execution permission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
+pub struct AccountSummary {
+    /// The credential's owning account.
+    pub account_id: AccountId,
+    /// Time used for the exclusive credential expiry check.
+    pub as_of: Timestamp,
+    /// Active or suspended. Closed accounts cannot be inspected by a key.
+    pub status: AccountStatus,
+    /// Periodic allowance, or explicit null for manual funding.
+    #[cfg_attr(
+        feature = "wire",
+        serde(deserialize_with = "crate::credentials::required_option")
+    )]
+    pub schedule: Option<BudgetSchedule>,
+    /// The ledger's rollover marker, meaningful only for scheduled accounts.
+    pub period_start: Timestamp,
+    /// End of an open billing cycle, if any.
+    #[cfg_attr(
+        feature = "wire",
+        serde(deserialize_with = "crate::credentials::required_option")
+    )]
+    pub billing_period_end: Option<Timestamp>,
+    /// Lifetime counters and current holdings from the same snapshot.
+    pub conservation: Conservation,
+    /// Gross overage subsequently forgiven, outside the funding equation.
+    pub overage_forgiven: CostUnits,
+}
+
+impl AccountSummary {
+    /// Project only public funding evidence from the credential's account.
+    ///
+    /// # Errors
+    /// Fails on missing or inconsistent ledger evidence. Closed accounts
+    /// return absence just like inactive credentials.
+    pub fn from_view(view: AccountView, as_of: Timestamp) -> Result<Option<Self>, StoreError> {
+        if view.status == AccountStatus::Closed {
+            return Ok(None);
+        }
+        let summary = Self {
+            account_id: view.account_id,
+            as_of,
+            status: view.status,
+            schedule: view.schedule,
+            period_start: view.period_start,
+            billing_period_end: view.billing_period_end,
+            conservation: view.conservation,
+            overage_forgiven: view.overage_forgiven,
+        };
+        summary.validate()?;
+        Ok(Some(summary))
+    }
+
+    /// Check a summary received across a trust boundary.
+    ///
+    /// # Errors
+    /// Reject closed accounts, impossible credits and unbalanced funding.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        let funds = &self.conservation;
+        if self.status == AccountStatus::Closed
+            || !funds.holds()
+            || self.overage_forgiven > funds.overage_recorded
+            || self.billing_period_end.is_some_and(|end| {
+                end <= self.period_start
+                    || self.schedule.map(|schedule| schedule.period)
+                        != Some(tollgate_core::Period::BillingCycle)
+            })
+            || funds
+                .settled_usage
+                .checked_sub(funds.overage_recorded)
+                .and_then(|leased| leased.checked_add(funds.active_lease_grants))
+                .is_none_or(|leased| funds.restored > leased)
+        {
+            return Err(StoreError("invalid account summary".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Administrative writes: the control plane's mutation surface. Kept apart
 /// from the data-plane traits so a read-only replica can implement those
 /// without this.
@@ -2754,6 +2836,19 @@ impl AccountKeyPage {
 /// withheld from the result and named in it (INVARIANTS.md 34, 35).
 #[async_trait]
 pub trait KeyDirectory: crate::KeySource {
+    /// Resolve a verified principal against the live directory and read its
+    /// ledger in one snapshot. Expiry is exclusive at the caller's `now`.
+    /// Unknown, retired, expired and closed identities return `None`. No
+    /// compute policy, funding or reservation is required. A backend without
+    /// this optional capability fails closed.
+    async fn account_for_principal(
+        &self,
+        _principal: Principal,
+        _now: Timestamp,
+    ) -> Result<Option<AccountSummary>, StoreError> {
+        Err(StoreError("principal account reads unsupported".into()))
+    }
+
     /// Inspect requested keys in input order, including repeated IDs and
     /// retired keys. Every input has one explicit result or the read fails; a
     /// key whose recorded activity cannot be read answers

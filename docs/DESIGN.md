@@ -39,6 +39,7 @@ control plane (tollgate-client tasks + tollgate-server + tollgate-store backend)
   lease acquire/release/reclaim (lease-scoped capability, TTL-bounded, adaptive grants)
   snapshot compilation & distribution (generation-monotonic)
   usage ingest (idempotent, batched) → billing ledger
+  reader-only lookup → live credential → owning account and active grants
   expiry reclaim sweeps
 ```
 
@@ -136,7 +137,7 @@ record. The [ledger contract](../INVARIANTS.md), implemented by
 `Conservation::holds` for both backends, states the exact per-account equation:
 
 ```
-deposited + overage_recorded
+deposited + overage_recorded + restored
     == balance + active lease grants + settled usage + settlement loss + expired
 ```
 
@@ -11067,3 +11068,25 @@ of two units and a refill of one unit/s let preflight pass and caused
 each strict benchmark to reject the first mixed batch. The capacity
 refusal rows separately reconcile admissions with sheds once their
 workers have stopped.
+
+## Principal-bound account inspection (#225)
+
+A suspended customer needs to see why work stops. A trusted application
+authenticates the key and uses a separate control-plane reader grant.
+`KeyDirectory::account_for_principal` checks the current credential and the
+account together. Compute admission, issuance authority and the ordinary
+instance grant stay separate. A withdrawn or expired compute policy leaves the
+read available until credential expiry, revocation or account closure.
+
+Memory holds the ledger mutex for the lookup. PostgreSQL joins the indexed
+principal with its account, then sums only that account’s active leases using
+the existing partial-index query. Both statements share a read-only repeatable
+snapshot. The transaction opener tightens the statement deadline without a
+separate network round trip. The cost depends on outstanding leases for this
+account. No instance fan-out, historical usage scan or reconciliation barrier
+is required. Both paths project the same validated funding equation and omit
+administrative fields. Recent charges can settle later.
+
+The [wire contract](HTTP_API.md#account-summary) describes observation time,
+absence and limits. The [reader runbook](CONTROL_PLANE_SECURITY.md#account-reader)
+covers the principal trust boundary, compromise scope and mixed versions.
